@@ -3078,6 +3078,30 @@ export class SqliteStore implements IStore {
     return { ...this.board(), locks, jobs, events: this.auditLog(eventsLimit) };
   }
 
+  getGithubStatus(repo: string, taskId: string): string | null {
+    const row = this.db.prepare("SELECT state FROM github_status WHERE repo=? AND task_id=?").get(repo, taskId) as { state: string } | undefined;
+    return row?.state ?? null;
+  }
+
+  putGithubStatus(repo: string, taskId: string, state: string) {
+    this.db.prepare(`INSERT INTO github_status (repo,task_id,state) VALUES (?,?,?)
+      ON CONFLICT(repo,task_id) DO UPDATE SET state=excluded.state`).run(repo, taskId, state);
+    this.log("github_status", taskId, "checkpoint", "github-status", { repo });
+  }
+
+  githubStatusCursors(repo: string): Record<string, string> {
+    const rows = this.db.prepare("SELECT task_id, state FROM github_status WHERE repo=?").all(repo) as { task_id: string; state: string }[];
+    return Object.fromEntries(rows.map(r => [r.task_id, r.state]));
+  }
+
+  lastTaskStateActor(taskId: string): string | null {
+    const row = this.db.prepare(`SELECT actor FROM events
+      WHERE (entity_type='task' AND entity_id=? AND (action LIKE 'status:%' OR action IN ('claimed','released','lease_expired','completed','blocked','unblocked','reconciled')))
+         OR (entity_type='evidence' AND entity_id IN (SELECT id FROM evidence WHERE task_id=?))
+      ORDER BY id DESC LIMIT 1`).get(taskId, taskId) as { actor: string } | undefined;
+    return row?.actor ?? null;
+  }
+
   auditLog(limit = 50) {
     return this.db.prepare("SELECT * FROM events ORDER BY id DESC LIMIT ?").all(limit);
   }
