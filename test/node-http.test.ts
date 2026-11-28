@@ -57,6 +57,37 @@ it('enrolls via admin MCP; rejects spoofed identity, unknown version/fields, ove
   await client.callTool({ name: 'revoke_node', arguments: { node_id: issued.node_id } });
   expect((await post('/nodes/v1/session', { version: 1 }, issued.token)).status).toBe(401);
 });
+it('returns retry-after and records presented-node diagnostics for unknown credentials (gh-280)', async () => {
+  const { url, store } = await server('admin-secret');
+  const token = 'uw_node_' + '2'.repeat(64);
+  const res = await fetch(url + '/nodes/v1/session', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      authorization: 'Bearer ' + token,
+      'user-agent': 'underwright-node/test',
+      'x-underwright-node-id': 'node-presented',
+      'x-underwright-node-build': '2026-11-27T17:25:01.453Z',
+    },
+    body: JSON.stringify({ version: 1 }),
+  });
+  expect(res.status).toBe(401);
+  expect(res.headers.get('retry-after')).toBe('1');
+  expect(await res.json()).toMatchObject({ error: 'unauthorized', retry_after: 1 });
+  const denial = (await store.auditLog(20)).find((event: any) => event.action === 'authorization_denied');
+  const data = JSON.parse(denial.data);
+  expect(data).toMatchObject({
+    reason: 'unknown_credential',
+    credential_fingerprint: nodeHash(token).slice(0, 16),
+    presented_node_id: 'node-presented',
+    presented_build_time: '2026-11-27T17:25:01.453Z',
+    user_agent: 'underwright-node/test',
+    store_backend: 'sqlite',
+  });
+  expect(data.remote_addr).toBeTruthy();
+  expect(JSON.stringify(denial)).not.toContain(token);
+});
+
 it('persists atomic private credentials outside repo, redacts status and rejects symlinks/public files', () => {
   const dir = join(temp(), 'state');
   const credential = { version: 1 as const, url: 'https://control.example', node_id: 'node', token: 'uw_node_' + nodeSecret(), expires_at: new Date(Date.now() + 60000).toISOString(), insecure_transport: false };
@@ -93,7 +124,7 @@ it('additive upgrade preserves task history and live legacy leases across repeat
   const job = store.submitJob({ agent_id: 'a', type: 'test', command: 'true' });
   const lease = store.nextJob('legacy', 'minipc');
   store.close();
-  const db = new Database(path); db.exec('DROP TABLE node_tokens; DROP TABLE node_enrollments; DROP TABLE nodes; DROP TABLE node_rate_limits;'); db.close();
+  const db = new Database(path); db.exec('DROP TABLE node_tokens; DROP TABLE node_enrollments; DROP TABLE nodes; DROP TABLE node_rate_limits; DROP TABLE node_auth_failures;'); db.close();
   store = new SqliteStore(path); cleanups.push(() => store.close());
   expect(store.getTask('old').title).toBe('history');
   expect(store.getJob(job.id).lease_token).toBe(lease.lease_token);

@@ -7,7 +7,7 @@ import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSyn
 import { arch, platform } from "node:os";
 import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
-import { sleepSignal, type NodeCredential } from "./node-protocol.js";
+import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string }>;
@@ -39,7 +39,13 @@ async function nodeCall(cred: NodeCredential, path: string, body: unknown, metho
   try {
   const res = await fetch(cred.url + path, {
     method, redirect: "error",
-    headers: { "content-type": "application/json", authorization: "Bearer " + cred.token },
+    headers: {
+      "content-type": "application/json",
+      authorization: "Bearer " + cred.token,
+      "user-agent": `underwright-node/${BUILD_INFO.version}`,
+      "x-underwright-node-id": cred.node_id,
+      "x-underwright-node-build": BUILD_INFO.build_time ?? "unstamped",
+    },
     body: JSON.stringify(body),
     signal: controller.signal,
   });
@@ -119,6 +125,8 @@ export async function runNode(opts: {
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
     await sleep(wait * 1000, sig);
   };
+  let sessionFailures = 0;
+  const credentialFingerprint = nodeCredentialFingerprint(cred.token);
   try {
     // gh-110: re-session loop. A 401/409 means the server-side session died —
     // abort the current loop set, re-authenticate, and start fresh loops
@@ -131,10 +139,21 @@ export async function runNode(opts: {
       try {
         const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
         if (session.error || !session.session_id) {
-          console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying`);
-          await backoff(session, sessionAbort.signal).catch(() => undefined);
+          sessionFailures += 1;
+          const waitMs = nodeAuthBackoffMs(sessionFailures, Number(session.retry_after) || 0);
+          console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying in ${Math.ceil(waitMs / 1000)}s failure=${sessionFailures} node=${cred.node_id} credential=${credentialFingerprint}`);
+          tel.event("session.denied", {
+            node_id: cred.node_id,
+            credential_fingerprint: credentialFingerprint,
+            status: session.status ?? null,
+            failure_count: sessionFailures,
+            retry_after_seconds: Number(session.retry_after) || null,
+            wait_ms: waitMs,
+          });
+          await sleep(waitMs, sessionAbort.signal).catch(() => undefined);
           continue;
         }
+        sessionFailures = 0;
         session_id = session.session_id;
         const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
           if (!opts.config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
