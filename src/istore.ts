@@ -1,7 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
-import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec } from "./node-protocol.js";
+import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -94,7 +94,7 @@ export interface DigestResult {
   claims_reclaimed: { id: string; title: string; agent_id: string; reopened: boolean; created_at: string }[];
   tasks_unblocked: { id: string; title: string; actor: string; blocker_id?: string; created_at: string }[];
   active_claims: { task_id: string; title: string; agent_id: string; lease_expires: string }[];
-  board_totals: { open: number; claimed: number; in_review: number; blocked: number; done: number; total: number };
+  board_totals: { open: number; claimed: number; in_review: number; blocked: number; done: number; total: number; in_review_undelivered: number };
   events: any[];
   summary: string;
   sent_to: string | null;
@@ -108,8 +108,8 @@ export interface IStore {
   exchangeNodeEnrollment(id: string, secret: string): Awaitable<any>;
   listNodes(): Awaitable<any[]>;
   revokeNode(id: string, actor: string): Awaitable<any>;
-  authenticateNode(token: string, sessionId?: string): Awaitable<NodePrincipal | NodeError>;
-  startNodeSession(token: string): Awaitable<any>;
+  authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Awaitable<NodePrincipal | NodeError>;
+  startNodeSession(token: string, context?: NodeAuthContext): Awaitable<any>;
   submitNodeTask(a: SubmitNodeTaskArgs): Awaitable<any>;
   pollNodeJob(token: string, sessionId: string, waitSeconds?: number, signal?: AbortSignal, exclude?: string[]): Awaitable<any>;
   renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string): Awaitable<any>;
@@ -130,6 +130,8 @@ export interface IStore {
   listTasks(status?: TaskStatus): Awaitable<any[]>;
   /** Cheap id-only listing for sweeps — skips the per-task dependency joins. */
   listTaskIds(status: TaskStatus): Awaitable<string[]>;
+  /** gh-286: move evidence-less in_review tasks to 'blocked'. */
+  reconcileInReview(actor?: string): Awaitable<{ reconciled: string[] }>;
   claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object): Awaitable<any>;
   updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string): Awaitable<any>;
   releaseTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;

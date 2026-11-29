@@ -15,7 +15,8 @@ export const nodeEnrollmentSchema = z.object({
   insecure_transport: z.boolean().default(false),
 }).strict();
 export type NodeEnrollmentInput = z.input<typeof nodeEnrollmentSchema>;
-export type NodeError = { error: string; status_code: number };
+export type NodeError = { error: string; status_code: number; retry_after?: number };
+export interface NodeAuthContext { remote_addr?: string; user_agent?: string; presented_node_id?: string; presented_build_time?: string }
 export interface NodePrincipal { node_id: string; token_id: string; expires_at: string; session_id: string | null; policy: NodePolicy }
 export interface NodeEnrollment { id: string; code: string; expires_at: string; retry_after: number }
 export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
@@ -66,6 +67,15 @@ export const nodeFinishSchema = z.object({
 export const nodeHash = (value: string) => createHash('sha256').update(value).digest('hex');
 export const nodeSecret = () => randomBytes(32).toString('hex');
 export const nodeExpiry = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
+export const NODE_AUTH_BACKOFF_MAX_SECONDS = 60;
+export const NODE_AUTH_FAILURE_RESET_MS = 10 * 60 * 1000;
+export const nodeCredentialFingerprint = (token: string) => nodeHash(token).slice(0, 16);
+export const nodeAuthRetryAfterSeconds = (failures: number) => Math.min(NODE_AUTH_BACKOFF_MAX_SECONDS, 2 ** Math.max(0, Math.floor(failures) - 1));
+export function nodeAuthBackoffMs(failures: number, retryAfterSeconds = 0, random = Math.random) {
+  const baseMs = (retryAfterSeconds > 0 ? retryAfterSeconds : nodeAuthRetryAfterSeconds(failures)) * 1000;
+  const jitterCap = Math.min(1000, Math.floor(baseMs * 0.2));
+  return baseMs + Math.floor(random() * (jitterCap + 1));
+}
 export const NODE_ONLINE_MS = 45_000;
 export const NODE_STALE_MS = 120_000;
 /** Sweeper/renew grace ceiling: a live-claimed job is lease-extended instead of
@@ -111,6 +121,7 @@ export const nodeHarnessSchema = z.object({
 export const nodeInventorySchema = z.object({
   protocol_version: z.literal(1).default(1),
   daemon_version: z.string().max(32).optional(),
+  build_time: z.string().datetime().nullable().optional(),
   os: z.string().max(32).optional(),
   arch: z.string().max(32).optional(),
   labels: z.array(z.string().max(64)).max(16).default([]),
@@ -165,6 +176,7 @@ export function projectNode(node: any, now = Date.now()) {
     current_job_id: node.current_job_id ?? null,
     capabilities_version: node.capabilities_version ?? 0,
     capabilities_freshness, capabilities_observed_at,
+    daemon_version: inventory.daemon_version ?? 'unknown', build_time: inventory.build_time ?? null,
     supported_operation_kinds: inventory.supported_operation_kinds ?? [],
     harnesses,
   };
