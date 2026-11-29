@@ -9,6 +9,7 @@ import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, se
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { parseCoverage } from "./coverage.js";
+import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
@@ -745,16 +746,20 @@ export class PgStore implements IStore {
       // A dispatch-formed job that reports done on a still-open task could not
       // close it (worker jobs hold no control-plane credential). Leaving the
       // task 'open' re-dispatches it after every cooldown — deterministic quota
-      // burn. Move it to in_review: out of the open pool, into the honest
-      // backlog a closer/reviewer path (task-37ab2493) will consume.
+      // burn. Delivered work moves to in_review; undelivered work (blocked
+      // artifact or no evidence) goes to 'blocked' — see gh-286 / delivery.ts.
       if (status === "done" && job.task_id && job.dedupe_key?.startsWith("dispatch:")) {
+        const undelivered = (await s.nodeQuery(`SELECT ${undeliveredSql("pg")} AS u FROM tasks t WHERE t.id=?`, [job.task_id]))[0]?.u;
+        const next = undelivered ? "blocked" : "in_review";
         const moved = await s.nodeQuery(
-          "UPDATE tasks SET status='in_review', updated_at=now() WHERE id=? AND status='open' RETURNING id",
+          `UPDATE tasks SET status='${next}', updated_at=now() WHERE id=? AND status='open' RETURNING id`,
           [job.task_id],
         );
         if (moved.length) {
-          await s.log("task", job.task_id, "in_review", principal.node_id, { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
-          taskForReview = job.task_id;
+          await s.log("task", job.task_id, next, principal.node_id, undelivered
+            ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
+            : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
+          if (!undelivered) taskForReview = job.task_id;
         }
       }
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
@@ -970,6 +975,9 @@ export class PgStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const [raw] = await this.sql`SELECT status FROM tasks WHERE id=${id}`;
     if (raw.status === status) return { id, status };
+    if (status === "in_review" && (await this.sql.unsafe(`SELECT ${undeliveredSql("pg")} AS u FROM tasks t WHERE t.id=$1`, [id]))[0]?.u) {
+      return { error: UNDELIVERED_IN_REVIEW_ERROR(id) };
+    }
     await this.sql`UPDATE tasks SET status=${status}, updated_at=now() WHERE id=${id}`;
     await this.log("task", id, `status:${status}`, actor);
     await this.notifyWatchers(id, `task ${id} → ${status}`);
@@ -1007,6 +1015,21 @@ export class PgStore implements IStore {
     await this.sql`UPDATE tasks SET spec_ref=${spec_ref}, updated_at=now() WHERE id=${id}`;
     await this.log("task", id, "linked", "sync", { spec_ref });
     return { id, spec_ref };
+  }
+
+  /** gh-286 reconciliation — see SqliteStore.reconcileInReview. */
+  async reconcileInReview(actor = "sweeper") {
+    const rows = await this.sql.unsafe(
+      `UPDATE tasks AS t SET status='blocked', updated_at=now()
+       WHERE t.status='in_review' AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.task_id=t.id) AND ${undeliveredSql("pg")}
+       RETURNING id`,
+    );
+    const ids = rows.map((r: any) => r.id as string);
+    for (const id of ids) {
+      await this.log("task", id, "reconciled", actor, { from: "in_review", to: "blocked", reason: "no completion evidence" });
+      await this.notifyWatchers(id, `task ${id} → blocked (in_review without completion evidence)`);
+    }
+    return { reconciled: ids };
   }
 
   async listTaskIds(status: TaskStatus) {
@@ -1759,7 +1782,8 @@ export class PgStore implements IStore {
   async board() {
     const tasks = await this.sql`
       SELECT t.id, t.title, t.status, t.priority, c.agent_id AS claimed_by, c.lease_expires,
-             (SELECT COUNT(*)::int FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts
+             (SELECT COUNT(*)::int FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts,
+             CASE WHEN t.status='in_review' AND ${this.sql.unsafe(undeliveredSql("pg"))} THEN 1 ELSE 0 END AS undelivered
       FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at`;
     const job_counts = await this.sql`SELECT status, COUNT(*)::int AS n FROM jobs GROUP BY status`;
     const [{ n }] = await this.sql<[{ n: number }]>`SELECT COUNT(*)::int AS n FROM helpers`;

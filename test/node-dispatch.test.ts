@@ -144,6 +144,7 @@ it("in_review subject satisfies the dep for review tasks only (gh-179)", async (
   const node = await enrolled(store);
   await attest(store, node);
   const subj = await store.createTask(task({ title: "subject" }));
+  await store.reportEvidence({ task_id: subj.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
   await store.setTaskStatus(subj.id, "in_review", "agent-A");
   const review = await store.createTask(task({ title: "review it", type: "review", review_of: subj.id, review_kind: "code" }));
   const normal = await store.createTask(task({ title: "normal blocked" }));
@@ -306,7 +307,7 @@ it("cooldown expires — ISO-format finished_at older than the window does not p
   expect(j2.task_id).toBe(t.id);
 });
 
-it("done job on an unclosed task parks it in_review instead of re-dispatching", async () => {
+it("done job without completion evidence parks the task blocked, not in_review (gh-286)", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
   await attest(store, node);
@@ -315,16 +316,57 @@ it("done job on an unclosed task parks it in_review instead of re-dispatching", 
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(t.id);
   // Worker jobs hold no board credential, so 'done' means "exited clean", not
-  // "task closed". The task must leave the dispatch pool — in_review — rather
-  // than burn quota re-running a dead-end session every cooldown.
+  // "task closed". Without evidence nothing was delivered: the task leaves
+  // the dispatch pool (no quota burn) as visible 'blocked' work — never as a
+  // silent in_review fossil.
   await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "done", "could not reach the board");
 
   const row = store.db.prepare("SELECT status FROM tasks WHERE id=?").get(t.id) as { status: string };
-  expect(row.status).toBe("in_review");
+  expect(row.status).toBe("blocked");
+  // no rubric review is spawned for undelivered work
+  expect(store.db.prepare("SELECT COUNT(*) n FROM tasks WHERE type='review'").get()).toEqual({ n: 0 });
 
   // and it must not come back through dispatch, even after the cooldown window
   const again = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(again.empty).toBe(true);
+});
+
+it("blocked-and-released task returns to blocked, not in_review, and is claimable (gh-286)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task());
+
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  // the worker claims, discovers it cannot proceed, posts blocked, releases
+  expect(store.claimTask(t.id, j1.agent_id).error).toBeUndefined();
+  store.postArtifact({ task_id: t.id, agent_id: j1.agent_id, kind: "blocked", content: "needs-stronger-model" });
+  expect(store.releaseTask(t.id, j1.agent_id, true)).toEqual({ released: t.id });
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "done", "blocked");
+
+  const got = store.getTask(t.id) as any;
+  expect(got.status).toBe("blocked");
+  // the ledger and the tasks row agree: both say blocked
+  const ev = store.db.prepare("SELECT action FROM events WHERE entity_type='task' AND entity_id=? ORDER BY id DESC LIMIT 1").get(t.id) as any;
+  expect(ev.action).toBe("blocked");
+  // actionable: a human/agent can pick it up, and release returns it to open
+  expect(store.claimTask(t.id, "human@desk").error).toBeUndefined();
+  store.releaseTask(t.id, "human@desk", true);
+  expect((store.getTask(t.id) as any).status).toBe("open");
+});
+
+it("done job on a task with evidence still parks it in_review for review", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task());
+
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  store.reportEvidence({ task_id: t.id, agent_id: j1.agent_id, kind: "test_run", output: "ok", ac_ids: ["x"] });
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "done", "delivered");
+
+  const row = store.db.prepare("SELECT status FROM tasks WHERE id=?").get(t.id) as { status: string };
+  expect(row.status).toBe("in_review");
 });
 
 it("failed job keeps the task open and re-dispatchable after cooldown", async () => {

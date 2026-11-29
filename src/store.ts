@@ -9,6 +9,7 @@ import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, se
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { parseCoverage } from "./coverage.js";
+import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
@@ -803,16 +804,22 @@ export class SqliteStore implements IStore {
       // A dispatch-formed job that reports done on a still-open task could not
       // close it (worker jobs hold no control-plane credential). Leaving the
       // task 'open' re-dispatches it after every cooldown — deterministic quota
-      // burn. Move it to in_review: out of the open pool, into the honest
-      // backlog a closer/reviewer path (task-37ab2493) will consume.
+      // burn. Delivered work (evidence, not blocked after it) moves to
+      // in_review for the closer/reviewer path; undelivered work — a blocked
+      // artifact, or no evidence at all — goes to 'blocked' (gh-286): out of
+      // the dispatch pool but visible and claimable, never fossilized in review.
       if (status === "done" && job.task_id && job.dedupe_key?.startsWith("dispatch:")) {
+        const undelivered = (s.nodeQuery(`SELECT ${undeliveredSql("sqlite")} AS u FROM tasks t WHERE t.id=?`, [job.task_id])[0] as any)?.u;
+        const next = undelivered ? "blocked" : "in_review";
         const moved = s.nodeQuery(
-          "UPDATE tasks SET status='in_review', updated_at=datetime('now') WHERE id=? AND status='open' RETURNING id",
+          `UPDATE tasks SET status='${next}', updated_at=datetime('now') WHERE id=? AND status='open' RETURNING id`,
           [job.task_id],
         );
         if (moved.length) {
-          s.log("task", job.task_id, "in_review", principal.node_id, { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
-          taskForReview = job.task_id;
+          s.log("task", job.task_id, next, principal.node_id, undelivered
+            ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
+            : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
+          if (!undelivered) taskForReview = job.task_id;
         }
       }
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
@@ -1157,6 +1164,9 @@ export class SqliteStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const raw = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as any;
     if (raw.status === status) return { id, status };
+    if (status === "in_review" && (this.db.prepare(`SELECT ${undeliveredSql("sqlite")} AS u FROM tasks t WHERE t.id=?`).get(id) as any).u) {
+      return { error: UNDELIVERED_IN_REVIEW_ERROR(id) };
+    }
     this.db.prepare("UPDATE tasks SET status=?, updated_at=datetime('now') WHERE id=?").run(status, id);
     this.log("task", id, `status:${status}`, actor);
     this.notifyWatchers(id, `task ${id} → ${status}`);
@@ -1195,6 +1205,24 @@ export class SqliteStore implements IStore {
     this.db.prepare("UPDATE tasks SET spec_ref=?, updated_at=datetime('now') WHERE id=?").run(spec_ref, id);
     this.log("task", id, "linked", "sync", { spec_ref });
     return { id, spec_ref };
+  }
+
+  /** gh-286 reconciliation: in_review tasks without completion evidence (or
+   *  blocked after it) are fossils — move them to 'blocked'. Unclaimed only:
+   *  a live claim means someone is working it. Idempotent; runs each sweep. */
+  reconcileInReview(actor = "sweeper") {
+    return this.db.transaction(() => {
+      const ids = (this.db.prepare(
+        `UPDATE tasks AS t SET status='blocked', updated_at=datetime('now')
+         WHERE t.status='in_review' AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.task_id=t.id) AND ${undeliveredSql("sqlite")}
+         RETURNING id`,
+      ).all() as { id: string }[]).map(r => r.id);
+      for (const id of ids) {
+        this.log("task", id, "reconciled", actor, { from: "in_review", to: "blocked", reason: "no completion evidence" });
+        this.notifyWatchers(id, `task ${id} → blocked (in_review without completion evidence)`);
+      }
+      return { reconciled: ids };
+    }).immediate();
   }
 
   listTaskIds(status: TaskStatus) {
@@ -1947,7 +1975,8 @@ export class SqliteStore implements IStore {
     const tasks = this.db
       .prepare(
         `SELECT t.id, t.title, t.status, t.priority, c.agent_id AS claimed_by, c.lease_expires,
-                (SELECT COUNT(*) FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts
+                (SELECT COUNT(*) FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts,
+                CASE WHEN t.status='in_review' AND ${undeliveredSql("sqlite")} THEN 1 ELSE 0 END AS undelivered
          FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at`
       )
       .all();
