@@ -10,6 +10,7 @@ import { z } from "zod";
 import { openStore } from "./store.js";
 import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
+import { intakeDigest } from "./intake.js";
 import { startLeaseSweeper } from "./sweeper.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
@@ -87,6 +88,10 @@ Rules of engagement:
     to_agent: z.string().optional().describe("if set, send the formatted digest summary to this agent's mailbox"),
     from_agent: z.string().optional().describe("sender agent id when to_agent is set (default: underwright)"),
   }, async (a) => text(await store.digest(a)));
+
+  server.tool("intake_digest", "Intake-lane visibility: untriaged tasks (open, no estimate or no ac_ids — dispatch skips them) and fossilized tasks (claimed/in_review/blocked, no evidence, no live claim, idle > stale_hours). Unsynced GitHub issues need the CLI: underwright digest --intake --repo O/N.", {
+    stale_hours: z.number().positive().optional().describe("idle threshold for fossilized tasks (default 24)"),
+  }, async (a) => text(await intakeDigest(store, { stale_hours: a.stale_hours })));
 
   server.tool("create_task", "Create a task on the board. Reference the spec and list its acceptance criterion ids.", {
     title: z.string(),
