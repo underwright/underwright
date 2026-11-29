@@ -161,6 +161,24 @@ export interface DispatchRule {
   workspaces?: Record<string, string>;
   harness_order?: string[];
   free_fallback?: string[];
+  /** Consider review tasks before new work when forming pull-through jobs.
+   *  Default on — the review lane should drain ahead of the open pool. */
+  review_first?: boolean;
+  /** Backpressure: above this many in_review tasks, only review work
+   *  dispatches — implementers wait for validators. 0 = gate off. */
+  review_wip_limit?: number;
+}
+
+export interface GithubSyncRule {
+  enabled?: boolean;
+  interval_minutes?: number;
+  repos?: string[];
+}
+
+export interface GithubSyncPolicy {
+  enabled: boolean;
+  interval_minutes: number;
+  repos: string[];
 }
 
 export interface ModelRoutingRule {
@@ -185,6 +203,7 @@ export interface Policy {
   automerge?: boolean | string[] | Record<string, boolean | AutoMergeRule>;
   dispatcher?: DispatcherRule;
   dispatch?: DispatchRule;
+  github_sync?: GithubSyncRule;
   model_routing?: ModelRoutingRule;
   human_notify?: string | HumanNotifyRule;
   "human-notify"?: string | HumanNotifyRule;
@@ -245,6 +264,25 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
       kinds: Array.isArray(retry?.kinds) ? retry.kinds.filter(k => typeof k === "string") : [],
       max_attempts: Math.max(0, Math.floor(Number(retry?.max_attempts) || 0)),
     },
+  };
+}
+
+export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPolicy {
+  const raw = policy.github_sync;
+  if (!raw || typeof raw !== "object") {
+    return { enabled: false, interval_minutes: 60, repos: [] };
+  }
+  const repos = Array.isArray(raw.repos)
+    ? [...new Set(raw.repos
+        .filter((repo): repo is string => typeof repo === "string")
+        .map(repo => repo.trim())
+        .filter(repo => /^[\w.-]+\/[\w.-]+$/.test(repo)))]
+    : [];
+  const minutes = Number(raw.interval_minutes);
+  return {
+    enabled: raw.enabled === true && repos.length > 0,
+    interval_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 60,
+    repos,
   };
 }
 
@@ -588,13 +626,15 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
 export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<DispatchRule> & { workspaces: Record<string, string> } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [] };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], review_first: false, review_wip_limit: 0 };
   return {
     enabled: d.enabled !== false,
     default_workspace: typeof d.default_workspace === "string" ? d.default_workspace : "",
     workspaces: d.workspaces && typeof d.workspaces === "object" ? d.workspaces : {},
     harness_order: Array.isArray(d.harness_order) ? d.harness_order.filter(h => typeof h === "string") : [],
     free_fallback: Array.isArray(d.free_fallback) ? d.free_fallback.filter(h => typeof h === "string") : ["devin", "cmdc", "command-code", "opencode"],
+    review_first: d.review_first !== false,
+    review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
   };
 }
 

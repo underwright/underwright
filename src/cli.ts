@@ -2,6 +2,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { enrollNode, nodeStatus } from "./node-client.js";
+import { BUILD_INFO } from "./build-info.js";
 import { attestHarnesses, attestWithSmoke, DEFAULT_NODE_CONFIG_PATH, initConfig, validateConfig, which } from "./node-config.js";
 import type { ExecutorConfig } from "./node-executors.js";
 import {
@@ -24,7 +25,9 @@ import {
   checkPRGate,
   linkPR,
   postEvidenceComment,
+  listOpenIssues,
 } from "./github.js";
+import { intakeDigest } from "./intake.js";
 
 const [cmd, ...args] = process.argv.slice(2);
 const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
@@ -39,8 +42,7 @@ switch (cmd) {
   case "--version":
   case "-v":
   case "version": {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    console.log(pkg.version);
+    console.log(args.includes("--json") ? JSON.stringify(BUILD_INFO) : `${BUILD_INFO.version} (built ${BUILD_INFO.build_time ?? "unknown"})`);
     break;
   }
 
@@ -70,9 +72,9 @@ switch (cmd) {
     const httpIdx = args.indexOf("--http");
     if (httpIdx !== -1) {
       const [host, port] = (args[httpIdx + 1] ?? "127.0.0.1:8741").split(":");
-      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN);
+      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs } });
     } else {
-      await serve(dbPath);
+      await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs } });
     }
     break;
   }
@@ -273,7 +275,19 @@ switch (cmd) {
 
   case "digest": {
     // underwright digest [--since TIMESTAMP] [--to AGENT] [--from AGENT] [--text]
+    // underwright digest --intake [--repo OWNER/NAME] [--stale-hours N] [--text]
     const store = await openStore(dbPath);
+    if (args.includes("--intake")) {
+      const stale = flag("stale-hours");
+      const report = await intakeDigest(store, {
+        repo: flag("repo"),
+        stale_hours: stale !== undefined ? Number(stale) : undefined,
+        listIssues: (repo) => listOpenIssues(repo),
+      });
+      console.log(args.includes("--text") ? report.summary : JSON.stringify(report, null, 2));
+      await store.close();
+      break;
+    }
     const result = await store.digest({
       since: flag("since"),
       to_agent: flag("to") ?? flag("to-agent"),
@@ -427,6 +441,8 @@ Usage:
                                  status/uninstall/print too.
   underwright board              Print the task board.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
+  underwright digest --intake    Intake lanes: unsynced issues (--repo O/N), untriaged and
+                                 fossilized tasks (--stale-hours N, default 24) [--text].
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.

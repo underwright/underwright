@@ -1,4 +1,5 @@
 /** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
+import { BUILD_INFO } from "./build-info.js";
 import { createExecutorRegistry, redact, type ExecutorConfig } from './node-executors.js';
 import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
@@ -6,7 +7,7 @@ import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSyn
 import { arch, platform } from "node:os";
 import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
-import { sleepSignal, type NodeCredential } from "./node-protocol.js";
+import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string }>;
@@ -38,7 +39,13 @@ async function nodeCall(cred: NodeCredential, path: string, body: unknown, metho
   try {
   const res = await fetch(cred.url + path, {
     method, redirect: "error",
-    headers: { "content-type": "application/json", authorization: "Bearer " + cred.token },
+    headers: {
+      "content-type": "application/json",
+      authorization: "Bearer " + cred.token,
+      "user-agent": `underwright-node/${BUILD_INFO.version}`,
+      "x-underwright-node-id": cred.node_id,
+      "x-underwright-node-build": BUILD_INFO.build_time ?? "unstamped",
+    },
     body: JSON.stringify(body),
     signal: controller.signal,
   });
@@ -55,7 +62,7 @@ export const harmlessExecutor: NodeExecutor = async (job) => ({
 
 export function defaultInventoryProbe(): Record<string, unknown> {
   return {
-    protocol_version: 1, daemon_version: "0.1.0", os: platform(), arch: arch(),
+    protocol_version: 1, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, os: platform(), arch: arch(),
     labels: [], supported_operation_kinds: ["run-script", "launch-agent", "provision", "install-harness"],
     approved_workspace_ids: [], max_concurrency: 1, current_slots: 0,
     harnesses: ["claude", "codex", "grok", "agy"].map((id) => ({
@@ -118,6 +125,8 @@ export async function runNode(opts: {
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
     await sleep(wait * 1000, sig);
   };
+  let sessionFailures = 0;
+  const credentialFingerprint = nodeCredentialFingerprint(cred.token);
   try {
     // gh-110: re-session loop. A 401/409 means the server-side session died —
     // abort the current loop set, re-authenticate, and start fresh loops
@@ -130,10 +139,21 @@ export async function runNode(opts: {
       try {
         const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
         if (session.error || !session.session_id) {
-          console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying`);
-          await backoff(session, sessionAbort.signal).catch(() => undefined);
+          sessionFailures += 1;
+          const waitMs = nodeAuthBackoffMs(sessionFailures, Number(session.retry_after) || 0);
+          console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying in ${Math.ceil(waitMs / 1000)}s failure=${sessionFailures} node=${cred.node_id} credential=${credentialFingerprint}`);
+          tel.event("session.denied", {
+            node_id: cred.node_id,
+            credential_fingerprint: credentialFingerprint,
+            status: session.status ?? null,
+            failure_count: sessionFailures,
+            retry_after_seconds: Number(session.retry_after) || null,
+            wait_ms: waitMs,
+          });
+          await sleep(waitMs, sessionAbort.signal).catch(() => undefined);
           continue;
         }
+        sessionFailures = 0;
         session_id = session.session_id;
         const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
           if (!opts.config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
@@ -175,7 +195,7 @@ export async function runNode(opts: {
                 probed.supported_operation_kinds = configSupportedKinds(opts.config);
                 probed.approved_workspace_ids = Object.keys(opts.config.workspaces ?? {});
               }
-              const inventory = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
+              const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
               capabilities_version += 1;
               let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
               // gh-288 compat: servers predating the harness `smoke` field
