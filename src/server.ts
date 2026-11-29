@@ -11,6 +11,7 @@ import { openStore } from "./store.js";
 import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
 import { startLeaseSweeper } from "./sweeper.js";
+import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
@@ -20,7 +21,7 @@ import { startLoopWatch } from "./loopwatch.js";
  *  github-adapter-only rule keeps server.ts from importing github.ts. */
 export interface ServeDeps {
   githubSync?: {
-    issues?: (store: IStore, repo: string) => Promise<unknown>;
+    issues?: SyncIssues;
     prs?: (store: IStore, repo: string) => Promise<unknown>;
   };
 }
@@ -312,17 +313,19 @@ Rules of engagement:
 export async function serve(dbPath: string, deps: ServeDeps = {}) {
   const { server, store } = createServer(await openStore(dbPath), Boolean(process.env.UNDERWRIGHT_TOKEN), deps);
   const stopSweeper = startLeaseSweeper(store);
+  const stopSync = deps.githubSync?.issues ? startGithubSyncScheduler(store, deps.githubSync.issues) : async () => {};
+  const stopAll = async () => { await stopSync(); await stopSweeper(); };
   const onEnd = () => { void server.close(); };
   server.server.onclose = () => {
     process.stdin.off("end", onEnd);
-    void stopSweeper().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
+    void stopAll().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
   };
   process.stdin.once("end", onEnd);
   try {
     await server.connect(new StdioServerTransport());
   } catch (error) {
     process.stdin.off("end", onEnd);
-    await stopSweeper();
+    await stopAll();
     await store.close();
     throw error;
   }
@@ -339,6 +342,8 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
   const stopSweeper = startLeaseSweeper(store);
   startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000));
+  const stopSync = deps.githubSync?.issues ? startGithubSyncScheduler(store, deps.githubSync.issues) : async () => {};
+  const stopAll = async () => { await stopSync(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();
@@ -463,7 +468,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   http.headersTimeout = 10000;
   http.maxConnections = 128;
   http.once("close", () => {
-    void stopSweeper().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
+    void stopAll().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
   });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -474,7 +479,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       });
     });
   } catch (error) {
-    await stopSweeper();
+    await stopAll();
     await store.close();
     throw error;
   }
