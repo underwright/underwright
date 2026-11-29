@@ -274,7 +274,8 @@ async function matrix(token) {
 
     async function runnerOnce() {
       const runner = spawn(process.execPath, ['dist/uw-runner.js', '--url', `${base}/mcp`, '--host', 'host-A',
-        '--agent-id', 'runner-A', '--once'], { cwd: root, env: { ...process.env, UNDERWRIGHT_TOKEN: token ?? '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+        '--agent-id', 'runner-A', '--once'], { cwd: root, env: { ...process.env, UNDERWRIGHT_TOKEN: token ?? '',
+        UNDERWRIGHT_POLICY: join(dir, 'no-policy.json') }, stdio: ['ignore', 'pipe', 'pipe'] });
       let output = '';
       runner.stdout.on('data', chunk => { output += chunk; });
       runner.stderr.on('data', chunk => { output += chunk; });
@@ -305,6 +306,7 @@ async function matrix(token) {
       command: 'HTTP matrix', exit_code: 0, output: 'verified', ac_ids: ['http-ac'] })).id, /^ev-/);
     assert.match((await call('complete_task', { task_id, agent_id: other })).error, /claimed by/);
     assert.equal((await call('complete_task', { task_id, agent_id: agent })).completed, task_id);
+    assert.equal((await call('task_usage', { task_id }, second)).jobs_with_usage, 0);
     assert.equal((await call('get_task', { task_id: dependent.id }, second)).status, 'open');
     const notifications = await call('inbox', { agent_id: other }, second);
     assert.equal(notifications.filter(m => m.task_id === dependent.id && m.body.includes('unblocked')).length, 1);
