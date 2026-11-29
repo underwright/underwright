@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { SqliteStore } from "../src/store.js";
 import { saveNodeCredential } from "../src/node-client.js";
 import { runNode } from "../src/node-run.js";
@@ -189,6 +190,41 @@ it("retries session establishment instead of exiting on session-denied (gh-110)"
   expect(settled).toBe(false);
   shutdown.abort();
   await running.catch(() => undefined);
+});
+
+it("backs off exponentially with jitter after repeated session denials (gh-280)", async () => {
+  const { dir } = fixture();
+  const presentedNodeIds: unknown[] = [];
+  const userAgents: unknown[] = [];
+  const denied = createServer((req, res) => {
+    presentedNodeIds.push(req.headers["x-underwright-node-id"]);
+    userAgents.push(req.headers["user-agent"]);
+    res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
+  });
+  await new Promise<void>(resolve => denied.listen(0, "127.0.0.1", resolve));
+  cleanup.push(() => new Promise<void>(resolve => { denied.close(() => resolve()); denied.closeAllConnections(); }));
+  const port = (denied.address() as any).port;
+  saveNodeCredential({ version: 1, url: `http://127.0.0.1:${port}`, node_id: "node-x", token: `uw_node_${"0".repeat(64)}`, expires_at: new Date(Date.now() + 86400000).toISOString(), insecure_transport: true }, dir);
+  const random = vi.spyOn(Math, "random").mockReturnValue(0);
+  cleanup.push(() => random.mockRestore());
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const shutdown = new AbortController();
+  const waits: number[] = [];
+  const running = runNode({
+    dir,
+    signal: shutdown.signal,
+    executor: async () => ({ status: "done" as const, result: "x" }),
+    probe: () => ({ protocol_version: 1, harnesses: [] }),
+    sleep: async (ms: number) => {
+      waits.push(ms);
+      if (waits.length >= 7) shutdown.abort();
+    },
+  });
+  await running.catch(() => undefined);
+  expect(waits.slice(0, 7)).toEqual([1000, 2000, 4000, 8000, 16000, 32000, 60000]);
+  expect(presentedNodeIds.length).toBeGreaterThanOrEqual(7);
+  expect(presentedNodeIds).toContain("node-x");
+  expect(userAgents).toContain(`underwright-node/${BUILD_INFO.version}`);
 });
 
 it("escapes node names on the dashboard and refuses credential-bearing inventory", async () => {

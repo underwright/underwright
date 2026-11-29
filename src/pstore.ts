@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, type NodeAuthContext } from "./node-protocol.js";
 import { NODES_SCHEMA } from "./schema.js";
 import postgres from "postgres";
 import { TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
@@ -171,8 +171,8 @@ export class PgStore implements IStore {
     return this.sql.unsafe(query.replace(/\?/g, () => `$${++i}`), params) as any;
   }
 
-  private async nodeAudit(id: string, action: string, actor = 'node-protocol') {
-    await this.log('node', id, action, actor);
+  private async nodeAudit(id: string, action: string, actor = 'node-protocol', data: unknown = {}) {
+    await this.log('node', id, action, actor, data);
   }
 
   private async nodeRate(bucket: string, limit: number): Promise<boolean> {
@@ -278,22 +278,94 @@ export class PgStore implements IStore {
     });
   }
 
-  async authenticateNode(token: string, sessionId?: string): Promise<NodePrincipal | NodeError> {
-    if (!/^uw_node_[a-f0-9]{64}$/.test(token)) return nodeError();
-    const rows = await this.nodeQuery(`SELECT t.id AS token_id,t.node_id,t.expires_at,n.session_epoch,n.session_expires_at,n.policy_json
-      FROM node_tokens t JOIN nodes n ON n.id=t.node_id
-      WHERE t.secret_hash=? AND t.revoked_at IS NULL AND t.expires_at>? AND n.state IN ('approved','draining')`, [nodeHash(token), new Date().toISOString()]);
-    const r = rows[0];
-    if (!r || (sessionId !== undefined && (r.session_epoch !== sessionId || r.session_expires_at <= new Date().toISOString()))) {
-      await this.nodeAudit('credential', 'authorization_denied');
+  private async activeNodeAuthBackoff(token: string) {
+    const row = (await this.nodeQuery('SELECT * FROM node_auth_failures WHERE fingerprint=?', [nodeCredentialFingerprint(token)]))[0];
+    const nextRetryAt = row ? Date.parse(row.next_retry_at) : NaN;
+    if (!Number.isFinite(nextRetryAt) || nextRetryAt <= Date.now()) return null;
+    return { retry_after: Math.max(1, Math.ceil((nextRetryAt - Date.now()) / 1000)) };
+  }
+
+  private async recordNodeAuthFailure(token: string) {
+    const fingerprint = nodeCredentialFingerprint(token);
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const row = (await this.nodeQuery('SELECT * FROM node_auth_failures WHERE fingerprint=?', [fingerprint]))[0];
+    const nextRetryAt = row ? Date.parse(row.next_retry_at) : NaN;
+    if (Number.isFinite(nextRetryAt) && nextRetryAt > nowMs) {
+      return { failures: Number(row.failures), retry_after: Math.max(1, Math.ceil((nextRetryAt - nowMs) / 1000)), suppressed: true };
+    }
+    const lastSeenAt = row ? Date.parse(row.last_seen_at) : NaN;
+    const failures = Number.isFinite(lastSeenAt) && nowMs - lastSeenAt < NODE_AUTH_FAILURE_RESET_MS ? Number(row.failures) + 1 : 1;
+    const retryAfter = nodeAuthRetryAfterSeconds(failures);
+    const next = new Date(nowMs + retryAfter * 1000).toISOString();
+    await this.nodeQuery(`INSERT INTO node_auth_failures(fingerprint,failures,first_seen_at,last_seen_at,next_retry_at) VALUES (?,?,?,?,?)
+      ON CONFLICT(fingerprint) DO UPDATE SET failures=excluded.failures,last_seen_at=excluded.last_seen_at,next_retry_at=excluded.next_retry_at`,
+      [fingerprint, failures, now, now, next]);
+    return { failures, retry_after: retryAfter, suppressed: false };
+  }
+
+  private async denyNodeAuth(token: string, sessionId: string | undefined, context: NodeAuthContext | undefined, row: any, reason: string): Promise<NodeError> {
+    const backoff = await this.recordNodeAuthFailure(token);
+    if (!backoff.suppressed) {
+      const fingerprint = nodeCredentialFingerprint(token);
+      await this.nodeAudit(row?.node_id ?? `credential:${fingerprint}`, 'authorization_denied', 'node-protocol', {
+        reason,
+        credential_fingerprint: fingerprint,
+        token_id: row?.token_id ?? null,
+        node_id: row?.node_id ?? null,
+        node_name: row?.name ?? null,
+        node_state: row?.state ?? null,
+        token_expires_at: row?.expires_at ?? null,
+        token_revoked_at: row?.revoked_at ?? null,
+        session_fingerprint: sessionId ? nodeHash(sessionId).slice(0, 12) : null,
+        session_expires_at: row?.session_expires_at ?? null,
+        failure_count: backoff.failures,
+        retry_after_seconds: backoff.retry_after,
+        store_backend: 'postgres',
+        remote_addr: context?.remote_addr ?? null,
+        user_agent: context?.user_agent ? boundNodeResult(context.user_agent).slice(0, 160) : null,
+        presented_node_id: context?.presented_node_id ?? null,
+        presented_build_time: context?.presented_build_time ?? null,
+      });
+    }
+    return { ...nodeError(), retry_after: backoff.retry_after };
+  }
+
+  async authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Promise<NodePrincipal | NodeError> {
+    if (!/^uw_node_[a-f0-9]{64}$/.test(token)) {
+      await this.nodeAudit('credential', 'authorization_denied', 'node-protocol', {
+        reason: 'malformed_credential',
+        store_backend: 'postgres',
+        remote_addr: context?.remote_addr ?? null,
+        user_agent: context?.user_agent ? boundNodeResult(context.user_agent).slice(0, 160) : null,
+        presented_node_id: context?.presented_node_id ?? null,
+        presented_build_time: context?.presented_build_time ?? null,
+      });
       return nodeError();
     }
+    const rows = await this.nodeQuery(`SELECT t.id AS token_id,t.node_id,t.expires_at,t.revoked_at,n.name,n.state,n.session_epoch,n.session_expires_at,n.policy_json
+      FROM node_tokens t JOIN nodes n ON n.id=t.node_id
+      WHERE t.secret_hash=?`, [nodeHash(token)]);
+    const r = rows[0];
+    const now = new Date().toISOString();
+    let reason: string | null = null;
+    if (!r) reason = 'unknown_credential';
+    else if (r.revoked_at) reason = 'credential_revoked';
+    else if (r.expires_at <= now) reason = 'credential_expired';
+    else if (!['approved', 'draining'].includes(r.state)) reason = 'node_not_active';
+    else if (sessionId !== undefined) {
+      if (r.session_epoch !== sessionId) reason = 'session_mismatch';
+      else if (!r.session_expires_at || r.session_expires_at <= now) reason = 'session_expired';
+    }
+    if (reason) return this.denyNodeAuth(token, sessionId, context, r, reason);
     return { node_id: r.node_id, token_id: r.token_id, expires_at: r.expires_at, session_id: r.session_epoch, policy: JSON.parse(r.policy_json) };
   }
 
-  async startNodeSession(token: string): Promise<any> {
+  async startNodeSession(token: string, context?: NodeAuthContext): Promise<any> {
+    const throttled = await this.activeNodeAuthBackoff(token);
+    if (throttled) return { ...nodeError(), retry_after: throttled.retry_after };
     return this.nodeTransaction(async s => {
-      const principal = await s.authenticateNode(token);
+      const principal = await s.authenticateNode(token, undefined, context);
       if ('error' in principal) return principal;
       const session_id = randomUUID();
       const expires_at = nodeExpiry(3600);
