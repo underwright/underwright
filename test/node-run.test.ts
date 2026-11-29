@@ -232,3 +232,37 @@ it("attests operation kinds and workspaces derived from config, not a partial in
   shutdown.abort();
   await running.catch(() => undefined);
 });
+
+it("carries harness smoke results to the board and falls back for servers that reject the field (gh-288)", async () => {
+  const { store, path, dir } = fixture();
+  const http = await serveHttp(path, "127.0.0.1", 0, "admin-secret");
+  cleanup.push(() => new Promise<void>(resolve => { http.close(() => resolve()); http.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(http.address() as any).port}`;
+  const node = await enrolled(store);
+  saveNodeCredential({ version: 1, url, node_id: node.node_id, token: node.token, expires_at: node.expires_at, insecure_transport: true }, dir);
+  let smoke: any = { ok: false, at: "2026-11-29T01:00:00.000Z", kind: "config", detail: "exited 0 but did not write uw-smoke.txt" };
+  const shutdown = new AbortController();
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 40, capabilitiesMs: 60,
+    executor: async () => ({ status: "done" as const, result: "x" }),
+    config: { workspaces: {} },
+    probe: () => ({ protocol_version: 1, harnesses: [{ id: "claude", installed: true, auth_status: "ready", smoke }] }),
+  });
+  await vi.waitFor(() => {
+    const h = store.listNodes()[0]?.harnesses?.find((x: any) => x.id === "claude");
+    expect(h?.smoke).toMatchObject({ ok: false, kind: "config" });
+  }, { timeout: 10_000 });
+  const claude = store.board().providers.find((p: any) => p.id === "claude");
+  expect(claude).toMatchObject({ ready: 0, smoke_failed: 1 });
+  expect(claude.issues[0]).toMatchObject({ kind: "config" });
+  // A shape this server's strict schema rejects (stand-in for a pre-gh-288
+  // server) → the daemon re-sends without smoke rather than going stale.
+  smoke = { ok: true, at: "x", future_field: 1 };
+  await vi.waitFor(() => {
+    const h = store.listNodes()[0]?.harnesses?.find((x: any) => x.id === "claude");
+    expect(h).toBeDefined();
+    expect(h.smoke).toBeUndefined();
+  }, { timeout: 10_000 });
+  shutdown.abort();
+  await running.catch(() => undefined);
+});

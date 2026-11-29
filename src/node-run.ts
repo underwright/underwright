@@ -177,7 +177,16 @@ export async function runNode(opts: {
               }
               const inventory = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
               capabilities_version += 1;
-              const result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
+              let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
+              // gh-288 compat: servers predating the harness `smoke` field
+              // reject it (strict schema). attest already folded the smoke
+              // outcome into auth_status/quota, so re-send without it.
+              const hs = (inventory as { harnesses?: Array<Record<string, unknown>> }).harnesses;
+              if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
+                capabilities_version += 1;
+                const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
+                result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+              }
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
               // Surface silent attestation failures — a schema/policy rejection
               // otherwise retries invisibly forever while heartbeats keep the

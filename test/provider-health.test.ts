@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { aggregateProviders, classifyFailure } from "../src/provider-health.js";
 
 it("classifies execution failures into provider issue buckets", () => {
@@ -88,4 +88,24 @@ it("parses reset times from provider error text", async () => {
   expect(Date.parse(tod)).toBeLessThanOrEqual(now + 12 * 3600_000);
   expect(parseResetAt("no reset info", now)).toBeNull();
   expect(parseResetAt(null, now)).toBeNull();
+});
+
+describe("gh-288 config-failure visibility", () => {
+  it("classifies unattended tool-permission refusals as config, not auth/other", () => {
+    expect(classifyFailure("Claude requested permissions to write to /x/file.ts, but you haven't granted it yet.")).toBe("config");
+    expect(classifyFailure("This command requires approval")).toBe("config");
+    expect(classifyFailure("HTTP 401 unauthorized")).toBe("auth");
+  });
+
+  it("surfaces attestation smoke failures as issues and excludes them from ready", () => {
+    const rows = aggregateProviders([
+      { name: "a", harnesses: [{ id: "claude", installed: true, auth_status: "ready", smoke: { ok: false, at: "2026-11-29T01:00:00Z", kind: "config", detail: "tool use blocked" } }] },
+      { name: "b", harnesses: [{ id: "claude", installed: true, auth_status: "ready", smoke: { ok: true, at: "2026-11-29T01:00:00Z" } }] },
+      { name: "c", harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] },
+    ], [], []);
+    const claude = rows.find((r) => r.id === "claude")!;
+    expect(claude).toMatchObject({ nodes: 3, ready: 2, proven: 1, smoke_failed: 1 });
+    expect(claude.issues[0]).toMatchObject({ kind: "config", count: 1 });
+    expect(claude.issues[0].last_msg).toContain("smoke failed on a");
+  });
 });

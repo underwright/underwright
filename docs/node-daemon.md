@@ -103,8 +103,9 @@ To fix a node whose jobs fail with tool-permission refusals: correct the
 harness args (`node config remove harnesses claude && node config add harness
 claude --exec claude -p --dangerously-skip-permissions`), then
 `node config attest --smoke --harness claude`. The daemon re-sends capabilities
-on its next refresh. Upgrade the control plane before daemons: older servers
-reject the new `smoke` capability field.
+on its next refresh. Against a control plane that predates the `smoke` field
+the daemon re-sends capabilities without it (the demotion is already folded
+into `auth_status`/`quota`).
 
 Prefer **tailnet addresses over LAN IPs** for `--url`: tailnet reachability
 survives subnet changes, WSL2 NAT quirks, and network moves; a LAN IP that
