@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { SqliteStore } from "../src/store.js";
 import { getGithubSyncPolicy, type Policy } from "../src/policy.js";
 import { startGithubSyncScheduler } from "../src/sync-scheduler.js";
+import { initTelemetry } from "../src/telemetry.js";
 import { syncIssues, type Issue } from "../src/github.js";
 import { serve, serveHttp } from "../src/server.js";
 
@@ -26,6 +27,7 @@ function tempDir(prefix: string) {
 afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  initTelemetry({ backend: "off" });
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -114,6 +116,39 @@ describe("github sync scheduler", () => {
     } finally {
       await stop();
       store.close();
+    }
+  });
+
+  it("emits telemetry for both successful and failed runs", async () => {
+    vi.useFakeTimers();
+    const writes: string[] = [];
+    const write = vi.spyOn(process.stdout, "write").mockImplementation(((chunk: string | Uint8Array) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stdout.write);
+    initTelemetry({ backend: "stdout" });
+    const store = new SqliteStore(":memory:");
+    const sync = vi.fn(async (_store: unknown, repo: string) => {
+      if (repo === "acme/broken") throw new Error("gh down");
+      return { imported: 1 };
+    });
+    const stop = startGithubSyncScheduler(store, sync, {
+      policy: policyFor(["acme/broken", "acme/ok"]),
+      onError: vi.fn(),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const events = writes.join("").split("\n").filter(Boolean).map(line => JSON.parse(line));
+      expect(events).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: "github_sync_scheduler", status: "started" }),
+        expect.objectContaining({ name: "github_sync", repo: "acme/ok", status: "ok", imported: 1 }),
+        expect.objectContaining({ name: "github_sync", repo: "acme/broken", status: "error", error: "gh down" }),
+      ]));
+    } finally {
+      await stop();
+      store.close();
+      initTelemetry({ backend: "off" });
+      write.mockRestore();
     }
   });
 
