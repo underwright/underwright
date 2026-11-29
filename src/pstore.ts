@@ -1,8 +1,9 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, type NodeAuthContext } from "./node-protocol.js";
 import { NODES_SCHEMA } from "./schema.js";
 import postgres from "postgres";
 import { TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
@@ -23,6 +24,23 @@ function jsonbArray(v: unknown): string[] {
     try { const p = JSON.parse(v); return Array.isArray(p) ? p : []; } catch { /* fall through */ }
   }
   return [];
+}
+
+/** Credential bridge (Lakebase OAuth): UW_PG_TOKEN_CMD is a shell command
+ *  whose stdout becomes the Postgres password for each new connection —
+ *  e.g. `uw-pg-token <project> <profile>` minting via the databricks CLI.
+ *  Cached 45 min so pool churn doesn't exec per connection. */
+let pgTokenCache: { v: string; at: number } | null = null;
+function pgPasswordProvider(): (() => Promise<string>) | undefined {
+  const cmd = process.env.UW_PG_TOKEN_CMD;
+  if (!cmd) return undefined;
+  return async () => {
+    if (pgTokenCache && Date.now() - pgTokenCache.at < 45 * 60 * 1000) return pgTokenCache.v;
+    const v = execFileSync("/bin/sh", ["-c", cmd], { encoding: "utf8", timeout: 30000 }).trim();
+    if (!v) throw new Error("UW_PG_TOKEN_CMD produced no token");
+    pgTokenCache = { v, at: Date.now() };
+    return v;
+  };
 }
 
 const DDL = `
@@ -153,8 +171,8 @@ export class PgStore implements IStore {
     return this.sql.unsafe(query.replace(/\?/g, () => `$${++i}`), params) as any;
   }
 
-  private async nodeAudit(id: string, action: string, actor = 'node-protocol') {
-    await this.log('node', id, action, actor);
+  private async nodeAudit(id: string, action: string, actor = 'node-protocol', data: unknown = {}) {
+    await this.log('node', id, action, actor, data);
   }
 
   private async nodeRate(bucket: string, limit: number): Promise<boolean> {
@@ -260,22 +278,94 @@ export class PgStore implements IStore {
     });
   }
 
-  async authenticateNode(token: string, sessionId?: string): Promise<NodePrincipal | NodeError> {
-    if (!/^uw_node_[a-f0-9]{64}$/.test(token)) return nodeError();
-    const rows = await this.nodeQuery(`SELECT t.id AS token_id,t.node_id,t.expires_at,n.session_epoch,n.session_expires_at,n.policy_json
-      FROM node_tokens t JOIN nodes n ON n.id=t.node_id
-      WHERE t.secret_hash=? AND t.revoked_at IS NULL AND t.expires_at>? AND n.state IN ('approved','draining')`, [nodeHash(token), new Date().toISOString()]);
-    const r = rows[0];
-    if (!r || (sessionId !== undefined && (r.session_epoch !== sessionId || r.session_expires_at <= new Date().toISOString()))) {
-      await this.nodeAudit('credential', 'authorization_denied');
+  private async activeNodeAuthBackoff(token: string) {
+    const row = (await this.nodeQuery('SELECT * FROM node_auth_failures WHERE fingerprint=?', [nodeCredentialFingerprint(token)]))[0];
+    const nextRetryAt = row ? Date.parse(row.next_retry_at) : NaN;
+    if (!Number.isFinite(nextRetryAt) || nextRetryAt <= Date.now()) return null;
+    return { retry_after: Math.max(1, Math.ceil((nextRetryAt - Date.now()) / 1000)) };
+  }
+
+  private async recordNodeAuthFailure(token: string) {
+    const fingerprint = nodeCredentialFingerprint(token);
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const row = (await this.nodeQuery('SELECT * FROM node_auth_failures WHERE fingerprint=?', [fingerprint]))[0];
+    const nextRetryAt = row ? Date.parse(row.next_retry_at) : NaN;
+    if (Number.isFinite(nextRetryAt) && nextRetryAt > nowMs) {
+      return { failures: Number(row.failures), retry_after: Math.max(1, Math.ceil((nextRetryAt - nowMs) / 1000)), suppressed: true };
+    }
+    const lastSeenAt = row ? Date.parse(row.last_seen_at) : NaN;
+    const failures = Number.isFinite(lastSeenAt) && nowMs - lastSeenAt < NODE_AUTH_FAILURE_RESET_MS ? Number(row.failures) + 1 : 1;
+    const retryAfter = nodeAuthRetryAfterSeconds(failures);
+    const next = new Date(nowMs + retryAfter * 1000).toISOString();
+    await this.nodeQuery(`INSERT INTO node_auth_failures(fingerprint,failures,first_seen_at,last_seen_at,next_retry_at) VALUES (?,?,?,?,?)
+      ON CONFLICT(fingerprint) DO UPDATE SET failures=excluded.failures,last_seen_at=excluded.last_seen_at,next_retry_at=excluded.next_retry_at`,
+      [fingerprint, failures, now, now, next]);
+    return { failures, retry_after: retryAfter, suppressed: false };
+  }
+
+  private async denyNodeAuth(token: string, sessionId: string | undefined, context: NodeAuthContext | undefined, row: any, reason: string): Promise<NodeError> {
+    const backoff = await this.recordNodeAuthFailure(token);
+    if (!backoff.suppressed) {
+      const fingerprint = nodeCredentialFingerprint(token);
+      await this.nodeAudit(row?.node_id ?? `credential:${fingerprint}`, 'authorization_denied', 'node-protocol', {
+        reason,
+        credential_fingerprint: fingerprint,
+        token_id: row?.token_id ?? null,
+        node_id: row?.node_id ?? null,
+        node_name: row?.name ?? null,
+        node_state: row?.state ?? null,
+        token_expires_at: row?.expires_at ?? null,
+        token_revoked_at: row?.revoked_at ?? null,
+        session_fingerprint: sessionId ? nodeHash(sessionId).slice(0, 12) : null,
+        session_expires_at: row?.session_expires_at ?? null,
+        failure_count: backoff.failures,
+        retry_after_seconds: backoff.retry_after,
+        store_backend: 'postgres',
+        remote_addr: context?.remote_addr ?? null,
+        user_agent: context?.user_agent ? boundNodeResult(context.user_agent).slice(0, 160) : null,
+        presented_node_id: context?.presented_node_id ?? null,
+        presented_build_time: context?.presented_build_time ?? null,
+      });
+    }
+    return { ...nodeError(), retry_after: backoff.retry_after };
+  }
+
+  async authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Promise<NodePrincipal | NodeError> {
+    if (!/^uw_node_[a-f0-9]{64}$/.test(token)) {
+      await this.nodeAudit('credential', 'authorization_denied', 'node-protocol', {
+        reason: 'malformed_credential',
+        store_backend: 'postgres',
+        remote_addr: context?.remote_addr ?? null,
+        user_agent: context?.user_agent ? boundNodeResult(context.user_agent).slice(0, 160) : null,
+        presented_node_id: context?.presented_node_id ?? null,
+        presented_build_time: context?.presented_build_time ?? null,
+      });
       return nodeError();
     }
+    const rows = await this.nodeQuery(`SELECT t.id AS token_id,t.node_id,t.expires_at,t.revoked_at,n.name,n.state,n.session_epoch,n.session_expires_at,n.policy_json
+      FROM node_tokens t JOIN nodes n ON n.id=t.node_id
+      WHERE t.secret_hash=?`, [nodeHash(token)]);
+    const r = rows[0];
+    const now = new Date().toISOString();
+    let reason: string | null = null;
+    if (!r) reason = 'unknown_credential';
+    else if (r.revoked_at) reason = 'credential_revoked';
+    else if (r.expires_at <= now) reason = 'credential_expired';
+    else if (!['approved', 'draining'].includes(r.state)) reason = 'node_not_active';
+    else if (sessionId !== undefined) {
+      if (r.session_epoch !== sessionId) reason = 'session_mismatch';
+      else if (!r.session_expires_at || r.session_expires_at <= now) reason = 'session_expired';
+    }
+    if (reason) return this.denyNodeAuth(token, sessionId, context, r, reason);
     return { node_id: r.node_id, token_id: r.token_id, expires_at: r.expires_at, session_id: r.session_epoch, policy: JSON.parse(r.policy_json) };
   }
 
-  async startNodeSession(token: string): Promise<any> {
+  async startNodeSession(token: string, context?: NodeAuthContext): Promise<any> {
+    const throttled = await this.activeNodeAuthBackoff(token);
+    if (throttled) return { ...nodeError(), retry_after: throttled.retry_after };
     return this.nodeTransaction(async s => {
-      const principal = await s.authenticateNode(token);
+      const principal = await s.authenticateNode(token, undefined, context);
       if ('error' in principal) return principal;
       const session_id = randomUUID();
       const expires_at = nodeExpiry(3600);
@@ -585,13 +675,19 @@ export class PgStore implements IStore {
       for (const h of (JSON.parse(capsForAgents).harnesses ?? []) as any[])
         if (h.installed && h.auth_status === "ready") myAgents.add(`${h.id}@${node.name ?? nodeId}`);
     } catch { /* capabilities unreadable — matcher decides harness anyway */ }
+    // gh-256 WIP gate: above review_wip_limit in_review tasks, only review
+    // work may dispatch — feature dispatch pauses until the lane drains.
+    const inReview = dispatch.review_wip_limit > 0
+      ? Number(((await this.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'")) as any[])[0]?.c ?? 0)
+      : 0;
+    const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const candidates = (await this.nodeQuery(
       `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
            : ""})
-       ORDER BY priority ASC, updated_at ASC LIMIT 25`,
+       ORDER BY ${dispatch.review_first ? "(type='review') DESC," : ""} priority ASC, updated_at ASC LIMIT 25`,
       [...myAgents],
     )) as DispatchTask[];
     meta.eligible = candidates.length;
@@ -614,6 +710,7 @@ export class PgStore implements IStore {
       meta.considered++;
       const claim = ((await this.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now])) as any[])[0];
       if (claim && !myAgents.has(claim.agent_id)) { skip("claimed"); continue; }
+      if (wipGate && task.type !== "review") { skip("wip_gate"); continue; }
       // Review tasks depend on their subject to prevent reviewing unfinished
       // work — 'in_review' IS the delivered-awaiting-review state, so it
       // satisfies the dep. Otherwise review ↔ subject deadlock (gh-179).
@@ -827,7 +924,8 @@ export class PgStore implements IStore {
   }
 
   static async connect(url: string) {
-    const sql = postgres(url, { max: 5 });
+    const pw = pgPasswordProvider();
+    const sql = postgres(url, { max: 5, ...(pw ? { password: pw } : {}) });
     await sql.unsafe(DDL);
     await sql.unsafe(NODES_SCHEMA);
     await sql.unsafe(PG_JOBS_MIGRATION);

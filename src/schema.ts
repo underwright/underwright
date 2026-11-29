@@ -293,6 +293,13 @@ CREATE TABLE IF NOT EXISTS node_workers (
 CREATE TABLE IF NOT EXISTS node_rate_limits (
   bucket TEXT PRIMARY KEY, window_start TEXT NOT NULL, attempts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS node_auth_failures (
+  fingerprint TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  next_retry_at TEXT NOT NULL
+);
 /** Provider-level quota exhaustion observed from job results — keyed by
  *  provider (harness id), not node+harness, because subscription quota is
  *  per-account: claude exhausted on one node is exhausted fleet-wide. */
