@@ -215,7 +215,7 @@ it("imports a new issue within one interval without invoking the manual command"
   let http: Awaited<ReturnType<typeof serveHttp>> | undefined;
   try {
     http = await serveHttp(db, "127.0.0.1", 0, undefined, {
-      syncIssues: (s, repo) => syncIssues(s, repo, "github-sync", { runner }),
+      githubSync: { issues: (s, repo) => syncIssues(s, repo, "github-sync", { runner }) },
     });
     expect(store.getTask("gh-42")).toBeNull();
     openIssues = [issue];
@@ -255,7 +255,7 @@ it("stdio serve starts the configured sync without a manual invocation", async (
   });
   let server: Awaited<ReturnType<typeof serve>> | undefined;
   try {
-    server = await serve(db, { syncIssues: sync });
+    server = await serve(db, { githubSync: { issues: sync } });
     expect(sync).toHaveBeenCalledWith(expect.anything(), "acme/widgets", "github-sync");
     expect(store.getTask("gh-9")).toMatchObject({ id: "gh-9" });
     expect(store.auditLog(100).filter(e => e.entity_type === "github_sync")).toHaveLength(1);

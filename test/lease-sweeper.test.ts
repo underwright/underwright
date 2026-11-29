@@ -63,6 +63,7 @@ function sweepContract(open: () => Promise<IStore>) {
       const task = await store.createTask({ title: status });
       ids.push(task.id);
       await store.claimTask(task.id, "holder", -1);
+      await store.reportEvidence({ task_id: task.id, agent_id: "holder", kind: "test_run", output: "ok" });
       await store.setTaskStatus(task.id, status, "reviewer");
     }
     expect((await store.sweepExpiredClaims()).reclaimed.sort()).toEqual(ids.sort());
@@ -230,4 +231,75 @@ it("HTTP server sweeps on startup without requiring an MCP request", async () =>
     store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("gh-286 in_review guard and reconciliation (SQLite)", () => {
+  let dir: string;
+  let store: SqliteStore;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "uw-gh286-"));
+    store = new SqliteStore(join(dir, "store.db"));
+  });
+  afterEach(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const raw = (id: string) => (store.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as any).status;
+  const fossil = (title: string) => {
+    const t = store.createTask({ title }) as any;
+    // what production looks like: parked in_review with no evidence
+    store.db.prepare("UPDATE tasks SET status='in_review' WHERE id=?").run(t.id);
+    return t.id as string;
+  };
+
+  it("refuses to move a task without completion evidence into in_review", () => {
+    const t = store.createTask({ title: "no evidence" }) as any;
+    const res = store.setTaskStatus(t.id, "in_review", "agent") as any;
+    expect(res.error).toContain("in_review is reserved for delivered work");
+    expect(raw(t.id)).toBe("open");
+    store.reportEvidence({ task_id: t.id, agent_id: "agent", kind: "test_run", output: "ok" });
+    expect(store.setTaskStatus(t.id, "in_review", "agent")).toEqual({ id: t.id, status: "in_review" });
+  });
+
+  it("refuses in_review when a blocked artifact was posted after the latest evidence", () => {
+    const t = store.createTask({ title: "blocked after evidence" }) as any;
+    store.reportEvidence({ task_id: t.id, agent_id: "agent", kind: "test_run", output: "ok" });
+    store.db.prepare("UPDATE evidence SET created_at=? WHERE task_id=?").run("2026-01-01T00:00:00.000Z", t.id);
+    store.postArtifact({ task_id: t.id, agent_id: "agent", kind: "blocked", content: "stuck" });
+    expect((store.setTaskStatus(t.id, "in_review", "agent") as any).error).toBeDefined();
+  });
+
+  it("reconciles evidence-less in_review tasks to blocked, leaves delivered and claimed ones", () => {
+    const fossilA = fossil("fossil a");
+    const fossilB = fossil("fossil b");
+    store.postArtifact({ task_id: fossilB, agent_id: "agent", kind: "blocked", content: "refused" });
+    const delivered = store.createTask({ title: "delivered" }) as any;
+    store.reportEvidence({ task_id: delivered.id, agent_id: "agent", kind: "test_run", output: "ok" });
+    store.setTaskStatus(delivered.id, "in_review", "agent");
+    const held = fossil("held");
+    store.db.prepare("INSERT INTO claims (task_id, agent_id, lease_expires, scope) VALUES (?,?,?,'{}')")
+      .run(held, "worker", new Date(Date.now() + 60_000).toISOString());
+
+    const digestBefore = store.digest({}) as any;
+    expect(digestBefore.board_totals.in_review_undelivered).toBe(3);
+    expect(digestBefore.summary).toContain("Fossilized: 3 in_review without completion evidence");
+
+    expect(store.reconcileInReview().reconciled.sort()).toEqual([fossilA, fossilB].sort());
+    expect(raw(fossilA)).toBe("blocked");
+    expect(raw(fossilB)).toBe("blocked");
+    expect(raw(delivered.id)).toBe("in_review");
+    expect(raw(held)).toBe("in_review");
+    const ev = store.db.prepare("SELECT action, actor FROM events WHERE entity_id=? ORDER BY id DESC LIMIT 1").get(fossilA) as any;
+    expect(ev).toEqual({ action: "reconciled", actor: "sweeper" });
+    // idempotent
+    expect(store.reconcileInReview().reconciled).toEqual([]);
+    expect((store.digest({}) as any).board_totals.in_review_undelivered).toBe(1); // only the claimed one
+  });
+
+  it("the lease sweeper runs reconciliation every tick", async () => {
+    const id = fossil("swept");
+    const stop = startLeaseSweeper(store, 60_000, () => {});
+    await stop();
+    expect(raw(id)).toBe("blocked");
+  });
 });
