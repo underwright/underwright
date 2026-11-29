@@ -107,6 +107,16 @@ export const nodeHarnessSchema = z.object({
      *  a past resets_at are eligible again (the next attest clears the state). */
     resets_at: z.string().optional(),
   }).strict().default({ state: 'unknown' }),
+  /** gh-288: last end-to-end smoke job through this harness's configured
+   *  argv. Readiness means proven: a failed smoke (other than quota) blocks
+   *  launch routing and is surfaced as a provider issue. */
+  smoke: z.object({
+    ok: z.boolean(),
+    at: z.string().max(64),
+    kind: z.enum(['billing', 'rate_limit', 'auth', 'config', 'aborted', 'other']).optional(),
+    detail: z.string().max(512).optional(),
+    duration_ms: z.number().nonnegative().optional(),
+  }).strict().optional(),
 }).strict();
 export const nodeInventorySchema = z.object({
   protocol_version: z.literal(1).default(1),
@@ -157,6 +167,7 @@ export function projectNode(node: any, now = Date.now()) {
   const harnesses = Array.isArray(inventory.harnesses) ? inventory.harnesses.map((h: any) => ({
     id: h.id, version: h.version ?? 'unknown', installed: Boolean(h.installed),
     auth_status: h.auth_status ?? 'unknown', quota: h.quota ?? { state: 'unknown' },
+    ...(h.smoke ? { smoke: h.smoke } : {}),
   })) : [];
   return {
     id: node.id, name: node.name, state: node.state, liveness,
@@ -168,6 +179,13 @@ export function projectNode(node: any, now = Date.now()) {
     supported_operation_kinds: inventory.supported_operation_kinds ?? [],
     harnesses,
   };
+}
+/** gh-288: a recorded smoke failure that is not a quota condition means the
+ *  harness is present but cannot run jobs as configured — never route to it.
+ *  Quota failures are left to quotaAllows so they clear at reset. */
+export function smokeBlocks(harness: { smoke?: { ok?: boolean; kind?: string } } | undefined): boolean {
+  const s = harness?.smoke;
+  return Boolean(s && s.ok === false && s.kind !== 'billing' && s.kind !== 'rate_limit');
 }
 /** Quota gate shared by routing and job submission: available/unknown always
  *  pass; exhausted blocks until its resets_at window has passed. */
@@ -245,7 +263,7 @@ export function nodeSpecAllowed(
     if (spec.kind === 'launch-agent') {
       const harness = capabilities.harnesses?.find((h: any) => h.id === spec.payload?.harness);
       const observed = observedAt ? Date.parse(isoTimestamp(observedAt) ?? '') : NaN;
-      if (!Number.isFinite(observed) || now - observed > NODE_STALE_MS || !harness?.installed || harness.auth_status !== 'ready' || !quotaAllows(harness.quota, now)) return false;
+      if (!Number.isFinite(observed) || now - observed > NODE_STALE_MS || !harness?.installed || harness.auth_status !== 'ready' || smokeBlocks(harness) || !quotaAllows(harness.quota, now)) return false;
     }
     const kinds = capabilities.supported_operation_kinds;
     if (Array.isArray(kinds) && kinds.length && !kinds.includes(spec.kind)) return false;
