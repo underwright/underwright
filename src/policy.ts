@@ -163,6 +163,18 @@ export interface DispatchRule {
   free_fallback?: string[];
 }
 
+export interface GithubSyncRule {
+  enabled?: boolean;
+  interval_minutes?: number;
+  repos?: string[];
+}
+
+export interface GithubSyncPolicy {
+  enabled: boolean;
+  interval_minutes: number;
+  repos: string[];
+}
+
 export interface ModelRoutingRule {
   enabled?: boolean;
   default_tier?: string;
@@ -185,6 +197,7 @@ export interface Policy {
   automerge?: boolean | string[] | Record<string, boolean | AutoMergeRule>;
   dispatcher?: DispatcherRule;
   dispatch?: DispatchRule;
+  github_sync?: GithubSyncRule;
   model_routing?: ModelRoutingRule;
   human_notify?: string | HumanNotifyRule;
   "human-notify"?: string | HumanNotifyRule;
@@ -245,6 +258,25 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
       kinds: Array.isArray(retry?.kinds) ? retry.kinds.filter(k => typeof k === "string") : [],
       max_attempts: Math.max(0, Math.floor(Number(retry?.max_attempts) || 0)),
     },
+  };
+}
+
+export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPolicy {
+  const raw = policy.github_sync;
+  if (!raw || typeof raw !== "object") {
+    return { enabled: false, interval_minutes: 60, repos: [] };
+  }
+  const repos = Array.isArray(raw.repos)
+    ? [...new Set(raw.repos
+        .filter((repo): repo is string => typeof repo === "string")
+        .map(repo => repo.trim())
+        .filter(repo => /^[\w.-]+\/[\w.-]+$/.test(repo)))]
+    : [];
+  const minutes = Number(raw.interval_minutes);
+  return {
+    enabled: raw.enabled === true && repos.length > 0,
+    interval_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 60,
+    repos,
   };
 }
 

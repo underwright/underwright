@@ -10,6 +10,7 @@ import { openStore } from "./store.js";
 import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
 import { startLeaseSweeper } from "./sweeper.js";
+import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
@@ -21,6 +22,10 @@ const isDashboardPath = (path: string | undefined): boolean => {
 
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
 export { openStore };
+
+export interface ServeOptions {
+  syncIssues?: SyncIssues;
+}
 
 const text = (data: unknown) => ({
   content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
@@ -292,20 +297,22 @@ Rules of engagement:
   return { server, store };
 }
 
-export async function serve(dbPath: string) {
+export async function serve(dbPath: string, options: ServeOptions = {}) {
   const { server, store } = createServer(await openStore(dbPath));
   const stopSweeper = startLeaseSweeper(store);
+  const stopSync = options.syncIssues ? startGithubSyncScheduler(store, options.syncIssues) : async () => {};
+  const stopAll = async () => { await stopSync(); await stopSweeper(); };
   const onEnd = () => { void server.close(); };
   server.server.onclose = () => {
     process.stdin.off("end", onEnd);
-    void stopSweeper().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
+    void stopAll().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
   };
   process.stdin.once("end", onEnd);
   try {
     await server.connect(new StdioServerTransport());
   } catch (error) {
     process.stdin.off("end", onEnd);
-    await stopSweeper();
+    await stopAll();
     await store.close();
     throw error;
   }
@@ -315,12 +322,14 @@ export async function serve(dbPath: string) {
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
-export async function serveHttp(dbPath: string, host: string, port: number, token?: string) {
+export async function serveHttp(dbPath: string, host: string, port: number, token?: string, options: ServeOptions = {}) {
   const store = await openStore(dbPath);
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
   const stopSweeper = startLeaseSweeper(store);
+  const stopSync = options.syncIssues ? startGithubSyncScheduler(store, options.syncIssues) : async () => {};
+  const stopAll = async () => { await stopSync(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     if (req.url?.startsWith("/nodes/")) {
@@ -440,7 +449,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   http.headersTimeout = 10000;
   http.maxConnections = 128;
   http.once("close", () => {
-    void stopSweeper().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
+    void stopAll().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
   });
   try {
     await new Promise<void>((resolve, reject) => {
@@ -451,7 +460,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       });
     });
   } catch (error) {
-    await stopSweeper();
+    await stopAll();
     await store.close();
     throw error;
   }

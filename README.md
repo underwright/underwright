@@ -104,6 +104,22 @@ path so check runs, issue edits, and pull-request reviews update tasks and
 evidence without polling. Setup steps are in [docs/webhook.md](docs/webhook.md).
 The webhook authenticates with HMAC. The bearer token stays on `/mcp`.
 
+Repos without webhooks can still be imported on a schedule. Add a `github_sync`
+block to `underwright.policy.json` and the `serve` process runs the same
+idempotent issue sync at startup and every interval, with no manual command:
+
+```json
+"github_sync": {
+  "enabled": true,
+  "interval_minutes": 15,
+  "repos": ["owner/name"]
+}
+```
+
+Each run writes `sync_completed` or `sync_failed` to the audit log (and emits a
+`github_sync` telemetry event), so a repo that stops syncing is visible.
+Manual `underwright github sync --repo o/n` is unchanged.
+
 Tasks can declare `blocked_by: [task_ids]` in `create_task` or `update_task`.
 Updating this field replaces the dependency list; `[]` clears it, while omitting
 it preserves existing edges. Task reads, lists, and the board expose `blocked_by`,
