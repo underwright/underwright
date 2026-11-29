@@ -7,6 +7,22 @@ function nodeBearer(req: IncomingMessage) {
   return req.headers.authorization?.match(/^Bearer (uw_node_[a-f0-9]{64})$/)?.[1];
 }
 
+function headerValue(value: string | string[] | undefined) {
+  return Array.isArray(value) ? value[0] : value;
+}
+
+function nodeAuthContext(req: IncomingMessage) {
+  const userAgent = headerValue(req.headers['user-agent']);
+  const presentedNodeId = headerValue(req.headers['x-underwright-node-id']);
+  const presentedBuildTime = headerValue(req.headers['x-underwright-node-build']);
+  return {
+    ...(req.socket.remoteAddress ? { remote_addr: req.socket.remoteAddress } : {}),
+    ...(userAgent ? { user_agent: userAgent } : {}),
+    ...(presentedNodeId ? { presented_node_id: presentedNodeId.slice(0, 128) } : {}),
+    ...(presentedBuildTime ? { presented_build_time: presentedBuildTime.slice(0, 64) } : {}),
+  };
+}
+
 /** Only parsing/auth here: durable limits and state transitions belong to IStore. */
 export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: ServerResponse, adminConfigured: boolean) {
   const reply = (status: number, value?: unknown) => {
@@ -16,7 +32,9 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       console.warn(`[underwright] node request rejected: ${req.method} ${req.url} -> ${status} ${msg}`.slice(0, 200));
     }
     const headers: Record<string, string> = { 'content-type': 'application/json', 'cache-control': 'no-store' };
-    if (status === 429) headers['retry-after'] = '3';
+    const retryAfter = value && typeof value === 'object' && 'retry_after' in value ? Number((value as { retry_after?: unknown }).retry_after) : 0;
+    if (retryAfter > 0) headers['retry-after'] = String(Math.max(1, Math.ceil(retryAfter)));
+    else if (status === 429) headers['retry-after'] = '3';
     if (value === undefined) { res.writeHead(status, headers).end(); return; }
     res.writeHead(status, headers).end(JSON.stringify(value));
   };
@@ -49,7 +67,7 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
     } else if (req.url === '/nodes/v1/session') {
       z.object({ version: z.literal(1) }).strict().parse(body);
       const token = nodeBearer(req);
-      result = token ? await store.startNodeSession(token) : { error: 'unauthorized', status_code: 401 };
+      result = token ? await store.startNodeSession(token, nodeAuthContext(req)) : { error: 'unauthorized', status_code: 401 };
     } else if (req.url === '/nodes/v1/heartbeat') {
       const a = nodeHeartbeatSchema.parse(body);
       const token = nodeBearer(req);

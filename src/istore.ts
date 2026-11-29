@@ -1,7 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
-import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec } from "./node-protocol.js";
+import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -94,8 +94,8 @@ export interface IStore {
   exchangeNodeEnrollment(id: string, secret: string): Awaitable<any>;
   listNodes(): Awaitable<any[]>;
   revokeNode(id: string, actor: string): Awaitable<any>;
-  authenticateNode(token: string, sessionId?: string): Awaitable<NodePrincipal | NodeError>;
-  startNodeSession(token: string): Awaitable<any>;
+  authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Awaitable<NodePrincipal | NodeError>;
+  startNodeSession(token: string, context?: NodeAuthContext): Awaitable<any>;
   submitNodeTask(a: SubmitNodeTaskArgs): Awaitable<any>;
   pollNodeJob(token: string, sessionId: string, waitSeconds?: number, signal?: AbortSignal, exclude?: string[]): Awaitable<any>;
   renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string): Awaitable<any>;

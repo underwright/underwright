@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, type NodeAuthContext } from "./node-protocol.js";
 import { NODES_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
@@ -29,7 +29,15 @@ export class SqliteStore implements IStore {
   private stmtCache = new Map<string, Database.Statement>();
 
   private nodeTransaction(work: (s: SqliteStore) => any): any {
-    return this.db.transaction(() => work(this))();
+    // gh-253: synchronous sqlite work blocks the HTTP loop — time the big
+    // writes so a wedge names its culprit instead of just timing out.
+    const t0 = Date.now();
+    try {
+      return this.db.transaction(() => work(this))();
+    } finally {
+      const ms = Date.now() - t0;
+      if (ms > 1000) console.error(`[underwright] slow nodeTransaction: ${ms}ms`);
+    }
   }
   private nodeQuery(query: string, params: any[] = []): any[] {
     let statement = this.stmtCache.get(query);
@@ -39,8 +47,8 @@ export class SqliteStore implements IStore {
     return [];
   }
 
-  private nodeAudit(id: string, action: string, actor = 'node-protocol') {
-    this.log('node', id, action, actor);
+  private nodeAudit(id: string, action: string, actor = 'node-protocol', data: unknown = {}) {
+    this.log('node', id, action, actor, data);
   }
 
   /** Write (or refresh) one provider_quota exhaustion row. */
@@ -304,22 +312,94 @@ export class SqliteStore implements IStore {
     });
   }
 
-  authenticateNode(token: string, sessionId?: string): NodePrincipal | NodeError {
-    if (!/^uw_node_[a-f0-9]{64}$/.test(token)) return nodeError();
-    const rows = this.nodeQuery(`SELECT t.id AS token_id,t.node_id,t.expires_at,n.session_epoch,n.session_expires_at,n.policy_json
-      FROM node_tokens t JOIN nodes n ON n.id=t.node_id
-      WHERE t.secret_hash=? AND t.revoked_at IS NULL AND t.expires_at>? AND n.state IN ('approved','draining')`, [nodeHash(token), new Date().toISOString()]);
-    const r = rows[0];
-    if (!r || (sessionId !== undefined && (r.session_epoch !== sessionId || r.session_expires_at <= new Date().toISOString()))) {
-      this.nodeAudit('credential', 'authorization_denied');
+  private activeNodeAuthBackoff(token: string) {
+    const row = this.nodeQuery('SELECT * FROM node_auth_failures WHERE fingerprint=?', [nodeCredentialFingerprint(token)])[0];
+    const nextRetryAt = row ? Date.parse(row.next_retry_at) : NaN;
+    if (!Number.isFinite(nextRetryAt) || nextRetryAt <= Date.now()) return null;
+    return { retry_after: Math.max(1, Math.ceil((nextRetryAt - Date.now()) / 1000)) };
+  }
+
+  private recordNodeAuthFailure(token: string) {
+    const fingerprint = nodeCredentialFingerprint(token);
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const row = this.nodeQuery('SELECT * FROM node_auth_failures WHERE fingerprint=?', [fingerprint])[0];
+    const nextRetryAt = row ? Date.parse(row.next_retry_at) : NaN;
+    if (Number.isFinite(nextRetryAt) && nextRetryAt > nowMs) {
+      return { failures: Number(row.failures), retry_after: Math.max(1, Math.ceil((nextRetryAt - nowMs) / 1000)), suppressed: true };
+    }
+    const lastSeenAt = row ? Date.parse(row.last_seen_at) : NaN;
+    const failures = Number.isFinite(lastSeenAt) && nowMs - lastSeenAt < NODE_AUTH_FAILURE_RESET_MS ? Number(row.failures) + 1 : 1;
+    const retryAfter = nodeAuthRetryAfterSeconds(failures);
+    const next = new Date(nowMs + retryAfter * 1000).toISOString();
+    this.nodeQuery(`INSERT INTO node_auth_failures(fingerprint,failures,first_seen_at,last_seen_at,next_retry_at) VALUES (?,?,?,?,?)
+      ON CONFLICT(fingerprint) DO UPDATE SET failures=excluded.failures,last_seen_at=excluded.last_seen_at,next_retry_at=excluded.next_retry_at`,
+      [fingerprint, failures, now, now, next]);
+    return { failures, retry_after: retryAfter, suppressed: false };
+  }
+
+  private denyNodeAuth(token: string, sessionId: string | undefined, context: NodeAuthContext | undefined, row: any, reason: string): NodeError {
+    const backoff = this.recordNodeAuthFailure(token);
+    if (!backoff.suppressed) {
+      const fingerprint = nodeCredentialFingerprint(token);
+      this.nodeAudit(row?.node_id ?? `credential:${fingerprint}`, 'authorization_denied', 'node-protocol', {
+        reason,
+        credential_fingerprint: fingerprint,
+        token_id: row?.token_id ?? null,
+        node_id: row?.node_id ?? null,
+        node_name: row?.name ?? null,
+        node_state: row?.state ?? null,
+        token_expires_at: row?.expires_at ?? null,
+        token_revoked_at: row?.revoked_at ?? null,
+        session_fingerprint: sessionId ? nodeHash(sessionId).slice(0, 12) : null,
+        session_expires_at: row?.session_expires_at ?? null,
+        failure_count: backoff.failures,
+        retry_after_seconds: backoff.retry_after,
+        store_backend: 'sqlite',
+        remote_addr: context?.remote_addr ?? null,
+        user_agent: context?.user_agent ? boundNodeResult(context.user_agent).slice(0, 160) : null,
+        presented_node_id: context?.presented_node_id ?? null,
+        presented_build_time: context?.presented_build_time ?? null,
+      });
+    }
+    return { ...nodeError(), retry_after: backoff.retry_after };
+  }
+
+  authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): NodePrincipal | NodeError {
+    if (!/^uw_node_[a-f0-9]{64}$/.test(token)) {
+      this.nodeAudit('credential', 'authorization_denied', 'node-protocol', {
+        reason: 'malformed_credential',
+        store_backend: 'sqlite',
+        remote_addr: context?.remote_addr ?? null,
+        user_agent: context?.user_agent ? boundNodeResult(context.user_agent).slice(0, 160) : null,
+        presented_node_id: context?.presented_node_id ?? null,
+        presented_build_time: context?.presented_build_time ?? null,
+      });
       return nodeError();
     }
+    const rows = this.nodeQuery(`SELECT t.id AS token_id,t.node_id,t.expires_at,t.revoked_at,n.name,n.state,n.session_epoch,n.session_expires_at,n.policy_json
+      FROM node_tokens t JOIN nodes n ON n.id=t.node_id
+      WHERE t.secret_hash=?`, [nodeHash(token)]);
+    const r = rows[0];
+    const now = new Date().toISOString();
+    let reason: string | null = null;
+    if (!r) reason = 'unknown_credential';
+    else if (r.revoked_at) reason = 'credential_revoked';
+    else if (r.expires_at <= now) reason = 'credential_expired';
+    else if (!['approved', 'draining'].includes(r.state)) reason = 'node_not_active';
+    else if (sessionId !== undefined) {
+      if (r.session_epoch !== sessionId) reason = 'session_mismatch';
+      else if (!r.session_expires_at || r.session_expires_at <= now) reason = 'session_expired';
+    }
+    if (reason) return this.denyNodeAuth(token, sessionId, context, r, reason);
     return { node_id: r.node_id, token_id: r.token_id, expires_at: r.expires_at, session_id: r.session_epoch, policy: JSON.parse(r.policy_json) };
   }
 
-  startNodeSession(token: string): any {
+  startNodeSession(token: string, context?: NodeAuthContext): any {
+    const throttled = this.activeNodeAuthBackoff(token);
+    if (throttled) return { ...nodeError(), retry_after: throttled.retry_after };
     return this.nodeTransaction(s => {
-      const principal = s.authenticateNode(token);
+      const principal = s.authenticateNode(token, undefined, context);
       if ('error' in principal) return principal;
       const session_id = randomUUID();
       const expires_at = nodeExpiry(3600);
@@ -634,13 +714,19 @@ export class SqliteStore implements IStore {
       for (const h of (JSON.parse(node.capabilities_json || "{}").harnesses ?? []) as any[])
         if (h.installed && h.auth_status === "ready") myAgents.add(`${h.id}@${node.name ?? nodeId}`);
     } catch { /* capabilities unreadable — matcher decides harness anyway */ }
+    // gh-256 WIP gate: above review_wip_limit in_review tasks, only review
+    // work may dispatch — feature dispatch pauses until the lane drains.
+    const inReview = dispatch.review_wip_limit > 0
+      ? Number((s.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
+      : 0;
+    const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const candidates = s.nodeQuery(
       `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
            : ""})
-       ORDER BY priority ASC, updated_at ASC LIMIT 25`,
+       ORDER BY ${dispatch.review_first ? "(type='review') DESC," : ""} priority ASC, updated_at ASC LIMIT 25`,
       [...myAgents],
     ) as DispatchTask[];
     meta.eligible = candidates.length;
@@ -666,6 +752,7 @@ export class SqliteStore implements IStore {
       meta.considered++;
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
       if (claim && !myAgents.has(claim.agent_id)) { skip("claimed"); continue; }
+      if (wipGate && task.type !== "review") { skip("wip_gate"); continue; }
       // Review tasks depend on their subject to prevent reviewing unfinished
       // work — 'in_review' IS the delivered-awaiting-review state, so it
       // satisfies the dep. Otherwise review ↔ subject deadlock (gh-179).
