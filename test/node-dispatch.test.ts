@@ -577,6 +577,7 @@ it("review-first: a review task outranks an older open feature (gh-255)", async 
   await attest(store, node);
   const feat = await store.createTask(task({ title: "feature first" }));
   const subj = await store.createTask(task({ title: "subject" }));
+  await store.reportEvidence({ task_id: subj.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
   await store.setTaskStatus(subj.id, "in_review", "agent-A");
   const rev = await store.createTask(task({ title: "review second", type: "review", review_of: subj.id, review_kind: "code" }));
 
@@ -594,6 +595,7 @@ it("review_first:false restores plain priority/age ordering (gh-255)", async () 
   await attest(store, node);
   const feat = await store.createTask(task({ title: "feature first" }));
   const subj = await store.createTask(task({ title: "subject" }));
+  await store.reportEvidence({ task_id: subj.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
   await store.setTaskStatus(subj.id, "in_review", "agent-A");
   await store.createTask(task({ title: "review second", type: "review", review_of: subj.id, review_kind: "code" }));
 
@@ -608,6 +610,8 @@ it("review_wip_limit gates non-review dispatch until the lane drains (gh-256)", 
   await attest(store, node);
   const s1 = await store.createTask(task({ title: "subject 1" }));
   const s2 = await store.createTask(task({ title: "subject 2" }));
+  await store.reportEvidence({ task_id: s1.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
+  await store.reportEvidence({ task_id: s2.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
   await store.setTaskStatus(s1.id, "in_review", "agent-A");
   await store.setTaskStatus(s2.id, "in_review", "agent-A"); // 2 in_review > limit 1
   const feat = await store.createTask(task({ title: "new feature" }));
