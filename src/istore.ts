@@ -49,6 +49,20 @@ export interface SubmitNodeTaskArgs {
   retry_of?: string;
 }
 
+/** Row shape for intake-lane visibility (gh-292). */
+export interface IntakeTaskRow {
+  id: string;
+  title: string;
+  status: string;
+  estimate: string;
+  ac_ids: string | string[];
+  spec_ref: string | null;
+  updated_at: string | Date;
+  claimed_by: string | null;
+  lease_expires: string | Date | null;
+  evidence_count: number;
+}
+
 export interface DigestArgs {
   since?: string;
   to_agent?: string;
@@ -157,6 +171,8 @@ export interface IStore {
   getJob(id: string): Awaitable<any>;
   board(): Awaitable<any>;
   digest(args?: string | DigestArgs): Awaitable<DigestResult>;
+  /** All tasks with claim + evidence counts, for the intake digest (gh-292). Read-only. */
+  intakeTasks(): Awaitable<IntakeTaskRow[]>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
   close(): Awaitable<void>;

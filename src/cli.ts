@@ -24,7 +24,9 @@ import {
   checkPRGate,
   linkPR,
   postEvidenceComment,
+  listOpenIssues,
 } from "./github.js";
+import { intakeDigest } from "./intake.js";
 
 const [cmd, ...args] = process.argv.slice(2);
 const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
@@ -245,7 +247,19 @@ switch (cmd) {
 
   case "digest": {
     // underwright digest [--since TIMESTAMP] [--to AGENT] [--from AGENT] [--text]
+    // underwright digest --intake [--repo OWNER/NAME] [--stale-hours N] [--text]
     const store = await openStore(dbPath);
+    if (args.includes("--intake")) {
+      const stale = flag("stale-hours");
+      const report = await intakeDigest(store, {
+        repo: flag("repo"),
+        stale_hours: stale !== undefined ? Number(stale) : undefined,
+        listIssues: (repo) => listOpenIssues(repo),
+      });
+      console.log(args.includes("--text") ? report.summary : JSON.stringify(report, null, 2));
+      await store.close();
+      break;
+    }
     const result = await store.digest({
       since: flag("since"),
       to_agent: flag("to") ?? flag("to-agent"),
@@ -399,6 +413,8 @@ Usage:
                                  status/uninstall/print too.
   underwright board              Print the task board.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
+  underwright digest --intake    Intake lanes: unsynced issues (--repo O/N), untriaged and
+                                 fossilized tasks (--stale-hours N, default 24) [--text].
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.

@@ -13,7 +13,7 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult } from "./istore.js";
+import type { IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -1987,6 +1987,15 @@ export class SqliteStore implements IStore {
       this.sendMessage(recipient, args.from_agent ?? "underwright", built.summary);
     }
     return { ...built, sent_to: recipient };
+  }
+
+  intakeTasks(): IntakeTaskRow[] {
+    return this.db.prepare(
+      `SELECT t.id, t.title, t.status, t.estimate, t.ac_ids, t.spec_ref, t.updated_at,
+              c.agent_id AS claimed_by, c.lease_expires,
+              (SELECT COUNT(*) FROM evidence e WHERE e.task_id = t.id) AS evidence_count
+       FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at`
+    ).all() as IntakeTaskRow[];
   }
 
   /** Everything the read-only web dashboard needs in one round trip. */
