@@ -174,7 +174,7 @@ export function validateConfig(config: unknown, pathEnv?: string): ConfigReport 
   }
   for (const id of Object.keys(c.harnesses ?? {})) {
     if (!attested?.some((h) => h.id === id)) {
-      issues.push({ level: "warning", section: "inventory", id, message: `configured harness "${id}" is not attested — run 'node config attest' after verifying its auth` });
+      issues.push({ level: "warning", section: "inventory", id, message: `configured harness "${id}" is not attested — run 'node config attest --smoke' to prove it end-to-end` });
     }
   }
   if (attested && !Array.isArray(attested)) {
