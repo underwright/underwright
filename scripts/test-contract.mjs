@@ -340,6 +340,11 @@ async function matrix(token) {
     assert.equal(digest.sent_to, other);
     assert(digest.counts.tasks_completed >= 1);
     assert.match(digest.summary, new RegExp(task_id));
+    const intake = await call('intake_digest', {});
+    assert.equal(intake.unsynced.checked, false);
+    assert.equal(intake.counts.unsynced, null);
+    assert.equal(typeof intake.counts.untriaged, 'number');
+    assert.equal(typeof intake.counts.fossilized, 'number');
     // The completed task only appears with an explicit non-active status filter.
     const dashAll = `${dashPath}${dashPath.includes('?') ? '&' : '?'}status=all`;
     const dashAfter = await (await request(dashAll)).text();

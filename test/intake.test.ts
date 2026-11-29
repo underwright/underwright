@@ -147,9 +147,10 @@ describe("intake digest against SqliteStore", () => {
     const fossil = store.createTask({ title: "fossil", ac_ids: ["a"], estimate: "S" });
     const evidenced = store.createTask({ title: "evidenced", ac_ids: ["a"], estimate: "S" });
     const live = store.createTask({ title: "live", ac_ids: ["a"], estimate: "S" });
-    store.setTaskStatus(fossil.id, "in_review", "t");
-    store.setTaskStatus(evidenced.id, "in_review", "t");
+    // Fossils are legacy rows from before the delivery gate; create that state directly.
+    store.db.prepare("UPDATE tasks SET status='in_review' WHERE id=?").run(fossil.id);
     store.reportEvidence({ task_id: evidenced.id, agent_id: "t", kind: "test_run", exit_code: 0, output: "ok", ac_ids: ["a"] });
+    store.setTaskStatus(evidenced.id, "in_review", "t");
     store.claimTask(live.id, "agent@x", 3600);
     store.close();
     // Backdate every task so only the live claim / evidence keeps rows out of the fossil lane.
