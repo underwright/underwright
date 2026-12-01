@@ -98,3 +98,33 @@ Run `systemctl --user daemon-reload` then
 private. On other platforms use a supervisor that kills the whole process tree.
 The fixture tests exercise harmless local children; they do not claim desktop
 or production repository validation.
+
+## Remote config push (`configure-node`, gh-151)
+
+A node can be configured from the control plane instead of editing
+`node-executors.json` on the box. Because the config controls workspace roots
+and the script allowlist — a malicious push is code execution on the node —
+the path is gated three ways:
+
+1. **Per-node opt-in.** The node policy must set `allow_remote_config: true`
+   (default `false`). Flip it with the admin-only `set_node_policy` MCP tool
+   (audited as `policy_updated`).
+2. **Admin scope, explicit target.** `submit_node_task` (admin-only) with
+   `{"version":1,"kind":"configure-node","payload":{"config":{...}}}` and a
+   `target_node_id`. configure-node is never auto-routed and never implied by
+   `allowed_task_types`. The config is checked against `executorConfigSchema`
+   at submit; failures return 400 with the zod issues.
+3. **Daemon support.** Only daemons started with a config file (`node run
+   --config FILE`) attest the `configure-node` feature and receive pushes.
+
+On the node the daemon re-validates the schema, then validates against the
+host (workspace roots exist, executables resolve). Any error yields a `failed`
+receipt with the issues and nothing is written. On success it copies the old
+file to `<config>.bak`, writes the new one via tmp + fsync + rename, swaps it in
+as the live config and re-attests capabilities immediately — no restart. The
+receipt metadata carries `config_hash`, `pushed_hash`, `previous_hash`,
+`backup_path`, `restart_required` (only `concurrency` needs a restart) and the
+`attestation` result (version, status, supported kinds, harnesses). Every push
+is audit-logged on the node: `config_push_submitted` (pushed hash),
+`config_push_applied` / `config_push_failed` (applied + previous hash, backup),
+and `config_push_denied`.
