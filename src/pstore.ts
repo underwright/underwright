@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   type        TEXT NOT NULL DEFAULT 'feature',
   severity    TEXT NOT NULL DEFAULT 'normal',
   estimate    TEXT NOT NULL DEFAULT '',
+  cluster     TEXT NOT NULL DEFAULT '',
   review_of   TEXT,
   review_kind TEXT,
   status      TEXT NOT NULL DEFAULT 'open'
@@ -823,6 +824,7 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
+    await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cluster TEXT NOT NULL DEFAULT ''`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_of TEXT`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
@@ -906,11 +908,11 @@ export class PgStore implements IStore {
     const invalid = await this.validateDependencies(id, a.blocked_by ?? []);
     if (invalid) return { error: invalid };
     await this.sql`
-      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
+      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
       VALUES (${id},${a.title},${a.description ?? ""},${a.spec_ref ?? null},
               ${this.sql.json(a.ac_ids ?? [])},${a.priority ?? 2},
               ${this.sql.json(a.ownership ?? {})},${a.created_by ?? "human"},${a.type ?? "feature"},
-              ${a.severity ?? "normal"},${a.estimate ?? ""},${linked.reviewOf},${a.review_kind ?? null})`;
+              ${a.severity ?? "normal"},${a.estimate ?? ""},${linked.reviewOf},${a.review_kind ?? null},${a.cluster ?? ""})`;
     await this.replaceDependencies(id, a.blocked_by ?? []);
     await this.log("task", id, "created", a.created_by ?? "human", a);
     return this.getTask(id);
@@ -960,7 +962,7 @@ export class PgStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const sets: string[] = [];
     const vals: any[] = [];
-    for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate"] as const) {
+    for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate", "priority", "cluster"] as const) {
       if (patch[k] !== undefined) { sets.push(`${k}=$${vals.length + 2}`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push(`ac_ids=$${vals.length + 2}`); vals.push(JSON.stringify(patch.ac_ids)); }
