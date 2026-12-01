@@ -83,6 +83,7 @@ underwright serve --http H:P   # shared MCP over HTTP (/mcp) — multi-machine
 underwright run                # execute queued jobs locally
 underwright board              # print the task board
 underwright digest --since 24h # standup summary of board delta [--to AGENT] [--text]
+underwright digest --intake --repo o/n   # intake lanes: unsynced / untriaged / fossilized
 underwright create --template feature --title "Add search"   # create a task from a template
 underwright templates          # list builtin + policy-defined templates
 underwright speckit import --path .specify --task TASK_ID    # import Spec Kit docs & link ac_ids
@@ -103,6 +104,22 @@ mutations stay on `/mcp`. With `UNDERWRIGHT_TOKEN` set, pass the token via
 path so check runs, issue edits, and pull-request reviews update tasks and
 evidence without polling. Setup steps are in [docs/webhook.md](docs/webhook.md).
 The webhook authenticates with HMAC. The bearer token stays on `/mcp`.
+
+Repos without webhooks can still be imported on a schedule. Add a `github_sync`
+block to `underwright.policy.json` and the `serve` process runs the same
+idempotent issue sync at startup and every interval, with no manual command:
+
+```json
+"github_sync": {
+  "enabled": true,
+  "interval_minutes": 15,
+  "repos": ["owner/name"]
+}
+```
+
+Each run writes `sync_completed` or `sync_failed` to the audit log (and emits a
+`github_sync` telemetry event), so a repo that stops syncing is visible.
+Manual `underwright github sync --repo o/n` is unchanged.
 
 Tasks can declare `blocked_by: [task_ids]` in `create_task` or `update_task`.
 Updating this field replaces the dependency list; `[]` clears it, while omitting
@@ -315,6 +332,25 @@ Summarize board activity since a timestamp (ISO8601 or relative shorthand like `
 
 ```bash
 underwright digest --since 24h --to lead@laptop --text
+```
+
+### Intake digest
+
+The standup digest covers execution. `underwright digest --intake` (or the
+`intake_digest` MCP tool) covers intake: work that piles up where dispatch
+never looks. It reports three lanes, each with counts and ids:
+
+| Lane | Definition |
+|------|------------|
+| **unsynced** | An open GitHub issue in `--repo` with no task. A task matches by `gh-<n>` id, by `spec_ref` equal to the issue URL, or by a `uw:<task-id>` marker in the issue body. Only the CLI checks this lane, because it needs `gh`. |
+| **untriaged** | `status='open'` with no `estimate` or with `ac_ids='[]'`. These are the tasks the dispatcher's `estimate<>'' AND ac_ids<>'[]'` candidate filter skips. |
+| **fossilized** | `status IN ('claimed','in_review','blocked')`, no rows in `evidence`, no claim with an unexpired lease, and `updated_at` older than `--stale-hours` (default 24). |
+
+The command is read-only. Add `--text` for a one-screen summary that a
+watch cadence can post.
+
+```bash
+underwright digest --intake --repo underwright/underwright --stale-hours 24 --text
 ```
 
 To push real-time notifications to Slack, Discord, or any generic webhook when tasks are completed or expired claims are reclaimed, configure `human_notify` (or `human-notify` / `notifications`) in `underwright.policy.json`:

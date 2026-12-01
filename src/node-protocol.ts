@@ -15,7 +15,8 @@ export const nodeEnrollmentSchema = z.object({
   insecure_transport: z.boolean().default(false),
 }).strict();
 export type NodeEnrollmentInput = z.input<typeof nodeEnrollmentSchema>;
-export type NodeError = { error: string; status_code: number };
+export type NodeError = { error: string; status_code: number; retry_after?: number };
+export interface NodeAuthContext { remote_addr?: string; user_agent?: string; presented_node_id?: string; presented_build_time?: string }
 export interface NodePrincipal { node_id: string; token_id: string; expires_at: string; session_id: string | null; policy: NodePolicy }
 export interface NodeEnrollment { id: string; code: string; expires_at: string; retry_after: number }
 export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
@@ -66,6 +67,15 @@ export const nodeFinishSchema = z.object({
 export const nodeHash = (value: string) => createHash('sha256').update(value).digest('hex');
 export const nodeSecret = () => randomBytes(32).toString('hex');
 export const nodeExpiry = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
+export const NODE_AUTH_BACKOFF_MAX_SECONDS = 60;
+export const NODE_AUTH_FAILURE_RESET_MS = 10 * 60 * 1000;
+export const nodeCredentialFingerprint = (token: string) => nodeHash(token).slice(0, 16);
+export const nodeAuthRetryAfterSeconds = (failures: number) => Math.min(NODE_AUTH_BACKOFF_MAX_SECONDS, 2 ** Math.max(0, Math.floor(failures) - 1));
+export function nodeAuthBackoffMs(failures: number, retryAfterSeconds = 0, random = Math.random) {
+  const baseMs = (retryAfterSeconds > 0 ? retryAfterSeconds : nodeAuthRetryAfterSeconds(failures)) * 1000;
+  const jitterCap = Math.min(1000, Math.floor(baseMs * 0.2));
+  return baseMs + Math.floor(random() * (jitterCap + 1));
+}
 export const NODE_ONLINE_MS = 45_000;
 export const NODE_STALE_MS = 120_000;
 /** Sweeper/renew grace ceiling: a live-claimed job is lease-extended instead of
@@ -119,10 +129,21 @@ export const nodeHarnessSchema = z.object({
      *  a past resets_at are eligible again (the next attest clears the state). */
     resets_at: z.string().optional(),
   }).strict().default({ state: 'unknown' }),
+  /** gh-288: last end-to-end smoke job through this harness's configured
+   *  argv. Readiness means proven: a failed smoke (other than quota) blocks
+   *  launch routing and is surfaced as a provider issue. */
+  smoke: z.object({
+    ok: z.boolean(),
+    at: z.string().max(64),
+    kind: z.enum(['billing', 'rate_limit', 'auth', 'config', 'aborted', 'other']).optional(),
+    detail: z.string().max(512).optional(),
+    duration_ms: z.number().nonnegative().optional(),
+  }).strict().optional(),
 }).strict();
 export const nodeInventorySchema = z.object({
   protocol_version: z.literal(1).default(1),
   daemon_version: z.string().max(32).optional(),
+  build_time: z.string().datetime().nullable().optional(),
   os: z.string().max(32).optional(),
   arch: z.string().max(32).optional(),
   labels: z.array(z.string().max(64)).max(16).default([]),
@@ -169,6 +190,7 @@ export function projectNode(node: any, now = Date.now()) {
   const harnesses = Array.isArray(inventory.harnesses) ? inventory.harnesses.map((h: any) => ({
     id: h.id, version: h.version ?? 'unknown', installed: Boolean(h.installed),
     auth_status: h.auth_status ?? 'unknown', quota: h.quota ?? { state: 'unknown' },
+    ...(h.smoke ? { smoke: h.smoke } : {}),
   })) : [];
   return {
     id: node.id, name: node.name, state: node.state, liveness,
@@ -177,9 +199,17 @@ export function projectNode(node: any, now = Date.now()) {
     current_job_id: node.current_job_id ?? null,
     capabilities_version: node.capabilities_version ?? 0,
     capabilities_freshness, capabilities_observed_at,
+    daemon_version: inventory.daemon_version ?? 'unknown', build_time: inventory.build_time ?? null,
     supported_operation_kinds: inventory.supported_operation_kinds ?? [],
     harnesses,
   };
+}
+/** gh-288: a recorded smoke failure that is not a quota condition means the
+ *  harness is present but cannot run jobs as configured — never route to it.
+ *  Quota failures are left to quotaAllows so they clear at reset. */
+export function smokeBlocks(harness: { smoke?: { ok?: boolean; kind?: string } } | undefined): boolean {
+  const s = harness?.smoke;
+  return Boolean(s && s.ok === false && s.kind !== 'billing' && s.kind !== 'rate_limit');
 }
 /** Quota gate shared by routing and job submission: available/unknown always
  *  pass; exhausted blocks until its resets_at window has passed. */
@@ -257,7 +287,7 @@ export function nodeSpecAllowed(
     if (spec.kind === 'launch-agent') {
       const harness = capabilities.harnesses?.find((h: any) => h.id === spec.payload?.harness);
       const observed = observedAt ? Date.parse(isoTimestamp(observedAt) ?? '') : NaN;
-      if (!Number.isFinite(observed) || now - observed > NODE_STALE_MS || !harness?.installed || harness.auth_status !== 'ready' || !quotaAllows(harness.quota, now)) return false;
+      if (!Number.isFinite(observed) || now - observed > NODE_STALE_MS || !harness?.installed || harness.auth_status !== 'ready' || smokeBlocks(harness) || !quotaAllows(harness.quota, now)) return false;
     }
     const kinds = capabilities.supported_operation_kinds;
     if (Array.isArray(kinds) && kinds.length && !kinds.includes(spec.kind)) return false;
