@@ -2,10 +2,19 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 export const NODE_SCOPES = ['session', 'poll', 'heartbeat', 'capabilities', 'renew', 'finish'] as const;
+export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node'] as const;
+/** Kinds a daemon advertises in supported_operation_kinds. configure-node is
+ *  gated by policy.allow_remote_config + the "configure-node" feature token
+ *  instead, so older servers keep accepting newer daemons' inventories. */
+export const NODE_OPERATION_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 export const nodePolicySchema = z.object({
-  allowed_task_types: z.array(z.enum(['launch-agent', 'provision', 'install-harness', 'run-script'])).max(4),
+  allowed_task_types: z.array(z.enum(NODE_JOB_KINDS)).max(NODE_JOB_KINDS.length),
   workspace_ids: z.array(z.string().min(1).max(128)).max(32),
   repository_ids: z.array(z.string().min(1).max(128)).max(32).default([]),
+  /** gh-151: opt in to control-plane pushes of node-executors.json. A pushed
+   *  config controls workspace roots and the script allowlist (= arbitrary
+   *  code execution on the node), so this defaults to false. */
+  allow_remote_config: z.boolean().default(false),
 }).strict();
 export type NodePolicy = z.input<typeof nodePolicySchema>;
 export const nodeEnrollmentSchema = z.object({
@@ -21,8 +30,10 @@ export interface NodePrincipal { node_id: string; token_id: string; expires_at: 
 export interface NodeEnrollment { id: string; code: string; expires_at: string; retry_after: number }
 export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
 export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean() }).strict();
-export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 export const NODE_RESULT_LIMIT = 64000;
+export const NODE_CONFIG_PAYLOAD_LIMIT = 32768;
+/** Daemon feature token: this daemon can apply configure-node pushes. */
+export const NODE_FEATURE_CONFIGURE = 'configure-node';
 export const NODE_POLL_MAX_WAIT = 25;
 export const NODE_LEASE_SECONDS = 60;
 export const nodeSpecSchema = z.object({
@@ -33,7 +44,8 @@ export const nodeSpecSchema = z.object({
   idempotency_key: z.string().min(1).max(128).optional(),
   payload: z.record(z.string(), z.unknown()).default({}),
 }).strict().superRefine((value, ctx) => {
-  if (JSON.stringify(value.payload).length > 8192) {
+  // configure-node carries a whole node-executors.json; everything else stays small.
+  if (JSON.stringify(value.payload).length > (value.kind === 'configure-node' ? NODE_CONFIG_PAYLOAD_LIMIT : 8192)) {
     ctx.addIssue({ code: 'custom', message: 'payload too large', path: ['payload'] });
   }
 });
@@ -135,7 +147,7 @@ export const nodeInventorySchema = z.object({
   os: z.string().max(32).optional(),
   arch: z.string().max(32).optional(),
   labels: z.array(z.string().max(64)).max(16).default([]),
-  supported_operation_kinds: z.array(z.enum(NODE_JOB_KINDS)).max(4).default([]),
+  supported_operation_kinds: z.array(z.enum(NODE_OPERATION_KINDS)).max(NODE_OPERATION_KINDS.length).default([]),
   approved_workspace_ids: z.array(z.string().max(128)).max(32).default([]),
   max_concurrency: z.number().int().min(1).max(NODE_MAX_CONCURRENCY).default(1),
   current_slots: z.number().int().min(0).max(NODE_MAX_CONCURRENCY).default(0),
@@ -268,6 +280,15 @@ export function nodeSpecAllowed(
   observedAt?: unknown,
   now = Date.now(),
 ): boolean {
+  if (spec.kind === 'configure-node') {
+    // gh-151: never auto-routed and never implied by allowed_task_types —
+    // only an explicit per-node opt-in plus a daemon that can apply it.
+    if (policy.allow_remote_config !== true) return false;
+    try {
+      const features = JSON.parse(capabilitiesJson || "{}").features;
+      return Array.isArray(features) && features.includes(NODE_FEATURE_CONFIGURE);
+    } catch { return false; }
+  }
   if (!policy.allowed_task_types.includes(spec.kind as NodePolicy["allowed_task_types"][number])) return false;
   if (spec.workspace_id && !policy.workspace_ids.includes(spec.workspace_id)) return false;
   try {

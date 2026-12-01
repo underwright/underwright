@@ -1,7 +1,7 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, fsyncSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, join, isAbsolute, delimiter } from "node:path";
-import { runPlan, type ExecutorConfig, type NodeResult } from "./node-executors.js";
+import { basename, dirname, join, isAbsolute, delimiter } from "node:path";
+import { configHash, runPlan, type ExecutorConfig, type ExecutorConfigDoc, type NodeResult } from "./node-executors.js";
 import { classifyFailure, parseResetAt, type IssueKind } from "./provider-health.js";
 
 export const DEFAULT_NODE_CONFIG_PATH = join(homedir(), ".config", "underwright", "node-executors.json");
@@ -321,4 +321,47 @@ export async function attestWithSmoke(
     opts.onResult?.(id, results[id]);
   }
   return attestHarnesses(config, pathEnv, results);
+}
+
+export interface AppliedNodeConfig {
+  ok: boolean;
+  /** Hash of the document actually written (after local attestation). */
+  config_hash?: string;
+  /** Hash of the pushed document as received. */
+  pushed_hash: string;
+  previous_hash: string | null;
+  backup_path: string | null;
+  issues: ConfigIssue[];
+  config?: ExecutorConfig;
+}
+
+/** Write a file atomically: tmp in the same dir, fsync, rename over target. */
+export function writeFileAtomic(path: string, data: string, mode = 0o600) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.tmp-${process.pid}-${Date.now()}`;
+  const fd = openSync(tmp, "wx", mode);
+  try { writeSync(fd, data); fsyncSync(fd); } finally { closeSync(fd); }
+  try { renameSync(tmp, path); } catch (e) { rmSync(tmp, { force: true }); throw e; }
+}
+
+/** gh-151: apply a pushed, schema-valid config to this host. Host checks
+ *  (workspace paths exist, executables resolve) run before anything touches
+ *  disk; any error returns ok:false with no write. On success the previous
+ *  file is kept as `<path>.bak` and the new one lands via tmp+rename, so a
+ *  reader never sees a partial file. */
+export function applyNodeConfig(path: string, pushed: ExecutorConfigDoc, pathEnv = process.env.PATH ?? ""): AppliedNodeConfig {
+  const pushed_hash = configHash(pushed);
+  let previous: string | null = null;
+  try { previous = readFileSync(path, "utf8"); } catch { /* first push */ }
+  let previous_hash: string | null = null;
+  if (previous !== null) { try { previous_hash = configHash(JSON.parse(previous)); } catch { previous_hash = "unparseable"; } }
+  const report = validateConfig(pushed, pathEnv);
+  if (!report.ok) return { ok: false, pushed_hash, previous_hash, backup_path: null, issues: report.issues };
+  // Derive installed flags from this host; admin-asserted auth_status=ready
+  // survives only while the binary actually resolves.
+  const config = attestHarnesses(pushed as ExecutorConfig, pathEnv);
+  let backup_path: string | null = null;
+  if (previous !== null) { backup_path = `${path}.bak`; copyFileSync(path, backup_path); }
+  writeFileAtomic(path, JSON.stringify(config, null, 2) + "\n");
+  return { ok: true, config_hash: configHash(config), pushed_hash, previous_hash, backup_path, issues: report.issues, config };
 }

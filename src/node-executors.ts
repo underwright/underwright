@@ -4,6 +4,7 @@
  * Nothing here falls back to legacy shell-command execution. The control-plane
  * link is the injected NodeTransport, so the HTTP client can land independently.
  */
+import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 
-export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
+export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node'] as const;
 export type NodeTaskType = (typeof NODE_TASK_TYPES)[number];
 
 export interface NodeTask { id: string; type: NodeTaskType; params: unknown; lease_expires?: string; worker?: Record<string, string> }
@@ -39,6 +40,55 @@ export interface ExecutorConfig {
   timeoutMs?: number;
   onSpawn?: (pid: number) => void;
   maxOutput?: number;
+  /** gh-151: daemon hook that persists + hot-reloads a validated pushed
+   *  config. Absent = this runner cannot apply configure-node. */
+  applyConfig?: (plan: ConfigurePlan) => Promise<NodeResult>;
+}
+
+/** Wire schema for a node-executors.json document (gh-151). Strict: a push
+ *  with an unknown top-level key is refused rather than half-understood. */
+const entry = z.object({ executable: z.string().min(1).max(4096), args: z.array(z.string().max(4096)).max(64).optional() }).strict();
+const table = <T extends z.ZodTypeAny>(v: T) => z.record(z.string().min(1).max(128), v)
+  .refine(r => Object.keys(r).length <= 64, { message: 'at most 64 entries' });
+export const executorConfigSchema = z.object({
+  inventory: z.record(z.string(), z.unknown()).optional(),
+  workspaces: table(z.string().min(1).max(1024).refine(isAbsolute, { message: 'workspace root must be an absolute path' }))
+    .refine(r => Object.keys(r).length > 0, { message: 'at least one workspace is required' }),
+  repositories: table(z.string().min(1).max(2048)).optional(),
+  harnesses: table(entry).optional(),
+  installers: table(entry).optional(),
+  scripts: table(entry).optional(),
+  envAllow: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(128)).max(64).optional(),
+  concurrency: z.number().int().min(1).max(8).optional(),
+  timeoutMs: z.number().int().positive().max(24 * 3600 * 1000).optional(),
+  maxOutput: z.number().int().positive().max(64000).optional(),
+  prepareHarnesses: z.unknown().optional(),
+}).strict();
+export type ExecutorConfigDoc = z.output<typeof executorConfigSchema>;
+
+/** Stable content hash of a config document (sorted keys). */
+export function configHash(config: unknown): string {
+  const canon = (v: unknown): unknown => Array.isArray(v) ? v.map(canon)
+    : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v as object).sort().map(k => [k, canon((v as any)[k])])) : v;
+  return createHash('sha256').update(JSON.stringify(canon(config))).digest('hex');
+}
+
+export interface ConfigurePlan { config: ExecutorConfigDoc; hash: string }
+
+/** Zod failure carrying the issue list into the failed receipt. */
+export class ConfigValidationError extends Error {
+  constructor(readonly issues: { path: string; message: string }[]) { super('config validation failed'); }
+}
+
+/** Plan a configure-node push: schema-validate only — nothing is written here.
+ *  The policy gate (allow_remote_config) is enforced server-side at submit and
+ *  again at lease time; the daemon's session policy can lag a policy update. */
+export function planConfigureNode(task: NodeTask): ConfigurePlan {
+  if (task.type !== 'configure-node') throw new PolicyError('not a configure-node task');
+  const parsed = schemas['configure-node'].safeParse(task.params);
+  if (!parsed.success) throw new ConfigValidationError(parsed.error.issues.map(i => ({ path: i.path.join('.'), message: i.message })));
+  const config = parsed.data.config;
+  return { config, hash: configHash(config) };
 }
 
 export class PolicyError extends Error {}
@@ -51,6 +101,7 @@ const schemas = {
   provision: z.object({ workspace_id: id, repository_id: id, dest: z.string().min(1).max(512) }).strict(),
   'install-harness': z.object({ harness: id }).strict(),
   'run-script': z.object({ workspace_id: id, script: id, args: argv, cwd: subdir }).strict(),
+  'configure-node': z.object({ config: z.lazy(() => executorConfigSchema) }).strict(),
 } as const;
 
 const BASE_ENV = ['PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR'];
@@ -132,6 +183,7 @@ export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): 
 }
 
 export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig): Plan {
+  if (task.type === 'configure-node') throw new PolicyError('configure-node is applied by the daemon, not spawned');
   if (!policy.allowed_task_types.includes(task.type)) throw new PolicyError(`task type ${task.type} not allowed for this node`);
   const schema = schemas[task.type];
   if (!schema) throw new PolicyError('unknown task type');
@@ -228,6 +280,16 @@ export interface ExecutorRegistry {
 
 export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig): ExecutorRegistry {
   const execute = async (task: NodeTask, signal?: AbortSignal): Promise<NodeResult> => {
+    if (task.type === 'configure-node') {
+      let plan: ConfigurePlan;
+      try { plan = planConfigureNode(task); }
+      catch (e) {
+        if (e instanceof ConfigValidationError) return { status: 'failed', result: `config rejected: ${JSON.stringify(e.issues)}`.slice(0, 8000), metadata: { config_applied: false, issues: e.issues.slice(0, 20) } };
+        return { status: 'failed', result: 'invalid task parameters' };
+      }
+      if (!cfg.applyConfig) return { status: 'failed', result: 'denied: this runner cannot apply configure-node', metadata: { config_applied: false } };
+      return cfg.applyConfig(plan);
+    }
     let plan: Plan;
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
@@ -267,4 +329,19 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
       } finally { if (timer) clearInterval(timer); signal?.removeEventListener('abort', stop); }
     },
   };
+}
+
+/** gh-151 submit-side gate shared by both stores: configure-node is admin-only,
+ *  must name its target (never auto-routed), and the config must pass the wire
+ *  schema before it is queued. Returns the audit summary or an error. */
+export function checkConfigurePush(spec: { kind: string; payload?: Record<string, unknown> }, targetNodeId: string | undefined, agentId: string | undefined):
+  { error: string; status_code: number; issues?: { path: string; message: string }[] } | { config_hash: string; sections: string[] } {
+  if ((agentId ?? 'admin') !== 'admin') return { error: 'configure-node requires admin scope', status_code: 403 };
+  if (!targetNodeId) return { error: 'configure-node requires an explicit target_node_id', status_code: 400 };
+  try {
+    const plan = planConfigureNode({ id: 'submit', type: 'configure-node', params: spec.payload });
+    return { config_hash: plan.hash, sections: Object.keys(plan.config).sort() };
+  } catch (e) {
+    return { error: 'invalid configure-node config', status_code: 400, issues: e instanceof ConfigValidationError ? e.issues.slice(0, 20) : [] };
+  }
 }
