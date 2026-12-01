@@ -72,6 +72,18 @@ export const NODE_STALE_MS = 120_000;
  *  lease_lost while its runner heartbeats it as active, but never beyond this
  *  total runtime — a bound against a runner that claims a job it cannot finish. */
 export const NODE_JOB_GRACE_MAX_MS = 30 * 60 * 1000;
+/** gh-332: the grace ceiling for one job. A job whose spec budgets more than
+ *  30 minutes (estimate-scaled launch-agent timeouts reach 4h) keeps the stall
+ *  grace for its whole budget plus a margin for the executor's kill path —
+ *  otherwise a 45-minute-old L job hit by a DB stall is failed lease_lost. */
+export const NODE_JOB_GRACE_SLACK_MS = 5 * 60 * 1000;
+export function nodeJobGraceMs(nodeSpec: unknown): number {
+  let spec: any = nodeSpec;
+  if (typeof spec === 'string') { try { spec = JSON.parse(spec); } catch { spec = undefined; } }
+  const secs = Number(spec?.timeout_seconds);
+  if (!Number.isFinite(secs) || secs <= 0) return NODE_JOB_GRACE_MAX_MS;
+  return Math.max(NODE_JOB_GRACE_MAX_MS, secs * 1000 + NODE_JOB_GRACE_SLACK_MS);
+}
 /** Daemon-side give-up valve: while a job runs, renew failures are transient
  *  (5xx/429/network/timeout — the server-side live-claimed grace keeps the
  *  lease recoverable), but if no renew has been server-confirmed for this long

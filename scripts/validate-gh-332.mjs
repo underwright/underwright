@@ -12,7 +12,7 @@
 //
 // Each case prints PASS/FAIL/SKIP; exit code is non-zero on any FAIL.
 import { openStore } from "../dist/store.js";
-import { nodeSpecSchema, nodeOutcomeReason } from "../dist/node-protocol.js";
+import { nodeSpecSchema, nodeOutcomeReason, nodeJobGraceMs, NODE_JOB_GRACE_MAX_MS } from "../dist/node-protocol.js";
 import { effectiveTimeoutMs } from "../dist/node-executors.js";
 import { launchTimeoutSeconds, loadPolicy } from "../dist/policy.js";
 import { readFileSync } from "node:fs";
@@ -35,6 +35,10 @@ report(!nodeSpecSchema.safeParse({ version: 1, kind: "launch-agent", timeout_sec
 report(nodeOutcomeReason("failed", { outcome_reason: "timeout" }) === "timeout", "positive: timeout metadata maps to outcome_reason=timeout");
 report(nodeOutcomeReason("failed", { outcome_reason: "rm -rf" }) === null && nodeOutcomeReason("done", { outcome_reason: "timeout" }) === null,
   "negative: unknown reasons and done jobs record no outcome_reason");
+
+report(nodeJobGraceMs({ timeout_seconds: 7200 }) > 7_200_000, "positive: stall grace outlasts an L job's 2h budget (not the old 30m cap)");
+report(nodeJobGraceMs({}) === NODE_JOB_GRACE_MAX_MS && nodeJobGraceMs('{"timeout_seconds":600}') === NODE_JOB_GRACE_MAX_MS,
+  "negative: jobs without a long budget keep the 30m grace ceiling");
 
 // --- deployed store cases --------------------------------------------------
 const store = await openStore(process.env.UNDERWRIGHT_DB ?? "underwright.db");

@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError } from "./node-protocol.js";
 import { NODES_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
@@ -472,11 +472,11 @@ export class SqliteStore implements IStore {
    *  it? The daemon heartbeats its claimed job set every ~15s, so a fresh
    *  last_seen_at naming this job means "renew blocked" (e.g. a server-side DB
    *  stall), not "runner dead" — the sweeper must extend, not fail. Bounded by
-   *  NODE_JOB_GRACE_MAX_MS so a runner claiming a job it cannot finish cannot
+   *  nodeJobGraceMs (30m, or the spec budget + 5m — gh-332) so a runner claiming a job it cannot finish cannot
    *  hold the lease forever. */
   private nodeJobLiveClaimed(s: SqliteStore, job: any): boolean {
     if (!job.target_node_id || !job.started_at) return false;
-    if (Date.now() - Date.parse(job.started_at) > NODE_JOB_GRACE_MAX_MS) return false;
+    if (Date.now() - Date.parse(job.started_at) > nodeJobGraceMs(job.node_spec)) return false;
     const node = (s.nodeQuery("SELECT last_seen_at, active_job_ids FROM nodes WHERE id=?", [job.target_node_id]))[0];
     if (!node || !node.last_seen_at) return false;
     if (Date.now() - Date.parse(node.last_seen_at) > NODE_STALE_MS) return false;
