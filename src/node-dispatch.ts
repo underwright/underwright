@@ -101,6 +101,51 @@ export function launchableHarnesses(capabilitiesJson: string, harnessOrder: stri
   return ordered;
 }
 
+/** Evidence kinds that notify task watchers immediately when reported (gh-324):
+ *  GitHub CI checks, PR reviews, and deploys arrive asynchronously and unblock
+ *  waiting agents. */
+export const NOTIFY_EVIDENCE_KINDS: ReadonlySet<string> = new Set(["ci_check", "review", "deploy"]);
+
+/** Format a concise single-line watcher notification for async evidence kinds,
+ *  or null when the kind should not generate watcher mail. */
+export function formatEvidenceNotification(args: {
+  task_id: string;
+  agent_id: string;
+  kind: string;
+  command?: string;
+  exit_code?: number;
+  output?: string;
+}): string | null {
+  if (!NOTIFY_EVIDENCE_KINDS.has(args.kind)) return null;
+  const status = args.exit_code === 0 ? "pass" : args.exit_code != null ? `fail (exit ${args.exit_code})` : "reported";
+  const firstLine = (args.output ?? "").split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? "";
+  const detail = (firstLine || (args.command ?? "").trim()).slice(0, 200);
+  return `evidence ${args.kind} (${status}) on ${args.task_id} by ${args.agent_id}${detail ? `: ${detail}` : ""}`;
+}
+
+export const BLOCKER_RESOLVED_TITLE_PREFIX = "Blocker resolved: ";
+
+/** Build the structured resolution note posted on a dependent task when its
+ *  final blocker clears — read back into launch prompts on re-dispatch (gh-324). */
+export function formatBlockerResolvedArtifact(input: {
+  blockerId: string;
+  blockerTitle?: string | null;
+  blockerSpecRef?: string | null;
+  actor: string;
+  reopened?: boolean;
+  evidenceSummary?: string | null;
+  priorBlockedArtifactId?: string | null;
+}): { title: string; content: string } {
+  const title = `${BLOCKER_RESOLVED_TITLE_PREFIX}${input.blockerId}`;
+  const lines = [
+    `Blocker ${input.blockerId}${input.blockerTitle ? ` (${input.blockerTitle})` : ""} resolved by ${input.actor}${input.reopened ? " — task reopened to open" : ""}.`,
+  ];
+  if (input.blockerSpecRef) lines.push(`Blocker ref: ${input.blockerSpecRef}`);
+  if (input.evidenceSummary) lines.push(`Closing evidence: ${input.evidenceSummary.slice(0, 300)}`);
+  if (input.priorBlockedArtifactId) lines.push(`Prior blocked artifact: ${input.priorBlockedArtifactId}`);
+  return { title, content: lines.join("\n") };
+}
+
 export interface LaunchSpecInput {
   taskId: string;
   agentId: string;
@@ -113,16 +158,21 @@ export interface LaunchSpecInput {
   /** Repo-rubric text appended after the fleet prompt — the bar the
    *  implementer is held to on this repo (policy rubrics.<repo>.prompt). */
   promptExtra?: string;
+  /** Compact blocker-resolution summary appended when re-dispatching a task
+   *  whose prior blocker cleared (gh-324). */
+  resumeContext?: string;
 }
 
 /** Build the launch-agent node spec the executor consumes. */
 export function buildLaunchSpec(input: LaunchSpecInput) {
+  const resume = input.resumeContext?.trim().slice(0, 1000);
   const prompt = LAUNCH_PROMPT
     .replaceAll("{{agent_id}}", input.agentId)
     .replaceAll("{{host}}", input.host)
     .replaceAll("{{task_id}}", input.taskId)
     .replaceAll("{{job_id}}", input.jobId)
-    + (input.promptExtra ? ` ${input.promptExtra}` : "");
+    + (input.promptExtra ? ` ${input.promptExtra}` : "")
+    + (resume ? ` RESUMING AFTER BLOCKER RESOLVED: ${resume}` : "");
   return {
     version: 1 as const,
     kind: "launch-agent" as const,

@@ -3,8 +3,8 @@ import { NODES_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
@@ -785,10 +785,18 @@ export class SqliteStore implements IStore {
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
       const id = `job-${randomUUID().slice(0, 8)}`;
       const rubric = getRubric(repoFromSpecRef(task.spec_ref));
+      const resumeRow = (s.nodeQuery(
+        `SELECT content FROM artifacts
+         WHERE task_id=? AND kind='note' AND agent_id='underwright' AND title LIKE ?
+           AND datetime(created_at) >= COALESCE((SELECT MAX(datetime(finished_at)) FROM jobs WHERE task_id=? AND status IN ('done','failed')), '')
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        [task.id, `${BLOCKER_RESOLVED_TITLE_PREFIX}%`, task.id],
+      ))[0] as { content?: string } | undefined;
       const spec = buildLaunchSpec({
         taskId: task.id, agentId: m.agent_id, host: node.name ?? nodeId, jobId: id,
         workspace: m.workspace, harness: m.harness, model: m.model, model_flag: m.model_flag,
         promptExtra: rubric?.prompt,
+        resumeContext: resumeRow?.content,
       });
       try {
         s.nodeQuery(
@@ -906,7 +914,10 @@ export class SqliteStore implements IStore {
           s.log("task", job.task_id, next, principal.node_id, undelivered
             ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
             : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
-          if (!undelivered) taskForReview = job.task_id;
+          if (!undelivered) {
+            s.unblockDependents(job.task_id, principal.node_id, "open");
+            taskForReview = job.task_id;
+          }
         }
       }
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
@@ -1160,18 +1171,57 @@ export class SqliteStore implements IStore {
     for (const blocker of new Set(blockers)) insert.run(id, blocker);
   }
 
-  private unblockDependents(blockerId: string, actor: string) {
+  private unblockDependents(blockerId: string, actor: string, prevBlockerStatus?: string) {
     const dependents = this.db.prepare(`SELECT t.id, t.status, t.type FROM task_dependencies d
       JOIN tasks t ON t.id=d.task_id WHERE d.blocker_id=?`).all(blockerId) as any[];
+    if (!dependents.length) return;
+    const blocker = this.db.prepare("SELECT title, spec_ref FROM tasks WHERE id=?").get(blockerId) as { title?: string; spec_ref?: string | null } | undefined;
+    const latestEv = this.db.prepare(
+      "SELECT kind, command, exit_code, output FROM evidence WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(blockerId) as { kind?: string; command?: string; exit_code?: number | null; output?: string } | undefined;
+    const evFirst = (latestEv?.output ?? "").split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? "";
+    const evidenceSummary = latestEv
+      ? `${latestEv.kind}${latestEv.exit_code != null ? ` (exit ${latestEv.exit_code})` : ""}${evFirst || latestEv.command ? `: ${evFirst || latestEv.command}` : ""}`
+      : null;
+    const reopenBlocked = shouldReopenOnDepSatisfied(loadPolicy());
     for (const t of dependents) {
       if (t.status === "done") continue;
+      // If a review task was already satisfied when its subject entered in_review,
+      // completing the subject later should not emit a duplicate unblock event.
+      if (prevBlockerStatus === "in_review" && t.type === "review") continue;
       const remaining = this.dependencies(t.id, t.status, t.type).unfinished_blockers;
-      const unblocked = t.status === "open" && remaining.length === 0;
-      this.log("task", t.id, unblocked ? "unblocked" : "blocker_completed", actor,
-        { blocker_id: blockerId, unfinished_blockers: remaining });
+      // Ignore transitions (e.g. in_review for a non-review dependent) where this
+      // blocker is still unsatisfied for this dependent.
+      if (remaining.includes(blockerId)) continue;
+      let reopened = false;
+      if (t.status === "blocked" && remaining.length === 0 && reopenBlocked) {
+        this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(t.id);
+        reopened = true;
+      }
+      const unblocked = (t.status === "open" || reopened) && remaining.length === 0;
+      this.log("task", t.id, unblocked ? "unblocked" : "blocker_completed", actor, {
+        blocker_id: blockerId,
+        unfinished_blockers: remaining,
+        ...(reopened ? { reopened: true } : {}),
+      });
       this.notifyWatchers(t.id, unblocked
-        ? `task ${t.id} unblocked: all blockers done (completed ${blockerId})`
+        ? `task ${t.id} unblocked${reopened ? " (reopened → open)" : ""}: all blockers done (completed ${blockerId})`
         : `task ${t.id}: blocker ${blockerId} completed; remaining blockers: ${remaining.join(", ") || "none"}`);
+      if (unblocked) {
+        const priorBlocked = this.db.prepare(
+          "SELECT id FROM artifacts WHERE task_id=? AND kind='blocked' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ).get(t.id) as { id?: string } | undefined;
+        const note = formatBlockerResolvedArtifact({
+          blockerId,
+          blockerTitle: blocker?.title,
+          blockerSpecRef: blocker?.spec_ref,
+          actor,
+          reopened,
+          evidenceSummary,
+          priorBlockedArtifactId: priorBlocked?.id ?? null,
+        });
+        this.postArtifact({ task_id: t.id, agent_id: "underwright", kind: "note", title: note.title, content: note.content });
+      }
     }
   }
 
@@ -1257,7 +1307,9 @@ export class SqliteStore implements IStore {
     this.db.prepare("UPDATE tasks SET status=?, updated_at=datetime('now') WHERE id=?").run(status, id);
     this.log("task", id, `status:${status}`, actor);
     this.notifyWatchers(id, `task ${id} → ${status}`);
-    if (status === "done" && t.status !== "done") this.unblockDependents(id, actor);
+    if ((status === "done" || status === "in_review") && raw.status !== status) {
+      this.unblockDependents(id, actor, raw.status);
+    }
     return { id, status };
   }
 
@@ -1268,6 +1320,8 @@ export class SqliteStore implements IStore {
   private updateTaskAtomic(id: string, patch: Partial<CreateTaskArgs>, actor: string) {
     const t = this.getTask(id);
     if (!t) return { error: `task ${id} not found` };
+    const raw = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as { status: TaskStatus };
+    const hadUnfinished = (t.unfinished_blockers as string[]).length > 0;
     const sets: string[] = [];
     const vals: any[] = [];
     for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate"] as const) {
@@ -1283,6 +1337,35 @@ export class SqliteStore implements IStore {
     sets.push("updated_at=datetime('now')");
     this.db.prepare(`UPDATE tasks SET ${sets.join(",")} WHERE id=?`).run(...vals, id);
     this.log("task", id, "updated", actor, patch);
+    if (patch.blocked_by !== undefined && hadUnfinished && raw.status !== "done") {
+      const updatedType = patch.type ?? t.type;
+      const remaining = this.dependencies(id, raw.status, updatedType).unfinished_blockers;
+      if (remaining.length === 0) {
+        let reopened = false;
+        if (raw.status === "blocked" && shouldReopenOnDepSatisfied(loadPolicy())) {
+          this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(id);
+          reopened = true;
+        }
+        if (raw.status === "open" || reopened) {
+          this.log("task", id, "unblocked", actor, {
+            cleared_blockers: true,
+            unfinished_blockers: [],
+            ...(reopened ? { reopened: true } : {}),
+          });
+          this.notifyWatchers(id, `task ${id} unblocked${reopened ? " (reopened → open)" : ""}: dependencies cleared by ${actor}`);
+          const priorBlocked = this.db.prepare(
+            "SELECT id FROM artifacts WHERE task_id=? AND kind='blocked' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+          ).get(id) as { id?: string } | undefined;
+          const note = formatBlockerResolvedArtifact({
+            blockerId: "dependencies cleared",
+            actor,
+            reopened,
+            priorBlockedArtifactId: priorBlocked?.id ?? null,
+          });
+          this.postArtifact({ task_id: id, agent_id: "underwright", kind: "note", title: note.title, content: note.content });
+        }
+      }
+    }
     return this.getTask(id);
   }
 
@@ -1558,6 +1641,8 @@ export class SqliteStore implements IStore {
         args.exit_code ?? null, args.output ?? "", JSON.stringify(args.ac_ids ?? []),
         new Date().toISOString());
     this.log("evidence", id, "reported", args.agent_id, { task_id: args.task_id, kind: args.kind });
+    const note = formatEvidenceNotification(args);
+    if (note) this.notifyWatchers(args.task_id, note);
     if (args.kind !== "coverage") return { id };
     const coverage = parseCoverage(args.output ?? "");
     return coverage
@@ -1607,7 +1692,7 @@ export class SqliteStore implements IStore {
     this.db.prepare("DELETE FROM claims WHERE task_id=?").run(taskId);
     this.log("task", taskId, "completed", agentId, { dod: dod.missing });
     this.notifyWatchers(taskId, `task ${taskId} → done`);
-    this.unblockDependents(taskId, agentId);
+    this.unblockDependents(taskId, agentId, task.status);
     this.spawnRubricReview(task, rubric);
     const dispatched = scoped ? undefined : this.dispatchNext(agentId, taskId, "complete");
     return {

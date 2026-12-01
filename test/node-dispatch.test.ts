@@ -623,3 +623,42 @@ it("review_wip_limit gates non-review dispatch until the lane drains (gh-256)", 
   expect(again.empty).toBe(true);
   expect(again.match.skipped.wip_gate).toBeGreaterThanOrEqual(1);
 });
+
+it("finishNodeJob moving a subject to in_review notifies watchers of linked review tasks (gh-324)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const subj = await store.createTask(task({ title: "subject impl" }));
+  const rev = await store.createTask(task({ title: "review subject", type: "review", review_of: subj.id, review_kind: "code" }));
+  await store.watchTask("rev-agent", rev.id);
+
+  const job = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(job.task_id).toBe(subj.id);
+  await store.reportEvidence({ task_id: subj.id, agent_id: job.agent_id, kind: "test_run", exit_code: 0, output: "tests pass" });
+  await store.finishNodeJob(node.token, node.session.session_id, job.id, job.lease_token, "done", "UW-RESULT branch=uw/x head=abc pr=none tests=pass");
+
+  const mail = await store.inbox("rev-agent");
+  expect(mail).toHaveLength(1);
+  expect(mail[0].body).toContain("unblocked");
+});
+
+it("poll injects blocker-resolution resume context into launch prompt on re-dispatch (gh-324)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const blocker = await store.createTask(task({ title: "prereq API" }));
+  const dep = await store.createTask(task({ title: "downstream feature", blocked_by: [blocker.id] }));
+  const blockedArt = await store.postArtifact({ task_id: dep.id, agent_id: "claude@node", kind: "blocked", content: "waiting on prereq API" });
+
+  // Complete the blocker (scoped so dispatcher doesn't claim dep for agent-a)
+  // so dep becomes unblocked and receives its resolution note.
+  await store.reportEvidence({ task_id: blocker.id, agent_id: "agent-a", kind: "test_run", exit_code: 0, output: "PR #99 merged", ac_ids: ["ac-1"] });
+  await store.completeTask(blocker.id, "agent-a", true);
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.task_id).toBe(dep.id);
+  const prompt = leased.node_spec.payload.prompt;
+  expect(prompt).toContain("RESUMING AFTER BLOCKER RESOLVED:");
+  expect(prompt).toContain(blocker.id);
+  expect(prompt).toContain(blockedArt.id);
+});
