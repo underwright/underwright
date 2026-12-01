@@ -15,9 +15,22 @@ user-owned local configuration. It names the only commands the node may execute:
   "installers": {"codex": {"executable": "packaged-install-agents"}},
   "scripts": {"check": {"executable": "npm", "args": ["test"]}},
   "concurrency": 4,
-  "timeoutMs": 600000
+  "timeoutMs": 14400000
 }
 ```
+
+`timeoutMs` (gh-332) is the operator **ceiling** on any single job's runtime,
+not the per-job budget. Each job's budget is
+`min(timeoutMs, node_spec.timeout_seconds * 1000)`; with no `timeout_seconds`
+in the spec the job gets `timeoutMs` (or 600s when unset). Pull-through
+dispatch sets `timeout_seconds` from the task estimate — S 1800, M 3600,
+L 7200, XL 14400 (protocol max 14400) — overridable per tier in policy
+`dispatch.timeouts`, e.g. `{"L": 5400}`. A node whose config still says
+`600000` caps every launch at 10 minutes; raise it to let L tasks finish.
+A killed job finishes `failed` with `result_metadata.outcome_reason` of
+`timeout` (plus `timeout_ms`, `elapsed_ms`), `aborted`, `exit_nonzero`
+(plus `exit_code`), or `spawn_error`; the server copies it to
+`jobs.outcome_reason` so healing watches can tell a timeout from a crash.
 
 `concurrency` (gh-91) sets this node's worker slots: how many node jobs run in
 parallel. It is clamped to the protocol maximum of 8 (a warning is logged when

@@ -1,10 +1,10 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, smokeBlocks, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { NODES_SCHEMA } from "./schema.js";
 import postgres from "postgres";
 import { TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -529,7 +529,7 @@ export class PgStore implements IStore {
   private async nodeJobLiveClaimed(s: PgStore, job: any): Promise<boolean> {
     if (!job.target_node_id || !job.started_at) return false;
     const started = job.started_at instanceof Date ? job.started_at.getTime() : Date.parse(job.started_at);
-    if (Date.now() - started > NODE_JOB_GRACE_MAX_MS) return false;
+    if (Date.now() - started > nodeJobGraceMs(job.node_spec)) return false;
     const [node] = await s.nodeQuery("SELECT last_seen_at, active_job_ids FROM nodes WHERE id=?", [job.target_node_id]) as any[];
     if (!node || !node.last_seen_at) return false;
     const seen = node.last_seen_at instanceof Date ? node.last_seen_at.getTime() : Date.parse(node.last_seen_at);
@@ -749,6 +749,7 @@ export class PgStore implements IStore {
         taskId: task.id, agentId: m.agent_id, host: node.name ?? nodeId, jobId: id,
         workspace: m.workspace, harness: m.harness, model: m.model, model_flag: m.model_flag,
         promptExtra: rubric?.prompt,
+        timeoutSeconds: launchTimeoutSeconds(task.estimate),
       });
       try {
         await this.nodeQuery(
@@ -840,9 +841,9 @@ export class PgStore implements IStore {
       const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const updated = await s.nodeQuery(
-        `UPDATE jobs SET status=?, result=?, finished_at=now(), lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?
+        `UPDATE jobs SET status=?, result=?, finished_at=now(), lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
          WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>now() RETURNING id`,
-        [status, bounded, digest, status, metadata, jobId, leaseToken, sessionId],
+        [status, bounded, digest, status, metadata, nodeOutcomeReason(status, metaObj), jobId, leaseToken, sessionId],
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
       await s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });

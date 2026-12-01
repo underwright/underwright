@@ -1,6 +1,6 @@
 /** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
 import { BUILD_INFO } from "./build-info.js";
-import { createExecutorRegistry, redact, type ExecutorConfig } from './node-executors.js';
+import { createExecutorRegistry, effectiveTimeoutMs, redact, type ExecutorConfig } from './node-executors.js';
 import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -159,7 +159,7 @@ export async function runNode(opts: {
           if (!opts.config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
             ...opts.config,
-            timeoutMs: Math.min(opts.config.timeoutMs ?? 600000, (job.node_spec.timeout_seconds ?? 600) * 1000),
+            timeoutMs: effectiveTimeoutMs(opts.config.timeoutMs, job.node_spec.timeout_seconds),
             onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
           });
           let worker: Record<string, string> | undefined;
@@ -273,7 +273,9 @@ export async function runNode(opts: {
                 const execSpan = tel.span("job.execute", { job_id: job.id, task_id: job.task_id, attempt_id: job.attempt_id, slot });
                 try {
                   finished = await execute(job, childAbort.signal);
-                  finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000) };
+                  // gh-332: keep executor metadata (outcome_reason: timeout/…) — it
+                  // was dropped here, so timeout kills looked like crashes.
+                  finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000), ...(finished.metadata ? { metadata: finished.metadata } : {}) };
                   execSpan.end(finished.status === 'done' ? 'ok' : 'error', undefined, { outcome: finished.status });
                 } catch (error) { execSpan.end("error", error); finished = { status: 'failed', result: 'executor failed/outcome_unknown' }; }
                 finally { clearInterval(timer); clearInterval(expiryTimer); sessionAbort.signal.removeEventListener('abort', stopChild); }

@@ -218,7 +218,10 @@ export function initConfig(opts: { workspaces?: Record<string, string>; concurre
     scripts: { smoke: { executable: "echo", args: ["node-ok"] } },
     ...(Object.keys(harnesses).length ? { harnesses } : {}),
     concurrency: opts.concurrency ?? 1,
-    timeoutMs: 600000,
+    // gh-332: operator ceiling, not the per-job budget — dispatch sets an
+    // estimate-scaled timeout_seconds (S 30m … L 2h) and the executor uses
+    // min(spec, this). 4h lets every default tier through.
+    timeoutMs: 14_400_000,
   };
 }
 

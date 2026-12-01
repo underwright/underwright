@@ -113,6 +113,9 @@ export interface LaunchSpecInput {
   /** Repo-rubric text appended after the fleet prompt — the bar the
    *  implementer is held to on this repo (policy rubrics.<repo>.prompt). */
   promptExtra?: string;
+  /** gh-332: wall-clock budget for the harness (estimate-scaled; see
+   *  launchTimeoutSeconds). Omitted → executor default (600s). */
+  timeoutSeconds?: number;
 }
 
 /** Build the launch-agent node spec the executor consumes. */
@@ -127,6 +130,7 @@ export function buildLaunchSpec(input: LaunchSpecInput) {
     version: 1 as const,
     kind: "launch-agent" as const,
     workspace_id: input.workspace,
+    ...(input.timeoutSeconds ? { timeout_seconds: Math.floor(input.timeoutSeconds) } : {}),
     payload: {
       workspace_id: input.workspace,
       harness: input.harness,

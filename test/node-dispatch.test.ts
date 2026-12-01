@@ -105,6 +105,8 @@ it("poll forms a launch-agent job from an eligible task on an empty queue", asyn
   expect(spec.payload.harness).toBe("claude");           // harness_order first
   expect(spec.payload.model).toBe("sonnet");              // M → default standard
   expect(spec.payload.model_flag).toBe("--model");
+  expect(spec.timeout_seconds).toBe(3600);                // gh-332: M → 1h budget
+  expect(JSON.parse(store.nodeQuery("SELECT node_spec FROM jobs WHERE id=?", [leased.id])[0].node_spec).timeout_seconds).toBe(3600);
   expect(spec.payload.prompt).toContain(t.id);
   expect(spec.payload.prompt).toContain("claude@node");   // agent_id = harness@node
   expect(leased.agent_id).toBe("claude@node");
@@ -128,6 +130,41 @@ it("resolves heavy tier model for L tasks and falls back per harness", async () 
   const spec = leased.node_spec;
   expect(spec.payload.harness).toBe("claude");
   expect(spec.payload.model).toBe("opus");
+  expect(spec.timeout_seconds).toBe(7200);                // gh-332: L → 2h, not the 600s cap
+});
+
+it("gh-332: policy dispatch.timeouts overrides the estimate budget, clamped to the protocol max", async () => {
+  const { launchTimeoutSeconds, LAUNCH_TIMEOUT_MAX_SECONDS } = await import("../src/policy.js");
+  const base: any = { dod: {}, enforcement: "observe" };
+  expect(launchTimeoutSeconds("S", base)).toBe(1800);
+  expect(launchTimeoutSeconds("M", base)).toBe(3600);
+  expect(launchTimeoutSeconds("L", base)).toBe(7200);
+  expect(launchTimeoutSeconds("", base)).toBe(3600);       // unknown → M
+  const pol: any = { ...base, dispatch: { timeouts: { L: 5400, s: 900, XL: 999999, M: "junk" } } };
+  expect(launchTimeoutSeconds("L", pol)).toBe(5400);
+  expect(launchTimeoutSeconds("S", pol)).toBe(900);        // keys case-insensitive
+  expect(launchTimeoutSeconds("M", pol)).toBe(3600);       // invalid override ignored
+  expect(launchTimeoutSeconds("XL", pol)).toBe(LAUNCH_TIMEOUT_MAX_SECONDS);
+});
+
+it("gh-332: a timeout kill is recorded as outcome_reason=timeout, a crash as exit_nonzero", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  await store.createTask(task({ title: "a" }));
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const r1 = await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", "timed out after 3600s",
+    { outcome_reason: "timeout", timeout_ms: 3_600_000, elapsed_ms: 3_600_010 });
+  expect(r1.error).toBeUndefined();
+  const row1 = store.nodeQuery("SELECT outcome_reason, result_metadata FROM jobs WHERE id=?", [j1.id])[0];
+  expect(row1.outcome_reason).toBe("timeout");
+  expect(JSON.parse(row1.result_metadata).timeout_ms).toBe(3_600_000);
+
+  await store.createTask(task({ title: "b" }));
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
+  expect(j2.id).not.toBe(j1.id);
+  await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "failed", "boom", { outcome_reason: "exit_nonzero", exit_code: 1 });
+  expect(store.nodeQuery("SELECT outcome_reason FROM jobs WHERE id=?", [j2.id])[0].outcome_reason).toBe("exit_nonzero");
 });
 
 it("skips ineligible tasks and explains starvation in match metadata", async () => {
