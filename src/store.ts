@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError } from "./node-protocol.js";
 import { NODES_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
@@ -321,7 +321,7 @@ export class SqliteStore implements IStore {
       const principal = s.authenticateNode(token);
       if ('error' in principal) return principal;
       const session_id = randomUUID();
-      const expires_at = nodeExpiry(3600);
+      const expires_at = nodeExpiry(NODE_SESSION_SECONDS);
       s.nodeQuery('UPDATE nodes SET session_epoch=?,session_expires_at=? WHERE id=?', [session_id, expires_at, principal.node_id]);
       s.nodeAudit(principal.node_id, 'session_started');
       return { policy: principal.policy, node_id: principal.node_id, session_id, expires_at, server_time: new Date().toISOString(), heartbeat_seconds: 15, lease_seconds: NODE_LEASE_SECONDS };
@@ -832,6 +832,9 @@ export class SqliteStore implements IStore {
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
     this.nodeQuery("UPDATE nodes SET last_seen_at=? WHERE id=?", [now, principal.node_id]);
+    // gh-333: slide the session so a heartbeating daemon never hits a hard
+    // hourly expiry (which 401s polls/renews and aborts every running job).
+    this.nodeQuery("UPDATE nodes SET session_expires_at=? WHERE id=? AND session_epoch=?", [nodeExpiry(NODE_SESSION_SECONDS), principal.node_id, sessionId]);
     // The claimed-job set drives gh-192 sweeper grace: persist it whenever the
     // heartbeat carries one (new daemons send the full list; old daemons send
     // active_job_id only). Absent keys leave the last claim in place.

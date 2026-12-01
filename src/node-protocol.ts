@@ -23,6 +23,10 @@ export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.str
 export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 export const NODE_RESULT_LIMIT = 64000;
 export const NODE_POLL_MAX_WAIT = 25;
+/** gh-333: node session TTL. Sliding — every authenticated heartbeat extends it,
+ *  so a live daemon's session never hard-expires mid-job (which 401'd every
+ *  poll/renew and aborted every running child once an hour). */
+export const NODE_SESSION_SECONDS = 3600;
 export const NODE_LEASE_SECONDS = 60;
 export const nodeSpecSchema = z.object({
   version: z.literal(1),
