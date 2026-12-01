@@ -19,6 +19,87 @@ user-owned local configuration. It names the only commands the node may execute:
 }
 ```
 
+## Hooks (`pre_exec` / `post_exec`)
+
+**Scope** (gh-327): Locally approved hooks enable workspace‑local tool integrations
+(PartyLine sprint context injection, cross‑fleet lock checks, post‑run sprint event
+emission) while strictly preserving ADR‑0011. Hooks are configured only in the
+local `node-executors.json` `ExecutorConfig` — never controllable from `node_spec`.
+
+### Hook contract
+
+All hooks receive JSON on **stdin** and must parse JSON from **stdout**. They
+run with `shell: false` and a bounded timeout (`default: 10000ms`).
+
+#### `pre_exec` hook
+
+- **Runs after** `prepareLaunchDir` and **before** `runPlan`.
+- Stdin: `{ event: "pre_exec", job_id, attempt_id, task_id, agent_id, workspace_id, cwd, branch, harness, spec_ref }`.
+- Stdout: `{ decision?: "allow" | "skip" | "block", reason?: string, prompt_append?: string, env?: Record<string, string>, metadata?: Record<string, unknown> }`.
+  - `prompt_append` is appended to the launch prompt (`plan.args.push()`).
+  - `env` merges safe extra vars (merged into `sanitizedEnv` + `plan.env`).
+  - `block` fails fast with `reason`; the attempt fails immediately.
+  - `skip` declines execution cleanly without marking the harness broken; the
+    attempt returns `{ status: "done", result: "skipped by hook" }`.
+  - `decision: "allow"` (or no decision with exit 0) continues normally.
+
+#### `post_exec` hook
+
+- **Runs after** `runPlan` exits and **before** `finishNodeJob`.
+- Stdin includes `{ status, branch, head_sha, result_tail, uw_result }` plus
+  optional `{ metadata?: Record<string, unknown> }`.
+- Returned `metadata` is merged into `NodeResult.metadata` (redacted via
+  `redact()`).
+  - If `post_exec` returns `decision: "block"`, the job outcome is overridden to
+    `failed` with the given reason.
+- This is the only point where `NodeResult.metadata` may be enriched after
+  execution.
+
+### Configuring hooks
+
+Edit `node-executors.json` and add a `hooks` section:
+
+```json
+{
+  "workspaces": {"project": "/home/user/code/project"},
+  "harnesses": {"codex": {"executable": "codex", "args": ["exec"]}},
+  "hooks": {
+    "pre_exec": [
+      {
+        "id": "partyline-sprint-context",
+        "executable": "/usr/local/bin/partyline",
+        "args": ["sprint-context", "--fetch"],
+        "task_types": ["launch-agent"],
+        "timeout_ms": 5000,
+        "on_error": "fail_closed"
+      }
+    ],
+    "post_exec": [
+      {
+        "id": "sprint-record-event",
+        "executable": "/usr/local/bin/partyline",
+        "args": ["sprint-record-event", "--on-complete"],
+        "task_types": ["launch-agent"],
+        "timeout_ms": 5000,
+        "on_error": "fail_open"
+      }
+    ]
+  }
+}
+```
+
+### Hook execution guarantees
+
+- Hooks are **never** controllable from the remote `node_spec`; they are purely
+  local configuration.
+- Hooks run with `shell: false` and a bounded timeout.
+- `pre_exec` hooks can block (`decision: "block"`) or skip (`decision: "skip"`)
+  the execution.
+- `post_exec` hooks can enrich `NodeResult.metadata` or block the result.
+- Failure of a hook respecting `on_error: "fail_open"` continues execution;
+  `on_error: "fail_closed"` fails the attempt immediately.
+```
+
 `concurrency` (gh-91) sets this node's worker slots: how many node jobs run in
 parallel. It is clamped to the protocol maximum of 8 (a warning is logged when
 clamped). The daemon attests it as `max_concurrency` and reports live

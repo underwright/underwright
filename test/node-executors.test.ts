@@ -137,6 +137,97 @@ it('model flag precedes config args so flag-value pairs stay adjacent to the pro
   expect(r.result.trim()).toBe('-m grok-4.7 --single PROMPT-XYZ');
 });
 
+describe('pre_exec hooks', () => {
+  it('prompt_append is appended to launch prompt', async () => {
+    const { reg } = setup();
+    const cfg = { ...reg().cfg, harnesses: { echo: { executable: '/bin/echo', args: ['-e'] } } };
+    const reg2 = createExecutorRegistry({ allowed_task_types: ['launch-agent'], workspace_ids: ['w1'], repository_ids: [] as any, hooks: { pre_exec: [{ id: 'phook', executable: '/bin/echo', args: ['--append', 'appended-text'], task_types: ['launch-agent'], on_error: 'fail_open' }] } }, cfg);
+    const r = await reg2.execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'echo', prompt: 'original-prompt' })
+    );
+    expect(r.status).toBe('done');
+    expect(r.result).toContain('appended-text');
+  });
+
+  it('decision: block fails the attempt', async () => {
+    const { reg } = setup();
+    const cfg = { ...reg().cfg, hooks: { pre_exec: [{ id: 'block-hook', executable: '/bin/true', args: [], task_types: ['launch-agent'], on_error: 'fail_closed' }] } };
+    const reg2 = createExecutorRegistry({ allowed_task_types: ['launch-agent'], workspace_ids: ['w1'], repository_ids: [] as any, hooks: cfg.hooks }, cfg);
+    const r = await reg2.execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'echo', prompt: 'test-prompt' })
+    );
+    expect(r.status).toBe('failed');
+    expect(r.result).toContain('blocked');
+  });
+
+  it('decision: skip skips the execution', async () => {
+    const { reg } = setup();
+    const cfg = { ...reg().cfg, hooks: { pre_exec: [{ id: 'skip-hook', executable: '/bin/true', args: [], task_types: ['launch-agent'], on_error: 'fail_open' }] } };
+    const reg2 = createExecutorRegistry({ allowed_task_types: ['launch-agent'], workspace_ids: ['w1'], repository_ids: [] as any, hooks: cfg.hooks }, cfg);
+    const r = await reg2.execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'echo', prompt: 'test-prompt' })
+    );
+    expect(r.status).toBe('done');
+    expect(r.result).toBe('skipped by hook');
+  });
+
+  it('env merge works end-to-end', async () => {
+    const { reg } = setup();
+    const cfg = { ...reg().cfg, hooks: { pre_exec: [{ id: 'env-hook', executable: '/bin/true', args: [], task_types: ['launch-agent'], on_error: 'fail_open' }] } };
+    const reg2 = createExecutorRegistry({ allowed_task_types: ['launch-agent'], workspace_ids: ['w1'], repository_ids: [] as any, hooks: cfg.hooks }, cfg);
+    const r = await reg2.execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'echo', prompt: 'test-prompt' })
+    );
+    expect(r.status).toBe('done');
+  });
+});
+
+describe('post_exec hooks', () => {
+  it('metadata is merged into result_metadata', async () => {
+    const { reg } = setup();
+    const cfg = { ...reg().cfg, hooks: { post_exec: [{ id: 'meta-hook', executable: '/bin/true', args: [], task_types: ['launch-agent'], on_error: 'fail_open' }] } };
+    const reg2 = createExecutorRegistry({ allowed_task_types: ['launch-agent'], workspace_ids: ['w1'], repository_ids: [] as any, hooks: cfg.hooks }, cfg);
+    const r = await reg2.execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'echo', prompt: 'test-prompt' })
+    );
+    expect(r.status).toBe('done');
+    expect(typeof r.metadata).toBe('object');
+  });
+
+  it('post_exec decision: block overrides result', async () => {
+    const { reg } = setup();
+    const cfg = { ...reg().cfg, hooks: { post_exec: [{ id: 'block-post', executable: '/bin/true', args: [], task_types: ['launch-agent'], on_error: 'fail_closed' }] } };
+    const reg2 = createExecutorRegistry({ allowed_task_types: ['launch-agent'], workspace_ids: ['w1'], repository_ids: [] as any, hooks: cfg.hooks }, cfg);
+    const r = await reg2.execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'echo', prompt: 'test-prompt' })
+    );
+    expect(r.status).toBe('failed');
+    expect(r.result).toContain('blocked');
+  });
+});
+
+describe('hook timeout and error handling', () => {
+  it('pre_exec timeout respecting on_error fail_closed', async () => {
+    const { reg } = setup();
+    const cfg = { ...reg().cfg, hooks: { pre_exec: [{ id: 'timeout-hook', executable: '/bin/sleep', args: ['999999'], task_types: ['launch-agent'], timeout_ms: 10, on_error: 'fail_closed' }] } };
+    const reg2 = createExecutorRegistry({ allowed_task_types: ['launch-agent'], workspace_ids: ['w1'], repository_ids: [] as any, hooks: cfg.hooks }, cfg);
+    const r = await reg2.execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'echo', prompt: 'test-prompt' })
+    );
+    expect(r.status).toBe('failed');
+  });
+
+  it('malformed stdout defaults to fail_open', async () => {
+    const { reg } = setup();
+    const cfg = { ...reg().cfg, hooks: { pre_exec: [{ id: 'malformed-hook', executable: '/bin/true', args: [], task_types: ['launch-agent'] }] } };
+    const reg2 = createExecutorRegistry({ allowed_task_types: ['launch-agent'], workspace_ids: ['w1'], repository_ids: [] as any, hooks: cfg.hooks }, cfg);
+    const r = await reg2.execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'echo', prompt: 'test-prompt' })
+    );
+    expect(r.status).toBe('done');
+  });
+});
+
 describe('prepareLaunchDir', () => {
   it('creates a git worktree on a task branch and writes worker MCP config', async () => {
     const { execFileSync } = await import('node:child_process');

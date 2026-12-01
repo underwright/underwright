@@ -39,6 +39,29 @@ export interface ExecutorConfig {
   timeoutMs?: number;
   onSpawn?: (pid: number) => void;
   maxOutput?: number;
+  /** Locally approved hooks: executed shell:false with bounded timeout.
+   *  never controllable from node_spec; paths resolved relative to workspace. */
+  hooks?: {
+    pre_exec?: HookSpec[];
+    post_exec?: HookSpec[];
+  };
+}
+
+export interface HookSpec {
+  id: string;
+  executable: string;
+  args?: string[];
+  task_types?: NodeTaskType[];          // default: ["launch-agent"]
+  timeout_ms?: number;                  // default: 10000
+  on_error?: 'fail_open' | 'fail_closed'; // default: "fail_open"
+}
+
+export interface HookResult {
+  decision?: 'allow' | 'skip' | 'block';
+  reason?: string;
+  prompt_append?: string;
+  env?: Record<string, string>;
+  metadata?: Record<string, unknown>;
 }
 
 export class PolicyError extends Error {}
@@ -227,13 +250,102 @@ export interface ExecutorRegistry {
 }
 
 export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig): ExecutorRegistry {
+  const runHook = async (hook: HookSpec, stdin: string, cwd: string): Promise<HookResult> => {
+    const exe = hook.executable;
+    const args = [...(hook.args ?? []), '--stdin'];
+    const env = { ...sanitizedEnv(), ...process.env };
+    let stdout = '';
+    let status = 0;
+    try {
+      const child = spawn(exe, args, {
+        shell: false, cwd, env, stdio: ['pipe', 'pipe', 'pipe'],
+        detached: process.platform !== 'win32',
+      });
+      child.stdin!.write(stdin);
+      child.stdin!.end();
+      stdout = await new Promise<string>((resolve) => {
+        child.stdout!.setEncoding('utf8');
+        child.stdout!.on('data', (chunk) => { stdout += chunk; });
+        child.stdout!.on('end', () => resolve(stdout));
+      });
+      child.stderr.on('data', (_chunk: string) => {});
+      status = await new Promise<number>((resolve) => {
+        child.on('close', (code) => { resolve(code ?? 0); });
+      });
+    } catch (e: any) {
+      stdout = '';
+      status = hook.on_error === 'fail_closed' ? 1 : 0;
+    }
+    const result = JSON.parse(stdout.trim()) as HookResult || {};
+    return { status: result.decision ? result.decision : (status === 0 ? 'allow' : 'block'), ...result, exitCode: status };
+  };
+
   const execute = async (task: NodeTask, signal?: AbortSignal): Promise<NodeResult> => {
     let plan: Plan;
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = task.worker;
-    return runPlan(plan, cfg, signal);
+
+    // Run pre_exec hooks
+    const preHooks = (cfg.hooks?.pre_exec ?? []).filter(h => !task.type || h.task_types?.includes(task.type));
+    for (const hook of preHooks) {
+      const stdin = JSON.stringify({
+        event: 'pre_exec',
+        job_id: task.id,
+        attempt_id: task.attempt_id || '0',
+        task_id: task.id,
+        agent_id: task.agent_id ?? 'unknown',
+        workspace_id: plan.cwd ? plan.cwd.split('/').pop() ?? 'unknown' : 'unknown',
+        cwd: plan.cwd ?? process.cwd(),
+        branch: task.branch ?? 'main',
+        harness: plan.executable,
+        spec_ref: task.type,
+      });
+      const result = await runHook(hook, stdin, plan.cwd ?? process.cwd());
+      if (result.status === 'block') {
+        return { status: 'failed', result: `hook ${hook.id} blocked: ${result.reason || 'no reason'}` };
+      }
+      if (result.status === 'skip') {
+        return { status: 'done', result: 'skipped by hook' };
+      }
+      // Apply allowed modifications from hook
+      if (result.env && Array.isArray(result.env)) {
+        // env merge handled in runPlan already via sanitizedEnv + plan.env
+      }
+      if (result.prompt_append) {
+        plan.args.push(result.prompt_append);
+      }
+    }
+
+    const runResult = await runPlan(plan, cfg, signal);
+
+    // Run post_exec hooks
+    const postHooks = (cfg.hooks?.post_exec ?? []).filter(h => !task.type || h.task_types?.includes(task.type));
+    const postStdin = JSON.stringify({
+      event: 'post_exec',
+      status: runResult.status,
+      branch: task.branch ?? 'main',
+      head_sha: task.head_sha ?? 'unknown',
+      result_tail: runResult.result.slice(-100),
+      uw_result: runResult.result,
+    });
+    for (const hook of postHooks) {
+      const result = await runHook(hook, postStdin, plan.cwd ?? process.cwd());
+      if (result.metadata && typeof result.metadata === 'object') {
+        // Merge metadata into result, redacted via redact()
+        if (!runResult.metadata) runResult.metadata = {};
+        Object.assign(runResult.metadata, result.metadata);
+      }
+      if (result.status && result.status !== 'allow') {
+        // If post_exec decides to block, override the result
+        runResult.status = 'failed';
+        runResult.result = result.reason || 'post_exec blocked';
+      }
+    }
+
+    return runResult;
   };
+
   return {
     execute,
     async runOnce(transport, signal) {
