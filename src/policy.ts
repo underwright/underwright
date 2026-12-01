@@ -235,6 +235,7 @@ export interface DispatchRule {
   workspaces?: Record<string, string>;
   harness_order?: string[];
   free_fallback?: string[];
+  scoring?: Partial<DispatchScoring>;
   /** gh-332: launch-agent wall-clock budget in seconds per task estimate
    *  tier (S/M/L/XL). Merged over LAUNCH_TIMEOUT_DEFAULTS. The node config's
    *  `timeoutMs` remains the operator ceiling the spec cannot exceed. */
@@ -245,6 +246,38 @@ export interface DispatchRule {
   /** Backpressure: above this many in_review tasks, only review work
    *  dispatches — implementers wait for validators. 0 = gate off. */
   review_wip_limit?: number;
+}
+
+/** gh-175: weights for ranking eligible tasks at dispatch. Higher score
+ *  dispatches first: score = -priority·priority_weight
+ *  + direct_dependents·(unfinished tasks this one blocks)
+ *  + transitive_dependents·(unfinished tasks downstream of it, any depth)
+ *  + age_per_day·(days since updated_at) + review_boost (type 'review').
+ *  Equal scores fall back to priority, then FIFO on updated_at. */
+export interface DispatchScoring {
+  priority_weight: number;
+  direct_dependents: number;
+  transitive_dependents: number;
+  age_per_day: number;
+  review_boost: number;
+}
+
+export const DEFAULT_DISPATCH_SCORING: DispatchScoring = {
+  priority_weight: 10,
+  direct_dependents: 1,
+  transitive_dependents: 0,
+  age_per_day: 1,
+  review_boost: 2,
+};
+
+export function dispatchScoring(raw: unknown): DispatchScoring {
+  const out = { ...DEFAULT_DISPATCH_SCORING };
+  if (raw && typeof raw === "object")
+    for (const k of Object.keys(out) as (keyof DispatchScoring)[]) {
+      const v = (raw as Record<string, unknown>)[k];
+      if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+    }
+  return out;
 }
 
 export interface GithubSyncRule {
@@ -705,6 +738,22 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 }
 
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
+export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
+  const d = policy.dispatch;
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {} };
+  return {
+    enabled: d.enabled !== false,
+    default_workspace: typeof d.default_workspace === "string" ? d.default_workspace : "",
+    workspaces: d.workspaces && typeof d.workspaces === "object" ? d.workspaces : {},
+    harness_order: Array.isArray(d.harness_order) ? d.harness_order.filter(h => typeof h === "string") : [],
+    free_fallback: Array.isArray(d.free_fallback) ? d.free_fallback.filter(h => typeof h === "string") : ["devin", "cmdc", "command-code", "opencode"],
+    scoring: dispatchScoring(d.scoring),
+    review_first: d.review_first !== false,
+    review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
+    timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
+  };
+}
+
 /** gh-332 defaults: S 30m, M 1h, L 2h, XL 4h. Unknown estimates get M. */
 export const LAUNCH_TIMEOUT_DEFAULTS: Readonly<Record<string, number>> = { S: 1800, M: 3600, L: 7200, XL: 14400 };
 /** Protocol ceiling for node_spec.timeout_seconds (node-protocol schema max). */
@@ -723,20 +772,6 @@ export function launchTimeoutSeconds(estimate: string | null | undefined, policy
   const key = String(estimate ?? "").toUpperCase();
   const secs = table[key] ?? table.M ?? LAUNCH_TIMEOUT_DEFAULTS.M;
   return Math.max(60, Math.min(LAUNCH_TIMEOUT_MAX_SECONDS, secs));
-}
-
-export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "timeouts">> & { workspaces: Record<string, string> } {
-  const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], review_first: false, review_wip_limit: 0 };
-  return {
-    enabled: d.enabled !== false,
-    default_workspace: typeof d.default_workspace === "string" ? d.default_workspace : "",
-    workspaces: d.workspaces && typeof d.workspaces === "object" ? d.workspaces : {},
-    harness_order: Array.isArray(d.harness_order) ? d.harness_order.filter(h => typeof h === "string") : [],
-    free_fallback: Array.isArray(d.free_fallback) ? d.free_fallback.filter(h => typeof h === "string") : ["devin", "cmdc", "command-code", "opencode"],
-    review_first: d.review_first !== false,
-    review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
-  };
 }
 
 export function getModelRouting(policy: Policy = loadPolicy()): Required<Omit<ModelRoutingRule, "rules" | "models" | "flags">> & Pick<ModelRoutingRule, "rules" | "models" | "flags"> {
