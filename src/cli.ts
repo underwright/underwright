@@ -2,7 +2,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { enrollNode, nodeStatus } from "./node-client.js";
-import { attestHarnesses, DEFAULT_NODE_CONFIG_PATH, initConfig, validateConfig, which } from "./node-config.js";
+import { BUILD_INFO } from "./build-info.js";
+import { attestHarnesses, attestWithSmoke, DEFAULT_NODE_CONFIG_PATH, initConfig, validateConfig, which } from "./node-config.js";
 import type { ExecutorConfig } from "./node-executors.js";
 import {
   installService,
@@ -24,7 +25,9 @@ import {
   checkPRGate,
   linkPR,
   postEvidenceComment,
+  listOpenIssues,
 } from "./github.js";
+import { intakeDigest } from "./intake.js";
 
 const [cmd, ...args] = process.argv.slice(2);
 const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
@@ -39,8 +42,7 @@ switch (cmd) {
   case "--version":
   case "-v":
   case "version": {
-    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
-    console.log(pkg.version);
+    console.log(args.includes("--json") ? JSON.stringify(BUILD_INFO) : `${BUILD_INFO.version} (built ${BUILD_INFO.build_time ?? "unknown"})`);
     break;
   }
 
@@ -70,9 +72,9 @@ switch (cmd) {
     const httpIdx = args.indexOf("--http");
     if (httpIdx !== -1) {
       const [host, port] = (args[httpIdx + 1] ?? "127.0.0.1:8741").split(":");
-      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN);
+      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs } });
     } else {
-      await serve(dbPath);
+      await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs } });
     }
     break;
   }
@@ -159,11 +161,29 @@ switch (cmd) {
             console.log(`added ${section}.${id}`);
           }
         } else if (sub === "attest") {
-          save(attestHarnesses(load()));
-          console.log(`attested harnesses in ${configPath} (auth_status stays operator-set)`);
+          if (args.includes("--smoke")) {
+            // gh-288: attestation means proven — run one unattended job per
+            // harness through its configured argv; pass → ready, fail → demoted.
+            const only = args.flatMap((a, i) => a === "--harness" && args[i + 1] ? [args[i + 1]] : []);
+            const timeout = flag("timeout") ? Number(flag("timeout")) * 1000 : undefined;
+            let failed = 0;
+            const config = await attestWithSmoke(load(), {
+              only, timeoutMs: timeout,
+              onResult: (id, r) => {
+                if (!r.ok) failed++;
+                console.log(`${r.ok ? "ok     " : "FAILED "} ${id.padEnd(14)} ${r.ok ? `smoke passed in ${r.duration_ms}ms` : `${r.kind}: ${r.detail}`}`);
+              },
+            });
+            save(config);
+            console.log(`attested harnesses in ${configPath} (smoke-verified)`);
+            if (failed) process.exitCode = 1;
+          } else {
+            save(attestHarnesses(load()));
+            console.log(`attested harnesses in ${configPath} (auth_status stays operator-set; use --smoke to prove readiness)`);
+          }
         } else if (sub === "set-auth") {
           const [id, status] = args.slice(2);
-          if (!id || !["ready", "missing", "unknown"].includes(status)) throw new Error("set-auth HARNESS_ID ready|missing|unknown [--quota available|exhausted|unknown] [--resets ISO|+Nm|+Nh|+Nd]");
+          if (!id || !["ready", "missing", "unknown"].includes(status)) throw new Error("set-auth HARNESS_ID ready|missing|unknown [--unproven] [--quota available|exhausted|unknown] [--resets ISO|+Nm|+Nh|+Nd]");
           const quota = flag("quota");
           if (quota && !["available", "exhausted", "unknown"].includes(quota)) throw new Error("--quota must be available|exhausted|unknown");
           const resets = flag("resets");
@@ -181,11 +201,21 @@ switch (cmd) {
           const h = hs.find((x) => x.id === id);
           if (!h) throw new Error(`harness ${id} not configured — 'node config add harness ${id} --exec PATH' first`);
           if (status === "ready" && !h.installed) throw new Error(`harness ${id} does not resolve — fix its executable before marking ready`);
+          // Proof is required to *become* ready; quota-only updates on an
+          // already-ready harness pass. A quota-kind smoke failure still
+          // proves credentials work, so it doesn't block either.
+          const quotaFail = h.smoke && !h.smoke.ok && (h.smoke.kind === "billing" || h.smoke.kind === "rate_limit");
+          const proofMissing = h.smoke ? (!h.smoke.ok && !quotaFail) : h.auth_status !== "ready";
+          if (status === "ready" && proofMissing && !args.includes("--unproven")) {
+            throw new Error(h.smoke
+              ? `harness ${id} failed its last smoke job (${h.smoke.kind}: ${h.smoke.detail}) — fix it and run 'node config attest --smoke --harness ${id}'`
+              : `harness ${id} has no passing smoke job — run 'node config attest --smoke --harness ${id}' (or pass --unproven to mark ready without proof)`);
+          }
           h.auth_status = status;
           if (quota || resetsAt) h.quota = { ...(h.quota ?? {}), ...(quota ? { state: quota } : {}), ...(resetsAt ? { resets_at: resetsAt } : {}), observed_at: new Date().toISOString() };
           save(config);
           console.log(`${id} auth_status = ${status}${quota ? ` quota = ${quota}` : ""}${resetsAt ? ` resets_at = ${resetsAt}` : ""}`);
-        } else throw new Error("usage: underwright node config validate|init|set|add|remove|attest|set-auth [--config FILE]");
+        } else throw new Error("usage: underwright node config validate|init|set|add|remove|attest [--smoke [--harness ID]... [--timeout SECS]]|set-auth [--config FILE]");
       } else throw new Error("usage: underwright node enroll --url ORIGIN --name NAME [--allow-insecure] [--dir STATE_DIR] | node status [--dir] | node run --config FILE [--dir] | node config <cmd>");
     } catch (error) { console.error(error instanceof Error ? error.message : "node command failed"); process.exitCode = 1; }
     break;
@@ -245,7 +275,19 @@ switch (cmd) {
 
   case "digest": {
     // underwright digest [--since TIMESTAMP] [--to AGENT] [--from AGENT] [--text]
+    // underwright digest --intake [--repo OWNER/NAME] [--stale-hours N] [--text]
     const store = await openStore(dbPath);
+    if (args.includes("--intake")) {
+      const stale = flag("stale-hours");
+      const report = await intakeDigest(store, {
+        repo: flag("repo"),
+        stale_hours: stale !== undefined ? Number(stale) : undefined,
+        listIssues: (repo) => listOpenIssues(repo),
+      });
+      console.log(args.includes("--text") ? report.summary : JSON.stringify(report, null, 2));
+      await store.close();
+      break;
+    }
     const result = await store.digest({
       since: flag("since"),
       to_agent: flag("to") ?? flag("to-agent"),
@@ -391,7 +433,7 @@ Usage:
   underwright node status        Show local credential identity/expiry without secrets. --dir selects the state dir.
   underwright node run           Outbound daemon: session, poll, heartbeat and capability inventory. --dir selects the state dir.
                                    (UNDERWRIGHT_NODE_DIR also selects the state dir — one daemon per board per host.)
-  underwright node config        Manage node-executors.json: validate|init|set|add|remove|attest|set-auth
+  underwright node config        Manage node-executors.json: validate|init|set|add|remove|attest [--smoke]|set-auth
                                  [--config FILE] (default ~/.config/underwright/node-executors.json).
   underwright service install    Install a systemd unit for autostart on reboot:
                                  [serve|node|run|runner] [--http H:P] [--config FILE]
@@ -399,6 +441,8 @@ Usage:
                                  status/uninstall/print too.
   underwright board              Print the task board.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
+  underwright digest --intake    Intake lanes: unsynced issues (--repo O/N), untriaged and
+                                 fossilized tasks (--stale-hours N, default 24) [--text].
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.

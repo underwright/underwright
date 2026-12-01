@@ -10,7 +10,7 @@ import {
   modelForHarness,
   loadPolicy,
 } from "./policy.js";
-import { nodeSpecAllowed, quotaAllows } from "./node-protocol.js";
+import { nodeSpecAllowed, quotaAllows, smokeBlocks } from "./node-protocol.js";
 
 export interface DispatchTask {
   id: string;
@@ -25,7 +25,7 @@ export interface DispatchTask {
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate";
 
 export interface DispatchMeta {
   eligible: number;
@@ -80,7 +80,7 @@ export function mergeObservedQuota(
  *  cheaper harnesses, those are promoted first — spend free capacity before
  *  draining another paid provider while quota is scarce. */
 export function launchableHarnesses(capabilitiesJson: string, harnessOrder: string[], now = Date.now(), freeFallback: readonly string[] = []): string[] {
-  let caps: { harnesses?: Array<{ id?: string; installed?: boolean; auth_status?: string; quota?: { state?: string; resets_at?: string } }> };
+  let caps: { harnesses?: Array<{ id?: string; installed?: boolean; auth_status?: string; quota?: { state?: string; resets_at?: string }; smoke?: { ok?: boolean; kind?: string } }> };
   try {
     caps = JSON.parse(capabilitiesJson || "{}");
   } catch {
@@ -89,7 +89,7 @@ export function launchableHarnesses(capabilitiesJson: string, harnessOrder: stri
   let quotaBlocked = false;
   const ready = (caps.harnesses ?? [])
     .filter(h => {
-      if (!h?.id || !h.installed || h.auth_status !== "ready") return false;
+      if (!h?.id || !h.installed || h.auth_status !== "ready" || smokeBlocks(h)) return false;
       if (!quotaAllows(h.quota, now)) { quotaBlocked = true; return false; }
       return true;
     })

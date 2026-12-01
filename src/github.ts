@@ -66,6 +66,13 @@ const priorityFromLabels = (labels: { name: string }[]) => {
 const taskStatusToIssueState = (s: TaskStatus) =>
   s === "done" ? "closed" : "open";
 
+/** Open issues for the intake digest's unsynced lane (gh-292). Read-only. */
+export async function listOpenIssues(repo: string, options: { runner?: GhRunner } = {}) {
+  const runner = options.runner ?? defaultGhRunner;
+  return (await runner(`issue list --repo ${repo} --state open --limit 2000 --json number,title,body,url`)) as
+    { number: number; title: string; body: string; url: string }[];
+}
+
 /** Import open issues as tasks; close tasks whose issues were closed;
  *  close issues whose tasks are done. */
 export async function syncIssues(
