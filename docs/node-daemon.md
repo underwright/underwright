@@ -43,6 +43,12 @@ shared across server instances.
 Tests always exercise SQLite. To run the concurrent Postgres enrollment contract,
 set `UNDERWRIGHT_TEST_DATABASE_URL` to a dedicated test database before `npm test`.
 
+After deploying a server build, `scripts/validate-node-capacity.mjs` checks the
+gh-251 lease-capacity guarantee against the live deployment: it enrolls a
+throwaway node, fires max_concurrency+1 concurrent polls (exactly
+max_concurrency leases; the poll at capacity returns 204), then revokes the
+node. Run it with `UW_BASE_URL` and `UNDERWRIGHT_TOKEN` set.
+
 ## Operator runbook
 
 ### Before enrolling: check what already exists
