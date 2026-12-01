@@ -36,12 +36,30 @@ export interface ExecutorConfig {
   /** Pinned worker slots for this node (gh-91). Clamped to the protocol max
    *  (8). Overrides the inventory probe's max_concurrency recommendation. */
   concurrency?: number;
+  /** Operator ceiling (ms) on any single job's runtime; a spec's
+   *  timeout_seconds cannot exceed it (gh-332, see effectiveTimeoutMs). */
   timeoutMs?: number;
   onSpawn?: (pid: number) => void;
   maxOutput?: number;
 }
 
 export class PolicyError extends Error {}
+
+/** Executor default when neither node config nor spec names a budget. */
+export const DEFAULT_JOB_TIMEOUT_MS = 600_000;
+
+/**
+ * gh-332: the wall-clock budget a job actually gets. The spec's
+ * `timeout_seconds` (estimate-scaled by dispatch) is the request; the node
+ * config's `timeoutMs`, when set, is the operator CEILING the spec cannot
+ * exceed (Math.min). With no spec value the config (or 600s default) applies.
+ */
+export function effectiveTimeoutMs(configTimeoutMs: number | undefined, specTimeoutSeconds: number | undefined): number {
+  const ceiling = Number.isFinite(configTimeoutMs) && (configTimeoutMs as number) > 0 ? configTimeoutMs as number : undefined;
+  const requested = Number.isFinite(specTimeoutSeconds) && (specTimeoutSeconds as number) > 0 ? (specTimeoutSeconds as number) * 1000 : undefined;
+  if (requested === undefined) return ceiling ?? DEFAULT_JOB_TIMEOUT_MS;
+  return ceiling === undefined ? requested : Math.min(ceiling, requested);
+}
 
 const id = z.string().min(1).max(128);
 const argv = z.array(z.string().max(4096)).max(64).default([]);
@@ -205,18 +223,28 @@ export function runPlan(plan: Plan, cfg: ExecutorConfig, signal?: AbortSignal, o
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', append); child.stderr.on('data', append);
     let stopped = false; let killTimer: ReturnType<typeof setTimeout> | undefined;
+    // gh-332: why the child was stopped, so the job row can tell a timeout
+    // kill from an abort or a harness crash (outcome_reason).
+    let stopReason: 'timeout' | 'aborted' | undefined;
     const kill = (sig: NodeJS.Signals) => {
       if (!child.pid) return;
       try { process.platform === 'win32' ? child.kill(sig) : process.kill(-child.pid, sig); } catch (e: any) { if (e.code !== 'ESRCH') throw e; }
     };
-    const stop = (why: string) => { if (stopped) return; stopped = true; append(`\n${why}\n`); kill('SIGTERM'); killTimer = setTimeout(() => kill('SIGKILL'), 2000); };
-    const onAbort = () => stop('aborted');
+    const stop = (why: string, reason: 'timeout' | 'aborted') => { if (stopped) return; stopped = true; stopReason = reason; append(`\n${why}\n`); kill('SIGTERM'); killTimer = setTimeout(() => kill('SIGKILL'), 2000); };
+    const onAbort = () => stop('aborted', 'aborted');
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
-    const timer = setTimeout(() => stop('timed out'), cfg.timeoutMs ?? 600000);
-    const end = (r: NodeResult) => { clearTimeout(timer); if (killTimer) { kill('SIGKILL'); clearTimeout(killTimer); } signal?.removeEventListener('abort', onAbort); done({ status: r.status, result: redact(r.result).slice(-max) }); };
-    child.once('error', e => { append(`\n${e.message}\n`); end({ status: 'failed', result: out }); });
-    child.once('close', code => end({ status: code === 0 && !stopped ? 'done' : 'failed', result: out }));
+    const timeoutMs = cfg.timeoutMs ?? 600000;
+    const t0 = Date.now();
+    const timer = setTimeout(() => stop(`timed out after ${Math.round(timeoutMs / 1000)}s`, 'timeout'), timeoutMs);
+    const end = (r: NodeResult) => { clearTimeout(timer); if (killTimer) { kill('SIGKILL'); clearTimeout(killTimer); } signal?.removeEventListener('abort', onAbort); done({ status: r.status, result: redact(r.result).slice(-max), ...(r.metadata ? { metadata: r.metadata } : {}) }); };
+    const meta = (extra: Record<string, unknown>) => ({ ...extra, timeout_ms: timeoutMs, elapsed_ms: Date.now() - t0 });
+    child.once('error', e => { append(`\n${e.message}\n`); end({ status: 'failed', result: out, metadata: meta({ outcome_reason: 'spawn_error' }) }); });
+    child.once('close', (code, sig) => {
+      const ok = code === 0 && !stopped;
+      const outcome_reason = stopReason ?? (ok ? undefined : 'exit_nonzero');
+      end({ status: ok ? 'done' : 'failed', result: out, ...(outcome_reason ? { metadata: meta({ outcome_reason, exit_code: code, ...(sig ? { signal: sig } : {}) }) } : {}) });
+    });
   });
 }
 

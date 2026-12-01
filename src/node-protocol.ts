@@ -28,7 +28,7 @@ export const nodeSpecSchema = z.object({
   version: z.literal(1),
   kind: z.enum(NODE_JOB_KINDS),
   workspace_id: z.string().min(1).max(128).optional(),
-  timeout_seconds: z.number().int().min(1).max(3600).optional(),
+  timeout_seconds: z.number().int().min(1).max(14400).optional(), // gh-332: L/XL tasks need >1h
   idempotency_key: z.string().min(1).max(128).optional(),
   payload: z.record(z.string(), z.unknown()).default({}),
 }).strict().superRefine((value, ctx) => {
@@ -274,4 +274,14 @@ export function selectNode(candidates: NodeCandidate[], spec: NodeSpec, now = Da
   };
   eligible.sort((a, b) => rank(b) - rank(a) || a.id.localeCompare(b.id));
   return eligible[0].id;
+}
+
+/** gh-332: daemon-reported failure causes persisted to jobs.outcome_reason, so
+ *  healing watches can route a timeout kill (retry at same tier / raise the
+ *  budget) differently from a harness crash. Anything else is dropped. */
+export const NODE_OUTCOME_REASONS = ['timeout', 'aborted', 'exit_nonzero', 'spawn_error'] as const;
+export function nodeOutcomeReason(status: 'done' | 'failed', metadata: Record<string, unknown> | undefined): string | null {
+  if (status !== 'failed') return null;
+  const r = metadata?.outcome_reason;
+  return typeof r === 'string' && (NODE_OUTCOME_REASONS as readonly string[]).includes(r) ? r : null;
 }

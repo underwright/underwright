@@ -161,6 +161,10 @@ export interface DispatchRule {
   workspaces?: Record<string, string>;
   harness_order?: string[];
   free_fallback?: string[];
+  /** gh-332: launch-agent wall-clock budget in seconds per task estimate
+   *  tier (S/M/L/XL). Merged over LAUNCH_TIMEOUT_DEFAULTS. The node config's
+   *  `timeoutMs` remains the operator ceiling the spec cannot exceed. */
+  timeouts?: Record<string, number>;
 }
 
 export interface ModelRoutingRule {
@@ -586,7 +590,27 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 }
 
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
-export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<DispatchRule> & { workspaces: Record<string, string> } {
+/** gh-332 defaults: S 30m, M 1h, L 2h, XL 4h. Unknown estimates get M. */
+export const LAUNCH_TIMEOUT_DEFAULTS: Readonly<Record<string, number>> = { S: 1800, M: 3600, L: 7200, XL: 14400 };
+/** Protocol ceiling for node_spec.timeout_seconds (node-protocol schema max). */
+export const LAUNCH_TIMEOUT_MAX_SECONDS = 14400;
+
+/** Seconds a launch-agent job for a task of this estimate may run. */
+export function launchTimeoutSeconds(estimate: string | null | undefined, policy: Policy = loadPolicy()): number {
+  const raw = policy.dispatch?.timeouts;
+  const table: Record<string, number> = { ...LAUNCH_TIMEOUT_DEFAULTS };
+  if (raw && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) {
+      const n = Math.floor(Number(v));
+      if (Number.isFinite(n) && n > 0) table[k.toUpperCase()] = n;
+    }
+  }
+  const key = String(estimate ?? "").toUpperCase();
+  const secs = table[key] ?? table.M ?? LAUNCH_TIMEOUT_DEFAULTS.M;
+  return Math.max(60, Math.min(LAUNCH_TIMEOUT_MAX_SECONDS, secs));
+}
+
+export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "timeouts">> & { workspaces: Record<string, string> } {
   const d = policy.dispatch;
   if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [] };
   return {
