@@ -3,7 +3,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 export const NODE_SCOPES = ['session', 'poll', 'heartbeat', 'capabilities', 'renew', 'finish'] as const;
 export const nodePolicySchema = z.object({
-  allowed_task_types: z.array(z.enum(['launch-agent', 'provision', 'install-harness', 'run-script'])).max(4),
+  allowed_task_types: z.array(z.enum(['launch-agent', 'provision', 'install-harness', 'run-script', 'validate'])).max(5),
   workspace_ids: z.array(z.string().min(1).max(128)).max(32),
   repository_ids: z.array(z.string().min(1).max(128)).max(32).default([]),
 }).strict();
@@ -20,7 +20,7 @@ export interface NodePrincipal { node_id: string; token_id: string; expires_at: 
 export interface NodeEnrollment { id: string; code: string; expires_at: string; retry_after: number }
 export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
 export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean() }).strict();
-export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
+export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script', 'validate'] as const;
 export const NODE_RESULT_LIMIT = 64000;
 export const NODE_POLL_MAX_WAIT = 25;
 export const NODE_LEASE_SECONDS = 60;
@@ -114,7 +114,7 @@ export const nodeInventorySchema = z.object({
   os: z.string().max(32).optional(),
   arch: z.string().max(32).optional(),
   labels: z.array(z.string().max(64)).max(16).default([]),
-  supported_operation_kinds: z.array(z.enum(NODE_JOB_KINDS)).max(4).default([]),
+  supported_operation_kinds: z.array(z.enum(NODE_JOB_KINDS)).max(5).default([]),
   approved_workspace_ids: z.array(z.string().max(128)).max(32).default([]),
   max_concurrency: z.number().int().min(1).max(NODE_MAX_CONCURRENCY).default(1),
   current_slots: z.number().int().min(0).max(NODE_MAX_CONCURRENCY).default(0),

@@ -9,7 +9,7 @@ import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-
 import { sleepSignal, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
-export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string }>;
+export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
 
 function acquireDaemonLock(dir: string) {
@@ -56,7 +56,7 @@ export const harmlessExecutor: NodeExecutor = async (job) => ({
 export function defaultInventoryProbe(): Record<string, unknown> {
   return {
     protocol_version: 1, daemon_version: "0.1.0", os: platform(), arch: arch(),
-    labels: [], supported_operation_kinds: ["run-script", "launch-agent", "provision", "install-harness"],
+    labels: [], supported_operation_kinds: ["run-script", "launch-agent", "provision", "install-harness", "validate"],
     approved_workspace_ids: [], max_concurrency: 1, current_slots: 0,
     harnesses: ["claude", "codex", "grok", "agy"].map((id) => ({
       id, version: "unknown", installed: false, auth_status: "unknown", quota: { state: "unknown" },
@@ -70,6 +70,7 @@ function configSupportedKinds(config: ExecutorConfig): string[] {
   if (Object.keys(config.harnesses ?? {}).length) kinds.push('launch-agent');
   if (Object.keys(config.repositories ?? {}).length) kinds.push('provision');
   if (Object.keys(config.installers ?? {}).length) kinds.push('install-harness');
+  if (Object.keys(config.validators ?? {}).length) kinds.push('validate');
   return kinds;
 }
 
@@ -244,7 +245,9 @@ export async function runNode(opts: {
                 const execSpan = tel.span("job.execute", { job_id: job.id, task_id: job.task_id, attempt_id: job.attempt_id, slot });
                 try {
                   finished = await execute(job, childAbort.signal);
-                  finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000) };
+                  // gh-150: keep executor metadata (validate exit code/ref/commit) —
+                  // it rides the finish receipt as result_metadata.
+                  finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000), ...(finished.metadata ? { metadata: finished.metadata } : {}) };
                   execSpan.end(finished.status === 'done' ? 'ok' : 'error', undefined, { outcome: finished.status });
                 } catch (error) { execSpan.end("error", error); finished = { status: 'failed', result: 'executor failed/outcome_unknown' }; }
                 finally { clearInterval(timer); clearInterval(expiryTimer); sessionAbort.signal.removeEventListener('abort', stopChild); }

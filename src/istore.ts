@@ -47,6 +47,8 @@ export interface SubmitNodeTaskArgs {
   agent_id?: string;
   dedupe_key?: string;
   retry_of?: string;
+  /** gh-150: restrict routing to these node ids (validation eligibility). */
+  eligible_node_ids?: string[];
 }
 
 export interface DigestArgs {
@@ -106,6 +108,10 @@ export interface IStore {
 
   issueNodeWorker(token: string, sessionId: string, jobId: string, leaseToken: string): Awaitable<any>;
   workerTool(token: string, name: string, args: Record<string, unknown>): Awaitable<any>;
+  /** gh-150 validation queue. */
+  setValidation(a: { task_id: string; agent_id: string; spec: unknown }): Awaitable<any>;
+  requestValidation(taskId: string, phase?: "baseline" | "verify", actor?: string, force?: boolean): Awaitable<any>;
+  listValidationRuns(taskId: string, limit?: number): Awaitable<any[]>;
   createTask(a: CreateTaskArgs): Awaitable<any>;
   listTemplates(): Awaitable<any[]>;
   getTask(id: string): Awaitable<any>;

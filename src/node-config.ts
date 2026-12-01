@@ -38,7 +38,7 @@ const OMNI_HARNESSES: Record<string, string> = {
 };
 
 const KNOWN_SECTIONS = new Set([
-  "workspaces", "repositories", "harnesses", "installers", "scripts",
+  "workspaces", "repositories", "harnesses", "installers", "scripts", "validators",
   "inventory", "concurrency", "timeoutMs", "envAllow", "maxOutput",
   "prepareHarnesses",
 ]);
@@ -91,7 +91,7 @@ export function validateConfig(config: unknown, pathEnv?: string): ConfigReport 
     }
   }
 
-  for (const section of ["harnesses", "scripts", "installers"] as const) {
+  for (const section of ["harnesses", "scripts", "installers", "validators"] as const) {
     const entries = c[section] as Record<string, { executable?: string }> | undefined;
     if (!entries) continue;
     for (const [id, entry] of Object.entries(entries)) {

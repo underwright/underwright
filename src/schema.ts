@@ -320,3 +320,26 @@ CREATE TABLE IF NOT EXISTS harness_health (
   PRIMARY KEY (node_id, harness)
 );
 `;
+
+/** gh-150 validation verdicts. Written only by the node finish path for a
+ *  `validate` job — never by an agent tool — so a row here is a mechanical
+ *  observation (exit code at a commit), not a claim. `stale` marks runs from
+ *  an earlier delivery cycle (re-delivery, spec change). Portable DDL. */
+export const VALIDATION_SCHEMA = `
+CREATE TABLE IF NOT EXISTS validation_runs (
+  id          TEXT PRIMARY KEY,
+  task_id     TEXT NOT NULL REFERENCES tasks(id),
+  job_id      TEXT NOT NULL,
+  node_id     TEXT NOT NULL,
+  phase       TEXT NOT NULL CHECK (phase IN ('baseline','verify')),
+  spec_hash   TEXT NOT NULL,
+  ref         TEXT NOT NULL DEFAULT '',
+  commit_sha  TEXT NOT NULL DEFAULT '',
+  exit_code   INTEGER,
+  verdict     TEXT NOT NULL CHECK (verdict IN ('pass','fail','error')),
+  output      TEXT NOT NULL DEFAULT '',
+  stale       INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS validation_runs_task ON validation_runs(task_id, phase, created_at);
+`;

@@ -1,7 +1,8 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError } from "./node-protocol.js";
 import { NODES_SCHEMA } from "./schema.js";
 import postgres from "postgres";
-import { TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
+import { TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, VALIDATION_SCHEMA } from "./schema.js";
+import { VALIDATION_SYSTEM_ACTORS, buildValidateSpec, getValidationPolicy, isWaiver, parseValidationSpec, phaseAccepts, runFromNodeResult, storedValidation, validationGate, validationSpecHash, validatorNodeEligible, verdictReport, type ValidationPhase } from "./validation.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
@@ -298,6 +299,7 @@ export class PgStore implements IStore {
       await sql.unsafe('LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE');
       const targetId = args.target_node_id ?? selectNode(
         (await s.nodeQuery("SELECT id,policy_json,capabilities_json,capabilities_observed_at,last_seen_at FROM nodes WHERE state='approved'"))
+          .filter((n: any) => !args.eligible_node_ids || args.eligible_node_ids.includes(n.id))
           .map((n: any) => ({ ...n, policy_json: typeof n.policy_json === "string" ? n.policy_json : JSON.stringify(n.policy_json), capabilities_json: typeof n.capabilities_json === "string" ? n.capabilities_json : JSON.stringify(n.capabilities_json ?? {}) })) as NodeCandidate[],
         spec,
       );
@@ -413,6 +415,7 @@ export class PgStore implements IStore {
         case 'complete_task': { const { _notify, ...result } = await s.completeTaskAtomic(w.task_id, w.agent_id, true) as any; return result; }
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'report_evidence': return s.reportEvidence({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
+        case 'set_validation': return s.setValidation({ task_id: w.task_id, agent_id: w.agent_id, spec: args.spec });
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
         case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined);
         case 'send_message': return s.sendMessage("human", w.agent_id, String(args.body ?? ""), w.task_id);
@@ -714,6 +717,7 @@ export class PgStore implements IStore {
     if ("error" in principal) return principal;
     const bounded = boundNodeResult(result);
     let taskForReview: string | null = null;
+    let validated: { complete?: { task_id: string; agent_id: string } } | undefined;
     const res = await this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
       const job = (await s.nodeQuery("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=? FOR UPDATE", [jobId, principal.node_id]))[0];
@@ -740,8 +744,10 @@ export class PgStore implements IStore {
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
       await s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
-      await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
+      const isValidate = job.dedupe_key?.startsWith("validate:");
+      if (!isValidate) await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
       if (job.task_id) await s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
+      if (isValidate && job.task_id) validated = await s.recordValidationRun(job, status, bounded, metaObj, principal.node_id);
       // A dispatch-formed job that reports done on a still-open task could not
       // close it (worker jobs hold no control-plane credential). Leaving the
       // task 'open' re-dispatches it after every cooldown — deterministic quota
@@ -754,6 +760,7 @@ export class PgStore implements IStore {
         );
         if (moved.length) {
           await s.log("task", job.task_id, "in_review", principal.node_id, { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
+          await s.nodeQuery("UPDATE validation_runs SET stale=1 WHERE task_id=? AND stale=0", [job.task_id]);
           taskForReview = job.task_id;
         }
       }
@@ -765,7 +772,142 @@ export class PgStore implements IStore {
       const task = await this.getTask(taskForReview);
       if (task) await this.spawnRubricReview(task, getRubric(repoFromSpecRef(task.spec_ref)));
     }
+    if (validated?.complete) {
+      const done = await this.completeTask(validated.complete.task_id, validated.complete.agent_id, true);
+      await this.log("task", validated.complete.task_id, "validation_close", "validator", { result: done?.error ? { error: done.error } : done });
+    }
     return res;
+  }
+
+  /* ---------------- gh-150 validation queue (parity with SqliteStore) ---------------- */
+
+  async setValidation(args: { task_id: string; agent_id: string; spec: unknown }) {
+    const [task] = await this.sql<any[]>`SELECT id, type, status FROM tasks WHERE id=${args.task_id}`;
+    if (!task) return { error: `task ${args.task_id} not found` };
+    if (task.status === "done") return { error: `task ${args.task_id} is done` };
+    const [claim] = await this.sql<any[]>`SELECT agent_id FROM claims WHERE task_id=${args.task_id}`;
+    if (claim && claim.agent_id !== args.agent_id) return { error: `task ${args.task_id} is claimed by ${claim.agent_id}` };
+    const parsed = parseValidationSpec(args.spec);
+    if ("error" in parsed) return parsed;
+    const vp = getValidationPolicy(loadPolicy());
+    if (vp.enabled && isWaiver(parsed.spec) && vp.require_types.includes(task.type)) {
+      return { error: `${task.type} tasks require an executable validation spec; a none waiver is only for non-code types` };
+    }
+    const json = JSON.stringify(parsed.spec);
+    await this.sql.begin(async sql => {
+      await sql`UPDATE tasks SET validation=${json}, updated_at=now() WHERE id=${args.task_id}`;
+      await sql`UPDATE validation_runs SET stale=1 WHERE task_id=${args.task_id} AND stale=0`;
+      await sql`INSERT INTO events (entity_type, entity_id, action, actor, data) VALUES ('task',${args.task_id},'validation_set',${args.agent_id},${sql.json({ spec: parsed.spec, spec_hash: validationSpecHash(parsed.spec) } as any)})`;
+    });
+    return { task_id: args.task_id, validation: parsed.spec, spec_hash: validationSpecHash(parsed.spec) };
+  }
+
+  async listValidationRuns(taskId: string, limit = 20) {
+    return this.sql<any[]>`SELECT id, job_id, node_id, phase, spec_hash, ref, commit_sha, exit_code, verdict, stale, created_at FROM validation_runs WHERE task_id=${taskId} ORDER BY created_at DESC, id DESC LIMIT ${Math.max(1, Math.min(limit, 200))}`;
+  }
+
+  private async latestVerifyRun(taskId: string, rawSpec: unknown) {
+    const spec = storedValidation(rawSpec);
+    if (!spec || isWaiver(spec)) return null;
+    const [row] = await this.sql<{ verdict: string }[]>`SELECT verdict FROM validation_runs WHERE task_id=${taskId} AND phase='verify' AND stale=0 AND spec_hash=${validationSpecHash(spec)} ORDER BY created_at DESC, id DESC LIMIT 1`;
+    return row ?? null;
+  }
+
+  async requestValidation(taskId: string, phase: ValidationPhase = "verify", actor = "validator", force = false): Promise<any> {
+    const [task] = await this.sql<any[]>`SELECT id, type, spec_ref, validation FROM tasks WHERE id=${taskId}`;
+    if (!task) return { error: `task ${taskId} not found` };
+    const spec = storedValidation(task.validation);
+    if (!spec) return { error: `task ${taskId} has no validation spec` };
+    if (isWaiver(spec)) return { error: `task ${taskId} waives validation (${spec.reason})` };
+    const hash = validationSpecHash(spec);
+    const [active] = await this.sql<any[]>`SELECT id, status, target_node_id FROM jobs WHERE type='node' AND task_id=${taskId} AND dedupe_key LIKE ${`validate:${phase}:${taskId}:%`} AND status IN ('queued','running') LIMIT 1`;
+    if (active) return { ...active, deduped: true };
+    if (phase === "verify" && !force) {
+      const last = await this.latestVerifyRun(taskId, task.validation);
+      if (last && last.verdict !== "pass") return { skipped: `latest verify verdict is ${last.verdict}; re-deliver (complete_task) or force a re-run` };
+    }
+    const policy = loadPolicy();
+    const vp = getValidationPolicy(policy);
+    const dp = getDispatchPolicy(policy);
+    const repo = repoFromSpecRef(task.spec_ref);
+    const workspace_id = (repo && dp.workspaces[repo]) || dp.default_workspace;
+    if (!workspace_id) {
+      await this.log("task", taskId, "validation_unroutable", actor, { reason: "no dispatch workspace for repo", repo });
+      return { error: "no workspace for validation: set dispatch.workspaces / dispatch.default_workspace in policy" };
+    }
+    const nodes = await this.sql<any[]>`SELECT id, capabilities_json FROM nodes WHERE state='approved'`;
+    const eligible = nodes.filter(n => validatorNodeEligible(vp, n.id, typeof n.capabilities_json === "string" ? n.capabilities_json : JSON.stringify(n.capabilities_json ?? {}))).map(n => n.id);
+    if (!eligible.length) return { error: "no node eligible for validate jobs under policy validation.nodes / exclude_harness_nodes" };
+    const res = await this.submitNodeTask({
+      node_spec: buildValidateSpec({ task_id: taskId, spec, phase, workspace_id, policy: vp }) as any,
+      task_id: taskId, agent_id: "validator", dedupe_key: `validate:${phase}:${taskId}:${hash}`, eligible_node_ids: eligible,
+    });
+    await this.log("task", taskId, "validation_requested", actor, { phase, spec_hash: hash, job: (res as any)?.id ?? null, error: (res as any)?.error ?? null });
+    return res;
+  }
+
+  private async recordValidationRun(job: any, status: "done" | "failed", output: string, meta: Record<string, unknown> | undefined, nodeId: string) {
+    const [, phaseRaw, , specHash = ""] = String(job.dedupe_key).split(":");
+    const phase: ValidationPhase = phaseRaw === "baseline" ? "baseline" : "verify";
+    let payload: any = {};
+    try { payload = (typeof job.node_spec === "string" ? JSON.parse(job.node_spec || "{}") : job.node_spec ?? {}).payload ?? {}; } catch { /* keep empty */ }
+    const r = runFromNodeResult(status, meta);
+    const ref = String(payload.ref ?? r.ref ?? "");
+    const id = `vr-${randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    const [task] = await this.sql<any[]>`SELECT id, status, validation FROM tasks WHERE id=${job.task_id}`;
+    const current = storedValidation(task?.validation);
+    const currentHash = current && !isWaiver(current) ? validationSpecHash(current) : "";
+    const stale = specHash !== currentHash ? 1 : 0;
+    await this.sql`INSERT INTO validation_runs (id,task_id,job_id,node_id,phase,spec_hash,ref,commit_sha,exit_code,verdict,output,stale,created_at)
+      VALUES (${id},${job.task_id},${job.id},${nodeId},${phase},${specHash},${ref},${r.commit},${r.exit_code},${r.verdict},${output},${stale},${now})`;
+    const report = verdictReport({ phase, verdict: r.verdict, exit_code: r.exit_code, ref, commit: r.commit, job_id: job.id, node_id: nodeId, output });
+    await this.sql`INSERT INTO evidence (id, task_id, agent_id, kind, command, exit_code, output, ac_ids)
+      VALUES (${`ev-${randomUUID().slice(0, 8)}`},${job.task_id},${`node:${nodeId}`},'ci_check',
+        ${`validate ${phase} ${payload.validator ?? "?"} ${(payload.args ?? []).join(" ")} @ ${ref}#${r.commit || "?"}`.slice(0, 8192)},
+        ${r.exit_code},${output},${this.sql.json([])})`;
+    const art = await this.postArtifact({ task_id: job.task_id, agent_id: "validator", kind: "note", title: `validation ${phase}: ${r.verdict}`, content: report }) as any;
+    await this.log("task", job.task_id, "validation_run", "validator", { run_id: id, phase, verdict: r.verdict, exit_code: r.exit_code, commit: r.commit, ref, stale: !!stale, job_id: job.id });
+    if (stale || !task) return {};
+    const implementer = await this.validationImplementer(job.task_id);
+    if (phase === "baseline") {
+      if (!phaseAccepts("baseline", r.verdict)) {
+        const why = r.verdict === "pass" ? "passes on the base ref — it does not test the new behaviour" : "errors on the base ref — the script itself is broken (exit must be 1 = assertions failed)";
+        await this.log("task", job.task_id, "validation_baseline_rejected", "validator", { run_id: id, verdict: r.verdict });
+        if (implementer) await this.sendMessage(implementer, "validator", `validation baseline for ${job.task_id} rejected: the spec ${why}. Verdict: artifact ${art?.id}.`, job.task_id);
+      } else await this.log("task", job.task_id, "validation_baseline_accepted", "validator", { run_id: id });
+      return {};
+    }
+    if (r.verdict === "pass") {
+      return task.status === "in_review" && implementer ? { complete: { task_id: job.task_id, agent_id: implementer } } : {};
+    }
+    const vp = getValidationPolicy(loadPolicy());
+    const [{ n: failures }] = await this.sql<{ n: number }[]>`SELECT COUNT(*)::int n FROM validation_runs WHERE task_id=${job.task_id} AND phase='verify' AND verdict<>'pass'`;
+    const msg = `validation ${r.verdict} for ${job.task_id} (exit ${r.exit_code ?? "none"} at ${ref}#${r.commit || "?"}); verdict attached as artifact ${art?.id}`;
+    if (vp.on_fail === "escalate" || failures >= vp.max_failures) {
+      await this.postArtifact({ task_id: job.task_id, agent_id: "validator", kind: "blocked", title: "validation failed — needs a human", content: `${msg}\nfailed verify runs: ${failures} (max_failures ${vp.max_failures}, on_fail ${vp.on_fail})\n\n${report}` });
+      await this.sendMessage("human", "validator", `${msg} — escalated after ${failures} failed run(s)`, job.task_id);
+      await this.log("task", job.task_id, "validation_escalated", "validator", { failures, run_id: id });
+      return {};
+    }
+    if (task.status === "in_review") {
+      await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${job.task_id}`;
+      await this.notifyWatchers(job.task_id, `task ${job.task_id} → open (validation ${r.verdict})`);
+    }
+    if (implementer) await this.sendMessage(implementer, "validator", `${msg}. Task re-queued to you: fix, then complete_task again.`, job.task_id);
+    await this.log("task", job.task_id, "validation_requeued", "validator", { implementer, failures, run_id: id });
+    return {};
+  }
+
+  private async validationImplementer(taskId: string): Promise<string | null> {
+    const [row] = await this.sql<any[]>`SELECT data FROM events WHERE entity_type='task' AND entity_id=${taskId} AND action='validation_pending' ORDER BY id DESC LIMIT 1`;
+    const human = (who: unknown) => typeof who === "string" && who && !isSystemActor(who) && !VALIDATION_SYSTEM_ACTORS.has(who) ? who : null;
+    try {
+      const data = row ? (typeof row.data === "string" ? JSON.parse(row.data) : row.data) : null;
+      const who = human(data?.implementer);
+      if (who) return who;
+    } catch { /* fall through */ }
+    return human(await this.implementerOf(taskId));
   }
 
   async nodeHeartbeat(token: string, sessionId: string, body: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string } = {}) {
@@ -838,6 +980,8 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_of TEXT`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
+    await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS validation TEXT`;
+    await sql.unsafe(VALIDATION_SCHEMA);
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS active_job_ids TEXT`;
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
@@ -941,6 +1085,7 @@ export class PgStore implements IStore {
     const [claim] = await this.sql<any[]>`SELECT * FROM claims WHERE task_id = ${id}`;
     return {
       ...t, ac_ids: jsonbArray(t.ac_ids), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
+      validation: storedValidation(t.validation), validation_runs: await this.listValidationRuns(id, 5),
       artifacts: await this.listArtifacts(id), ledger: await this.listLedger(id), reviews: await this.reviewIds(id),
       usage: await this.taskUsage(id),
     };
@@ -1226,7 +1371,12 @@ export class PgStore implements IStore {
   }
 
   async completeTask(taskId: string, agentId: string, scoped = false) {
-    const res = await this.dependencyTransaction(store => store.completeTaskAtomic(taskId, agentId, scoped));
+    let res = await this.dependencyTransaction(store => store.completeTaskAtomic(taskId, agentId, scoped));
+    if (res && res._validate) {
+      const { _validate, ...rest } = res;
+      const job = await this.requestValidation(taskId, "verify", agentId);
+      res = { ...rest, validation_job: job };
+    }
     if (res && res._notify) {
       const { _notify, ...publicRes } = res;
       await sendHumanNotification(_notify, loadPolicy());
@@ -1261,6 +1411,21 @@ export class PgStore implements IStore {
     });
     if (dod.blocked) {
       return { error: `definition of done not met (${task.type}): ${dod.missing.join("; ")}` };
+    }
+
+    // gh-150: executable DoD — see SqliteStore.completeTaskAtomic.
+    const gate = validationGate({ policy: getValidationPolicy(policy), task, latestVerify: await this.latestVerifyRun(taskId, task.validation) });
+    if (gate.action === "refuse") return { error: gate.error };
+    if (gate.action === "pending") {
+      if (task.status !== "in_review") {
+        await this.sql`UPDATE validation_runs SET stale=1 WHERE task_id=${taskId} AND stale=0`;
+        await this.sql`UPDATE tasks SET status='in_review', updated_at=now() WHERE id=${taskId}`;
+        await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
+        await this.log("task", taskId, "validation_pending", agentId, { implementer: claim?.agent_id ?? agentId });
+        await this.notifyWatchers(taskId, `task ${taskId} → in_review (awaiting validation)`);
+        return { validating: taskId, status: "in_review", message: "completion deferred: a node runs the task's validation spec; green completes the task, red re-queues it to you with the verdict", _validate: taskId };
+      }
+      return { validating: taskId, status: "in_review", message: gate.reason, _validate: taskId };
     }
 
     await this.sql`UPDATE tasks SET status='done', updated_at=now() WHERE id=${taskId}`;

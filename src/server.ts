@@ -245,9 +245,24 @@ Rules of engagement:
     ac_ids: z.array(z.string()).optional(),
   }, async (a) => text(await store.reportEvidence(a)));
 
-  server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence.", {
+  server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence. With policy validation enabled, a task carrying a validation spec parks in in_review until a node runs it green (red re-queues to the implementer).", {
     task_id: z.string(), agent_id: z.string(),
   }, async ({ task_id, agent_id }) => text(await store.completeTask(task_id, agent_id)));
+
+  server.tool("set_validation", "gh-150: attach or refine the task's executable validation spec (part of the Definition of Done). A node runner — not an agent — executes it on a clean checkout of the task branch. Exit-code contract: 0 pass, 1 assertions failed (expected red at baseline), anything else = harness error.", {
+    task_id: z.string(), agent_id: z.string(),
+    spec: z.record(z.string(), z.unknown()).describe('{"validator":"<node-approved validator id>","args":[...],"cwd":".","ref":"uw/<task>","base_ref":"main","timeout_seconds":600} or {"none":true,"reason":"..."} for non-code tasks'),
+  }, async (a) => text(await store.setValidation(a)));
+
+  server.tool("run_validation", "gh-150: queue a validate node job for the task's spec. phase=baseline runs it against the base ref (must exit 1: red by assertion); phase=verify against the task branch (must exit 0). force re-runs a verify that already went red.", {
+    task_id: z.string(), agent_id: z.string(),
+    phase: z.enum(["baseline", "verify"]).optional(),
+    force: z.boolean().optional(),
+  }, async ({ task_id, agent_id, phase, force }) => text(await store.requestValidation(task_id, phase ?? "verify", agent_id, force ?? false)));
+
+  server.tool("validation_runs", "gh-150: node-recorded validation verdicts for a task (phase, verdict, exit code, ref, commit).", {
+    task_id: z.string(), limit: z.number().int().min(1).max(200).optional(),
+  }, async ({ task_id, limit }) => text(await store.listValidationRuns(task_id, limit)));
 
   server.tool("submit_job", "Submit long-running work (test/build/deploy/review) to the job queue and continue other work. Don't poll in-context — check job_status later or let the runner callback.", {
     agent_id: z.string(),

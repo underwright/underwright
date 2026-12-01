@@ -5,13 +5,13 @@
  * link is the injected NodeTransport, so the HTTP client can land independently.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 
-export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
+export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script', 'validate'] as const;
 export type NodeTaskType = (typeof NODE_TASK_TYPES)[number];
 
 export interface NodeTask { id: string; type: NodeTaskType; params: unknown; lease_expires?: string; worker?: Record<string, string> }
@@ -32,6 +32,10 @@ export interface ExecutorConfig {
   harnesses?: Record<string, { executable: string; args?: string[] }>;   // launch-agent targets
   installers?: Record<string, { executable: string; args?: string[] }>;  // install-harness targets
   scripts?: Record<string, { executable: string; args?: string[] }>;     // run-script targets
+  /** gh-150 validate targets: interpreters/test runners the operator approves
+   *  for running task validation specs (e.g. {"bash": {"executable": "bash"}}).
+   *  The spec names an id + args; it never ships an executable. */
+  validators?: Record<string, { executable: string; args?: string[] }>;
   envAllow?: string[];                                      // extra env names to pass through
   /** Pinned worker slots for this node (gh-91). Clamped to the protocol max
    *  (8). Overrides the inventory probe's max_concurrency recommendation. */
@@ -51,6 +55,11 @@ const schemas = {
   provision: z.object({ workspace_id: id, repository_id: id, dest: z.string().min(1).max(512) }).strict(),
   'install-harness': z.object({ harness: id }).strict(),
   'run-script': z.object({ workspace_id: id, script: id, args: argv, cwd: subdir }).strict(),
+  validate: z.object({
+    workspace_id: id, validator: id, args: argv, cwd: subdir,
+    ref: z.string().min(1).max(200).regex(/^[A-Za-z0-9_./-]+$/).refine(r => !r.includes('..') && !r.startsWith('-')),
+    phase: z.enum(['baseline', 'verify']),
+  }).strict(),
 } as const;
 
 const BASE_ENV = ['PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR'];
@@ -78,7 +87,7 @@ export function containedPath(root: string, sub: string): string {
   return target;
 }
 
-interface Plan { executable: string; args: string[]; cwd?: string; env?: Record<string, string> }
+interface Plan { executable: string; args: string[]; cwd?: string; env?: Record<string, string>; cleanup?: () => void; validation?: { phase: string; ref: string; commit: string } }
 
 /** Best-effort git plumbing: failures never block a job — the fallback is a
  *  per-job directory that still isolates the worker MCP configs. */
@@ -131,6 +140,31 @@ export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): 
   return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined };
 }
 
+/** gh-150: a clean, detached worktree at `ref` for one validation run. The
+ *  validator never sees the implementer's working directory — only what was
+ *  committed. Tries the local branch, then origin/<ref> after a fetch. */
+export function prepareValidateDir(root: string, jobId: string, ref: string): { dir: string; commit: string; cleanup: () => void } {
+  const jobKey = jobId.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const dir = join(root, '.uw', 'val', jobKey);
+  mkdirSync(join(root, '.uw', 'val'), { recursive: true });
+  exclude(root, '.uw/');
+  const cleanup = () => {
+    try { git(root, ['worktree', 'remove', '--force', dir]); } catch { try { rmSync(dir, { recursive: true, force: true }); git(root, ['worktree', 'prune']); } catch { /* best effort */ } }
+  };
+  const resolveRef = (): string => {
+    for (const cand of [`refs/heads/${ref}`, ref]) {
+      try { return git(root, ['rev-parse', '--verify', '--quiet', `${cand}^{commit}`]); } catch { /* next */ }
+    }
+    try { git(root, ['fetch', '--quiet', 'origin', `+refs/heads/${ref}:refs/remotes/origin/${ref}`]); } catch { /* offline or no remote */ }
+    try { return git(root, ['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${ref}^{commit}`]); } catch { /* none */ }
+    throw new PolicyError(`validation ref ${ref} not found in workspace`);
+  };
+  const commit = resolveRef();
+  try { git(root, ['worktree', 'add', '--force', '--detach', dir, commit]); }
+  catch { cleanup(); throw new PolicyError(`could not check out ${ref} for validation`); }
+  return { dir, commit, cleanup };
+}
+
 export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig): Plan {
   if (!policy.allowed_task_types.includes(task.type)) throw new PolicyError(`task type ${task.type} not allowed for this node`);
   const schema = schemas[task.type];
@@ -176,6 +210,16 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const s = approved(cfg.scripts, p.script, 'script');
       return { executable: s.executable, args: [...(s.args ?? []), ...p.args], cwd: containedPath(workspace(p.workspace_id), p.cwd) };
     }
+    case 'validate': {
+      const v = approved(cfg.validators, p.validator, 'validator');
+      const prep = prepareValidateDir(workspace(p.workspace_id), task.id, p.ref);
+      try {
+        return {
+          executable: v.executable, args: [...(v.args ?? []), ...p.args], cwd: containedPath(prep.dir, p.cwd),
+          cleanup: prep.cleanup, validation: { phase: p.phase, ref: p.ref, commit: prep.commit },
+        };
+      } catch (e) { prep.cleanup(); throw e; }
+    }
   }
 }
 
@@ -204,7 +248,7 @@ export function runPlan(plan: Plan, cfg: ExecutorConfig, signal?: AbortSignal, o
     catch (error) { if (child.pid) { try { process.platform === 'win32' ? child.kill('SIGKILL') : process.kill(-child.pid, 'SIGKILL'); } catch {} } throw error; }
     child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', append); child.stderr.on('data', append);
-    let stopped = false; let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false; let timedOut = false; let killTimer: ReturnType<typeof setTimeout> | undefined;
     const kill = (sig: NodeJS.Signals) => {
       if (!child.pid) return;
       try { process.platform === 'win32' ? child.kill(sig) : process.kill(-child.pid, sig); } catch (e: any) { if (e.code !== 'ESRCH') throw e; }
@@ -213,10 +257,10 @@ export function runPlan(plan: Plan, cfg: ExecutorConfig, signal?: AbortSignal, o
     const onAbort = () => stop('aborted');
     signal?.addEventListener('abort', onAbort, { once: true });
     if (signal?.aborted) onAbort();
-    const timer = setTimeout(() => stop('timed out'), cfg.timeoutMs ?? 600000);
-    const end = (r: NodeResult) => { clearTimeout(timer); if (killTimer) { kill('SIGKILL'); clearTimeout(killTimer); } signal?.removeEventListener('abort', onAbort); done({ status: r.status, result: redact(r.result).slice(-max) }); };
+    const timer = setTimeout(() => { timedOut = true; stop('timed out'); }, cfg.timeoutMs ?? 600000);
+    const end = (r: NodeResult) => { clearTimeout(timer); if (killTimer) { kill('SIGKILL'); clearTimeout(killTimer); } signal?.removeEventListener('abort', onAbort); done({ status: r.status, result: redact(r.result).slice(-max), ...(r.metadata ? { metadata: r.metadata } : {}) }); };
     child.once('error', e => { append(`\n${e.message}\n`); end({ status: 'failed', result: out }); });
-    child.once('close', code => end({ status: code === 0 && !stopped ? 'done' : 'failed', result: out }));
+    child.once('close', code => end({ status: code === 0 && !stopped ? 'done' : 'failed', result: out, metadata: { exit_code: stopped ? null : code, timed_out: timedOut, stopped } }));
   });
 }
 
@@ -230,9 +274,19 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
   const execute = async (task: NodeTask, signal?: AbortSignal): Promise<NodeResult> => {
     let plan: Plan;
     try { plan = planTask(task, policy, cfg); }
-    catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
+    catch (e) {
+      const result = e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters';
+      return task.type === 'validate' ? { status: 'failed', result, metadata: { validation: { exit_code: null, denied: true } } } : { status: 'failed', result };
+    }
     plan.env = task.worker;
-    return runPlan(plan, cfg, signal);
+    if (!plan.validation) return runPlan(plan, cfg, signal);
+    // gh-150: validate — report exit code/ref/commit; the control plane owns
+    // the verdict. The worktree is always removed.
+    try {
+      const r = await runPlan(plan, cfg, signal);
+      const m = r.metadata ?? {};
+      return { ...r, metadata: { validation: { ...plan.validation, exit_code: m.exit_code ?? null, timed_out: m.timed_out === true } } };
+    } finally { plan.cleanup?.(); }
   };
   return {
     execute,
