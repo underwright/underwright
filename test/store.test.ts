@@ -211,6 +211,7 @@ describe("mailbox", () => {
     expect((store.inbox("agent-B") as any[]).length).toBe(0);
     const t = store.createTask({ title: "w" });
     store.watchTask("agent-C", t.id);
+    store.reportEvidence({ task_id: t.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
     store.setTaskStatus(t.id, "in_review", "agent-A");
     const note = store.inbox("agent-C") as any[];
     expect(note.length).toBe(1);

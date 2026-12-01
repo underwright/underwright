@@ -76,6 +76,7 @@ for (const backend of ["sqlite", "postgres"]) {
     it("gates claims even without DoR policy and allows them after all blockers finish", async () => {
       const a = await store.createTask({ title: "a" });
       const b = await store.createTask({ title: "b" });
+      await store.reportEvidence({ task_id: a.id, agent_id: "a", kind: "test_run", output: "ok" });
       await store.setTaskStatus(a.id, "in_review", "a");
       const c = await store.createTask({ title: "c", blocked_by: [a.id, b.id] });
       expect((await store.claimTask(c.id, "a")).error).toContain(a.id);
