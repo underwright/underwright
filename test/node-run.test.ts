@@ -40,9 +40,9 @@ it("projects online/stale/offline and revoked liveness from server time", async 
   expect(store.listNodes()[0].liveness).toBe("online");
   const row = store.listNodes()[0];
   expect(row.last_heartbeat_age_ms).toBeLessThan(NODE_ONLINE_MS);
-  store.nodeQuery("UPDATE nodes SET last_seen_at=? WHERE id=?", [new Date(Date.now() - 60_000).toISOString(), node.node_id]);
+  store.query("UPDATE nodes SET last_seen_at=? WHERE id=?", [new Date(Date.now() - 60_000).toISOString(), node.node_id]);
   expect(store.listNodes()[0].liveness).toBe("stale");
-  store.nodeQuery("UPDATE nodes SET last_seen_at=? WHERE id=?", [new Date(Date.now() - (NODE_STALE_MS + 1000)).toISOString(), node.node_id]);
+  store.query("UPDATE nodes SET last_seen_at=? WHERE id=?", [new Date(Date.now() - (NODE_STALE_MS + 1000)).toISOString(), node.node_id]);
   expect(store.listNodes()[0].liveness).toBe("offline");
   await store.revokeNode(node.node_id, "admin");
   expect(store.listNodes()[0].liveness).toBe("revoked");
@@ -111,11 +111,11 @@ it("runs two jobs in parallel when config.concurrency is 2 (gh-91)", async () =>
   await vi.waitFor(() => expect(seen.size).toBe(2), { timeout: 10_000 });
   expect(maxInFlight).toBe(2);
   await vi.waitFor(() => {
-    const jobs = store.nodeQuery("SELECT status FROM jobs WHERE type='node' AND target_node_id=?", [node.node_id]).map((j: any) => j.status);
+    const jobs = store.query("SELECT status FROM jobs WHERE type='node' AND target_node_id=?", [node.node_id]).map((j: any) => j.status);
     expect(jobs.length).toBe(2);
     expect(jobs.every((s: string) => s === "done")).toBe(true);
   }, { timeout: 10_000 });
-  const caps = JSON.parse(store.listNodes()[0] ? (store as any).nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}" : "{}");
+  const caps = JSON.parse(store.listNodes()[0] ? (store as any).query("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}" : "{}");
   expect(caps.max_concurrency).toBe(2);
   shutdown.abort();
   await running.catch(() => undefined);
@@ -136,7 +136,7 @@ it("clamps config.concurrency to the protocol cap of 8 (gh-91)", async () => {
     probe: () => ({ protocol_version: 1, harnesses: [] }),
   });
   await vi.waitFor(() => {
-    const caps = JSON.parse((store as any).nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
+    const caps = JSON.parse((store as any).query("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
     expect(caps.max_concurrency).toBe(8);
   }, { timeout: 10_000 });
   shutdown.abort();
@@ -159,13 +159,13 @@ it("re-authenticates when the server session expires instead of exiting (gh-110)
   }).finally(() => { settled = true; });
   await vi.waitFor(() => expect(store.listNodes()[0].liveness).toBe("online"), { timeout: 10_000 });
   // Expire the server-side session: the next heartbeat/poll gets a 401.
-  store.nodeQuery("UPDATE nodes SET session_expires_at=? WHERE id=?", [new Date(Date.now() - 1000).toISOString(), node.node_id]);
+  store.query("UPDATE nodes SET session_expires_at=? WHERE id=?", [new Date(Date.now() - 1000).toISOString(), node.node_id]);
   await new Promise(resolve => setTimeout(resolve, 400));
   expect(settled).toBe(false);
   // Work must still flow on the re-established session.
   await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: {} } });
   await vi.waitFor(() => {
-    const statuses = store.nodeQuery("SELECT status FROM jobs WHERE type='node' AND target_node_id=?", [node.node_id]).map((j: any) => j.status);
+    const statuses = store.query("SELECT status FROM jobs WHERE type='node' AND target_node_id=?", [node.node_id]).map((j: any) => j.status);
     expect(statuses.length).toBe(1);
     expect(statuses[0]).toBe("done");
   }, { timeout: 15_000 });
@@ -231,7 +231,7 @@ it("escapes node names on the dashboard and refuses credential-bearing inventory
   const { store } = fixture();
   const node = await enrolled(store);
   const session = await store.startNodeSession(node.token);
-  store.nodeQuery("UPDATE nodes SET name=? WHERE id=?", ["<script>xss</script>", node.node_id]);
+  store.query("UPDATE nodes SET name=? WHERE id=?", ["<script>xss</script>", node.node_id]);
   await store.nodeHeartbeat(node.token, session.session_id);
   expect((await store.putNodeCapabilities(node.token, session.session_id, 1, {
     protocol_version: 1, harnesses: [{ id: "uw_node_ab", version: "1", installed: true, auth_status: "ready", quota: { state: "available" } }],
@@ -263,7 +263,7 @@ it("attests operation kinds and workspaces derived from config, not a partial in
     },
   });
   await vi.waitFor(() => {
-    const caps = JSON.parse((store as any).nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
+    const caps = JSON.parse((store as any).query("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
     expect(caps.supported_operation_kinds).toEqual(["run-script", "launch-agent"]);
     expect(caps.approved_workspace_ids.sort()).toEqual(["home", "underwright"]);
     expect(caps.harnesses[0].auth_status).toBe("ready");

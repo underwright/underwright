@@ -39,7 +39,7 @@ it.each(['shutdown', 'lease'])('stops a TERM-resistant real child on %s and jour
   const job = f.submit(); const running = f.start();
   await until(() => existsSync(pidPath)); const pid = Number(readFileSync(pidPath, 'utf8'));
   if (why === 'shutdown') { f.shutdown.abort(); await running; }
-  else (f.store as any).nodeQuery('UPDATE jobs SET lease_token=? WHERE id=?', ['lease-lost', job.id]);
+  else (f.store as any).query('UPDATE jobs SET lease_token=? WHERE id=?', ['lease-lost', job.id]);
   await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
   expect(() => process.kill(pid, 0)).toThrow();
   const leased = f.store.getJob(job.id);

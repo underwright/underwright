@@ -6,6 +6,18 @@ on:
 jobs:
   build-test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -29,4 +41,8 @@ jobs:
           UNDERWRIGHT_TOKEN: ${{ secrets.UNDERWRIGHT_TOKEN }}
           UNDERWRIGHT_TASK_ID: ${{ secrets.UNDERWRIGHT_TASK_ID }}
       - run: npm run test:contract
+      - name: Store contract suite against Postgres (gh-322)
+        run: npx vitest run test/store.test.ts
+        env:
+          UNDERWRIGHT_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       - run: npm audit --audit-level=high
