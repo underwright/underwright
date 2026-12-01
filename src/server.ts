@@ -10,6 +10,7 @@ import { openStore } from "./store.js";
 import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
 import { startLeaseSweeper } from "./sweeper.js";
+import { startStarvationMonitor } from "./starvation.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
@@ -292,9 +293,13 @@ Rules of engagement:
   return { server, store };
 }
 
+function combineStops(...stops: Array<() => Promise<void>>) {
+  return async () => { await Promise.all(stops.map(stop => stop())); };
+}
+
 export async function serve(dbPath: string) {
   const { server, store } = createServer(await openStore(dbPath));
-  const stopSweeper = startLeaseSweeper(store);
+  const stopSweeper = combineStops(startLeaseSweeper(store), startStarvationMonitor(store));
   const onEnd = () => { void server.close(); };
   server.server.onclose = () => {
     process.stdin.off("end", onEnd);
@@ -320,7 +325,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
-  const stopSweeper = startLeaseSweeper(store);
+  const stopSweeper = combineStops(startLeaseSweeper(store), startStarvationMonitor(store));
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     if (req.url?.startsWith("/nodes/")) {

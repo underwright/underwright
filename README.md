@@ -331,4 +331,24 @@ To push real-time notifications to Slack, Discord, or any generic webhook when t
 
 Each POST sends JSON containing `text` (Slack), `content` (Discord), and structured fields (`event`, `task_id`, `title`, `agent_id`, `timestamp`).
 
+### Fleet starvation alerting
+
+The server runs a starvation monitor (default every 10 minutes). If work is waiting (open or blocked tasks) and no job finished `done` within `window_hours`, it raises a critical alert. The alert lists the reasons: `no-eligible` (all demand is blocked), `no-capable-node` (no approved node is polling), `all-failing` (jobs finished but all failed), or `stalled` (none of the other reasons apply). The alert goes out-of-band to `starvation.webhook_url`, or to the `human_notify` webhook if that is unset. It also goes in-band to the `notify_agent` inbox. The monitor sends at most one alert per `cooldown_hours` and posts a `fleet_recovered` notice once jobs complete again. Alert state is stored in the events table, so it survives restarts.
+
+`heartbeat_url` is a dead-man switch. Every check sends a GET to it, for example a healthchecks.io ping URL. If the control-plane host dies, the pings stop and the external service raises the alarm.
+
+```json
+{
+  "starvation": {
+    "enabled": true,
+    "window_hours": 6,
+    "cooldown_hours": 6,
+    "check_minutes": 10,
+    "webhook_url": "https://ntfy.sh/my-fleet-alerts",
+    "heartbeat_url": "https://hc-ping.com/<uuid>",
+    "notify_agent": "human"
+  }
+}
+```
+
 Remote machine setup and typed execution policy: [node executors](docs/node-executors.md).
