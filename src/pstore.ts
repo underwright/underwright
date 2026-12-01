@@ -8,6 +8,7 @@ import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoF
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
+import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { parseCoverage } from "./coverage.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
@@ -400,11 +401,30 @@ export class PgStore implements IStore {
         AND n.state IN ('approved','draining') AND n.session_expires_at>?
         AND t.revoked_at IS NULL AND t.expires_at>?`, [nodeHash(token), now, now, now]))[0];
       if (!w) return nodeError();
-      if ((args.task_id !== undefined && args.task_id !== w.task_id) || (args.agent_id !== undefined && args.agent_id !== w.agent_id)) return nodeError('worker scope mismatch', 403);
       const task = await s.getTask(w.task_id);
+      // gh-154: scope by task type — groom/triage tasks read board-wide and
+      // may update DoR fields on their named subjects; others stay task-scoped.
+      const scope = workerScope(task);
+      const target = typeof args.task_id === 'string' ? args.task_id : undefined;
+      if ((args.task_id !== undefined && args.task_id !== w.task_id && !crossTaskAllowed(scope, name)) || (args.agent_id !== undefined && args.agent_id !== w.agent_id)) return nodeError('worker scope mismatch', 403);
       switch (name) {
-        case 'get_task': return task;
-        case 'board': return { tasks: task ? [task] : [] };
+        case 'get_task': return target && target !== w.task_id ? (await s.getTask(target) ?? { error: `task ${target} not found` }) : task;
+        case 'board': return { scope, tasks: task ? [task] : [] };
+        case 'list_tasks': {
+          if (scope !== 'groom') return nodeError('worker tool denied', 403);
+          const status = typeof args.status === 'string' ? args.status as TaskStatus : undefined;
+          return s.listTasks(status);
+        }
+        case 'update_task': {
+          if (scope !== 'groom') return nodeError('worker tool denied', 403);
+          if (!target || target === w.task_id) return nodeError('update_task names a subject task_id, not the groom task', 403);
+          if (!groomSubjects(task).includes(target)) return nodeError(`task ${target} is not a subject of ${w.task_id}`, 403);
+          const { patch, error } = groomPatch(args);
+          if (error) return nodeError(error, 403);
+          const updated = await s.updateTaskAtomic(target, patch as Partial<CreateTaskArgs>, w.agent_id);
+          if (!updated?.error) await s.log('task', target, 'subject_updated', w.agent_id, { groom_task_id: w.task_id, subject_task_id: target, job_id: w.job_id, attempt_id: w.attempt_id, fields: Object.keys(patch) });
+          return updated;
+        }
         case 'get_evidence': return s.getEvidence(w.task_id);
         case 'list_artifacts': return s.listArtifacts(w.task_id);
         case 'claim_task': return s.claimTaskAtomic(w.task_id, w.agent_id, 1800);
