@@ -11,10 +11,11 @@ import { telemetry } from "./telemetry.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
-import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
+import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
+import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -1977,6 +1978,20 @@ export class PgStore implements IStore {
 
   async auditLog(limit = 50) {
     return this.sql`SELECT * FROM events ORDER BY id DESC LIMIT ${limit}`;
+  }
+
+  async fleetActivity(sinceIso: string): Promise<FleetActivity> {
+    const counts = await this.sql`SELECT action, COUNT(*)::int AS n FROM events
+      WHERE entity_type='job' AND action IN ('done','failed') AND created_at >= ${sinceIso}::timestamptz GROUP BY action`;
+    const [last] = await this.sql`SELECT action, created_at FROM events
+      WHERE entity_type=${STARVATION_ENTITY} AND entity_id=${STARVATION_ENTITY_ID} AND action IN ('starvation_alert','starvation_recovered')
+      ORDER BY id DESC LIMIT 1`;
+    return {
+      jobs_done: Number(counts.find((c: any) => c.action === "done")?.n ?? 0),
+      jobs_failed: Number(counts.find((c: any) => c.action === "failed")?.n ?? 0),
+      last_action: (last?.action as FleetActivity["last_action"]) ?? null,
+      last_at: last ? normalizeTimestamp(last.created_at) : null,
+    };
   }
 
   async close() {

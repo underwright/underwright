@@ -10,10 +10,11 @@ import { telemetry } from "./telemetry.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
-import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
+import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
+import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -2144,6 +2145,20 @@ export class SqliteStore implements IStore {
 
   auditLog(limit = 50) {
     return this.db.prepare("SELECT * FROM events ORDER BY id DESC LIMIT ?").all(limit);
+  }
+
+  fleetActivity(sinceIso: string): FleetActivity {
+    const counts = this.db.prepare(`SELECT action, COUNT(*) AS n FROM events
+      WHERE entity_type='job' AND action IN ('done','failed') AND created_at >= ? GROUP BY action`).all(sinceIso) as any[];
+    const last = this.db.prepare(`SELECT action, created_at FROM events
+      WHERE entity_type=? AND entity_id=? AND action IN ('starvation_alert','starvation_recovered')
+      ORDER BY id DESC LIMIT 1`).get(STARVATION_ENTITY, STARVATION_ENTITY_ID) as any;
+    return {
+      jobs_done: Number(counts.find(c => c.action === "done")?.n ?? 0),
+      jobs_failed: Number(counts.find(c => c.action === "failed")?.n ?? 0),
+      last_action: last?.action ?? null,
+      last_at: last ? normalizeTimestamp(last.created_at) : null,
+    };
   }
 
   close() {
