@@ -167,6 +167,25 @@ it("gh-192: a live-claimed expired job is lease-graced by the sweeper, not faile
   expect(store.getJob(nodeJob.id).outcome_reason).toBe("lease_lost/outcome_unknown");
 });
 
+it("gh-332: stall grace covers a long job's own timeout_seconds budget, then still ends", async () => {
+  const { store } = fixture();
+  vi.useFakeTimers();
+  const node = await enrolled(store);
+  const nodeJob = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: spec({ timeout_seconds: 7200 }) });
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.id).toBe(nodeJob.id);
+  // 45 minutes in (past the old 30m cap), renew blocked by a stall: still graced.
+  vi.setSystemTime(Date.now() + 45 * 60 * 1000);
+  store.nodeHeartbeat(node.token, node.session.session_id, { active_job_ids: [leased.id], phase: "running" });
+  expect(store.sweepExpiredNodeJobs().graced).toContain(nodeJob.id);
+  expect(store.getJob(nodeJob.id).status).toBe("running");
+  // Past budget + slack (2h + 5m): no longer graced, fails as before.
+  vi.setSystemTime(Date.now() + 90 * 60 * 1000);
+  store.nodeHeartbeat(node.token, node.session.session_id, { active_job_ids: [leased.id], phase: "running" });
+  expect(store.sweepExpiredNodeJobs().graced).toEqual([]);
+  expect(store.getJob(nodeJob.id).status).toBe("failed");
+});
+
 it("gh-192: renew after lapse re-owns a live-claimed job instead of 409ing", async () => {
   const { store } = fixture();
   vi.useFakeTimers();

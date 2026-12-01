@@ -246,6 +246,7 @@ evidence-gate comment), post status comments + digests
 | Harness pick | `harness_matrix` | agent→backend, omnigent coverage |
 | Budget | `watch` | inflight cap, daily job cap, USD cap, codex seats, unblock rules |
 | Merge | `automerge` | per-repo opt-in |
+| Intake labels | `github_labels` | per-repo label→field map (sp→estimate, P→priority, cluster:→cluster, type labels); `*` fallback, defaults cover the Aura conventions |
 | Status mirror | `github_status` | issue comments, digest cadence |
 | Ceremonies | `sdlc` | retro days, grooming interval/staleness |
 | Rubrics 📐 | `rubrics` (gh-89) | per-type quality criteria at PR stage |

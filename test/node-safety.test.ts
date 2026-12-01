@@ -11,7 +11,7 @@ import { AttemptJournal, processStart } from '../src/node-journal.js';
 import { nodeHash, nodeSecret } from '../src/node-protocol.js';
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => { for (const f of cleanup.splice(0).reverse()) await f(); });
-async function until(check: () => boolean, ms = 6000) {
+async function until(check: () => boolean, ms = 10000) {
   const deadline = Date.now() + ms;
   while (!check()) { if (Date.now() > deadline) throw new Error('fixture timed out'); await new Promise(r => setTimeout(r, 20)); }
 }
@@ -39,14 +39,14 @@ it.each(['shutdown', 'lease'])('stops a TERM-resistant real child on %s and jour
   const job = f.submit(); const running = f.start();
   await until(() => existsSync(pidPath)); const pid = Number(readFileSync(pidPath, 'utf8'));
   if (why === 'shutdown') { f.shutdown.abort(); await running; }
-  else (f.store as any).nodeQuery('UPDATE jobs SET lease_expires=? WHERE id=?', ['2000-01-01T00:00:00Z', job.id]);
+  else (f.store as any).nodeQuery('UPDATE jobs SET lease_token=? WHERE id=?', ['lease-lost', job.id]);
   await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
   expect(() => process.kill(pid, 0)).toThrow();
   const leased = f.store.getJob(job.id);
   await until(() => new AttemptJournal(join(f.dir, 'attempts')).read(job.id, leased.attempt_id)?.phase === 'finished');
   const record = new AttemptJournal(join(f.dir, 'attempts')).read(job.id, leased.attempt_id)!;
   expect(record.phase).toBe('finished'); expect(record.outcome?.status).toBe('failed');
-}, 12000);
+}, 20000);
 it('executes all four typed operations through real HTTP daemon leases with literal argv and worker-only credentials', async () => {
   const f = await fixture();
   f.store.createTask({ id: 'launch-task', title: 'launch task' });

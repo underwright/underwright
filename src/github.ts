@@ -1,6 +1,12 @@
 import { execSync } from "node:child_process";
-import type { IStore, TaskStatus } from "./istore.js";
-import { getAutoMergePolicy, loadPolicy, type Policy } from "./policy.js";
+import type { CreateTaskArgs, IStore, TaskStatus } from "./istore.js";
+import {
+  getAutoMergePolicy,
+  getGithubLabelRule,
+  labelsToTaskFields,
+  loadPolicy,
+  type Policy,
+} from "./policy.js";
 
 // GitHub adapter v1: issue & PR sync + review gates via the `gh` CLI.
 // Requires `gh` to be installed and authenticated — no token plumbing here.
@@ -66,15 +72,26 @@ const priorityFromLabels = (labels: { name: string }[]) => {
 const taskStatusToIssueState = (s: TaskStatus) =>
   s === "done" ? "closed" : "open";
 
+/** Open issues for the intake digest's unsynced lane (gh-292). Read-only. */
+export async function listOpenIssues(repo: string, options: { runner?: GhRunner } = {}) {
+  const runner = options.runner ?? defaultGhRunner;
+  return (await runner(`issue list --repo ${repo} --state open --limit 2000 --json number,title,body,url`)) as
+    { number: number; title: string; body: string; url: string }[];
+}
+
 /** Import open issues as tasks; close tasks whose issues were closed;
- *  close issues whose tasks are done. */
+ *  close issues whose tasks are done. Labels map onto task fields
+ *  (sp→estimate, P→priority, cluster:→cluster, type labels→type) via the
+ *  per-repo `github_labels` policy table; re-sync updates drifted fields.
+ *  A label the mapping has no opinion on never clears a triaged value. */
 export async function syncIssues(
   store: IStore,
   repo: string,
   actor = "github-sync",
-  options: { runner?: GhRunner } = {}
+  options: { runner?: GhRunner; policy?: Policy } = {}
 ) {
   const runner = options.runner ?? defaultGhRunner;
+  const labelRule = getGithubLabelRule(repo, options.policy ?? loadPolicy());
   // --state all is capped newest-first, so on repos where open+closed exceed
   // the limit older opens never import (3586 issues on covasant/Aura vs cap
   // 1000 → ~500 open missed). Fetch opens (bounded at 2000) and recent closes
@@ -84,7 +101,7 @@ export async function syncIssues(
     ...(await runner(`issue list --repo ${repo} --state open --limit 2000 --json ${fields}`) as Issue[]),
     ...(await runner(`issue list --repo ${repo} --state closed --limit 1000 --json ${fields}`) as Issue[]),
   ];
-  const out = { imported: 0, closed_tasks: [] as string[], closed_issues: [] as number[], skipped: 0 };
+  const out = { imported: 0, updated: [] as string[], closed_tasks: [] as string[], closed_issues: [] as number[], skipped: 0 };
 
   for (const issue of issues) {
     // Marker link: "uw:<task-id>" in the body binds the issue to an existing
@@ -111,16 +128,34 @@ export async function syncIssues(
 
     if (!task) {
       if (issue.state === "CLOSED") { out.skipped++; continue; }
+      const mapped = labelsToTaskFields(issue.labels, labelRule);
       await store.createTask({
         id,
         title: `[#${issue.number}] ${issue.title}`,
         description: issue.body ?? "",
         spec_ref: issue.url,
-        priority: priorityFromLabels(issue.labels),
+        priority: mapped.priority ?? 2,
+        ...(mapped.estimate ? { estimate: mapped.estimate } : {}),
+        ...(mapped.type ? { type: mapped.type } : {}),
+        ...(mapped.cluster ? { cluster: mapped.cluster } : {}),
         created_by: actor,
       });
       out.imported++;
       continue;
+    }
+
+    // Re-sync drift: apply what the labels dictate; fields with no matching
+    // label keep their (possibly hand-triaged) value. Type only moves while
+    // it still holds the schema default — a triaged type is never rewritten.
+    const mapped = labelsToTaskFields(issue.labels, labelRule);
+    const patch: Partial<CreateTaskArgs> = {};
+    if (mapped.estimate && mapped.estimate !== task.estimate) patch.estimate = mapped.estimate;
+    if (mapped.priority !== undefined && mapped.priority !== task.priority) patch.priority = mapped.priority;
+    if (mapped.cluster && mapped.cluster !== task.cluster) patch.cluster = mapped.cluster;
+    if (mapped.type && task.type === "feature" && mapped.type !== task.type) patch.type = mapped.type;
+    if (Object.keys(patch).length) {
+      await store.updateTask(id, patch, actor);
+      out.updated.push(id);
     }
 
     // Reconcile: issue closed → task done; task done → close issue.

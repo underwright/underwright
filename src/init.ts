@@ -135,6 +135,7 @@ export const DEFAULT_POLICY = {
     idle_minutes: 15,
     review: { require_different_harness: true, prefer_stronger: true },
   },
+  github_sync: { enabled: false, interval_minutes: 60, repos: [] },
   harness_matrix: {
     agents: {},
     coverage: { codex: true, "claude-sdk": true, cmdc: false },

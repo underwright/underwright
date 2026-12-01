@@ -40,7 +40,7 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
       cwd: root,
       encoding: "utf8",
     }).trim();
-    expect(cliVersion).toBe(pkg.version);
+    expect(cliVersion).toMatch(new RegExp(`^${pkg.version.replaceAll(".", "\\.")} \\(built .+\\)$`));
 
     const packJson = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
       cwd: root,

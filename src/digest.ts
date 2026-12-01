@@ -167,14 +167,18 @@ export function buildDigest(input: DigestInput): Omit<DigestResult, "sent_to"> {
     blocked: 0,
     done: 0,
     total: input.tasks.length,
+    // gh-286: in_review tasks with no completion evidence — should be 0; the
+    // sweeper reclassifies them to blocked. Non-zero means fossils.
+    in_review_undelivered: 0,
   };
   const active_claims: { task_id: string; title: string; agent_id: string; lease_expires: string }[] = [];
 
   for (const t of input.tasks) {
     const status = String(t.status ?? "open") as keyof typeof board_totals;
-    if (status in board_totals && status !== "total") {
+    if (status in board_totals && status !== "total" && status !== "in_review_undelivered") {
       board_totals[status]++;
     }
+    if (status === "in_review" && Number(t.undelivered ?? 0) > 0) board_totals.in_review_undelivered++;
     if (t.claimed_by) {
       active_claims.push({
         task_id: String(t.id),
@@ -267,6 +271,9 @@ export function formatDigestSummary(d: {
   lines.push(
     `- Board totals: ${d.board_totals.open} open, ${d.board_totals.claimed} claimed, ${d.board_totals.blocked} blocked, ${d.board_totals.in_review} in_review, ${d.board_totals.done} done (${d.board_totals.total} total)`
   );
+  if (d.board_totals.in_review_undelivered) {
+    lines.push(`- Fossilized: ${d.board_totals.in_review_undelivered} in_review without completion evidence (gh-286)`);
+  }
   return lines.join("\n");
 }
 
