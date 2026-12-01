@@ -2057,7 +2057,7 @@ export class SqliteStore implements IStore {
 
   /** Finished jobs the failure watch has not yet classified (see IStore.watchCandidates). */
   watchCandidates(lookbackMinutes: number, limit: number) {
-    return this.db.prepare(`SELECT j.id, j.task_id, j.type, j.status, j.result, j.outcome_reason
+    return this.db.prepare(`SELECT j.id, j.task_id, j.type, j.status, j.result, j.outcome_reason, j.agent_spec
         FROM jobs j JOIN tasks t ON t.id = j.task_id
         WHERE j.finished_at IS NOT NULL AND j.finished_at >= datetime('now', ?)
           AND (j.status = 'failed' OR (j.status = 'done' AND t.status != 'done'))

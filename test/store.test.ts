@@ -236,6 +236,8 @@ function contract(name: string, open: () => Promise<IStore> | IStore, enabled = 
         await store.finishJob(j.id, "failed", "boom", "runner", started.lease_token);
         const cands = await store.watchCandidates(60, 10);
         expect(cands.map((c: any) => c.id)).toContain(j.id);
+        const cand = cands.find((c: any) => c.id === j.id);
+        expect(JSON.parse(cand.agent_spec).executable).toBe("x");
         await store.log("job", j.id, "watch_classified", "watch");
         expect((await store.watchCandidates(60, 10)).map((c: any) => c.id)).not.toContain(j.id);
       });

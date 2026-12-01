@@ -67,6 +67,8 @@ export interface IntakeTaskRow {
 export interface WatchCandidate {
   id: string; task_id: string; type: string; status: string;
   result: string; outcome_reason: string | null;
+  /** agent_spec JSON of the job — the quota-failover path needs it to resubmit. */
+  agent_spec: string | null;
 }
 
 /** Per-task row for the unblock watch pass (gh-322). */

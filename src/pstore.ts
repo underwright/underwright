@@ -1881,7 +1881,7 @@ export class PgStore implements IStore {
   /** pg twin of SqliteStore.watchCandidates — see IStore.watchCandidates. */
   async watchCandidates(lookbackMinutes: number, limit: number) {
     const mins = Math.max(1, Math.floor(lookbackMinutes));
-    return this.sql`SELECT j.id, j.task_id, j.type, j.status, j.result, j.outcome_reason
+    return this.sql`SELECT j.id, j.task_id, j.type, j.status, j.result, j.outcome_reason, j.agent_spec
       FROM jobs j JOIN tasks t ON t.id = j.task_id
       WHERE j.finished_at IS NOT NULL AND j.finished_at >= now() - make_interval(mins => ${mins})
         AND (j.status = 'failed' OR (j.status = 'done' AND t.status != 'done'))
