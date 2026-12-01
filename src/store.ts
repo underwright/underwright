@@ -1099,12 +1099,12 @@ export class SqliteStore implements IStore {
     if (invalid) return { error: invalid };
     this.db
       .prepare(
-        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, validation, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         id, a.title, a.description ?? "", a.spec_ref ?? null,
-        JSON.stringify(a.ac_ids ?? []), a.priority ?? 2,
+        JSON.stringify(a.ac_ids ?? []), JSON.stringify(a.validation ?? {}), a.priority ?? 2,
         JSON.stringify(a.ownership ?? {}), a.created_by ?? "human",
         a.type ?? "feature", a.severity ?? "normal", a.estimate ?? "",
         linked.reviewOf, a.review_kind ?? null
@@ -1467,6 +1467,21 @@ export class SqliteStore implements IStore {
     if (task.status === "done") return { completed: taskId };
     const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id=?").get(taskId) as any;
     if (claim && claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
+
+    // Check for validation spec - tasks with validation must have it executed
+    if (task.validation) {
+      const spec = task.validation as { script: string; command?: string; timeout?: number; expected_exit?: number; env?: Record<string, string> };
+      if (!spec.script) {
+        return { error: `task ${taskId} has validation spec but no script defined` };
+      }
+      // TODO: execute validation via node runner - for now, check if evidence exists
+      const hasValidationEvidence = this.getEvidence(taskId).some((r: any) => 
+        JSON.parse(r.kind || '').includes('validation')
+      );
+      if (!hasValidationEvidence) {
+        return { error: `unproven validation: task ${taskId} has validation spec but no validation evidence attached. Run the validation script and report evidence.` };
+      }
+    }
 
     const rows = this.getEvidence(taskId) as any[];
     const proven = new Set(rows.flatMap((r) => JSON.parse(r.ac_ids)));

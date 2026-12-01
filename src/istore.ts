@@ -19,6 +19,7 @@ export interface CreateTaskArgs {
   template?: string;   // task template id — expands AC scaffold, type, DoR checklist
   review_of?: string;  // subject task; creates a review task linked to it
   review_kind?: "code" | "design";
+  validation?: { script: string; command?: string; timeout?: number; expected_exit?: number; env?: Record<string, string> };
 }
 
 export type AgentBackend = "raw" | "omnigent";

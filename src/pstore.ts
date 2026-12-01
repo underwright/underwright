@@ -921,9 +921,9 @@ export class PgStore implements IStore {
     const invalid = await this.validateDependencies(id, a.blocked_by ?? []);
     if (invalid) return { error: invalid };
     await this.sql`
-      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
+      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, validation, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
       VALUES (${id},${a.title},${a.description ?? ""},${a.spec_ref ?? null},
-              ${this.sql.json(a.ac_ids ?? [])},${a.priority ?? 2},
+              ${this.sql.json(a.ac_ids ?? [])},${this.sql.json(a.validation ?? {})},${a.priority ?? 2},
               ${this.sql.json(a.ownership ?? {})},${a.created_by ?? "human"},${a.type ?? "feature"},
               ${a.severity ?? "normal"},${a.estimate ?? ""},${linked.reviewOf},${a.review_kind ?? null})`;
     await this.replaceDependencies(id, a.blocked_by ?? []);

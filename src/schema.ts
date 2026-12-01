@@ -2,7 +2,7 @@
 // Portable edge DDL used by both backends and applied on existing databases.
 
 /** Artifact kinds. `blocked` is an escalation record, not a dependency edge. */
-export const ARTIFACT_KINDS = ["spec", "design", "handoff", "note", "review", "blocked"] as const;
+export const ARTIFACT_KINDS = ["spec", "design", "handoff", "note", "review", "validation", "blocked"] as const;
 
 export const ARTIFACT_KIND_SQL = ARTIFACT_KINDS.map((kind) => `'${kind}'`).join(",");
 
@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   description   TEXT NOT NULL DEFAULT '',
   spec_ref      TEXT,                    -- path/URI to the governing spec artifact
   ac_ids        TEXT NOT NULL DEFAULT '[]',  -- acceptance criterion ids from the spec
+  validation    TEXT,                    -- JSON: {script, command, timeout, expected_exit, env?}
   type          TEXT NOT NULL DEFAULT 'feature',  -- drives Definition-of-Done rules
   severity      TEXT NOT NULL DEFAULT 'normal',   -- low|normal|high|critical
   estimate      TEXT NOT NULL DEFAULT '',          -- S|M|L (agent-sessions); empty = unestimated

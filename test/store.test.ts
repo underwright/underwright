@@ -200,6 +200,32 @@ describe("resource locks", () => {
     expect(r.task_id).toBe(t.id);
     expect(r.warning).toContain("agent-B");
   });
+  describe("validation gate", () => {
+    it("refuses completion when task has validation spec but no evidence", () => {
+      const t = store.createTask({ title: "x", validation: { script: "echo hello" } });
+      const r = store.completeTask(t.id, "agent-A");
+      expect(r.error).toContain("unproven validation");
+    });
+    it("allows completion when validation evidence exists", () => {
+      const t = store.createTask({ title: "x", validation: { script: "echo hello" } });
+      store.reportEvidence({
+        task_id: t.id,
+        agent_id: "agent-A",
+        kind: "test_run",
+        command: "echo hello",
+        exit_code: 0,
+        output: "hello",
+        ac_ids: ["ac1"],
+      });
+      const r = store.completeTask(t.id, "agent-A");
+      expect(r.error).toBeUndefined();
+    });
+    it("refuses completion with unproven ACs and validation missing", () => {
+      const t = store.createTask({ title: "x", ac_ids: ["ac1"], validation: { script: "echo hello" } });
+      const r = store.completeTask(t.id, "agent-A");
+      expect(r.error).toContain("unproven acceptance criteria: ac1");
+    });
+  });
 });
 
 describe("mailbox", () => {
