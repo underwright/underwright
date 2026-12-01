@@ -29,7 +29,10 @@ export interface ExecutorConfig {
   inventory?: unknown;                                     // operator-approved readiness probe snapshot
   workspaces: Record<string, string>;                       // workspace id -> absolute root
   repositories?: Record<string, string>;                    // repository id -> clone URL
-  harnesses?: Record<string, { executable: string; args?: string[] }>;   // launch-agent targets
+  // launch-agent targets. `promptSep` is inserted between the config args and
+  // the appended prompt so the prompt can never be parsed as a positional
+  // (gh-247: devin's `-p/--print [<PROMPT>]` conflicts with its `[PATH]...`).
+  harnesses?: Record<string, { executable: string; args?: string[]; promptSep?: string }>;
   installers?: Record<string, { executable: string; args?: string[] }>;  // install-harness targets
   scripts?: Record<string, { executable: string; args?: string[] }>;     // run-script targets
   envAllow?: string[];                                      // extra env names to pass through
@@ -173,8 +176,18 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       // them and the prompt it would split pairs like `--single <prompt>` whose
       // value must stay adjacent to its flag.
       const modelArgs = p.model && p.model_flag ? [p.model_flag, p.model] : [];
+      // gh-247: devin's `-p/--print [<PROMPT>]` takes an OPTIONAL value, so any
+      // config flag after it (e.g. `--permission-mode auto`) leaves the trailing
+      // prompt to be parsed as devin's `[PATH]...` positional and the CLI aborts
+      // on a flag conflict. Native devin therefore gets a `--` separator before
+      // the prompt (devin documents `[-- <PROMPT>...]`), making the argv robust
+      // regardless of what else the config args contain. Keyed on the executable
+      // basename so mis-keyed configs are covered too; omni-carried devin
+      // (executable `omni`) is left alone. Per-entry `promptSep` overrides.
+      const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
+      const tail = sep ? [sep, p.prompt] : [p.prompt];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
-      return { executable: h.executable, args: [...modelArgs, ...(h.args ?? []), p.prompt], cwd: prep.cwd };
+      return { executable: h.executable, args: [...modelArgs, ...(h.args ?? []), ...tail], cwd: prep.cwd };
     }
     case 'provision': {
       if (!(policy.repository_ids ?? []).includes(p.repository_id)) throw new PolicyError(`repository ${p.repository_id} not approved`);
