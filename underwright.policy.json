@@ -272,6 +272,13 @@
   },
   "dispatch": {
     "enabled": true,
+    "scoring": {
+      "priority_weight": 10,
+      "direct_dependents": 1,
+      "transitive_dependents": 0,
+      "age_per_day": 1,
+      "review_boost": 2
+    },
     "default_workspace": "underwright",
     "workspaces": {
       "underwright/underwright": "underwright",
