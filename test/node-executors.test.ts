@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createExecutorRegistry, containedPath, redact, sanitizedEnv, type NodeTask, type NodeTransport } from '../src/node-executors.js';
@@ -135,6 +135,45 @@ it('model flag precedes config args so flag-value pairs stay adjacent to the pro
     task('launch-agent', { workspace_id: 'w1', harness: 'groklike', prompt: 'PROMPT-XYZ', model: 'grok-4.7', model_flag: '-m' }));
   expect(r.status).toBe('done');
   expect(r.result.trim()).toBe('-m grok-4.7 --single PROMPT-XYZ');
+});
+
+describe('gh-247 devin prompt separator', () => {
+  /** Stub CLI that echoes its argv, one per line, installed under a chosen name. */
+  const stubCli = (name: string) => {
+    const exe = join(tmp(), name);
+    writeFileSync(exe, '#!/bin/sh\nfor a in "$@"; do echo "$a"; done\n');
+    chmodSync(exe, 0o755);
+    return exe;
+  };
+  const echoArgv = async (harnesses: any, harness: string, extra: any = {}) => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = harnesses;
+    const r = await createExecutorRegistry(policy, cfg).execute(
+      task('launch-agent', { workspace_id: 'w1', harness, prompt: 'PROMPT-XYZ', ...extra }));
+    expect(r.status).toBe('done');
+    return r.result.trim().split('\n');
+  };
+
+  it('separates the prompt from PATH positionals when a native devin CLI has trailing config flags', async () => {
+    // Reproduces the failing argv from the issue: flags after --print leave the
+    // prompt to be parsed as devin's [PATH]... positional.
+    const argv = await echoArgv(
+      { 'my-devin': { executable: stubCli('devin'), args: ['--print', '--permission-mode', 'auto'] } },
+      'my-devin', { model: 'swe-2-high', model_flag: '--model' });
+    expect(argv).toEqual(['--model', 'swe-2-high', '--print', '--permission-mode', 'auto', '--', 'PROMPT-XYZ']);
+  });
+
+  it('does not touch omni-carried devin (executable omni)', async () => {
+    const argv = await echoArgv(
+      { devin: { executable: '/bin/echo', args: ['run', '--harness', 'devin-native', '-p'] } }, 'devin');
+    expect(argv.join(' ')).toBe('run --harness devin-native -p PROMPT-XYZ');
+  });
+
+  it('honors an explicit per-entry promptSep on any harness', async () => {
+    const argv = await echoArgv(
+      { odd: { executable: '/bin/echo', args: [], promptSep: '::' } }, 'odd');
+    expect(argv.join(' ')).toBe(':: PROMPT-XYZ');
+  });
 });
 
 describe('prepareLaunchDir', () => {

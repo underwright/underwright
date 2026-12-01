@@ -462,7 +462,7 @@ Rules:
 - [ ] Client config has no `command` / stdio `serve` and no `UNDERWRIGHT_DB`
 - [ ] `agent_id` is `<harness>@<host>`, stable, one live worker per id
 - [ ] Code lives in a worktree or a separate clone on a `feat/<topic>` branch
-- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --single`, `cmdc -p --yolo`, `agy --print`)
+- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --single`, `cmdc -p --yolo`, `agy --print`, `devin -p -- <prompt>`)
 - [ ] `main` is not the branch being committed
 
 ## Cost tiers (dispatch guidance for #53)
