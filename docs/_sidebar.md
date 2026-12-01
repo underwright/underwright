@@ -4,6 +4,7 @@
 - [Process flow](process-flow.md)
 - [Node daemon](node-daemon.md)
 - [Node executors](node-executors.md)
+- [Validation queue](validation.md)
 - [Multi-harness](multi-harness.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [GitHub webhook](webhook.md)

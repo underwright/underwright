@@ -36,7 +36,10 @@ only run when the administrator submits an explicitly approved install operation
 
 Launch payloads use `{workspace_id, harness, prompt, cwd?}`; script payloads use
 `{workspace_id, script, args?, cwd?}`; provision uses
-`{workspace_id, repository_id, dest}`; install uses `{harness}`.
+`{workspace_id, repository_id, dest}`; install uses `{harness}`; validate
+(gh-150) uses `{workspace_id, validator, args, cwd, ref, phase}` and runs an
+operator-approved `validators` entry in a fresh detached worktree at `ref` —
+see [Validation queue](validation.md).
 The outer node spec's workspace must match the launch payload. Launches require
 an explicit task and agent plus a fresh installed/auth-ready harness inventory.
 Publish inventory with an operator-supplied probe when embedding `runNode`;
