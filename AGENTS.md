@@ -93,7 +93,7 @@ Work happens on branches, never as dirty files on `main`:
 
 - TypeScript, Node 18+, ESM (`Node16` modules — import with `.js` extensions)
 - `npm run build` to compile, `npm test` when tests exist
-- better-sqlite3 for the store; MCP SDK for the protocol surface
+- Pluggable store: SQLite by default, Postgres via `DATABASE_URL` (contract: docs/store-backends.md); MCP SDK for the protocol surface
 - Schema lives in `src/schema.ts` (single source — no .sql files)
 
 ## Conventions
@@ -101,4 +101,4 @@ Work happens on branches, never as dirty files on `main`:
 - All mutations flow through `Store` methods which write to the audit log
 - New MCP tools: zod schema + `server.tool()` in `src/server.ts`, thin
   delegation to a `Store` method
-- Stateless HTTP mode: no per-request state — everything durable goes in SQLite
+- Stateless HTTP mode: no per-request state — everything durable goes through the store interface (`IStore`)

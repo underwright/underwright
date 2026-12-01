@@ -37,7 +37,7 @@ it("records idempotent progress events, validates writer, and surfaces on get_ta
   expect(store.recordProgress({ task_id: "t2", agent_id: "holder", status: "progress", summary: "halfway" }).status).toBe("progress");
   // Completed tasks close the ledger.
   store.createTask({ id: "t3", title: "done task" });
-  store.nodeQuery("UPDATE tasks SET status='done' WHERE id='t3'");
+  store.query("UPDATE tasks SET status='done' WHERE id='t3'");
   expect(store.recordProgress({ task_id: "t3", agent_id: "a1", status: "progress", summary: "late" }).error).toContain("completed");
   // get_task exposes the ledger.
   const task = store.getTask("t2");
@@ -81,9 +81,9 @@ it("retry_of prepends prior ledger events to the launch prompt (gh-112)", async 
   store.recordProgress({ task_id: "t1", agent_id: "a1", status: "blocked", summary: "needs schema fix" });
   const first = store.submitNodeTask({ task_id: "t1", agent_id: "worker-1", target_node_id: issued.node_id, node_spec: launchSpec });
   expect(first.id).toBeDefined();
-  store.nodeQuery("UPDATE jobs SET status='done' WHERE id=?", [first.id]);
+  store.query("UPDATE jobs SET status='done' WHERE id=?", [first.id]);
   const retry = store.submitNodeTask({ task_id: "t1", agent_id: "worker-2", target_node_id: issued.node_id, node_spec: launchSpec, retry_of: first.id });
-  const stored = store.nodeQuery("SELECT node_spec FROM jobs WHERE id=?", [retry.id])[0];
+  const stored = store.query("SELECT node_spec FROM jobs WHERE id=?", [retry.id])[0];
   const prompt = JSON.parse(stored.node_spec).payload.prompt;
   expect(prompt).toContain("Prior ledger for t1");
   expect(prompt).toContain("[started] began work");

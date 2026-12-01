@@ -39,7 +39,8 @@ export class SqliteStore implements IStore {
       if (ms > 1000) console.error(`[underwright] slow nodeTransaction: ${ms}ms`);
     }
   }
-  private nodeQuery(query: string, params: any[] = []): any[] {
+  /** Dialect-aware escape hatch (gh-322) — see IStore.query. */
+  query(query: string, params: any[] = []): any[] {
     let statement = this.stmtCache.get(query);
     if (!statement) { statement = this.db.prepare(query); this.stmtCache.set(query, statement); }
     if (statement.reader) return statement.all(...params);
@@ -53,7 +54,7 @@ export class SqliteStore implements IStore {
 
   /** Write (or refresh) one provider_quota exhaustion row. */
   private markQuotaExhausted(key: string, resetsAt: string, jobId: string, kind: string) {
-    this.nodeQuery(
+    this.query(
       `INSERT INTO provider_quota(provider,state,resets_at,observed_at,source_job_id,reason) VALUES (?,?,?,?,?,?)
        ON CONFLICT(provider) DO UPDATE SET state=excluded.state, resets_at=excluded.resets_at,
          observed_at=excluded.observed_at, source_job_id=excluded.source_job_id, reason=excluded.reason`,
@@ -70,18 +71,18 @@ export class SqliteStore implements IStore {
     if (job?.type === "node" && spec?.kind !== "launch-agent") return false;
     if (job?.type !== "node" && !(spec?.executable && typeof spec?.prompt === "string")) return false;
     const dedupe = `failover:${jobId}`;
-    const existing = (this.nodeQuery("SELECT id FROM jobs WHERE dedupe_key=? AND status IN ('queued','running')", [dedupe]) as { id: string }[])[0];
+    const existing = (this.query("SELECT id FROM jobs WHERE dedupe_key=? AND status IN ('queued','running')", [dedupe]) as { id: string }[])[0];
     if (existing) return true; // already failovered — still suppress the provider mark
     const nextSpec = JSON.stringify({ ...spec, env: failoverEnv(env, deadSeat, nextSeat) });
     const id = `job-${randomUUID().slice(0, 8)}`;
     if (job?.type === "node") {
-      this.nodeQuery(
+      this.query(
         `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,agent_spec,dedupe_key,retry_of)
          VALUES (?,?,?,'node','',?,?,?,?,?)`,
         [id, job.task_id ?? null, job.agent_id ?? null, job.target_node_id ?? null, nextSpec, nextSpec, dedupe, jobId],
       );
     } else {
-      this.nodeQuery(
+      this.query(
         `INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec,dedupe_key,retry_of)
          VALUES (?,?,?,?,?,?,?,?,?,?)`,
         [id, job?.task_id ?? null, job?.agent_id ?? null, "agent", job?.command ?? "", job?.host ?? null, job?.target_agent_id ?? null, nextSpec, dedupe, jobId],
@@ -107,14 +108,14 @@ export class SqliteStore implements IStore {
     // The spec's harness id is the provider identity — agent_id is whoever
     // claimed the job (a dispatcher id like `uw-watch` for legacy-runner jobs),
     // which is not a provider.
-    const job = (this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command FROM jobs WHERE id=?", [jobId]) as any[])[0];
+    const job = (this.query("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command FROM jobs WHERE id=?", [jobId]) as any[])[0];
     let spec: any = null;
     try { spec = JSON.parse(job?.agent_spec || job?.node_spec || "null"); } catch { /* non-JSON spec */ }
     const provider = spec?.harness ?? spec?.payload?.harness ?? agentId?.split("@")[0];
     if (!provider) return;
     if (status === "done") {
-      this.nodeQuery("DELETE FROM provider_quota WHERE provider=? OR provider LIKE ?", [provider, seatRowsLike(provider)]);
-      if (nodeId) this.nodeQuery("DELETE FROM harness_health WHERE node_id=? AND harness=?", [nodeId, provider]);
+      this.query("DELETE FROM provider_quota WHERE provider=? OR provider LIKE ?", [provider, seatRowsLike(provider)]);
+      if (nodeId) this.query("DELETE FROM harness_health WHERE node_id=? AND harness=?", [nodeId, provider]);
       return;
     }
     if (status !== "failed") return;
@@ -138,11 +139,11 @@ export class SqliteStore implements IStore {
     }
     if (kind !== "auth" && kind !== "config") return;
     if (!nodeId || /UW-RESULT/.test(result ?? "")) return;
-    const prior = (this.nodeQuery("SELECT strikes FROM harness_health WHERE node_id=? AND harness=?", [nodeId, provider]) as { strikes: number }[])[0];
+    const prior = (this.query("SELECT strikes FROM harness_health WHERE node_id=? AND harness=?", [nodeId, provider]) as { strikes: number }[])[0];
     const strikes = (prior?.strikes ?? 0) + 1;
     const retryAt = new Date(Date.now() + Math.min(15 * 60_000 * Math.pow(2, Math.min(strikes - 1, 4)), 4 * 3_600_000)).toISOString();
     const lastError = (result ?? "").split("\n").map(l => l.trim()).filter(Boolean).pop()?.slice(0, 200) ?? "";
-    this.nodeQuery(
+    this.query(
       `INSERT INTO harness_health(node_id,harness,state,strikes,retry_at,last_error,source_job_id,updated_at) VALUES (?,?,?,?,?,?,?,?)
        ON CONFLICT(node_id,harness) DO UPDATE SET state='broken', strikes=excluded.strikes, retry_at=excluded.retry_at,
          last_error=excluded.last_error, source_job_id=excluded.source_job_id, updated_at=excluded.updated_at`,
@@ -155,7 +156,7 @@ export class SqliteStore implements IStore {
    *  gh-191: a provider whose whole seat roster is marked dead reads as
    *  provider-exhausted even without a provider-level row. */
   private observedExhaustedProviders(now = Date.now()): Map<string, { state: string; resets_at: string | null }> {
-    const rows = this.nodeQuery("SELECT provider, resets_at FROM provider_quota WHERE state='exhausted'", []) as { provider: string; resets_at: string | null }[];
+    const rows = this.query("SELECT provider, resets_at FROM provider_quota WHERE state='exhausted'", []) as { provider: string; resets_at: string | null }[];
     const m = new Map<string, { state: string; resets_at: string | null }>();
     const seatMarks = new Map<string, Array<{ state: string; resets_at: string | null }>>();
     for (const r of rows) {
@@ -181,7 +182,7 @@ export class SqliteStore implements IStore {
    *  Expired windows drop out — the next match is the self-heal probe:
    *  success clears the row, another failure re-arms a longer backoff. */
   private observedBrokenHarnesses(nodeId: string, now = Date.now()): Map<string, { state: string; resets_at: string | null }> {
-    const rows = this.nodeQuery(
+    const rows = this.query(
       "SELECT harness, retry_at FROM harness_health WHERE node_id=? AND state='broken'", [nodeId],
     ) as { harness: string; retry_at: string | null }[];
     const m = new Map<string, { state: string; resets_at: string | null }>();
@@ -212,8 +213,8 @@ export class SqliteStore implements IStore {
   private nodeRate(bucket: string, limit: number): boolean {
     const now = new Date().toISOString();
     const cutoff = new Date(Date.now() - 60000).toISOString();
-    this.nodeQuery('DELETE FROM node_rate_limits WHERE window_start < ?', [cutoff]);
-    const rows = this.nodeQuery(`INSERT INTO node_rate_limits(bucket,window_start,attempts) VALUES (?,?,1)
+    this.query('DELETE FROM node_rate_limits WHERE window_start < ?', [cutoff]);
+    const rows = this.query(`INSERT INTO node_rate_limits(bucket,window_start,attempts) VALUES (?,?,1)
       ON CONFLICT(bucket) DO UPDATE SET attempts=node_rate_limits.attempts+1 RETURNING attempts`, [bucket, now]);
     return rows[0].attempts <= limit;
   }
@@ -223,15 +224,15 @@ export class SqliteStore implements IStore {
     if (!parsed.success) return nodeError('invalid enrollment', 400);
     return this.nodeTransaction(s => {
       const now = new Date().toISOString();
-      s.nodeQuery('DELETE FROM node_enrollments WHERE expires_at < ?', [new Date(Date.now() - 86400000).toISOString()]);
-      s.nodeQuery('DELETE FROM node_tokens WHERE expires_at < ?', [new Date(Date.now() - 86400000).toISOString()]);
-      const count = s.nodeQuery('SELECT COUNT(*) AS n FROM node_enrollments WHERE expires_at > ?', [now]);
+      s.query('DELETE FROM node_enrollments WHERE expires_at < ?', [new Date(Date.now() - 86400000).toISOString()]);
+      s.query('DELETE FROM node_tokens WHERE expires_at < ?', [new Date(Date.now() - 86400000).toISOString()]);
+      const count = s.query('SELECT COUNT(*) AS n FROM node_enrollments WHERE expires_at > ?', [now]);
       if (!s.nodeRate('enrollment-create', 30) || Number(count[0].n) >= 100) return nodeError('enrollment limit reached', 429);
       const id = 'enroll-' + randomUUID();
       const code = nodeSecret().slice(0, 16).toUpperCase();
       const expires = nodeExpiry(600);
       const { device_secret_hash, ...metadata } = parsed.data;
-      s.nodeQuery(`INSERT INTO node_enrollments(id,code_hash,device_secret_hash,metadata_json,status,expires_at)
+      s.query(`INSERT INTO node_enrollments(id,code_hash,device_secret_hash,metadata_json,status,expires_at)
         VALUES (?,?,?,?,'pending',?)`, [id, nodeHash(code), device_secret_hash, JSON.stringify(metadata), expires]);
       s.nodeAudit(id, 'enrollment_created');
       return { id, code, expires_at: expires, retry_after: 3 };
@@ -239,7 +240,7 @@ export class SqliteStore implements IStore {
   }
 
   listNodeEnrollments(): any[] {
-    return this.nodeQuery(`SELECT id,metadata_json,status,expires_at,approved_by,approved_at,node_id,redeemed_at
+    return this.query(`SELECT id,metadata_json,status,expires_at,approved_by,approved_at,node_id,redeemed_at
       FROM node_enrollments ORDER BY expires_at DESC LIMIT 100`);
   }
 
@@ -248,16 +249,16 @@ export class SqliteStore implements IStore {
     if (!parsed.success) return nodeError('invalid node policy', 400);
     return this.nodeTransaction(s => {
       if (!s.nodeRate('enrollment-approve', 60)) return nodeError('approval limit reached', 429);
-      const e = (s.nodeQuery('SELECT * FROM node_enrollments WHERE id=?', [id]))[0];
+      const e = (s.query('SELECT * FROM node_enrollments WHERE id=?', [id]))[0];
       if (!e || e.status !== 'pending' || e.expires_at <= new Date().toISOString() || nodeHash(code) !== e.code_hash) {
         s.nodeAudit('enrollment', 'approval_denied', actor);
         return nodeError('enrollment unavailable', 409);
       }
       const node_id = 'node-' + randomUUID();
       const now = new Date().toISOString();
-      s.nodeQuery(`INSERT INTO nodes(id,name,state,policy_json,created_at) VALUES (?,?,'approved',?,?)`,
+      s.query(`INSERT INTO nodes(id,name,state,policy_json,created_at) VALUES (?,?,'approved',?,?)`,
         [node_id, JSON.parse(e.metadata_json).name, JSON.stringify(parsed.data), now]);
-      s.nodeQuery(`UPDATE node_enrollments SET status='approved',approved_by=?,approved_at=?,node_id=? WHERE id=?`, [actor, now, node_id, id]);
+      s.query(`UPDATE node_enrollments SET status='approved',approved_by=?,approved_at=?,node_id=? WHERE id=?`, [actor, now, node_id, id]);
       s.nodeAudit(node_id, 'enrollment_approved', actor);
       return { node_id, status: 'approved' };
     });
@@ -265,7 +266,7 @@ export class SqliteStore implements IStore {
 
   rejectNodeEnrollment(id: string, actor: string): any {
     return this.nodeTransaction(s => {
-      const rows = s.nodeQuery(`UPDATE node_enrollments SET status='rejected' WHERE id=? AND status='pending' RETURNING id`, [id]);
+      const rows = s.query(`UPDATE node_enrollments SET status='rejected' WHERE id=? AND status='pending' RETURNING id`, [id]);
       s.nodeAudit(rows.length ? id : 'enrollment', rows.length ? 'enrollment_rejected' : 'rejection_denied', actor);
       return rows.length ? { id, status: 'rejected' } : nodeError('enrollment unavailable', 409);
     });
@@ -274,20 +275,20 @@ export class SqliteStore implements IStore {
   exchangeNodeEnrollment(id: string, secret: string): any {
     return this.nodeTransaction(s => {
       if (!s.nodeRate('enrollment-exchange', 240)) return nodeError('exchange limit reached', 429);
-      const e = (s.nodeQuery('SELECT * FROM node_enrollments WHERE id=?', [id]))[0];
+      const e = (s.query('SELECT * FROM node_enrollments WHERE id=?', [id]))[0];
       if (!e || e.expires_at <= new Date().toISOString() || nodeHash(secret) !== e.device_secret_hash || !['pending','approved'].includes(e.status)) {
         s.nodeAudit('enrollment', 'exchange_denied');
         return nodeError('enrollment unavailable; revoke and reenroll if response was lost', 409);
       }
       if (e.status === 'pending') return { status: 'pending', retry_after: 3 };
-      const node = (s.nodeQuery("SELECT id FROM nodes WHERE id=? AND state='approved'", [e.node_id]))[0];
+      const node = (s.query("SELECT id FROM nodes WHERE id=? AND state='approved'", [e.node_id]))[0];
       if (!node) return nodeError();
       const token = 'uw_node_' + nodeSecret();
       const expires_at = nodeExpiry(30 * 86400);
       const token_id = 'nt-' + randomUUID();
-      s.nodeQuery('INSERT INTO node_tokens(id,node_id,secret_hash,scopes_json,expires_at) VALUES (?,?,?,?,?)',
+      s.query('INSERT INTO node_tokens(id,node_id,secret_hash,scopes_json,expires_at) VALUES (?,?,?,?,?)',
         [token_id, e.node_id, nodeHash(token), JSON.stringify(NODE_SCOPES), expires_at]);
-      s.nodeQuery("UPDATE node_enrollments SET status='redeemed',redeemed_at=? WHERE id=?", [new Date().toISOString(), id]);
+      s.query("UPDATE node_enrollments SET status='redeemed',redeemed_at=? WHERE id=?", [new Date().toISOString(), id]);
       s.nodeAudit(e.node_id, 'credential_issued');
       return { node_id: e.node_id, token, token_id, expires_at };
     });
@@ -295,7 +296,7 @@ export class SqliteStore implements IStore {
 
   listNodes(): any[] {
     const now = Date.now();
-    const rows = this.nodeQuery(`SELECT n.id,n.name,n.state,n.policy_json,n.created_at,n.last_seen_at,n.last_poll_at,n.session_expires_at,
+    const rows = this.query(`SELECT n.id,n.name,n.state,n.policy_json,n.created_at,n.last_seen_at,n.last_poll_at,n.session_expires_at,
       n.capabilities_json,n.capabilities_version,n.capabilities_observed_at,
       (SELECT id FROM jobs j WHERE j.type='node' AND j.target_node_id=n.id AND j.status='running' LIMIT 1) AS current_job_id
       FROM nodes n ORDER BY n.created_at DESC LIMIT 1000`);
@@ -304,16 +305,16 @@ export class SqliteStore implements IStore {
 
   revokeNode(id: string, actor: string): any {
     return this.nodeTransaction(s => {
-      const rows = s.nodeQuery("UPDATE nodes SET state='revoked',session_epoch=NULL,session_expires_at=NULL WHERE id=? RETURNING id", [id]);
+      const rows = s.query("UPDATE nodes SET state='revoked',session_epoch=NULL,session_expires_at=NULL WHERE id=? RETURNING id", [id]);
       if (!rows.length) return nodeError('node unavailable', 404);
-      s.nodeQuery('UPDATE node_tokens SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL', [new Date().toISOString(), id]);
+      s.query('UPDATE node_tokens SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL', [new Date().toISOString(), id]);
       s.nodeAudit(id, 'revoked', actor);
       return { node_id: id, state: 'revoked' };
     });
   }
 
   private activeNodeAuthBackoff(token: string) {
-    const row = this.nodeQuery('SELECT * FROM node_auth_failures WHERE fingerprint=?', [nodeCredentialFingerprint(token)])[0];
+    const row = this.query('SELECT * FROM node_auth_failures WHERE fingerprint=?', [nodeCredentialFingerprint(token)])[0];
     const nextRetryAt = row ? Date.parse(row.next_retry_at) : NaN;
     if (!Number.isFinite(nextRetryAt) || nextRetryAt <= Date.now()) return null;
     return { retry_after: Math.max(1, Math.ceil((nextRetryAt - Date.now()) / 1000)) };
@@ -323,7 +324,7 @@ export class SqliteStore implements IStore {
     const fingerprint = nodeCredentialFingerprint(token);
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
-    const row = this.nodeQuery('SELECT * FROM node_auth_failures WHERE fingerprint=?', [fingerprint])[0];
+    const row = this.query('SELECT * FROM node_auth_failures WHERE fingerprint=?', [fingerprint])[0];
     const nextRetryAt = row ? Date.parse(row.next_retry_at) : NaN;
     if (Number.isFinite(nextRetryAt) && nextRetryAt > nowMs) {
       return { failures: Number(row.failures), retry_after: Math.max(1, Math.ceil((nextRetryAt - nowMs) / 1000)), suppressed: true };
@@ -332,7 +333,7 @@ export class SqliteStore implements IStore {
     const failures = Number.isFinite(lastSeenAt) && nowMs - lastSeenAt < NODE_AUTH_FAILURE_RESET_MS ? Number(row.failures) + 1 : 1;
     const retryAfter = nodeAuthRetryAfterSeconds(failures);
     const next = new Date(nowMs + retryAfter * 1000).toISOString();
-    this.nodeQuery(`INSERT INTO node_auth_failures(fingerprint,failures,first_seen_at,last_seen_at,next_retry_at) VALUES (?,?,?,?,?)
+    this.query(`INSERT INTO node_auth_failures(fingerprint,failures,first_seen_at,last_seen_at,next_retry_at) VALUES (?,?,?,?,?)
       ON CONFLICT(fingerprint) DO UPDATE SET failures=excluded.failures,last_seen_at=excluded.last_seen_at,next_retry_at=excluded.next_retry_at`,
       [fingerprint, failures, now, now, next]);
     return { failures, retry_after: retryAfter, suppressed: false };
@@ -377,7 +378,7 @@ export class SqliteStore implements IStore {
       });
       return nodeError();
     }
-    const rows = this.nodeQuery(`SELECT t.id AS token_id,t.node_id,t.expires_at,t.revoked_at,n.name,n.state,n.session_epoch,n.session_expires_at,n.policy_json
+    const rows = this.query(`SELECT t.id AS token_id,t.node_id,t.expires_at,t.revoked_at,n.name,n.state,n.session_epoch,n.session_expires_at,n.policy_json
       FROM node_tokens t JOIN nodes n ON n.id=t.node_id
       WHERE t.secret_hash=?`, [nodeHash(token)]);
     const r = rows[0];
@@ -403,7 +404,7 @@ export class SqliteStore implements IStore {
       if ('error' in principal) return principal;
       const session_id = randomUUID();
       const expires_at = nodeExpiry(3600);
-      s.nodeQuery('UPDATE nodes SET session_epoch=?,session_expires_at=? WHERE id=?', [session_id, expires_at, principal.node_id]);
+      s.query('UPDATE nodes SET session_epoch=?,session_expires_at=? WHERE id=?', [session_id, expires_at, principal.node_id]);
       s.nodeAudit(principal.node_id, 'session_started');
       return { policy: principal.policy, node_id: principal.node_id, session_id, expires_at, server_time: new Date().toISOString(), heartbeat_seconds: 15, lease_seconds: NODE_LEASE_SECONDS };
     });
@@ -419,11 +420,11 @@ export class SqliteStore implements IStore {
     const spec = parsed.data;
     return this.nodeTransaction(s => {
       const targetId = args.target_node_id ?? selectNode(
-        s.nodeQuery("SELECT id,policy_json,capabilities_json,capabilities_observed_at,last_seen_at FROM nodes WHERE state='approved'") as NodeCandidate[],
+        s.query("SELECT id,policy_json,capabilities_json,capabilities_observed_at,last_seen_at FROM nodes WHERE state='approved'") as NodeCandidate[],
         spec,
       );
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
-      const node = (s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
+      const node = (s.query("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
       if (!node) return nodeError("node unavailable", 404);
       const policy = JSON.parse(node.policy_json) as NodePolicy;
       if (!s.nodePolicyAllows(policy, spec, node.capabilities_json, node.capabilities_observed_at)) return nodeError(spec.kind === "launch-agent" ? "launch requires fresh ready capability and approved policy" : "operation not permitted", 403);
@@ -433,14 +434,14 @@ export class SqliteStore implements IStore {
         if (!args.task_id || !args.agent_id || !spec.workspace_id || spec.payload.workspace_id !== spec.workspace_id ||
             !node.capabilities_observed_at || Date.now() - Date.parse(String(node.capabilities_observed_at)) > 120000 ||
             !harness?.installed || harness.auth_status !== 'ready' || smokeBlocks(harness) || !quotaAllows(harness.quota)) return nodeError('launch requires task, agent and fresh ready harness capability', 403);
-        const reserved = (s.nodeQuery("SELECT * FROM jobs WHERE type='node' AND task_id=? AND agent_id=? AND status IN ('queued','running') AND (dedupe_key LIKE 'launch:%' OR dedupe_key LIKE 'failover:%')", [args.task_id, args.agent_id]))[0];
+        const reserved = (s.query("SELECT * FROM jobs WHERE type='node' AND task_id=? AND agent_id=? AND status IN ('queued','running') AND (dedupe_key LIKE 'launch:%' OR dedupe_key LIKE 'failover:%')", [args.task_id, args.agent_id]))[0];
         if (reserved) return { ...publicNodeJob(reserved), deduped: true };
       }
       if (args.retry_of) {
-        const prior = (s.nodeQuery("SELECT id FROM jobs WHERE id=? AND type='node'", [args.retry_of]))[0];
+        const prior = (s.query("SELECT id FROM jobs WHERE id=? AND type='node'", [args.retry_of]))[0];
         if (!prior) return nodeError("retry_of not found", 404);
         if (spec.kind === 'launch-agent' && args.task_id) {
-          const priorEvents = (s.nodeQuery("SELECT status,summary FROM task_ledger WHERE task_id=? ORDER BY rowid DESC LIMIT 20", [args.task_id]) as any[]).reverse();
+          const priorEvents = (s.query("SELECT status,summary FROM task_ledger WHERE task_id=? ORDER BY rowid DESC LIMIT 20", [args.task_id]) as any[]).reverse();
           if (priorEvents.length) spec.payload.prompt =
             `Prior ledger for ${args.task_id} (continue from it, do not restart): ` +
             priorEvents.map(e => `[${e.status}] ${e.summary}`).join(' | ') +
@@ -449,7 +450,7 @@ export class SqliteStore implements IStore {
       }
       const dedupe = spec.kind === 'launch-agent' ? 'launch:' + nodeHash(args.task_id + ':' + args.agent_id) : args.dedupe_key ?? spec.idempotency_key ?? null;
       if (dedupe) {
-        const existing = (s.nodeQuery(
+        const existing = (s.query(
           "SELECT * FROM jobs WHERE target_node_id=? AND dedupe_key=? AND status IN ('queued','running')",
           [targetId, dedupe],
         ))[0];
@@ -457,13 +458,13 @@ export class SqliteStore implements IStore {
       }
       const id = `job-${randomUUID().slice(0, 8)}`;
       try {
-        s.nodeQuery(
+        s.query(
           `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key,retry_of)
            VALUES (?,?,?,'node','',?,?,?,?)`,
           [id, args.task_id ?? null, args.agent_id ?? "admin", targetId, JSON.stringify(spec), dedupe, args.retry_of ?? null],
         );
       } catch {
-        const existing = (s.nodeQuery(
+        const existing = (s.query(
           "SELECT * FROM jobs WHERE target_node_id=? AND dedupe_key=? AND status IN ('queued','running')",
           [targetId, dedupe],
         ))[0];
@@ -479,7 +480,7 @@ export class SqliteStore implements IStore {
     return this.nodeTransaction(s => {
       const principal = s.authenticateNode(token, sessionId);
       if ('error' in principal) return principal;
-      const job = s.nodeQuery("SELECT * FROM jobs WHERE id=? AND target_node_id=? AND status='running' AND session_id=? AND lease_token=? AND lease_expires>?", [jobId, principal.node_id, sessionId, leaseToken, new Date().toISOString()])[0];
+      const job = s.query("SELECT * FROM jobs WHERE id=? AND target_node_id=? AND status='running' AND session_id=? AND lease_token=? AND lease_expires>?", [jobId, principal.node_id, sessionId, leaseToken, new Date().toISOString()])[0];
       if (!job || !job.task_id || JSON.parse(job.node_spec).kind !== 'launch-agent') return nodeError('worker requires a live task launch', 403);
       const worker = 'uw_worker_' + nodeSecret();
       // gh-191: a failovered launch carries its next seat in the spec env
@@ -498,8 +499,8 @@ export class SqliteStore implements IStore {
           if (Object.keys(clean).length) env = clean;
         }
       } catch { /* no env on the spec */ }
-      s.nodeQuery('DELETE FROM node_workers WHERE job_id=?', [jobId]);
-      s.nodeQuery('INSERT INTO node_workers(secret_hash,node_id,token_id,session_id,task_id,agent_id,job_id,attempt_id) VALUES (?,?,?,?,?,?,?,?)', [nodeHash(worker), principal.node_id, principal.token_id, sessionId, job.task_id, job.agent_id, jobId, job.attempt_id]);
+      s.query('DELETE FROM node_workers WHERE job_id=?', [jobId]);
+      s.query('INSERT INTO node_workers(secret_hash,node_id,token_id,session_id,task_id,agent_id,job_id,attempt_id) VALUES (?,?,?,?,?,?,?,?)', [nodeHash(worker), principal.node_id, principal.token_id, sessionId, job.task_id, job.agent_id, jobId, job.attempt_id]);
       s.log('job', jobId, 'worker_issued', principal.node_id, { attempt_id: job.attempt_id });
       return { token: worker, task_id: job.task_id, agent_id: job.agent_id, job_id: jobId, attempt_id: job.attempt_id, ...(env ? { env } : {}) };
     });
@@ -509,7 +510,7 @@ export class SqliteStore implements IStore {
     if (!/^uw_worker_[a-f0-9]{64}$/.test(token)) return nodeError();
     return this.nodeTransaction(s => {
       const now = new Date().toISOString();
-      const w = s.nodeQuery(`SELECT w.* FROM node_workers w
+      const w = s.query(`SELECT w.* FROM node_workers w
         JOIN jobs j ON j.id=w.job_id AND j.attempt_id=w.attempt_id AND j.session_id=w.session_id
         AND j.task_id=w.task_id AND j.agent_id=w.agent_id AND j.target_node_id=w.node_id AND j.type='node'
         JOIN nodes n ON n.id=w.node_id AND n.session_epoch=w.session_id
@@ -542,7 +543,7 @@ export class SqliteStore implements IStore {
   private nodeRetryDepth(jobId: string, s = this): number {
     let depth = 0, cur = jobId;
     while (depth < 100) {
-      const parent = s.nodeQuery("SELECT retry_of FROM jobs WHERE id=?", [cur])[0]?.retry_of;
+      const parent = s.query("SELECT retry_of FROM jobs WHERE id=?", [cur])[0]?.retry_of;
       if (!parent) return depth;
       cur = parent; depth++;
     }
@@ -558,7 +559,7 @@ export class SqliteStore implements IStore {
   private nodeJobLiveClaimed(s: SqliteStore, job: any): boolean {
     if (!job.target_node_id || !job.started_at) return false;
     if (Date.now() - Date.parse(job.started_at) > NODE_JOB_GRACE_MAX_MS) return false;
-    const node = (s.nodeQuery("SELECT last_seen_at, active_job_ids FROM nodes WHERE id=?", [job.target_node_id]))[0];
+    const node = (s.query("SELECT last_seen_at, active_job_ids FROM nodes WHERE id=?", [job.target_node_id]))[0];
     if (!node || !node.last_seen_at) return false;
     if (Date.now() - Date.parse(node.last_seen_at) > NODE_STALE_MS) return false;
     try { return (JSON.parse(node.active_job_ids || "[]") as string[]).includes(job.id); } catch { return false; }
@@ -568,7 +569,7 @@ export class SqliteStore implements IStore {
    *  expiry when the grace applied. */
   private graceExtendNodeJob(s: SqliteStore, job: any, actor: string): string | undefined {
     const leaseExpires = nodeExpiry(NODE_LEASE_SECONDS);
-    const updated = s.nodeQuery(
+    const updated = s.query(
       "UPDATE jobs SET lease_expires=? WHERE id=? AND status='running' RETURNING id",
       [leaseExpires, job.id],
     );
@@ -580,7 +581,7 @@ export class SqliteStore implements IStore {
   sweepExpiredNodeJobs() {
     const now = new Date().toISOString();
     return this.nodeTransaction(s => {
-      const expired = s.nodeQuery(
+      const expired = s.query(
         `SELECT * FROM jobs WHERE type='node' AND status='running' AND lease_expires<=?`, [now]) as any[];
       // Opt-in requeue for retryable kinds; outcome_unknown stays deliberate by default.
       const retry = getDispatcherPolicy().node_retry;
@@ -597,7 +598,7 @@ export class SqliteStore implements IStore {
         try { spec = JSON.parse(job.node_spec || "{}"); } catch {}
         if (retry.max_attempts > 1 && retry.kinds.includes(spec.kind) && s.nodeRetryDepth(job.id) + 1 < retry.max_attempts) {
           successor = `job-${randomUUID().slice(0, 8)}`;
-          s.nodeQuery(
+          s.query(
             `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key,retry_of)
              VALUES (?,?,?,'node','',?,?,?,?)`,
             [successor, job.task_id ?? null, job.agent_id, job.target_node_id, job.node_spec, job.dedupe_key ?? null, job.id],
@@ -605,7 +606,7 @@ export class SqliteStore implements IStore {
           retried.push(successor);
         }
         const reason = successor ? "lease_lost/requeued" : "lease_lost/outcome_unknown";
-        s.nodeQuery(
+        s.query(
           `UPDATE jobs SET status='failed', finished_at=?, outcome_reason=?, lease_expires=NULL WHERE id=?`,
           [now, reason, job.id],
         );
@@ -630,13 +631,13 @@ export class SqliteStore implements IStore {
       const lastPollWrite = this.lastPollWrite.get(principal.node_id) ?? 0;
       if (Date.now() - lastPollWrite >= 1000) {
         this.lastPollWrite.set(principal.node_id, Date.now());
-        s.nodeQuery("UPDATE nodes SET last_seen_at=?, last_poll_at=? WHERE id=?", [now, now, principal.node_id]);
+        s.query("UPDATE nodes SET last_seen_at=?, last_poll_at=? WHERE id=?", [now, now, principal.node_id]);
       }
-      const node = (s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=?", [principal.node_id]))[0];
+      const node = (s.query("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=?", [principal.node_id]))[0];
       if (!node || (node.state !== "approved" && node.state !== "draining")) return nodeError();
       // gh-91: capacity is the node's attested max_concurrency, not 1. Running
       // jobs from any session on this node count against it.
-      const running = s.nodeQuery(
+      const running = s.query(
         "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='running' AND lease_expires>?",
         [principal.node_id, now],
       ) as any[];
@@ -650,7 +651,7 @@ export class SqliteStore implements IStore {
       // Prefer leasing new queued work while capacity remains; fall back to the
       // session's already-running job (idempotent re-delivery after restart).
       const queuedSql = "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1";
-      let queued = running.length < maxConcurrency ? (s.nodeQuery(queuedSql, [principal.node_id]))[0] : undefined;
+      let queued = running.length < maxConcurrency ? (s.query(queuedSql, [principal.node_id]))[0] : undefined;
       // Throttle pull-through matching: the poll retry loop calls us every
       // ~50ms and dispatchToNode costs dozens of synchronous queries — under
       // idle polling it saturated the event loop and starved /health, MCP and
@@ -662,7 +663,7 @@ export class SqliteStore implements IStore {
         // board tasks to this node's live capabilities and form one.
         this.lastDispatchAttempt.set(principal.node_id, Date.now());
         const meta = this.dispatchToNode(s, principal.node_id, node, now);
-        if (meta.formed) queued = (s.nodeQuery(queuedSql, [principal.node_id]))[0];
+        if (meta.formed) queued = (s.query(queuedSql, [principal.node_id]))[0];
         if (!queued) {
           telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", held: !!held, ...matchAttrs(meta) });
           return held ? publicNodeJob(held) : { empty: true, status_code: 204, match: meta };
@@ -672,7 +673,7 @@ export class SqliteStore implements IStore {
       let spec: any = {};
       try { spec = JSON.parse(queued.node_spec || "{}"); } catch { spec = {}; }
       if (!s.nodePolicyAllows(JSON.parse(node.policy_json), spec, node.capabilities_json, node.capabilities_observed_at)) {
-        s.nodeQuery(
+        s.query(
           "UPDATE jobs SET status='failed', finished_at=?, outcome_reason='policy_denied', lease_expires=NULL WHERE id=? AND status='queued'",
           [now, queued.id],
         );
@@ -682,7 +683,7 @@ export class SqliteStore implements IStore {
       const attempt_id = randomUUID();
       const lease_token = randomUUID();
       const lease_expires = nodeExpiry(NODE_LEASE_SECONDS);
-      const updated = s.nodeQuery(
+      const updated = s.query(
         `UPDATE jobs SET status='running', started_at=?, finished_at=NULL, result='',
          runner_id=?, lease_token=?, lease_expires=?, attempt_id=?, session_id=?
          WHERE id=? AND status='queued' RETURNING *`,
@@ -717,10 +718,10 @@ export class SqliteStore implements IStore {
     // gh-256 WIP gate: above review_wip_limit in_review tasks, only review
     // work may dispatch — feature dispatch pauses until the lane drains.
     const inReview = dispatch.review_wip_limit > 0
-      ? Number((s.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
+      ? Number((s.query("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const candidates = s.nodeQuery(
+    const candidates = s.query(
       `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
@@ -743,27 +744,27 @@ export class SqliteStore implements IStore {
     // park that harness — attested quota/readiness can lie (out-of-credits,
     // bad node-local config) and only execution reveals it.
     const avoid = new Set(
-      (s.nodeQuery(
+      (s.query(
         "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND datetime(finished_at) > datetime('now','-15 minutes')",
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
     for (const task of candidates) {
       meta.considered++;
-      const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
+      const claim = (s.query("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
       if (claim && !myAgents.has(claim.agent_id)) { skip("claimed"); continue; }
       if (wipGate && task.type !== "review") { skip("wip_gate"); continue; }
       // Review tasks depend on their subject to prevent reviewing unfinished
       // work — 'in_review' IS the delivered-awaiting-review state, so it
       // satisfies the dep. Otherwise review ↔ subject deadlock (gh-179).
       const depSatisfied = task.type === "review" ? "('done','in_review')" : "('done')";
-      if ((s.nodeQuery(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [task.id]))[0]) { skip("blocked_deps"); continue; }
-      if ((s.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND status IN ('queued','running') LIMIT 1", [task.id]))[0]) { skip("live_job"); continue; }
+      if ((s.query(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [task.id]))[0]) { skip("blocked_deps"); continue; }
+      if ((s.query("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND status IN ('queued','running') LIMIT 1", [task.id]))[0]) { skip("live_job"); continue; }
       // Cooldown: any dispatch-formed job that finished in the last 5 min
       // parks the task. Failure is the obvious case; a 'done' job on a task
       // still open means the agent couldn't complete it via the board —
       // re-dispatching instantly just reruns the same dead-end session.
-      if ((s.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND datetime(finished_at) > datetime('now','-5 minutes') LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
+      if ((s.query("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND datetime(finished_at) > datetime('now','-5 minutes') LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness. Unconstrained,
       // harness_order picks claude first and the claim check then rejects the
@@ -791,7 +792,7 @@ export class SqliteStore implements IStore {
         promptExtra: rubric?.prompt,
       });
       try {
-        s.nodeQuery(
+        s.query(
           `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key)
            VALUES (?,?,?,'node','',?,?,'dispatch:'||?)`,
           [id, task.id, m.agent_id, nodeId, JSON.stringify(spec), task.id],
@@ -831,7 +832,7 @@ export class SqliteStore implements IStore {
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
     const lease_expires = nodeExpiry(NODE_LEASE_SECONDS);
-    const updated = this.nodeQuery(
+    const updated = this.query(
       `UPDATE jobs SET lease_expires=?, result=COALESCE(?,result)
        WHERE id=? AND type='node' AND status='running' AND target_node_id=? AND runner_id=?
        AND session_id=? AND lease_token=? AND lease_expires>? RETURNING id`,
@@ -845,7 +846,7 @@ export class SqliteStore implements IStore {
     // this is the first renew to get through. If the runner is still alive and
     // heartbeating this job as active, the lease is recoverable — re-own it
     // instead of 409ing, so a healthy agent run survives the stall window.
-    const job = (this.nodeQuery(
+    const job = (this.query(
       "SELECT * FROM jobs WHERE id=? AND type='node' AND status='running' AND target_node_id=? AND runner_id=? AND session_id=? AND lease_token=?",
       [jobId, principal.node_id, principal.node_id, sessionId, leaseToken],
     ))[0];
@@ -862,7 +863,7 @@ export class SqliteStore implements IStore {
     const bounded = boundNodeResult(result);
     let taskForReview: string | null = null;
     const res = this.nodeTransaction(s => {
-      const job = (s.nodeQuery("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=?", [jobId, principal.node_id]))[0];
+      const job = (s.query("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=?", [jobId, principal.node_id]))[0];
       if (!job) return nodeError("job lease not owned or expired", 409);
       if (job.lease_token !== leaseToken || job.session_id !== sessionId) return nodeError("job lease not owned or expired", 409);
       const digest = nodeReceiptDigest(job.attempt_id ?? "", status, bounded);
@@ -879,7 +880,7 @@ export class SqliteStore implements IStore {
       const metaObj = resultMetadata != null && typeof resultMetadata === "object" ? resultMetadata as Record<string, unknown> : undefined;
       const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
-      const updated = s.nodeQuery(
+      const updated = s.query(
         `UPDATE jobs SET status=?, result=?, finished_at=?, lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?
          WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>? RETURNING id`,
         [status, bounded, now, digest, status, metadata, jobId, leaseToken, sessionId, now],
@@ -896,9 +897,9 @@ export class SqliteStore implements IStore {
       // artifact, or no evidence at all — goes to 'blocked' (gh-286): out of
       // the dispatch pool but visible and claimable, never fossilized in review.
       if (status === "done" && job.task_id && job.dedupe_key?.startsWith("dispatch:")) {
-        const undelivered = (s.nodeQuery(`SELECT ${undeliveredSql("sqlite")} AS u FROM tasks t WHERE t.id=?`, [job.task_id])[0] as any)?.u;
+        const undelivered = (s.query(`SELECT ${undeliveredSql("sqlite")} AS u FROM tasks t WHERE t.id=?`, [job.task_id])[0] as any)?.u;
         const next = undelivered ? "blocked" : "in_review";
-        const moved = s.nodeQuery(
+        const moved = s.query(
           `UPDATE tasks SET status='${next}', updated_at=datetime('now') WHERE id=? AND status='open' RETURNING id`,
           [job.task_id],
         );
@@ -925,13 +926,13 @@ export class SqliteStore implements IStore {
     const principal = this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
-    this.nodeQuery("UPDATE nodes SET last_seen_at=? WHERE id=?", [now, principal.node_id]);
+    this.query("UPDATE nodes SET last_seen_at=? WHERE id=?", [now, principal.node_id]);
     // The claimed-job set drives gh-192 sweeper grace: persist it whenever the
     // heartbeat carries one (new daemons send the full list; old daemons send
     // active_job_id only). Absent keys leave the last claim in place.
     if (body.active_job_ids !== undefined || body.active_job_id !== undefined) {
       const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : []);
-      this.nodeQuery("UPDATE nodes SET active_job_ids=? WHERE id=?", [JSON.stringify(claimed.slice(0, 32)), principal.node_id]);
+      this.query("UPDATE nodes SET active_job_ids=? WHERE id=?", [JSON.stringify(claimed.slice(0, 32)), principal.node_id]);
     }
     // Liveness doubles as attestation freshness: nodes re-PUT capabilities
     // only when the inventory changes, so a quiet node's observed_at ages past
@@ -939,12 +940,12 @@ export class SqliteStore implements IStore {
     // keep landing. When the heartbeat echoes the stored capabilities_version
     // the node is asserting that inventory is still current — refresh it.
     if (typeof body.capabilities_version === "number" && body.capabilities_version > 0)
-      this.nodeQuery(
+      this.query(
         "UPDATE nodes SET capabilities_observed_at=? WHERE id=? AND capabilities_version=?",
         [now, principal.node_id, body.capabilities_version],
       );
     this.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
-    const [row] = this.nodeQuery("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
+    const [row] = this.query("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
     return { node_id: principal.node_id, server_time: now, ...projectNode(row) };
   }
 
@@ -956,9 +957,9 @@ export class SqliteStore implements IStore {
     const now = new Date().toISOString();
     const inventoryJson = JSON.stringify(parsed.data);
     if (inventoryJson.includes("uw_node_")) return nodeError("invalid inventory", 400);
-    const prior = (this.nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [principal.node_id]))[0];
+    const prior = (this.query("SELECT capabilities_json FROM nodes WHERE id=?", [principal.node_id]))[0];
     this.auditQuotaTransitions(principal.node_id, prior?.capabilities_json, parsed.data.harnesses);
-    this.nodeQuery(
+    this.query(
       "UPDATE nodes SET last_seen_at=?, capabilities_json=?, capabilities_version=?, capabilities_observed_at=? WHERE id=?",
       [now, inventoryJson, version, now, principal.node_id],
     );
@@ -2052,6 +2053,67 @@ export class SqliteStore implements IStore {
       if (job?.task_id) this.notifyWatchers(job.task_id, `job ${jobId} (${job.type}) → ${status}`);
       return { id: jobId, status };
     })();
+  }
+
+  /** Finished jobs the failure watch has not yet classified (see IStore.watchCandidates). */
+  watchCandidates(lookbackMinutes: number, limit: number) {
+    return this.db.prepare(`SELECT j.id, j.task_id, j.type, j.status, j.result, j.outcome_reason, j.agent_spec
+        FROM jobs j JOIN tasks t ON t.id = j.task_id
+        WHERE j.finished_at IS NOT NULL AND j.finished_at >= datetime('now', ?)
+          AND (j.status = 'failed' OR (j.status = 'done' AND t.status != 'done'))
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.entity_type='job' AND e.entity_id=j.id AND e.action='watch_classified')
+        ORDER BY j.finished_at, j.id LIMIT ?`)
+      .all(`-${Math.max(1, Math.floor(lookbackMinutes))} minutes`, limit) as any[];
+  }
+
+  isWatchSkipListed(taskId: string, actor: string | null): boolean {
+    const row = this.db.prepare(`SELECT
+        (SELECT MAX(id) FROM events WHERE entity_type='task' AND entity_id=? AND action='blocked' AND (? IS NULL OR actor=?)) AS blocked_id,
+        (SELECT MAX(id) FROM events WHERE entity_type='task' AND entity_id=? AND action='updated') AS updated_id`)
+      .get(taskId, actor, actor, taskId) as { blocked_id: number | null; updated_id: number | null };
+    return row.blocked_id != null && (row.updated_id == null || row.blocked_id > row.updated_id);
+  }
+
+  blockedTaskSnapshots() {
+    return this.db.prepare(`SELECT t.id, t.title, t.updated_at,
+        COALESCE((SELECT content FROM artifacts a WHERE a.task_id=t.id AND a.kind='blocked' ORDER BY a.created_at DESC LIMIT 1),'') AS content,
+        CASE WHEN NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id
+                             WHERE d.task_id=t.id AND b.status NOT IN ('done','cancelled')) THEN 1 ELSE 0 END AS deps_done,
+        (SELECT MAX(created_at) FROM events e WHERE e.entity_type='task' AND e.entity_id=t.id AND e.action='unblock_reopen') AS last_reopen
+      FROM tasks t WHERE t.status='blocked'`).all() as any[];
+  }
+
+  modelEscalationCandidates(): { id: string; task_id: string; content: string }[] {
+    return this.db.prepare(`SELECT a.id, a.task_id, a.content FROM artifacts a
+        WHERE a.kind='blocked' AND a.task_id IS NOT NULL AND lower(a.content) LIKE '%stronger%model%'
+          AND NOT EXISTS (SELECT 1 FROM events e WHERE e.entity_type='artifact' AND e.entity_id=a.id AND e.action='model_escalated')
+        ORDER BY a.created_at, a.rowid`).all() as any[];
+  }
+
+  latestAgentSpec(taskId: string): string | null {
+    const row = this.db.prepare(`SELECT agent_spec FROM jobs WHERE task_id=? AND type='agent' AND agent_spec IS NOT NULL
+        ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(taskId) as { agent_spec: string } | undefined;
+    return row?.agent_spec ?? null;
+  }
+
+  watchBudgetStats(day: string): { inflight: number; jobs_today: number; halts_notified: string[] } {
+    const row = this.db.prepare(`SELECT
+        (SELECT COUNT(*) FROM jobs WHERE type='agent' AND status IN ('queued','running')) AS inflight,
+        (SELECT COUNT(*) FROM jobs WHERE type='agent' AND substr(created_at,1,10)=?) AS jobs_today`)
+      .get(day) as { inflight: number; jobs_today: number };
+    const halts = this.db.prepare(
+      "SELECT DISTINCT json_extract(data,'$.halted') AS h FROM events WHERE entity_type='watch' AND action='watch_budget_halt' AND entity_id LIKE ?")
+      .all(`${day}:%`) as { h: string }[];
+    return { ...row, halts_notified: halts.map((r) => r.h).filter(Boolean) };
+  }
+
+  watchRateStats(minutes: number): { jobs: number; finished: number; failed: number } {
+    const w = `-${Math.max(1, Math.floor(minutes))} minutes`;
+    return this.db.prepare(`SELECT
+        (SELECT COUNT(*) FROM jobs WHERE type='agent' AND created_at > datetime('now', ?)) AS jobs,
+        (SELECT COUNT(*) FROM jobs WHERE type='agent' AND finished_at > datetime('now', ?) AND status IN ('done','failed')) AS finished,
+        (SELECT COUNT(*) FROM jobs WHERE type='agent' AND finished_at > datetime('now', ?) AND status='failed') AS failed`)
+      .get(w, w, w) as { jobs: number; finished: number; failed: number };
   }
 
   getJob(id: string) {

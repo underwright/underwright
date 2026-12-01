@@ -47,7 +47,7 @@ it('isolates worker MCP reads, identity and allowed mutations; stores only token
   expect(JSON.stringify(await c.callTool({ name: 'claim_task', arguments: {} }))).toContain('mine');
   expect(JSON.stringify(await c.callTool({ name: 'post_artifact', arguments: { kind: 'note', content: 'local' } }))).toContain('art-');
   expect(f.store.listArtifacts('other')).toEqual([]);
-  expect(JSON.stringify((f.store as any).nodeQuery('SELECT * FROM node_workers'))).not.toContain(f.issued.token);
+  expect(JSON.stringify((f.store as any).query('SELECT * FROM node_workers'))).not.toContain(f.issued.token);
   expect(JSON.stringify(f.store.auditLog(100))).not.toContain(f.issued.token);
   for (const path of ['/mcp', '/board', '/nodes/v1/session']) {
     expect((await f.post(path, { version: 1 }, f.issued.token)).status).toBe(401);
@@ -71,9 +71,9 @@ it('scoped completion and release suppress dispatcher assignments', async () => 
 });
 it.each(['lease', 'session', 'attempt', 'finish', 'revoke'])('fences worker credentials after %s changes', async reason => {
   const f = await fixture();
-  if (reason === 'lease') (f.store as any).nodeQuery('UPDATE jobs SET lease_expires=? WHERE id=?', ['2000-01-01T00:00:00Z', f.job.id]);
+  if (reason === 'lease') (f.store as any).query('UPDATE jobs SET lease_expires=? WHERE id=?', ['2000-01-01T00:00:00Z', f.job.id]);
   if (reason === 'session') f.store.startNodeSession(f.node.token);
-  if (reason === 'attempt') (f.store as any).nodeQuery('UPDATE jobs SET attempt_id=? WHERE id=?', ['new', f.job.id]);
+  if (reason === 'attempt') (f.store as any).query('UPDATE jobs SET attempt_id=? WHERE id=?', ['new', f.job.id]);
   if (reason === 'finish') f.store.finishNodeJob(f.node.token, f.session.session_id, f.job.id, f.job.lease_token, 'done', 'ok');
   if (reason === 'revoke') f.store.revokeNode(f.node.node_id, 'admin');
   expect((await f.post('/worker/mcp', {}, f.issued.token)).status).toBe(401);
@@ -82,7 +82,7 @@ it('reserves task/agent launches despite client dedupe changes and denies stale/
   const f = await fixture();
   expect(f.store.submitNodeTask({ ...f.args, dedupe_key: 'different' }).id).toBe(f.submitted.id);
   const next = { ...f.args, agent_id: 'another' };
-  (f.store as any).nodeQuery('UPDATE nodes SET capabilities_observed_at=?', ['2000-01-01T00:00:00Z']);
+  (f.store as any).query('UPDATE nodes SET capabilities_observed_at=?', ['2000-01-01T00:00:00Z']);
   expect(f.store.submitNodeTask(next).error).toContain('fresh ready');
   f.store.putNodeCapabilities(f.node.token, f.session.session_id, 2, { harnesses: [{ id: 'fixture', installed: true, auth_status: 'missing' }] });
   expect(f.store.submitNodeTask(next).error).toContain('fresh ready');

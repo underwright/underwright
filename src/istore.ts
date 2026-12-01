@@ -63,6 +63,26 @@ export interface IntakeTaskRow {
   evidence_count: number;
 }
 
+/** Finished-job row the failure watch classifies (gh-322). */
+export interface WatchCandidate {
+  id: string; task_id: string; type: string; status: string;
+  result: string; outcome_reason: string | null;
+  /** agent_spec JSON of the job — the quota-failover path needs it to resubmit. */
+  agent_spec: string | null;
+}
+
+/** Per-task row for the unblock watch pass (gh-322). */
+export interface BlockedTaskSnapshot {
+  id: string; title: string; updated_at: string | Date; content: string;
+  deps_done: number; last_reopen: string | Date | null;
+}
+
+/** Agent-job counts for the watch budget gate (gh-322). */
+export interface WatchBudgetStats { inflight: number; jobs_today: number; halts_notified: string[] }
+
+/** Agent-job counts inside a rolling window for the rate/failure brake (gh-322). */
+export interface WatchRateStats { jobs: number; finished: number; failed: number }
+
 export interface DigestArgs {
   since?: string;
   to_agent?: string;
@@ -171,6 +191,32 @@ export interface IStore {
   finishJob(jobId: string, status: "done" | "failed", result: string, agentId: string, token: string): Awaitable<any>;
   renewJob(jobId: string, agentId: string, token: string, ttlSeconds?: number, result?: string): Awaitable<any>;
   getJob(id: string): Awaitable<any>;
+  /**
+   * Dialect-aware escape hatch (gh-322): raw SQL with `?` placeholders,
+   * translated per backend (`?` → `$n` on Postgres). Callers outside the store
+   * layer must use this instead of touching driver handles (`.db.prepare`,
+   * `.sql`). Prefer a named method — raw SQL is for ops tooling the interface
+   * does not cover yet, and is not portable beyond ANSI SQL + `?` params.
+   */
+  query(sql: string, params?: unknown[]): Awaitable<any[]>;
+  /** Finished jobs the failure watch has not yet classified (see watch producer). */
+  watchCandidates(lookbackMinutes: number, limit: number): Awaitable<WatchCandidate[]>;
+  /**
+   * True while the task's latest `blocked` event is newer than its latest
+   * `updated` event. `actor` narrows to blocked events by that actor; null
+   * counts any actor.
+   */
+  isWatchSkipListed(taskId: string, actor: string | null): Awaitable<boolean>;
+  /** Snapshot of every blocked task for the unblock pass. */
+  blockedTaskSnapshots(): Awaitable<BlockedTaskSnapshot[]>;
+  /** Blocked artifacts the model router has not handled (needs-stronger-model). */
+  modelEscalationCandidates(): Awaitable<{ id: string; task_id: string; content: string }[]>;
+  /** agent_spec JSON of the task's most recent agent job, or null. */
+  latestAgentSpec(taskId: string): Awaitable<string | null>;
+  /** Agent-job counts for the watch budget gate: in flight now, created on `day` (UTC YYYY-MM-DD), halts already notified. */
+  watchBudgetStats(day: string): Awaitable<WatchBudgetStats>;
+  /** Agent-job counts inside a rolling window for the rate/failure brake. */
+  watchRateStats(minutes: number): Awaitable<WatchRateStats>;
   board(): Awaitable<any>;
   digest(args?: string | DigestArgs): Awaitable<DigestResult>;
   /** All tasks with claim + evidence counts, for the intake digest (gh-292). Read-only. */
