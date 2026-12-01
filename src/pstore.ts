@@ -600,7 +600,14 @@ export class PgStore implements IStore {
         this.lastPollWrite.set(principal.node_id, Date.now());
         await s.nodeQuery("UPDATE nodes SET last_seen_at=now(), last_poll_at=now() WHERE id=?", [principal.node_id]);
       }
-      const node = (await s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=?", [principal.node_id]))[0];
+      // gh-251: lock the node row unconditionally before counting running jobs.
+      // Locking only the running-job rows does not stop a concurrent poll from
+      // leasing a new row — two slots under READ COMMITTED both count
+      // running<max and SKIP LOCKED hands each a different queued row. The
+      // node row lock serializes the whole capacity check + lease (and the
+      // pull-through dispatchToNode below) per node; the throttled
+      // last_poll_at write above no longer provides that serialization.
+      const node = (await s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=? FOR UPDATE", [principal.node_id]))[0];
       if (!node || (node.state !== "approved" && node.state !== "draining")) return nodeError();
       // gh-91: capacity is the node's attested max_concurrency, not 1.
       const running = (await s.nodeQuery(
