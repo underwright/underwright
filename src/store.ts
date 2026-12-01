@@ -1111,6 +1111,15 @@ export class SqliteStore implements IStore {
       if (!cols.has("active_job_ids")) this.db.exec("ALTER TABLE nodes ADD COLUMN active_job_ids TEXT;");
       this.db.exec("PRAGMA user_version = 12;");
     }
+    if (v < 13) {
+      // v13: cluster batching key on tasks, set from cluster:<name> labels by
+      // github sync (gh-171) and consumed by shared-branch batching (gh-85).
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('tasks')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
+      this.db.exec("PRAGMA user_version = 13;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1193,15 +1202,15 @@ export class SqliteStore implements IStore {
     if (invalid) return { error: invalid };
     this.db
       .prepare(
-        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         id, a.title, a.description ?? "", a.spec_ref ?? null,
         JSON.stringify(a.ac_ids ?? []), a.priority ?? 2,
         JSON.stringify(a.ownership ?? {}), a.created_by ?? "human",
         a.type ?? "feature", a.severity ?? "normal", a.estimate ?? "",
-        linked.reviewOf, a.review_kind ?? null
+        linked.reviewOf, a.review_kind ?? null, a.cluster ?? ""
       );
     this.replaceDependencies(id, a.blocked_by ?? []);
     this.log("task", id, "created", a.created_by ?? "human", a);
@@ -1270,7 +1279,7 @@ export class SqliteStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const sets: string[] = [];
     const vals: any[] = [];
-    for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate"] as const) {
+    for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate", "priority", "cluster"] as const) {
       if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push("ac_ids=?"); vals.push(JSON.stringify(patch.ac_ids)); }

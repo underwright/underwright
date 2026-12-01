@@ -16,6 +16,7 @@ export interface CreateTaskArgs {
   type?: TaskType;
   severity?: "low" | "normal" | "high" | "critical";
   estimate?: "S" | "M" | "L" | "";
+  cluster?: string;    // batching key for shared-branch clustering (gh-85); usually from a cluster:<name> label
   template?: string;   // task template id — expands AC scaffold, type, DoR checklist
   review_of?: string;  // subject task; creates a review task linked to it
   review_kind?: "code" | "design";

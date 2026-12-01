@@ -110,6 +110,8 @@ Rules of engagement:
       .describe("code waits on the subject; design does not. Defaults from the subject type."),
     severity: z.enum(["low", "normal", "high", "critical"]).optional(),
     estimate: z.enum(["S", "M", "L"]).optional().describe("effort in agent-sessions"),
+    cluster: z.string().optional()
+      .describe("batching key for shared-branch clustering (gh-85); github sync sets it from cluster:<name> labels"),
     template: z.string().optional()
       .describe("task template id — expands AC scaffold, type, and a DoR checklist (builtin: feature/bug/architecture/tdd, or policy-defined)"),
     created_by: z.string().optional(),
@@ -129,6 +131,7 @@ Rules of engagement:
     type: z.enum(["feature", "bug", "deploy", "architecture", "docs", "tdd", "triage", "review"]).optional(),
     severity: z.enum(["low", "normal", "high", "critical"]).optional(),
     estimate: z.enum(["S", "M", "L"]).optional(),
+    cluster: z.string().optional().describe("batching key for shared-branch clustering (gh-85); \"\" clears it"),
   }, async (a) => {
     const { task_id, actor, ...patch } = a;
     return text(await store.updateTask(task_id, patch, actor ?? "unknown"));

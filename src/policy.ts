@@ -56,6 +56,80 @@ export interface AutoMergeRule {
   delete_branch?: boolean;
 }
 
+/** Per-repo GitHub label → task field mapping (policy `github_labels`, keyed
+ *  "owner/name" with "*" fallback). Fields absent from an entry inherit the
+ *  defaults, so a repo can override just its estimate table. */
+export interface GithubLabelRule {
+  /** label (lowercase) → effort estimate S|M|L. */
+  estimate?: Record<string, string>;
+  /** label (lowercase) → board priority 0–4. */
+  priority?: Record<string, number>;
+  /** label (lowercase) → task type, applied only while the task type is the schema default. */
+  type?: Record<string, string>;
+  /** label prefix whose suffix becomes the task's cluster batching key (gh-85). */
+  cluster_prefix?: string;
+}
+
+export const DEFAULT_GITHUB_LABEL_RULE: Required<GithubLabelRule> = {
+  estimate: { "sp-1": "S", "sp-2": "S", "sp-3": "M", "sp-5": "M", "sp-8": "L", "sp-13": "L" },
+  priority: { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4 },
+  type: { bug: "bug", "tech-debt": "tech-debt", security: "security", docs: "docs", feature: "feature" },
+  cluster_prefix: "cluster:",
+};
+
+/** Resolve the label mapping for a repo slug — repo entry wins over "*",
+ *  field-level fallback to the defaults. Malformed blocks yield the defaults. */
+export function getGithubLabelRule(repo: string | null, policy: Policy = loadPolicy()): Required<GithubLabelRule> {
+  const table = policy.github_labels;
+  const entry =
+    (table && typeof table === "object" ? ((repo ? table[repo] : undefined) ?? table["*"]) : undefined) ?? {};
+  return {
+    estimate: entry.estimate && typeof entry.estimate === "object" ? entry.estimate : DEFAULT_GITHUB_LABEL_RULE.estimate,
+    priority: entry.priority && typeof entry.priority === "object" ? entry.priority : DEFAULT_GITHUB_LABEL_RULE.priority,
+    type: entry.type && typeof entry.type === "object" ? entry.type : DEFAULT_GITHUB_LABEL_RULE.type,
+    cluster_prefix: typeof entry.cluster_prefix === "string" ? entry.cluster_prefix : DEFAULT_GITHUB_LABEL_RULE.cluster_prefix,
+  };
+}
+
+export interface LabelTaskFields {
+  estimate?: "S" | "M" | "L";
+  priority?: number;
+  type?: string;
+  cluster?: string;
+}
+
+/** Map issue labels to task fields. A field absent from the result means the
+ *  labels carry no opinion — callers must not clear existing values for it. */
+export function labelsToTaskFields(
+  labels: unknown,
+  rule: Required<GithubLabelRule> = DEFAULT_GITHUB_LABEL_RULE
+): LabelTaskFields {
+  const names = (Array.isArray(labels) ? labels : [])
+    .map((l: any) => (typeof l === "string" ? l : typeof l?.name === "string" ? l.name : ""))
+    .filter((n: string) => n.length > 0);
+  const out: LabelTaskFields = {};
+  const clusterPrefix = rule.cluster_prefix.toLowerCase();
+  for (const name of names) {
+    const key = name.toLowerCase();
+    if (out.estimate === undefined && rule.estimate[key] !== undefined) {
+      const v = String(rule.estimate[key]).toUpperCase();
+      if (v === "S" || v === "M" || v === "L") out.estimate = v;
+    }
+    if (out.priority === undefined && rule.priority[key] !== undefined) {
+      const p = Number(rule.priority[key]);
+      if (Number.isInteger(p) && p >= 0 && p <= 4) out.priority = p;
+    }
+    if (out.type === undefined && rule.type[key]) {
+      out.type = String(rule.type[key]);
+    }
+    if (out.cluster === undefined && clusterPrefix && key.startsWith(clusterPrefix)) {
+      const suffix = name.slice(clusterPrefix.length).trim();
+      if (suffix) out.cluster = suffix;
+    }
+  }
+  return out;
+}
+
 /** How review tasks are handed to someone other than the implementer. */
 export interface ReviewRoutingRule {
   /** Dispatch only to a different harness when one is known. Default true. */
@@ -213,6 +287,9 @@ export interface Policy {
   /** Per-repo rubrics keyed "owner/name" (resolved from task.spec_ref), "*"
    *  fallback. Prompt injection + DoD merge + auto-review — see RubricRule. */
   rubrics?: Record<string, RubricRule>;
+  /** Per-repo GitHub label → task field mapping keyed "owner/name", "*"
+   *  fallback. Drives estimate/priority/type/cluster on issue sync. */
+  github_labels?: Record<string, GithubLabelRule>;
   /** Per-agent preferred harness+backend for agent jobs, plus the omnigent
    *  coverage table. Exact agent_id wins over "*". */
   harness_matrix?: HarnessMatrixRule;
