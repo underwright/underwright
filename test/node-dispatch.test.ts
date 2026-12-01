@@ -323,7 +323,7 @@ it("dispatch forms jobs across free concurrency slots, not just one", async () =
 
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(t1.id);                          // priority order
-  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.task_id).toBe(t2.id);                          // slot 2 dispatches next task
   const j3 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id, j2.id]);
   expect(j3.empty).toBe(true);                             // both live → nothing left
@@ -508,7 +508,7 @@ it("a successful job clears observed provider exhaustion", async () => {
   const t1 = await store.createTask(task());
   const t2 = await store.createTask(task());
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
-  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.agent_id).toBe("claude@box");
   await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", "402 Payment Required: usage balance exhausted");
   await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "done", "all good");
@@ -607,6 +607,38 @@ it("heartbeat refreshes capabilities_observed_at for a quiet node", async () => 
   const row = store.db.prepare("SELECT capabilities_observed_at FROM nodes WHERE id=?").get(node.node_id ?? hb.node_id) as { capabilities_observed_at: string };
   expect(Date.parse(row.capabilities_observed_at)).toBeGreaterThan(Date.now() - 60_000);
 });
+
+// gh-250: a slot whose /finish failed transiently drops the job from its
+// held_job_ids. The next poll must re-deliver that held job (so the journaled
+// outcome gets reported) rather than lease new queued work while capacity
+// remains — otherwise the lease silently expires and the result is lost.
+it("re-delivers a held job after a failed finish instead of leasing new work (gh-250)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);                                // max_concurrency 4 → capacity remains
+  const sid = node.session.session_id;
+  const tx = await store.createTask(task({ title: "X" }));
+  const x = await store.pollNodeJob(node.token, sid, 0);
+  expect(x.task_id).toBe(tx.id);
+  const ty = await store.createTask(task({ title: "Y" }));  // new work is available
+
+  // Positive: the slot ran X, /finish 5xx'd, X left activeJobs → the next poll
+  // carries no held ids. X comes back on the same lease; Y is not leased.
+  const redelivered = await store.pollNodeJob(node.token, sid, 0, undefined, []);
+  expect(redelivered.id).toBe(x.id);
+  expect(redelivered.lease_token).toBe(x.lease_token);
+  const done = await store.finishNodeJob(node.token, sid, x.id, redelivered.lease_token, "done", "journaled result");
+  expect(done.error).toBeUndefined();
+  expect(store.getJob(x.id).status).toBe("done");
+
+  // Negative: a slot still holding a job excludes it via held_job_ids, so
+  // another slot leases new work instead of livelocking on the held job.
+  const y = await store.pollNodeJob(node.token, sid, 0);
+  expect(y.task_id).toBe(ty.id);
+  const tz = await store.createTask(task({ title: "Z" }));
+  const z = await store.pollNodeJob(node.token, sid, 0, undefined, [y.id]);
+  expect(z.task_id).toBe(tz.id);
+  expect(z.id).not.toBe(y.id);
 
 it("review-first: a review task outranks an older open feature (gh-255)", async () => {
   const { store } = fixture();
