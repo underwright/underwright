@@ -299,7 +299,7 @@ function combineStops(...stops: Array<() => Promise<void>>) {
 
 export async function serve(dbPath: string) {
   const { server, store } = createServer(await openStore(dbPath));
-  const stopSweeper = combineStops(startLeaseSweeper(store), startStarvationMonitor(store));
+  const stopSweeper = startLeaseSweeper(store);
   const onEnd = () => { void server.close(); };
   server.server.onclose = () => {
     process.stdin.off("end", onEnd);
@@ -325,6 +325,8 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
+  // gh-275: starvation alerting runs only on the shared control plane, not
+  // per-agent stdio servers.
   const stopSweeper = combineStops(startLeaseSweeper(store), startStarvationMonitor(store));
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
