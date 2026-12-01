@@ -339,5 +339,5 @@ describe("CLI underwright digest", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30000);
 });

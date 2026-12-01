@@ -56,6 +56,80 @@ export interface AutoMergeRule {
   delete_branch?: boolean;
 }
 
+/** Per-repo GitHub label → task field mapping (policy `github_labels`, keyed
+ *  "owner/name" with "*" fallback). Fields absent from an entry inherit the
+ *  defaults, so a repo can override just its estimate table. */
+export interface GithubLabelRule {
+  /** label (lowercase) → effort estimate S|M|L. */
+  estimate?: Record<string, string>;
+  /** label (lowercase) → board priority 0–4. */
+  priority?: Record<string, number>;
+  /** label (lowercase) → task type, applied only while the task type is the schema default. */
+  type?: Record<string, string>;
+  /** label prefix whose suffix becomes the task's cluster batching key (gh-85). */
+  cluster_prefix?: string;
+}
+
+export const DEFAULT_GITHUB_LABEL_RULE: Required<GithubLabelRule> = {
+  estimate: { "sp-1": "S", "sp-2": "S", "sp-3": "M", "sp-5": "M", "sp-8": "L", "sp-13": "L" },
+  priority: { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4 },
+  type: { bug: "bug", "tech-debt": "tech-debt", security: "security", docs: "docs", feature: "feature" },
+  cluster_prefix: "cluster:",
+};
+
+/** Resolve the label mapping for a repo slug — repo entry wins over "*",
+ *  field-level fallback to the defaults. Malformed blocks yield the defaults. */
+export function getGithubLabelRule(repo: string | null, policy: Policy = loadPolicy()): Required<GithubLabelRule> {
+  const table = policy.github_labels;
+  const entry =
+    (table && typeof table === "object" ? ((repo ? table[repo] : undefined) ?? table["*"]) : undefined) ?? {};
+  return {
+    estimate: entry.estimate && typeof entry.estimate === "object" ? entry.estimate : DEFAULT_GITHUB_LABEL_RULE.estimate,
+    priority: entry.priority && typeof entry.priority === "object" ? entry.priority : DEFAULT_GITHUB_LABEL_RULE.priority,
+    type: entry.type && typeof entry.type === "object" ? entry.type : DEFAULT_GITHUB_LABEL_RULE.type,
+    cluster_prefix: typeof entry.cluster_prefix === "string" ? entry.cluster_prefix : DEFAULT_GITHUB_LABEL_RULE.cluster_prefix,
+  };
+}
+
+export interface LabelTaskFields {
+  estimate?: "S" | "M" | "L";
+  priority?: number;
+  type?: string;
+  cluster?: string;
+}
+
+/** Map issue labels to task fields. A field absent from the result means the
+ *  labels carry no opinion — callers must not clear existing values for it. */
+export function labelsToTaskFields(
+  labels: unknown,
+  rule: Required<GithubLabelRule> = DEFAULT_GITHUB_LABEL_RULE
+): LabelTaskFields {
+  const names = (Array.isArray(labels) ? labels : [])
+    .map((l: any) => (typeof l === "string" ? l : typeof l?.name === "string" ? l.name : ""))
+    .filter((n: string) => n.length > 0);
+  const out: LabelTaskFields = {};
+  const clusterPrefix = rule.cluster_prefix.toLowerCase();
+  for (const name of names) {
+    const key = name.toLowerCase();
+    if (out.estimate === undefined && rule.estimate[key] !== undefined) {
+      const v = String(rule.estimate[key]).toUpperCase();
+      if (v === "S" || v === "M" || v === "L") out.estimate = v;
+    }
+    if (out.priority === undefined && rule.priority[key] !== undefined) {
+      const p = Number(rule.priority[key]);
+      if (Number.isInteger(p) && p >= 0 && p <= 4) out.priority = p;
+    }
+    if (out.type === undefined && rule.type[key]) {
+      out.type = String(rule.type[key]);
+    }
+    if (out.cluster === undefined && clusterPrefix && key.startsWith(clusterPrefix)) {
+      const suffix = name.slice(clusterPrefix.length).trim();
+      if (suffix) out.cluster = suffix;
+    }
+  }
+  return out;
+}
+
 /** How review tasks are handed to someone other than the implementer. */
 export interface ReviewRoutingRule {
   /** Dispatch only to a different harness when one is known. Default true. */
@@ -161,6 +235,61 @@ export interface DispatchRule {
   workspaces?: Record<string, string>;
   harness_order?: string[];
   free_fallback?: string[];
+  scoring?: Partial<DispatchScoring>;
+  /** gh-332: launch-agent wall-clock budget in seconds per task estimate
+   *  tier (S/M/L/XL). Merged over LAUNCH_TIMEOUT_DEFAULTS. The node config's
+   *  `timeoutMs` remains the operator ceiling the spec cannot exceed. */
+  timeouts?: Record<string, number>;
+  /** Consider review tasks before new work when forming pull-through jobs.
+   *  Default on — the review lane should drain ahead of the open pool. */
+  review_first?: boolean;
+  /** Backpressure: above this many in_review tasks, only review work
+   *  dispatches — implementers wait for validators. 0 = gate off. */
+  review_wip_limit?: number;
+}
+
+/** gh-175: weights for ranking eligible tasks at dispatch. Higher score
+ *  dispatches first: score = -priority·priority_weight
+ *  + direct_dependents·(unfinished tasks this one blocks)
+ *  + transitive_dependents·(unfinished tasks downstream of it, any depth)
+ *  + age_per_day·(days since updated_at) + review_boost (type 'review').
+ *  Equal scores fall back to priority, then FIFO on updated_at. */
+export interface DispatchScoring {
+  priority_weight: number;
+  direct_dependents: number;
+  transitive_dependents: number;
+  age_per_day: number;
+  review_boost: number;
+}
+
+export const DEFAULT_DISPATCH_SCORING: DispatchScoring = {
+  priority_weight: 10,
+  direct_dependents: 1,
+  transitive_dependents: 0,
+  age_per_day: 1,
+  review_boost: 2,
+};
+
+export function dispatchScoring(raw: unknown): DispatchScoring {
+  const out = { ...DEFAULT_DISPATCH_SCORING };
+  if (raw && typeof raw === "object")
+    for (const k of Object.keys(out) as (keyof DispatchScoring)[]) {
+      const v = (raw as Record<string, unknown>)[k];
+      if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+    }
+  return out;
+}
+
+export interface GithubSyncRule {
+  enabled?: boolean;
+  interval_minutes?: number;
+  repos?: string[];
+}
+
+export interface GithubSyncPolicy {
+  enabled: boolean;
+  interval_minutes: number;
+  repos: string[];
 }
 
 export interface ModelRoutingRule {
@@ -185,6 +314,7 @@ export interface Policy {
   automerge?: boolean | string[] | Record<string, boolean | AutoMergeRule>;
   dispatcher?: DispatcherRule;
   dispatch?: DispatchRule;
+  github_sync?: GithubSyncRule;
   model_routing?: ModelRoutingRule;
   human_notify?: string | HumanNotifyRule;
   "human-notify"?: string | HumanNotifyRule;
@@ -194,6 +324,9 @@ export interface Policy {
   /** Per-repo rubrics keyed "owner/name" (resolved from task.spec_ref), "*"
    *  fallback. Prompt injection + DoD merge + auto-review — see RubricRule. */
   rubrics?: Record<string, RubricRule>;
+  /** Per-repo GitHub label → task field mapping keyed "owner/name", "*"
+   *  fallback. Drives estimate/priority/type/cluster on issue sync. */
+  github_labels?: Record<string, GithubLabelRule>;
   /** Per-agent preferred harness+backend for agent jobs, plus the omnigent
    *  coverage table. Exact agent_id wins over "*". */
   harness_matrix?: HarnessMatrixRule;
@@ -245,6 +378,25 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
       kinds: Array.isArray(retry?.kinds) ? retry.kinds.filter(k => typeof k === "string") : [],
       max_attempts: Math.max(0, Math.floor(Number(retry?.max_attempts) || 0)),
     },
+  };
+}
+
+export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPolicy {
+  const raw = policy.github_sync;
+  if (!raw || typeof raw !== "object") {
+    return { enabled: false, interval_minutes: 60, repos: [] };
+  }
+  const repos = Array.isArray(raw.repos)
+    ? [...new Set(raw.repos
+        .filter((repo): repo is string => typeof repo === "string")
+        .map(repo => repo.trim())
+        .filter(repo => /^[\w.-]+\/[\w.-]+$/.test(repo)))]
+    : [];
+  const minutes = Number(raw.interval_minutes);
+  return {
+    enabled: raw.enabled === true && repos.length > 0,
+    interval_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 60,
+    repos,
   };
 }
 
@@ -586,16 +738,40 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 }
 
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
-export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<DispatchRule> & { workspaces: Record<string, string> } {
+export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [] };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {} };
   return {
     enabled: d.enabled !== false,
     default_workspace: typeof d.default_workspace === "string" ? d.default_workspace : "",
     workspaces: d.workspaces && typeof d.workspaces === "object" ? d.workspaces : {},
     harness_order: Array.isArray(d.harness_order) ? d.harness_order.filter(h => typeof h === "string") : [],
     free_fallback: Array.isArray(d.free_fallback) ? d.free_fallback.filter(h => typeof h === "string") : ["devin", "cmdc", "command-code", "opencode"],
+    scoring: dispatchScoring(d.scoring),
+    review_first: d.review_first !== false,
+    review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
+    timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
   };
+}
+
+/** gh-332 defaults: S 30m, M 1h, L 2h, XL 4h. Unknown estimates get M. */
+export const LAUNCH_TIMEOUT_DEFAULTS: Readonly<Record<string, number>> = { S: 1800, M: 3600, L: 7200, XL: 14400 };
+/** Protocol ceiling for node_spec.timeout_seconds (node-protocol schema max). */
+export const LAUNCH_TIMEOUT_MAX_SECONDS = 14400;
+
+/** Seconds a launch-agent job for a task of this estimate may run. */
+export function launchTimeoutSeconds(estimate: string | null | undefined, policy: Policy = loadPolicy()): number {
+  const raw = policy.dispatch?.timeouts;
+  const table: Record<string, number> = { ...LAUNCH_TIMEOUT_DEFAULTS };
+  if (raw && typeof raw === "object") {
+    for (const [k, v] of Object.entries(raw)) {
+      const n = Math.floor(Number(v));
+      if (Number.isFinite(n) && n > 0) table[k.toUpperCase()] = n;
+    }
+  }
+  const key = String(estimate ?? "").toUpperCase();
+  const secs = table[key] ?? table.M ?? LAUNCH_TIMEOUT_DEFAULTS.M;
+  return Math.max(60, Math.min(LAUNCH_TIMEOUT_MAX_SECONDS, secs));
 }
 
 export function getModelRouting(policy: Policy = loadPolicy()): Required<Omit<ModelRoutingRule, "rules" | "models" | "flags">> & Pick<ModelRoutingRule, "rules" | "models" | "flags"> {

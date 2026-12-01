@@ -15,7 +15,9 @@ export interface ProviderIssue {
 export interface ProviderRow {
   id: string;
   nodes: number;           // nodes attesting it installed
-  ready: number;           // installed + auth ready + quota allows
+  ready: number;           // installed + auth ready + quota allows + smoke not failed
+  proven: number;          // nodes whose last smoke job through this harness passed (gh-288)
+  smoke_failed: number;    // nodes whose last smoke job failed — present but not runnable
   exhausted: number;       // nodes declaring quota exhausted
   resets_at: string | null; // nearest future reset among exhausted entries
   jobs_6h: { done: number; failed: number; other: number };
@@ -31,6 +33,9 @@ export function classifyFailure(result: string | null | undefined): IssueKind {
   if (/hit your .*limit|rate.?limit|usage.?limit|429|too many requests/i.test(r)) return "rate_limit";
   if (/\b401\b|unauthorized|invalid (api )?key|authentication failed/i.test(r)) return "auth";
   if (/unknown option|a value is required|REPL-only|requires the|missing .*package|command not found/i.test(r)) return "config";
+  // gh-288: unattended tool-permission refusals — the CLI ran, but its
+  // configured args never granted tool use. Fix is node config, not auth.
+  if (/haven'?t granted|requested permissions?|requires? (your )?approval|permission (was |is )?denied|not (been )?(granted|allowed) (permission )?to use|dangerously-skip-permissions|--allow-all-tools|approve (this|the) (tool|command|edit)/i.test(r)) return "config";
   if (/aborted|timed out|outcome_unknown/i.test(r)) return "aborted";
   return "other";
 }
@@ -73,7 +78,7 @@ function excerpt(result: string): string {
 const harnessOf = (agentId: string) => agentId.split("@")[0];
 
 export function aggregateProviders(
-  nodes: Array<{ name?: string; harnesses?: Array<{ id: string; installed?: boolean; auth_status?: string; quota?: { state?: string; resets_at?: string } }> }>,
+  nodes: Array<{ name?: string; harnesses?: Array<{ id: string; installed?: boolean; auth_status?: string; quota?: { state?: string; resets_at?: string }; smoke?: { ok?: boolean; at?: string; kind?: string; detail?: string } }> }>,
   failures: Array<{ agent_id: string; result?: string; finished_at?: string }>,
   jobCounts: Array<{ agent_id: string; status: string; n: number }>,
   now = Date.now(),
@@ -81,13 +86,32 @@ export function aggregateProviders(
   const map = new Map<string, ProviderRow>();
   const row = (id: string) => {
     let r = map.get(id);
-    if (!r) { r = { id, nodes: 0, ready: 0, exhausted: 0, resets_at: null, jobs_6h: { done: 0, failed: 0, other: 0 }, issues: [] }; map.set(id, r); }
+    if (!r) { r = { id, nodes: 0, ready: 0, proven: 0, smoke_failed: 0, exhausted: 0, resets_at: null, jobs_6h: { done: 0, failed: 0, other: 0 }, issues: [] }; map.set(id, r); }
     return r;
   };
+
+  const issueByProvider = new Map<string, Map<IssueKind, ProviderIssue>>();
+  const addIssue = (id: string, kind: IssueKind, at: string | null, msg: string) => {
+    let kinds = issueByProvider.get(id);
+    if (!kinds) { kinds = new Map(); issueByProvider.set(id, kinds); }
+    const cur = kinds.get(kind) ?? { kind, count: 0, last_at: null, last_msg: "" };
+    cur.count++;
+    if (!cur.last_at || (at ?? "") > cur.last_at) { cur.last_at = at; cur.last_msg = msg; }
+    kinds.set(kind, cur);
+  };
+  const KINDS: IssueKind[] = ["billing", "rate_limit", "auth", "config", "aborted", "other"];
 
   for (const node of nodes) {
     for (const h of node.harnesses ?? []) {
       if (!h.installed) continue;
+      const smokeFailed = h.smoke?.ok === false;
+      if (h.smoke?.ok === true) row(h.id).proven++;
+      if (smokeFailed) {
+        // Attestation-time failure: surfaces before any real job burns on it.
+        row(h.id).smoke_failed++;
+        const kind = (KINDS as string[]).includes(h.smoke!.kind ?? "") ? h.smoke!.kind as IssueKind : "other";
+        addIssue(h.id, kind, h.smoke!.at ?? null, `smoke failed on ${node.name ?? "node"}: ${h.smoke!.detail ?? ""}`.slice(0, 90));
+      }
       const r = row(h.id);
       r.nodes++;
       const quotaState = h.quota?.state ?? "unknown";
@@ -97,7 +121,8 @@ export function aggregateProviders(
         r.exhausted++;
         if (Number.isFinite(resets) && resets > now && (!r.resets_at || resets < Date.parse(r.resets_at))) r.resets_at = h.quota!.resets_at!;
       }
-      if (h.auth_status === "ready" && quotaOk) r.ready++;
+      const smokeBlocks = smokeFailed && h.smoke!.kind !== "billing" && h.smoke!.kind !== "rate_limit";
+      if (h.auth_status === "ready" && quotaOk && !smokeBlocks) r.ready++;
     }
   }
 
@@ -108,16 +133,8 @@ export function aggregateProviders(
     else r.jobs_6h.other += j.n;
   }
 
-  const issueByProvider = new Map<string, Map<IssueKind, ProviderIssue>>();
   for (const f of failures) {
-    const id = harnessOf(f.agent_id);
-    const kind = classifyFailure(f.result);
-    let kinds = issueByProvider.get(id);
-    if (!kinds) { kinds = new Map(); issueByProvider.set(id, kinds); }
-    const cur = kinds.get(kind) ?? { kind, count: 0, last_at: null, last_msg: "" };
-    cur.count++;
-    if (!cur.last_at || (f.finished_at ?? "") > cur.last_at) { cur.last_at = f.finished_at ?? null; cur.last_msg = excerpt(f.result ?? ""); }
-    kinds.set(kind, cur);
+    addIssue(harnessOf(f.agent_id), classifyFailure(f.result), f.finished_at ?? null, excerpt(f.result ?? ""));
   }
   const sev: IssueKind[] = ["billing", "rate_limit", "auth", "config", "aborted", "other"];
   for (const [id, kinds] of issueByProvider) {

@@ -9,6 +9,7 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { IStore } from "./istore.js";
+import { getGithubLabelRule, labelsToTaskFields, loadPolicy } from "./policy.js";
 
 export const WEBHOOK_PATH = "/github/webhook";
 export const WEBHOOK_SECRET_ENV = "UNDERWRIGHT_GITHUB_WEBHOOK_SECRET";
@@ -210,6 +211,8 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
 
   const existing = await taskForIssue(store, issue, payload);
   const closed = action === "closed" || String(issue.state ?? "").toLowerCase() === "closed";
+  const repo = typeof payload?.repository?.full_name === "string" ? payload.repository.full_name : null;
+  const mapped = labelsToTaskFields(issue.labels, getGithubLabelRule(repo, loadPolicy()));
   if (!existing) {
     if (closed) return [{ action: "skipped", reason: "closed issue has no task" }];
     const created = await store.createTask({
@@ -217,7 +220,10 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
       title: issueTitle(number, issue.title),
       description: typeof issue.body === "string" ? issue.body : "",
       spec_ref: issueUrl(payload, issue) || undefined,
-      priority: priorityFromLabels(issue.labels),
+      priority: mapped.priority ?? 2,
+      ...(mapped.estimate ? { estimate: mapped.estimate } : {}),
+      ...(mapped.type ? { type: mapped.type } : {}),
+      ...(mapped.cluster ? { cluster: mapped.cluster } : {}),
       created_by: actor,
     });
     if (!created?.id) return [{ action: "skipped", reason: created?.error ?? "create failed" }];
@@ -225,11 +231,20 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
   }
 
   const spec = issueUrl(payload, issue);
-  const patch: { title: string; description: string; spec_ref?: string } = {
+  const patch: {
+    title: string; description: string; spec_ref?: string;
+    estimate?: "S" | "M" | "L"; priority?: number; type?: string; cluster?: string;
+  } = {
     title: issueTitle(number, issue.title),
     description: typeof issue.body === "string" ? issue.body : "",
   };
   if (spec) patch.spec_ref = spec;
+  // Same drift rule as `github sync`: labels only move fields they name, and
+  // type only while it still holds the schema default.
+  if (mapped.estimate && mapped.estimate !== existing.estimate) patch.estimate = mapped.estimate;
+  if (mapped.priority !== undefined && mapped.priority !== existing.priority) patch.priority = mapped.priority;
+  if (mapped.cluster && mapped.cluster !== existing.cluster) patch.cluster = mapped.cluster;
+  if (mapped.type && existing.type === "feature" && mapped.type !== existing.type) patch.type = mapped.type;
   const updated = await store.updateTask(existing.id, patch, actor);
   if (updated?.error) return [{ action: "skipped", task_id: existing.id, reason: String(updated.error) }];
 
@@ -381,16 +396,6 @@ function markerId(body: unknown): string | undefined {
 function asNumber(value: unknown): number | undefined {
   const n = typeof value === "number" ? value : typeof value === "string" && /^\d+$/.test(value) ? Number(value) : NaN;
   return Number.isInteger(n) && n > 0 ? n : undefined;
-}
-
-function priorityFromLabels(labels: unknown): number {
-  if (!Array.isArray(labels)) return 2;
-  for (const label of labels) {
-    const name = typeof label === "string" ? label : label?.name;
-    const match = typeof name === "string" ? /^p([0-4])$/i.exec(name) : null;
-    if (match) return Number(match[1]);
-  }
-  return 2;
 }
 
 function issueTitle(number: number, title: unknown): string {

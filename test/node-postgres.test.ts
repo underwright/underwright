@@ -39,8 +39,11 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres enrollment parit
       first.pollNodeJob(issuedB.token, sessionB.session_id, 0),
       second.pollNodeJob(issuedB.token, sessionB.session_id, 0),
     ]);
-    expect(polls.filter(p => p.id === submitted.id)).toHaveLength(1);
-    expect(polls.filter(p => p.empty)).toHaveLength(1);
+    // gh-251: polls serialize on the node row lock, so the loser no longer
+    // races to a 204 — it re-reads after the winner commits and gets the
+    // session's held job redelivered. The invariant is a single leased job.
+    expect(polls.every(p => p.id === submitted.id || p.empty)).toBe(true);
+    expect(polls.some(p => p.id === submitted.id)).toBe(true);
     const leased = polls.find(p => p.id);
     const finished = await first.finishNodeJob(issuedB.token, sessionB.session_id, leased.id, leased.lease_token, 'done', 'ok');
     expect(finished.status).toBe('done');
@@ -49,3 +52,63 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres enrollment parit
     await first.revokeNode(approvedB.node_id, 'test-cleanup');
   } finally { if (node) await first.revokeNode(node, 'test-cleanup'); await first.close(); await second.close(); }
 }, 30000);
+
+// gh-251: leaseNodeJob's capacity check must be serialized per node. Without
+// the nodes-row lock, two concurrent polls under READ COMMITTED both count
+// running<max and SKIP LOCKED hands each a different queued row — the node
+// ends up over capacity. Two store connections stand in for separate server
+// processes; repeated rounds make the interleave likely on an unfixed store.
+it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres lease capacity: concurrent polls never exceed max_concurrency', async () => {
+  const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
+  const first = await PgStore.connect(url); const second = await PgStore.connect(url);
+  const stores = [first, second];
+  const nodes: string[] = [];
+  const policy = { allowed_task_types: ['run-script'] as const, workspace_ids: [] };
+  const enroll = async (name: string, maxConcurrency?: number) => {
+    const secret = nodeSecret();
+    const e: any = await first.createNodeEnrollment({ version: 1, name, platform: 'test', arch: 'test', device_secret_hash: nodeHash(secret) });
+    const approved: any = await first.approveNodeEnrollment(e.id, e.code, policy, 'test');
+    nodes.push(approved.node_id);
+    const issued: any = await first.exchangeNodeEnrollment(e.id, secret);
+    const session: any = await first.startNodeSession(issued.token);
+    if (maxConcurrency !== undefined) {
+      const caps = await first.putNodeCapabilities(issued.token, session.session_id, 1, { supported_operation_kinds: ['run-script'], max_concurrency: maxConcurrency });
+      expect(caps.error).toBeUndefined();
+    }
+    return { token: issued.token as string, session_id: session.session_id as string, node_id: approved.node_id as string };
+  };
+  const queue = async (nodeId: string, n: number) => {
+    for (let i = 0; i < n; i++) {
+      const job: any = await first.submitNodeTask({ target_node_id: nodeId, node_spec: { version: 1, kind: 'run-script', payload: { argv: ['true'] } } });
+      expect(job.error).toBeUndefined();
+    }
+  };
+  try {
+    // Race probe at max_concurrency=1 (the default): 2 queued jobs, 6
+    // concurrent polls — exactly one job may ever be leased.
+    for (let round = 0; round < 6; round++) {
+      const n = await enroll(`race-${round}`);
+      await queue(n.node_id, 2);
+      const polls: any[] = await Promise.all(Array.from({ length: 6 }, (_, i) =>
+        stores[i % 2].pollNodeJob(n.token, n.session_id, 0)));
+      const leased = new Set(polls.filter(p => p.id).map(p => p.id));
+      expect(polls.every(p => p.id || p.empty)).toBe(true);
+      expect(leased.size).toBe(1);
+    }
+    // Positive: max_concurrency=2, 3 queued jobs, 6 concurrent polls — the
+    // node leases up to max and no further.
+    const n = await enroll('race-max2', 2);
+    await queue(n.node_id, 3);
+    const polls: any[] = await Promise.all(Array.from({ length: 6 }, (_, i) =>
+      stores[i % 2].pollNodeJob(n.token, n.session_id, 0)));
+    const leased = [...new Set(polls.filter(p => p.id).map(p => p.id))] as string[];
+    expect(leased).toHaveLength(2);
+    // Negative: at capacity a poll holding both jobs (exclude) gets 204 and
+    // no third lease.
+    const held = polls.filter(p => p.id).map(p => ({ id: p.id, lease_token: p.lease_token }));
+    const over: any = await first.pollNodeJob(n.token, n.session_id, 0, undefined, held.map(h => h.id));
+    expect(over.empty).toBe(true);
+    expect(over.status_code).toBe(204);
+    for (const h of held) await first.finishNodeJob(n.token, n.session_id, h.id, h.lease_token, 'done', 'ok');
+  } finally { for (const id of nodes) await first.revokeNode(id, 'test-cleanup'); await first.close(); await second.close(); }
+}, 120000);

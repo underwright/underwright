@@ -9,8 +9,9 @@ import {
   tierForTask,
   modelForHarness,
   loadPolicy,
+  type DispatchScoring,
 } from "./policy.js";
-import { nodeSpecAllowed, quotaAllows } from "./node-protocol.js";
+import { nodeSpecAllowed, quotaAllows, smokeBlocks } from "./node-protocol.js";
 
 export interface DispatchTask {
   id: string;
@@ -24,8 +25,68 @@ export interface DispatchTask {
   updated_at: string;
 }
 
+/** Edge row: `task_id` waits on `blocker_id`. Callers pass only edges whose
+ *  dependent is unfinished — done work no longer needs unblocking. */
+export interface DependencyEdge { task_id: string; blocker_id: string }
+
+/** Candidate SQL fetch size before scoring. Wider than the matcher's window so
+ *  a high-fan-out task at a slightly worse priority can still surface. */
+export const DISPATCH_CANDIDATE_POOL = 200;
+/** How many ranked candidates the matcher walks per poll. */
+export const DISPATCH_CANDIDATE_WINDOW = 25;
+
+/** gh-175: rank eligible tasks by dependency fan-out, priority, age and
+ *  review boost (weights from policy `dispatch.scoring`). Stable: equal
+ *  scores keep priority ASC, updated_at ASC (FIFO) order. Blocked-task
+ *  exclusion stays in the matcher loop — ranking never admits a task. */
+export function rankDispatchCandidates<T extends DispatchTask>(
+  tasks: T[],
+  edges: DependencyEdge[],
+  w: DispatchScoring,
+  now: number = Date.now(),
+): Array<T & { score: number; direct_dependents: number; transitive_dependents: number }> {
+  const dependents = new Map<string, string[]>();
+  for (const e of edges) {
+    const list = dependents.get(e.blocker_id);
+    if (list) list.push(e.task_id); else dependents.set(e.blocker_id, [e.task_id]);
+  }
+  const transitive = (id: string): number => {
+    const seen = new Set<string>([id]);
+    const stack = [...(dependents.get(id) ?? [])];
+    let n = 0;
+    while (stack.length) {
+      const next = stack.pop()!;
+      if (seen.has(next)) continue;
+      seen.add(next); n++;
+      stack.push(...(dependents.get(next) ?? []));
+    }
+    return n;
+  };
+  // SQLite datetime('now') is "YYYY-MM-DD HH:MM:SS" UTC; pg hands back Dates.
+  const ts = (t: DispatchTask) => {
+    const raw: unknown = t.updated_at;
+    const ms = raw instanceof Date ? raw.getTime()
+      : typeof raw === "string" ? Date.parse(raw.includes("T") ? raw : `${raw.replace(" ", "T")}Z`)
+      : NaN;
+    return Number.isNaN(ms) ? now : ms;
+  };
+  const scored = tasks.map(t => {
+    const direct = new Set(dependents.get(t.id) ?? []).size;
+    const trans = w.transitive_dependents ? transitive(t.id) : 0;
+    const ageDays = Math.max(0, now - ts(t)) / 86_400_000;
+    const score = -Number(t.priority ?? 0) * w.priority_weight
+      + w.direct_dependents * direct
+      + w.transitive_dependents * trans
+      + w.age_per_day * ageDays
+      + (t.type === "review" ? w.review_boost : 0);
+    return { ...t, score, direct_dependents: direct, transitive_dependents: trans, _ts: ts(t) };
+  });
+  scored.sort((a, b) => b.score - a.score || Number(a.priority) - Number(b.priority) || a._ts - b._ts);
+  return scored.map(({ _ts, ...t }) => t as T & { score: number; direct_dependents: number; transitive_dependents: number });
+}
+
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate";
 
 export interface DispatchMeta {
   eligible: number;
@@ -80,7 +141,7 @@ export function mergeObservedQuota(
  *  cheaper harnesses, those are promoted first — spend free capacity before
  *  draining another paid provider while quota is scarce. */
 export function launchableHarnesses(capabilitiesJson: string, harnessOrder: string[], now = Date.now(), freeFallback: readonly string[] = []): string[] {
-  let caps: { harnesses?: Array<{ id?: string; installed?: boolean; auth_status?: string; quota?: { state?: string; resets_at?: string } }> };
+  let caps: { harnesses?: Array<{ id?: string; installed?: boolean; auth_status?: string; quota?: { state?: string; resets_at?: string }; smoke?: { ok?: boolean; kind?: string } }> };
   try {
     caps = JSON.parse(capabilitiesJson || "{}");
   } catch {
@@ -89,7 +150,7 @@ export function launchableHarnesses(capabilitiesJson: string, harnessOrder: stri
   let quotaBlocked = false;
   const ready = (caps.harnesses ?? [])
     .filter(h => {
-      if (!h?.id || !h.installed || h.auth_status !== "ready") return false;
+      if (!h?.id || !h.installed || h.auth_status !== "ready" || smokeBlocks(h)) return false;
       if (!quotaAllows(h.quota, now)) { quotaBlocked = true; return false; }
       return true;
     })
@@ -113,6 +174,9 @@ export interface LaunchSpecInput {
   /** Repo-rubric text appended after the fleet prompt — the bar the
    *  implementer is held to on this repo (policy rubrics.<repo>.prompt). */
   promptExtra?: string;
+  /** gh-332: wall-clock budget for the harness (estimate-scaled; see
+   *  launchTimeoutSeconds). Omitted → executor default (600s). */
+  timeoutSeconds?: number;
 }
 
 /** Build the launch-agent node spec the executor consumes. */
@@ -127,6 +191,7 @@ export function buildLaunchSpec(input: LaunchSpecInput) {
     version: 1 as const,
     kind: "launch-agent" as const,
     workspace_id: input.workspace,
+    ...(input.timeoutSeconds ? { timeout_seconds: Math.floor(input.timeoutSeconds) } : {}),
     payload: {
       workspace_id: input.workspace,
       harness: input.harness,

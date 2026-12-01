@@ -43,6 +43,12 @@ shared across server instances.
 Tests always exercise SQLite. To run the concurrent Postgres enrollment contract,
 set `UNDERWRIGHT_TEST_DATABASE_URL` to a dedicated test database before `npm test`.
 
+After deploying a server build, `scripts/validate-node-capacity.mjs` checks the
+gh-251 lease-capacity guarantee against the live deployment: it enrolls a
+throwaway node, fires max_concurrency+1 concurrent polls (exactly
+max_concurrency leases; the poll at capacity returns 204), then revokes the
+node. Run it with `UW_BASE_URL` and `UNDERWRIGHT_TOKEN` set.
+
 ## Operator runbook
 
 ### Before enrolling: check what already exists
@@ -61,11 +67,51 @@ underwright node enroll --url http://<tailnet-ip>:8741 --name <name> --allow-ins
 # compare code printed → administrator approves within 10 minutes
 underwright node config init --force --workspace=home=$HOME --workspace=underwright=$HOME/code/underwright
 underwright node config set concurrency <N>
-underwright node config set-auth <harness> ready            # per harness
+underwright node config attest --smoke                      # prove each harness end-to-end
 underwright node config set-auth <h> ready --quota exhausted --resets "<ISO>"  # quota-capped seats
 underwright node config validate
 underwright node run --config ~/.config/underwright/node-executors.json
 ```
+
+### Readiness means proven (gh-288)
+
+`node config attest --smoke` runs one lightweight unattended job per installed
+harness through its *configured* argv and env (`envAllow`), in a scratch dir:
+the prompt asks the agent to write `uw-smoke.txt`. Only a harness that actually
+wrote the file is attested `ready`. A failure is recorded on the inventory entry
+as `smoke: {ok:false, kind, detail, at}` and demotes it: `auth` → `missing`,
+`billing`/`rate_limit` → quota `exhausted` (with a parsed reset when the error
+names one), anything else (`config`, `other`, `aborted`) → `unknown`. Narrow
+with `--harness ID` (repeatable); `--timeout SECS` bounds each job (default 180).
+
+The control plane never routes `launch-agent` to a harness whose last smoke
+failed for a non-quota reason, and the board's Providers row shows the failure
+as an issue (`smoke failed on <node>: …`) alongside `proven`/`smoke_failed`
+counts — config breakage appears before any real job burns on it.
+
+`set-auth <h> ready` refuses to promote a harness without a passing smoke;
+`--unproven` overrides (quota-only updates on an already-ready harness pass).
+
+**Unattended args.** `config init` writes args that let each native CLI use
+tools with nobody at the terminal; `config validate` (and `node run`) warn when
+a hand-edited entry lacks them:
+
+| Harness | Args | Why |
+|---|---|---|
+| claude | `-p --dangerously-skip-permissions` | `-p` alone refuses every tool call (`--permission-mode bypassPermissions` also accepted) |
+| cursor (`agent`) | `-p --force` | without `--force` edits are proposed, never applied |
+| copilot | `-p --allow-all-tools` | tool calls otherwise need interactive approval |
+| grok | `--single` | single-prompt mode already runs tools unattended |
+| devin | `-p` | operator choice — permissions are account-side policy; the smoke job proves it |
+| omni-routed (codex, kimi, agy, opencode, pi …) | `run --harness <name> -p` | omnigent applies its own unattended policy |
+
+To fix a node whose jobs fail with tool-permission refusals: correct the
+harness args (`node config remove harnesses claude && node config add harness
+claude --exec claude -p --dangerously-skip-permissions`), then
+`node config attest --smoke --harness claude`. The daemon re-sends capabilities
+on its next refresh. Against a control plane that predates the `smoke` field
+the daemon re-sends capabilities without it (the demotion is already folded
+into `auth_status`/`quota`).
 
 Prefer **tailnet addresses over LAN IPs** for `--url`: tailnet reachability
 survives subnet changes, WSL2 NAT quirks, and network moves; a LAN IP that

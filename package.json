@@ -1,11 +1,25 @@
 {
   "name": "underwright",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Control plane for agentic software development: shared task registry, agent coordination, and evidence-backed completion.",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/server.js",
   "types": "./dist/server.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./istore": {
+      "types": "./dist/istore.d.ts",
+      "import": "./dist/istore.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "import": "./dist/schema.js"
+    }
+  },
   "bin": {
     "underwright": "./dist/cli.js",
     "uw-runner": "./dist/uw-runner.js"
@@ -29,7 +43,7 @@
     "provenance": true
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node scripts/stamp-build.mjs",
     "prepack": "npm run build",
     "preversion": "npm test",
     "version": "npm run build",
@@ -59,5 +73,19 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/server.d.ts",
+      "import": "./dist/server.js"
+    },
+    "./istore": {
+      "types": "./dist/istore.d.ts",
+      "import": "./dist/istore.js"
+    },
+    "./schema": {
+      "types": "./dist/schema.d.ts",
+      "import": "./dist/schema.js"
+    }
   }
 }
