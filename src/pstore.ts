@@ -523,6 +523,8 @@ export class PgStore implements IStore {
         if (Number.isFinite(advertised)) maxConcurrency = Math.max(1, Math.min(8, Math.floor(advertised)));
       } catch { /* default 1 */ }
       const held = running.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
+      // gh-250: re-deliver the held job before leasing new work (see SqliteStore).
+      if (held) return publicNodeJob(held);
       const queuedSql =
         "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED";
       let queued = running.length < maxConcurrency ? (await s.nodeQuery(queuedSql, [principal.node_id]))[0] : undefined;
@@ -536,11 +538,11 @@ export class PgStore implements IStore {
         const meta = await s.dispatchToNode(principal.node_id, node);
         if (meta.formed) queued = (await s.nodeQuery(queuedSql, [principal.node_id]))[0];
         if (!queued) {
-          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", held: !!held, ...matchAttrs(meta) });
-          return held ? publicNodeJob(held) : { empty: true, status_code: 204, match: meta };
+          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(meta) });
+          return { empty: true, status_code: 204, match: meta };
         }
       }
-      if (!queued) return held ? publicNodeJob(held) : { empty: true, status_code: 204 };
+      if (!queued) return { empty: true, status_code: 204 };
       let spec: any = queued.node_spec;
       if (typeof spec === "string") { try { spec = JSON.parse(spec); } catch { spec = {}; } }
       const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json) : node.policy_json;

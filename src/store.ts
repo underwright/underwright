@@ -566,8 +566,12 @@ export class SqliteStore implements IStore {
         if (Number.isFinite(advertised)) maxConcurrency = Math.max(1, Math.min(8, Math.floor(advertised)));
       } catch { /* default 1 */ }
       const held = running.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
-      // Prefer leasing new queued work while capacity remains; fall back to the
-      // session's already-running job (idempotent re-delivery after restart).
+      // gh-250: re-deliver the session's already-running job before leasing new
+      // work. A slot whose /finish failed transiently drops the job from its
+      // held_job_ids; returning it here lets the next poll report the journaled
+      // outcome before the lease expires. Slots that still hold a job exclude
+      // it via held_job_ids, so idle slots cannot livelock on it.
+      if (held) return publicNodeJob(held);
       const queuedSql = "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1";
       let queued = running.length < maxConcurrency ? (s.nodeQuery(queuedSql, [principal.node_id]))[0] : undefined;
       // Throttle pull-through matching: the poll retry loop calls us every
@@ -583,11 +587,11 @@ export class SqliteStore implements IStore {
         const meta = this.dispatchToNode(s, principal.node_id, node, now);
         if (meta.formed) queued = (s.nodeQuery(queuedSql, [principal.node_id]))[0];
         if (!queued) {
-          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", held: !!held, ...matchAttrs(meta) });
-          return held ? publicNodeJob(held) : { empty: true, status_code: 204, match: meta };
+          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(meta) });
+          return { empty: true, status_code: 204, match: meta };
         }
       }
-      if (!queued) return held ? publicNodeJob(held) : { empty: true, status_code: 204 };
+      if (!queued) return { empty: true, status_code: 204 };
       let spec: any = {};
       try { spec = JSON.parse(queued.node_spec || "{}"); } catch { spec = {}; }
       if (!s.nodePolicyAllows(JSON.parse(node.policy_json), spec, node.capabilities_json, node.capabilities_observed_at)) {
