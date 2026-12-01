@@ -161,6 +161,39 @@ export interface DispatchRule {
   workspaces?: Record<string, string>;
   harness_order?: string[];
   free_fallback?: string[];
+  scoring?: Partial<DispatchScoring>;
+}
+
+/** gh-175: weights for ranking eligible tasks at dispatch. Higher score
+ *  dispatches first: score = -priority·priority_weight
+ *  + direct_dependents·(unfinished tasks this one blocks)
+ *  + transitive_dependents·(unfinished tasks downstream of it, any depth)
+ *  + age_per_day·(days since updated_at) + review_boost (type 'review').
+ *  Equal scores fall back to priority, then FIFO on updated_at. */
+export interface DispatchScoring {
+  priority_weight: number;
+  direct_dependents: number;
+  transitive_dependents: number;
+  age_per_day: number;
+  review_boost: number;
+}
+
+export const DEFAULT_DISPATCH_SCORING: DispatchScoring = {
+  priority_weight: 10,
+  direct_dependents: 1,
+  transitive_dependents: 0,
+  age_per_day: 1,
+  review_boost: 2,
+};
+
+export function dispatchScoring(raw: unknown): DispatchScoring {
+  const out = { ...DEFAULT_DISPATCH_SCORING };
+  if (raw && typeof raw === "object")
+    for (const k of Object.keys(out) as (keyof DispatchScoring)[]) {
+      const v = (raw as Record<string, unknown>)[k];
+      if (typeof v === "number" && Number.isFinite(v)) out[k] = v;
+    }
+  return out;
 }
 
 export interface ModelRoutingRule {
@@ -586,15 +619,16 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 }
 
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
-export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<DispatchRule> & { workspaces: Record<string, string> } {
+export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring">> & { workspaces: Record<string, string>; scoring: DispatchScoring } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [] };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined) };
   return {
     enabled: d.enabled !== false,
     default_workspace: typeof d.default_workspace === "string" ? d.default_workspace : "",
     workspaces: d.workspaces && typeof d.workspaces === "object" ? d.workspaces : {},
     harness_order: Array.isArray(d.harness_order) ? d.harness_order.filter(h => typeof h === "string") : [],
     free_fallback: Array.isArray(d.free_fallback) ? d.free_fallback.filter(h => typeof h === "string") : ["devin", "cmdc", "command-code", "opencode"],
+    scoring: dispatchScoring(d.scoring),
   };
 }
 

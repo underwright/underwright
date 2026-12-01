@@ -519,3 +519,28 @@ it("heartbeat refreshes capabilities_observed_at for a quiet node", async () => 
   const row = store.db.prepare("SELECT capabilities_observed_at FROM nodes WHERE id=?").get(node.node_id ?? hb.node_id) as { capabilities_observed_at: string };
   expect(Date.parse(row.capabilities_observed_at)).toBeGreaterThan(Date.now() - 60_000);
 });
+
+it("gh-175: poll dispatches the high-fan-out task before an older same-priority leaf; blocked tasks stay excluded", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const leaf = await store.createTask(task({ title: "leaf" }));
+  const hub = await store.createTask(task({ title: "hub" }));
+  const deps = [];
+  for (const n of [1, 2, 3]) deps.push(await store.createTask(task({ title: `dep ${n}`, blocked_by: [hub.id] })));
+  // leaf is older: plain priority+FIFO would dispatch it first
+  store.db.prepare("UPDATE tasks SET updated_at=datetime('now','-1 hour') WHERE id=?").run(leaf.id);
+  store.db.prepare("UPDATE tasks SET updated_at=datetime('now') WHERE id<>?").run(leaf.id);
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.task_id).toBe(hub.id);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(leaf.id);
+  // hub's dependents are blocked (hub not done) — a fresh node finds nothing
+  // dispatchable: hub/leaf have live jobs, the three dependents are skipped
+  const other = await enrolled(store, "other");
+  await attest(store, other);
+  const j3 = await store.pollNodeJob(other.token, other.session.session_id, 0);
+  expect(j3.empty).toBe(true);
+  expect(j3.match.skipped.blocked_deps).toBe(3);
+  expect(j3.match.skipped.live_job).toBe(2);
+});
