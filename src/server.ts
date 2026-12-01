@@ -374,7 +374,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       const workerToken = req.headers.authorization?.match(/^Bearer (uw_worker_[a-f0-9]{64})$/)?.[1];
       const auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' };
       if (auth.error) { res.writeHead(401).end(); return; }
-      const server = createWorkerServer(store, workerToken!);
+      const server = createWorkerServer(store, workerToken!, auth.scope === 'groom' ? 'groom' : 'task');
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on('close', () => { void transport.close(); void server.close(); });
       await server.connect(transport);
