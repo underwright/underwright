@@ -97,7 +97,9 @@ switch (cmd) {
           console.error(`[node config ${issue.level}] ${issue.section}${issue.id ? ':' + issue.id : ''} ${issue.message}`);
         }
         if (!report.ok) throw new Error(`node config invalid: ${report.issues.filter(i => i.level === 'error').length} error(s) — fix ${configPath} or run 'underwright node config validate --config ${configPath}'`);
-        await runNode({ signal: shutdown.signal, config, dir: nodeDir });
+        // gh-151: hand the daemon its config path so configure-node pushes can
+        // be persisted (atomic + .bak) and hot-reloaded.
+        await runNode({ signal: shutdown.signal, config, configPath: resolve(configPath), dir: nodeDir });
       } else if (args[0] === "config") {
         const sub = args[1];
         const configPath = resolve(flag("config") ?? DEFAULT_NODE_CONFIG_PATH);
