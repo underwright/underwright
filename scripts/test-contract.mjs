@@ -270,7 +270,14 @@ async function matrix(token) {
     assert.deepEqual((await call('get_task', { task_id }, second)).blocks, [dependent.id]);
     assert((await call('list_tasks', { status: 'blocked' }, second)).some(t => t.id === dependent.id));
     assert.equal((await call('board', {}, second)).tasks.find(t => t.id === dependent.id).status, 'blocked');
-    assert.match((await call('claim_task', { task_id: dependent.id, agent_id: other }, second)).error, /blocked by/);
+    const refused = await call('claim_task', { task_id: dependent.id, agent_id: other }, second);
+    assert.match(refused.error, /blocked by/);
+    // gh-325: the refusal auto-subscribes the caller; typed waits round-trip over HTTP.
+    assert.equal(refused.wait.wait_kind, 'all_blockers');
+    const explicitWait = await call('wait_on', { task_id: dependent.id, agent_id: other, wait_kind: 'task_done', target_ref: task_id }, second);
+    assert.equal(explicitWait.wake_mode, 'inbox');
+    assert.deepEqual((await call('list_waits', { task_id: dependent.id, agent_id: other })).map(w => w.wait_kind).sort(), ['all_blockers', 'task_done']);
+    assert.equal((await call('cancel_wait', { wait_id: explicitWait.id, agent_id: other }, second)).resolution.reason, 'cancelled');
     assert.equal((await call('update_task', { task_id: dependent.id, actor: agent, blocked_by: [] })).status, 'open');
     await call('update_task', { task_id: dependent.id, actor: agent, blocked_by: [task_id] });
     await call('watch_task', { task_id: dependent.id, agent_id: other }, second);
