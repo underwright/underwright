@@ -118,6 +118,7 @@ export interface IStore {
   exchangeNodeEnrollment(id: string, secret: string): Awaitable<any>;
   listNodes(): Awaitable<any[]>;
   revokeNode(id: string, actor: string): Awaitable<any>;
+  setNodePolicy(id: string, policy: NodePolicy, actor: string): Awaitable<any>;
   authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Awaitable<NodePrincipal | NodeError>;
   startNodeSession(token: string, context?: NodeAuthContext): Awaitable<any>;
   submitNodeTask(a: SubmitNodeTaskArgs): Awaitable<any>;
