@@ -158,6 +158,10 @@ human, and parks the task out of pull-through (gh-152). Empty polls return
 `no_workspace`, `blocked_deps`, `live_job`, `no_harness`, `needs_human`)
 instead of bare empty.
 
+Post-deploy validation for these routing controls (gh-152): `npm run build &&
+node scripts/validate-gh-152.mjs [policy.json]` — positive and negative
+PASS/FAIL cases against a throwaway SQLite store; non-zero exit on failure.
+
 Placement is policy-driven, not hard-coded: `dispatch` in
 `underwright.policy.json` carries `workspaces` (repo slug → workspace_id,
 task repo parsed from `spec_ref`), `default_workspace`, and `harness_order`

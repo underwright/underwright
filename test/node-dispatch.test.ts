@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { SqliteStore } from "../src/store.js";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -26,7 +26,11 @@ beforeEach(() => {
     dispatcher: { enabled: true, idle_minutes: 60 },
     model_routing: {
       enabled: true, default_tier: "standard",
-      rules: [{ estimate: ["L"], tier: "heavy" }, { estimate: ["S"], tier: "light" }],
+      rules: [
+        { estimate: ["L"], tier: "heavy" },
+        { paths: ["src/schema.ts", "src/store.ts", "src/pstore.ts"], tier: "heavy" },
+        { estimate: ["S"], tier: "light" },
+      ],
       models: { claude: { light: "haiku", standard: "sonnet", heavy: "opus" }, codex: { standard: "gpt-5.4", heavy: "gpt-5.4" } },
       flags: { claude: "--model" },
     },
@@ -195,8 +199,10 @@ it("respects quota: exhausted harnesses are skipped for the next ready one", asy
   const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
   const spec = leased.node_spec;
   expect(spec.payload.harness).toBe("codex");
-  expect(spec.payload.model).toBe("gpt-5.4");              // codex heavy row
-  expect(spec.payload.model_flag).toBeUndefined();          // no flag configured for codex
+  // gh-152: codex has a models row but no flag — the CLI could never be told
+  // the model, so none is shipped (or recorded); its own default stands.
+  expect(spec.payload.model).toBeUndefined();
+  expect(spec.payload.model_flag).toBeUndefined();
 });
 
 it("starves cleanly when every harness is exhausted", async () => {
@@ -518,4 +524,107 @@ it("heartbeat refreshes capabilities_observed_at for a quiet node", async () => 
   expect(hb.error).toBeUndefined();
   const row = store.db.prepare("SELECT capabilities_observed_at FROM nodes WHERE id=?").get(node.node_id ?? hb.node_id) as { capabilities_observed_at: string };
   expect(Date.parse(row.capabilities_observed_at)).toBeGreaterThan(Date.now() - 60_000);
+});
+
+// ---- gh-152: model-routing policy controls + stronger-model escalation ----
+
+function setPolicy(mutate: (p: any) => void) {
+  const path = process.env.UNDERWRIGHT_POLICY!;
+  const p = JSON.parse(readFileSync(path, "utf8"));
+  mutate(p);
+  writeFileSync(path, JSON.stringify(p));
+}
+
+/** Finish a dispatched job and age it past the re-dispatch cooldown. */
+async function retire(store: any, node: any, job: any) {
+  await store.finishNodeJob(node.token, node.session.session_id, job.id, job.lease_token, "failed", "needs a stronger model");
+  store.db.prepare("UPDATE jobs SET finished_at=? WHERE id=?").run(new Date(Date.now() - 20 * 60_000).toISOString(), job.id);  // past cooldown + harness backoff
+  const claim = store.db.prepare("SELECT agent_id FROM claims WHERE task_id=?").get(job.task_id) as any;
+  if (claim) store.releaseTask(job.task_id, claim.agent_id, true);
+}
+
+it("model_routing.enabled=false leaves harness model selection unmodified (gh-152)", async () => {
+  setPolicy(p => { p.model_routing.enabled = false; });
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  await store.createTask(task({ estimate: "L" }));          // would route heavy/opus if enabled
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.node_spec.payload.harness).toBe("claude");
+  expect(leased.node_spec.payload.model).toBeUndefined();
+  expect(leased.node_spec.payload.model_flag).toBeUndefined();
+});
+
+it("core-store ownership paths select the heavy tier even for S tasks (gh-152)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const core = await store.createTask(task({ title: "core", estimate: "S", priority: 0, ownership: { paths: ["src/store.ts"] } }));
+  const docs = await store.createTask(task({ title: "docs", estimate: "S", priority: 1, ownership: { paths: ["docs/**"] } }));
+
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.task_id).toBe(core.id);
+  expect(j1.node_spec.payload.model).toBe("opus");          // paths rule fires before S → light
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(docs.id);
+  expect(j2.node_spec.payload.model).toBe("haiku");         // non-core paths: S stays light
+});
+
+it("needs-stronger-model escalates the next dispatch exactly once per attempt, then goes to the human (gh-152)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task({ estimate: "S" }));
+  const marker = (agent: string) => store.postArtifact({ task_id: t.id, agent_id: agent, kind: "blocked", content: "too hard: needs-stronger-model" });
+
+  // attempt 1: light
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.node_spec.payload.model).toBe("haiku");
+  const e1 = marker(j1.agent_id);
+  expect(e1.escalation).toEqual({ status: "escalated", from: "light", to: "standard", steps: 1 });
+  // repeated/retried marker within the same attempt does not double-step
+  expect(marker(j1.agent_id).escalation.status).toBe("duplicate");
+  // a plain blocked artifact (no marker) does not escalate
+  expect(store.postArtifact({ task_id: t.id, agent_id: j1.agent_id, kind: "blocked", content: "waiting on review" }).escalation).toBeUndefined();
+  await retire(store, node, j1);
+
+  // attempt 2: standard (exactly one step up)
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(t.id);
+  expect(j2.node_spec.payload.model).toBe("sonnet");
+  expect(marker(j2.agent_id).escalation).toEqual({ status: "escalated", from: "standard", to: "heavy", steps: 2 });
+  await retire(store, node, j2);
+
+  // attempt 3: heavy
+  const j3 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j3.node_spec.payload.model).toBe("opus");
+  // top tier: bounded — goes to the human instead of another dispatch
+  expect(marker(j3.agent_id).escalation).toEqual({ status: "exhausted", tier: "heavy" });
+  expect(marker(j3.agent_id).escalation.status).toBe("duplicate");   // human told once
+  const human = store.inbox("human") as any[];
+  expect(human.filter(m => /stronger-model escalation exhausted/.test(m.body ?? m.content ?? JSON.stringify(m)))).toHaveLength(1);
+  await retire(store, node, j3);
+
+  const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(res.empty).toBe(true);
+  expect(res.match.skipped.needs_human).toBe(1);
+
+  const events = store.db.prepare("SELECT action FROM events WHERE entity_id=? AND action LIKE 'model_escalat%' ORDER BY id").all(t.id).map((r: any) => r.action);
+  expect(events).toEqual(["model_escalated", "model_escalated", "model_escalation_exhausted"]);
+});
+
+it("disabled routing ignores recorded escalations and never parks the task as needs_human (gh-152)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task({ estimate: "L" }));
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(store.postArtifact({ task_id: t.id, agent_id: j1.agent_id, kind: "blocked", content: "needs-stronger-model" }).escalation.status).toBe("exhausted");
+  await retire(store, node, j1);
+
+  setPolicy(p => { p.model_routing.enabled = false; });
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(t.id);
+  expect(j2.node_spec.payload.model).toBeUndefined();
 });

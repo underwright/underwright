@@ -18,7 +18,7 @@ describe("human-notify policy parsing", () => {
     expect(getHumanNotifyPolicy({ dod: {}, enforcement: "observe" })).toEqual({
       enabled: false,
       webhook_url: null,
-      events: ["task_completed", "claim_reclaimed"],
+      events: ["task_completed", "claim_reclaimed", "model_escalation_exhausted"],
     });
 
     expect(getHumanNotifyPolicy({
@@ -28,7 +28,7 @@ describe("human-notify policy parsing", () => {
     })).toEqual({
       enabled: true,
       webhook_url: "https://hooks.slack.com/services/T00/B00/X00",
-      events: ["task_completed", "claim_reclaimed"],
+      events: ["task_completed", "claim_reclaimed", "model_escalation_exhausted"],
     });
 
     expect(getHumanNotifyPolicy({
