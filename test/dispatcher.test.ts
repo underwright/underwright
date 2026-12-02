@@ -222,6 +222,39 @@ for (const backend of ["sqlite", "postgres"] as const) {
       expect((await store.inbox("agent-A")).map((m: any) => m.body)).toContain(nextTaskMessage(next.id));
     });
 
+    it("gh-132: release keeps blocked/in_review/done status instead of reopening", async () => {
+      for (const status of ["blocked", "in_review", "done"] as const) {
+        const t = await ready(`keep-${status}`);
+        await store.claimTask(t.id, "agent-A");
+        await store.setTaskStatus(t.id, status, "agent-A");
+        const r = await store.releaseTask(t.id, "agent-A") as any;
+        expect(r.released).toBe(t.id);
+        expect(await store.getTask(t.id)).toMatchObject({ status, claim: null });
+      }
+    });
+
+    it("gh-132: dispatcher never hands out a blocked task, even after repeated releases", async () => {
+      const stuck = await ready("stuck", { priority: 0 });
+      await store.claimTask(stuck.id, "agent-A");
+      await store.setTaskStatus(stuck.id, "blocked", "agent-A");
+      const first = await store.releaseTask(stuck.id, "agent-A") as any;
+      expect(first.dispatched).toBeUndefined();
+      expect(await store.getTask(stuck.id)).toMatchObject({ status: "blocked", claim: null });
+
+      const other = await ready("other", { priority: 1 });
+      await store.claimTask(other.id, "agent-B");
+      const second = await store.releaseTask(other.id, "agent-B") as any;
+      expect(second.dispatched).toBeUndefined();
+      expect(await store.getTask(stuck.id)).toMatchObject({ status: "blocked", claim: null });
+      expect((await store.inbox("agent-B")).map((m: any) => m.body)).not.toContain(nextTaskMessage(stuck.id));
+
+      const fresh = await ready("fresh", { priority: 2 });
+      await store.claimTask(other.id, "agent-B");
+      const third = await store.releaseTask(other.id, "agent-B") as any;
+      expect(third.dispatched).toEqual({ task_id: fresh.id, agent_id: "agent-B" });
+      expect(await store.getTask(stuck.id)).toMatchObject({ status: "blocked", claim: null });
+    });
+
     it("does not assign when the dispatcher is off, the agent is at the cap, or completion was refused", async () => {
       writePolicy({ enabled: false, max_tasks_per_agent: 5, idle_minutes: 0 });
       const offNext = await ready("off-next");
