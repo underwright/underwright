@@ -16,11 +16,16 @@ Source of truth for how the `underwright` GitHub org presents itself. Edit here 
 | metewright | https://github.com/underwright/metewright#readme (no docs site yet) | agent-orchestration, capacity-planning, quota-management, llm |
 | .github | https://github.com/underwright | github-profile |
 
-## Owner-only steps (UI only, no API)
+## Owner-only steps
 
-1. **Pinned repos:** on https://github.com/underwright choose "Customize pins" and pin, in this
+Org members with the default role cannot create org repos, and pins and the social preview have
+no API. An org owner runs these:
+
+1. **Profile README:** `scripts/publish-org-profile.sh` creates the public `underwright/.github`
+   repo if it is missing and publishes `profile/README.md`. Rerun it after editing the source.
+2. **Pinned repos:** on https://github.com/underwright choose "Customize pins" and pin, in this
    order: `underwright`, `metewright`. Add new public repos after these as they ship.
-2. **Social preview:** upload `docs/assets/social-preview.png` under underwright/underwright →
+3. **Social preview:** upload `docs/assets/social-preview.png` under underwright/underwright →
    Settings → General → Social preview.
 
 ## Validation
