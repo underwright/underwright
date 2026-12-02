@@ -9,6 +9,7 @@ import { createServer as createHttpServer } from "node:http";
 import { z } from "zod";
 import { openStore } from "./store.js";
 import type { IStore } from "./istore.js";
+import { WAIT_KINDS, WAKE_MODES, blockedWaitShape } from "./waits.js";
 import { indexWorkspace } from "./codeindex.js";
 import { intakeDigest } from "./intake.js";
 import { startLeaseSweeper, startOutboxDelivery } from "./sweeper.js";
@@ -165,7 +166,8 @@ Rules of engagement:
     ttl_seconds: z.number().int().optional().describe("lease duration, default 1800"),
     scope: z.object({ paths: z.array(z.string()).optional(), symbols: z.array(z.string()).optional() }).optional()
       .describe("subset of the task's ownership you're claiming"),
-  }, async (a) => text(await store.claimTask(a.task_id, a.agent_id, a.ttl_seconds, a.scope)));
+    auto_wait: z.boolean().optional().describe("when refused on unfinished blockers, subscribe to all_blockers (default true)"),
+  }, async (a) => text(await store.claimTask(a.task_id, a.agent_id, a.ttl_seconds, a.scope, { auto_wait: a.auto_wait })));
 
   server.tool("release_task", "Release your claim, returning the task to open.", {
     task_id: z.string(), agent_id: z.string(),
@@ -203,12 +205,30 @@ Rules of engagement:
     agent_id: z.string(), task_id: z.string(),
   }, async (a) => text(await store.watchTask(a.agent_id, a.task_id)));
 
-  server.tool("post_artifact", "Post a durable artifact (spec, design, handoff, note, review, blocked) — the only inter-agent communication channel. kind blocked records an escalation after self-recovery fails.", {
+  server.tool("wait_on", "Register a typed wait: the control plane wakes you (inbox, redispatch, or partyline event) when the target resolves — task_done (target_ref=task id), all_blockers, ci_check/pr_review (passing evidence on this task; target_ref optionally names the check command), job_done (target_ref=job id), external_context (target_ref=key). Idempotent per task/agent/kind/target.", {
+    task_id: z.string().describe("the task you are waiting on behalf of"),
+    agent_id: z.string(),
+    wait_kind: z.enum(WAIT_KINDS),
+    target_ref: z.string().max(512).optional(),
+    wake_mode: z.enum(WAKE_MODES).optional().describe("default inbox"),
+    resume_ref: z.string().max(512).optional().describe("session or branch to resume from when woken"),
+  }, async (a) => text(await store.waitOn(a)));
+
+  server.tool("list_waits", "List wait subscriptions (open by default), filtered by task and/or agent.", {
+    task_id: z.string().optional(), agent_id: z.string().optional(), include_resolved: z.boolean().optional(),
+  }, async (a) => text(await store.listWaits(a)));
+
+  server.tool("cancel_wait", "Cancel one of your open wait subscriptions.", {
+    wait_id: z.string(), agent_id: z.string(),
+  }, async (a) => text(await store.cancelWait(a.wait_id, a.agent_id)));
+
+  server.tool("post_artifact", "Post a durable artifact (spec, design, handoff, note, review, blocked) — the only inter-agent communication channel. kind blocked records an escalation after self-recovery fails, and subscribes you to a wait: wait_for if given, else the task's unfinished blockers, else until the task is reopened.", {
     task_id: z.string().optional(),
     agent_id: z.string(),
     kind: z.enum(["spec", "design", "handoff", "note", "review", "blocked"]),
     title: z.string().optional(),
     content: z.string(),
+    ...blockedWaitShape,
   }, async (a) => text(await store.postArtifact(a)));
 
   server.tool("record_progress", "Append an event to the task's progress ledger — the thin coordination record the control plane reads for status, watch signals, and resume context. Write at each transition; keep summary one line, put evidence/next actions in details. Retrying with the same operation_id is safe.", {
@@ -218,6 +238,7 @@ Rules of engagement:
     summary: z.string().min(1).max(500),
     details: z.string().max(20000).optional(),
     operation_id: z.string().max(64).optional().describe("idempotency key — reuse to retry a write safely"),
+    ...blockedWaitShape,
   }, async (a) => text(await store.recordProgress(a)));
 
   server.tool("import_speckit", "Import Spec Kit markdown (constitution/spec/plan/tasks) as spec artifacts and link extracted ac_ids to task.ac_ids.", {
@@ -300,6 +321,8 @@ Rules of engagement:
       backend: z.enum(["raw", "omnigent"]).optional().describe("omnigent launches via `omni run`; raw (default) runs the CLI directly"),
       server: z.string().min(1).optional().describe("remote omnigent server URL (`omni run --server`)"),
     }).optional(),
+    auto_wait: z.boolean().optional().describe("with task_id, subscribe to job_done for this job (default true)"),
+    wake_mode: z.enum(WAKE_MODES).optional().describe("how the job_done wait wakes you (default inbox)"),
   }, async (a) => text(await store.submitJob(a)));
 
   server.tool("next_job", "Atomically lease the next eligible job. Supply the runner identity and host; retain lease_token for heartbeats and completion.", {

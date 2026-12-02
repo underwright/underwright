@@ -344,6 +344,30 @@ CREATE TABLE IF NOT EXISTS schedule_firings (
 );
 `;
 
+/** gh-325: typed wait subscriptions. An agent waiting on a task records what
+ *  it waits for (wait_kind + target_ref) and how to be woken (wake_mode). At
+ *  most one open row per (task, agent, kind, target) — the partial unique
+ *  index is the no-duplicate guarantee for auto-subscription. Resolution
+ *  stamps resolved_at + resolution_json. Portable DDL (SQLite + Postgres). */
+export const TASK_WAITS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS task_waits (
+  id                  TEXT PRIMARY KEY,
+  task_id             TEXT NOT NULL REFERENCES tasks(id),
+  agent_id            TEXT NOT NULL,
+  wait_kind           TEXT NOT NULL CHECK (wait_kind IN ('task_done','all_blockers','ci_check','pr_review','job_done','external_context')),
+  target_ref          TEXT NOT NULL DEFAULT '',
+  wake_mode           TEXT NOT NULL CHECK (wake_mode IN ('redispatch','partyline','inbox')),
+  resume_ref          TEXT,
+  blocker_artifact_id TEXT,
+  created_at          TEXT NOT NULL,
+  resolved_at         TEXT,
+  resolution_json     TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS task_waits_open ON task_waits(task_id, agent_id, wait_kind, target_ref) WHERE resolved_at IS NULL;
+CREATE INDEX IF NOT EXISTS task_waits_target ON task_waits(wait_kind, target_ref) WHERE resolved_at IS NULL;
+`;
+
+
 /** gh-326: durable event outbox. One row per canonical lifecycle transition,
  *  written by Store.log() inside the same transaction as the state change.
  *  `id` is the monotonic cursor consumers tail with GET /events?after=<id>;
