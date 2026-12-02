@@ -342,4 +342,22 @@ CREATE TABLE IF NOT EXISTS schedule_firings (
   finished_at TEXT,
   PRIMARY KEY (name, slot)
 );
+`
+/** gh-325: auto-subscription task waits.
+ *  Registers a typed wait that carries wake_mode (redispatch | partyline | inbox),
+ *  blocker_artifact_id, and optional resume_ref. The control plane uses this to
+ *  wake agents when blockers resolve or jobs complete.
+ *  Portable DDL — shared by SQLite and Postgres.
+ */
+export const TASK_WAITS_SCHEMA = `\nCREATE TABLE IF NOT EXISTS task_waits (
+  id            TEXT PRIMARY KEY,
+  task_id       TEXT NOT NULL REFERENCES tasks(id),
+  agent_id      TEXT NOT NULL,
+  wake_mode     TEXT NOT NULL CHECK (wake_mode IN ('redispatch','partyline','inbox')),
+  blocker_artifact_id TEXT,
+  resume_ref    TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (task_id, agent_id)
+);\nCREATE INDEX IF NOT EXISTS task_waits_task ON task_waits(task_id);
+`;\n
 `;

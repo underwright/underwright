@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, TASK_WAITS_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
@@ -1593,6 +1593,19 @@ export class SqliteStore implements IStore {
     return { watching: taskId };
   }
 
+  /** gh-325: register a typed wait for an agent on a task.
+   *  The wait carries wake_mode, blocker_artifact_id, and optional resume_ref.
+   *  Idempotent: re-registering the same wait overwrites the prior row.
+   */
+  registerWait(agentId: string, taskId: string, wake_mode: string, blocker_artifact_id?: string, resume_ref?: string) {
+    const id = randomUUID().slice(0, 8);
+    this.db.prepare(
+      "INSERT INTO task_waits (id, task_id, agent_id, wake_mode, blocker_artifact_id, resume_ref, created_at) VALUES (?,?,?,?,?,?,datetime("now"))"
+    ).run(id, taskId, agentId, wake_mode, blocker_artifact_id ?? null, resume_ref ?? null);
+    this.log("wait", taskId, "registered", agentId, { wake_mode, blocker_artifact_id, resume_ref });
+    return { id, task_id: taskId, agent_id: agentId, wake_mode, blocker_artifact_id, resume_ref };
+  }
+
   releaseTask(taskId: string, agentId: string, scoped = false) {
     return this.db.transaction(() => {
       const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId) as any;
@@ -1663,6 +1676,8 @@ export class SqliteStore implements IStore {
     if (args.kind === "blocked" && args.task_id) {
       this.log("task", args.task_id, "blocked", args.agent_id, { artifact_id: id });
       this.notifyWatchers(args.task_id, `task ${args.task_id} escalation: blocked artifact ${id}`);
+      // gh-325: auto-register a typed wait when a blocked artifact is posted
+      this.registerWait(args.agent_id, args.task_id, "partyline", id);
     }
     return { id };
   }
@@ -1697,6 +1712,10 @@ export class SqliteStore implements IStore {
       this.db.prepare("INSERT INTO task_ledger (operation_id, task_id, agent_id, job_id, attempt_id, status, summary, details, created_at) VALUES (?,?,?,?,?,?,?,?,?)")
         .run(op, args.task_id, args.agent_id, args.job_id ?? null, args.attempt_id ?? null, args.status, args.summary, args.details ?? "", new Date().toISOString());
       this.log("task", args.task_id, "ledger", args.agent_id, { operation_id: op, status: args.status, job_id: args.job_id ?? null });
+      // gh-325: auto-register a typed wait when progress is recorded as blocked
+      if (args.status === "blocked") {
+        this.registerWait(args.agent_id, args.task_id, "inbox", undefined, args.summary);
+      }
       return this.db.prepare("SELECT * FROM task_ledger WHERE operation_id = ?").get(op);
     }).immediate();
   }
