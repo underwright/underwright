@@ -288,6 +288,48 @@ describe("event map", () => {
     expect(store.getTask("gh-15").status).toBe("done");
   });
 
+  it("maps issue labels onto task fields on create and re-sync (gh-171)", async () => {
+    const opened = await dispatchGithubEvent(store, "issues", {
+      action: "opened",
+      issue: {
+        number: 77,
+        title: "Labelled issue",
+        body: "b",
+        state: "open",
+        html_url: "https://github.com/covasant/Aura/issues/77",
+        labels: [{ name: "sp-5" }, { name: "P1" }, { name: "cluster:auth" }, { name: "bug" }],
+      },
+      repository: { full_name: "covasant/Aura" },
+    });
+    expect(opened.effects).toEqual([{ action: "created", task_id: "gh-77" }]);
+    expect(store.getTask("gh-77")).toMatchObject({
+      estimate: "M",
+      priority: 1,
+      cluster: "auth",
+      type: "bug",
+    });
+
+    const relabelled = await dispatchGithubEvent(store, "issues", {
+      action: "labeled",
+      issue: {
+        number: 77,
+        title: "Labelled issue",
+        body: "b",
+        state: "open",
+        html_url: "https://github.com/covasant/Aura/issues/77",
+        labels: [{ name: "sp-13" }, { name: "P0" }, { name: "cluster:billing" }, { name: "bug" }],
+      },
+      repository: { full_name: "covasant/Aura" },
+    });
+    expect(relabelled.effects).toEqual([{ action: "synced", task_id: "gh-77" }]);
+    expect(store.getTask("gh-77")).toMatchObject({
+      estimate: "L",
+      priority: 0,
+      cluster: "billing",
+      type: "bug",
+    });
+  });
+
   it("skips a closed issue that was never imported and reopens a done task", async () => {
     const skipped = await dispatchGithubEvent(store, "issues", {
       action: "closed",

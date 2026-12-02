@@ -100,6 +100,16 @@ describe("initConfig + probeHarnesses", () => {
     expect(found.grok).toEqual({ executable: join(bin, "grok"), args: ["--single"] });
     expect(found.cursor).toEqual({ executable: join(bin, "agent"), args: ["-p", "--force"] });
   });
+
+  it("tags native devin with a -- prompt separator (gh-247)", () => {
+    const bin = fakeBin(["omni", "devin"]);
+    const found = probeHarnesses(bin);
+    // Native devin CLI is preferred over omni (it has a single-prompt form)…
+    expect(found.devin).toEqual({ executable: join(bin, "devin"), args: ["-p"], promptSep: "--" });
+    // …and the omni fallback for a devin whose native CLI is absent stays untouched.
+    const omniOnly = fakeBin(["omni"]);
+    expect(probeHarnesses(omniOnly).devin).toEqual({ executable: join(omniOnly, "omni"), args: ["run", "--harness", "devin-native", "-p"] });
+  });
 });
 
 describe("attestHarnesses", () => {

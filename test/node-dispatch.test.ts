@@ -105,6 +105,8 @@ it("poll forms a launch-agent job from an eligible task on an empty queue", asyn
   expect(spec.payload.harness).toBe("claude");           // harness_order first
   expect(spec.payload.model).toBe("sonnet");              // M → default standard
   expect(spec.payload.model_flag).toBe("--model");
+  expect(spec.timeout_seconds).toBe(3600);                // gh-332: M → 1h budget
+  expect(JSON.parse(store.nodeQuery("SELECT node_spec FROM jobs WHERE id=?", [leased.id])[0].node_spec).timeout_seconds).toBe(3600);
   expect(spec.payload.prompt).toContain(t.id);
   expect(spec.payload.prompt).toContain("claude@node");   // agent_id = harness@node
   expect(leased.agent_id).toBe("claude@node");
@@ -128,6 +130,41 @@ it("resolves heavy tier model for L tasks and falls back per harness", async () 
   const spec = leased.node_spec;
   expect(spec.payload.harness).toBe("claude");
   expect(spec.payload.model).toBe("opus");
+  expect(spec.timeout_seconds).toBe(7200);                // gh-332: L → 2h, not the 600s cap
+});
+
+it("gh-332: policy dispatch.timeouts overrides the estimate budget, clamped to the protocol max", async () => {
+  const { launchTimeoutSeconds, LAUNCH_TIMEOUT_MAX_SECONDS } = await import("../src/policy.js");
+  const base: any = { dod: {}, enforcement: "observe" };
+  expect(launchTimeoutSeconds("S", base)).toBe(1800);
+  expect(launchTimeoutSeconds("M", base)).toBe(3600);
+  expect(launchTimeoutSeconds("L", base)).toBe(7200);
+  expect(launchTimeoutSeconds("", base)).toBe(3600);       // unknown → M
+  const pol: any = { ...base, dispatch: { timeouts: { L: 5400, s: 900, XL: 999999, M: "junk" } } };
+  expect(launchTimeoutSeconds("L", pol)).toBe(5400);
+  expect(launchTimeoutSeconds("S", pol)).toBe(900);        // keys case-insensitive
+  expect(launchTimeoutSeconds("M", pol)).toBe(3600);       // invalid override ignored
+  expect(launchTimeoutSeconds("XL", pol)).toBe(LAUNCH_TIMEOUT_MAX_SECONDS);
+});
+
+it("gh-332: a timeout kill is recorded as outcome_reason=timeout, a crash as exit_nonzero", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  await store.createTask(task({ title: "a" }));
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const r1 = await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", "timed out after 3600s",
+    { outcome_reason: "timeout", timeout_ms: 3_600_000, elapsed_ms: 3_600_010 });
+  expect(r1.error).toBeUndefined();
+  const row1 = store.nodeQuery("SELECT outcome_reason, result_metadata FROM jobs WHERE id=?", [j1.id])[0];
+  expect(row1.outcome_reason).toBe("timeout");
+  expect(JSON.parse(row1.result_metadata).timeout_ms).toBe(3_600_000);
+
+  await store.createTask(task({ title: "b" }));
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
+  expect(j2.id).not.toBe(j1.id);
+  await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "failed", "boom", { outcome_reason: "exit_nonzero", exit_code: 1 });
+  expect(store.nodeQuery("SELECT outcome_reason FROM jobs WHERE id=?", [j2.id])[0].outcome_reason).toBe("exit_nonzero");
 });
 
 it("skips ineligible tasks and explains starvation in match metadata", async () => {
@@ -286,7 +323,7 @@ it("dispatch forms jobs across free concurrency slots, not just one", async () =
 
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(t1.id);                          // priority order
-  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.task_id).toBe(t2.id);                          // slot 2 dispatches next task
   const j3 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id, j2.id]);
   expect(j3.empty).toBe(true);                             // both live → nothing left
@@ -471,7 +508,7 @@ it("a successful job clears observed provider exhaustion", async () => {
   const t1 = await store.createTask(task());
   const t2 = await store.createTask(task());
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
-  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.agent_id).toBe("claude@box");
   await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", "402 Payment Required: usage balance exhausted");
   await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "done", "all good");
@@ -569,6 +606,64 @@ it("heartbeat refreshes capabilities_observed_at for a quiet node", async () => 
   expect(hb.error).toBeUndefined();
   const row = store.db.prepare("SELECT capabilities_observed_at FROM nodes WHERE id=?").get(node.node_id ?? hb.node_id) as { capabilities_observed_at: string };
   expect(Date.parse(row.capabilities_observed_at)).toBeGreaterThan(Date.now() - 60_000);
+});
+
+it("gh-175: poll dispatches the high-fan-out task before an older same-priority leaf; blocked tasks stay excluded", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const leaf = await store.createTask(task({ title: "leaf" }));
+  const hub = await store.createTask(task({ title: "hub" }));
+  const deps = [];
+  for (const n of [1, 2, 3]) deps.push(await store.createTask(task({ title: `dep ${n}`, blocked_by: [hub.id] })));
+  // leaf is older: plain priority+FIFO would dispatch it first
+  store.db.prepare("UPDATE tasks SET updated_at=datetime('now','-1 hour') WHERE id=?").run(leaf.id);
+  store.db.prepare("UPDATE tasks SET updated_at=datetime('now') WHERE id<>?").run(leaf.id);
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.task_id).toBe(hub.id);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(leaf.id);
+  // hub's dependents are blocked (hub not done) — a fresh node finds nothing
+  // dispatchable: hub/leaf have live jobs, the three dependents are skipped
+  const other = await enrolled(store, "other");
+  await attest(store, other);
+  const j3 = await store.pollNodeJob(other.token, other.session.session_id, 0);
+  expect(j3.empty).toBe(true);
+  expect(j3.match.skipped.blocked_deps).toBe(3);
+  expect(j3.match.skipped.live_job).toBe(2);
+});
+
+// gh-250: a slot whose /finish failed transiently drops the job from its
+// held_job_ids. The next poll must re-deliver that held job (so the journaled
+// outcome gets reported) rather than lease new queued work while capacity
+// remains — otherwise the lease silently expires and the result is lost.
+it("re-delivers a held job after a failed finish instead of leasing new work (gh-250)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);                                // max_concurrency 4 → capacity remains
+  const sid = node.session.session_id;
+  const tx = await store.createTask(task({ title: "X" }));
+  const x = await store.pollNodeJob(node.token, sid, 0);
+  expect(x.task_id).toBe(tx.id);
+  const ty = await store.createTask(task({ title: "Y" }));  // new work is available
+
+  // Positive: the slot ran X, /finish 5xx'd, X left activeJobs → the next poll
+  // carries no held ids. X comes back on the same lease; Y is not leased.
+  const redelivered = await store.pollNodeJob(node.token, sid, 0, undefined, []);
+  expect(redelivered.id).toBe(x.id);
+  expect(redelivered.lease_token).toBe(x.lease_token);
+  const done = await store.finishNodeJob(node.token, sid, x.id, redelivered.lease_token, "done", "journaled result");
+  expect(done.error).toBeUndefined();
+  expect(store.getJob(x.id).status).toBe("done");
+
+  // Negative: a slot still holding a job excludes it via held_job_ids, so
+  // another slot leases new work instead of livelocking on the held job.
+  const y = await store.pollNodeJob(node.token, sid, 0);
+  expect(y.task_id).toBe(ty.id);
+  const tz = await store.createTask(task({ title: "Z" }));
+  const z = await store.pollNodeJob(node.token, sid, 0, undefined, [y.id]);
+  expect(z.task_id).toBe(tz.id);
+  expect(z.id).not.toBe(y.id);
 });
 
 it("review-first: a review task outranks an older open feature (gh-255)", async () => {

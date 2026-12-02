@@ -16,6 +16,7 @@ export interface CreateTaskArgs {
   type?: TaskType;
   severity?: "low" | "normal" | "high" | "critical";
   estimate?: "S" | "M" | "L" | "";
+  cluster?: string;    // batching key for shared-branch clustering (gh-85); usually from a cluster:<name> label
   template?: string;   // task template id — expands AC scaffold, type, DoR checklist
   review_of?: string;  // subject task; creates a review task linked to it
   review_kind?: "code" | "design";
@@ -100,6 +101,15 @@ export interface DigestResult {
   sent_to: string | null;
 }
 
+/** gh-275: fleet activity facts the store can answer cheaply from the events table. */
+export interface FleetActivity {
+  jobs_done: number;
+  jobs_failed: number;
+  /** Most recent starvation_alert / starvation_recovered event, if any. */
+  last_action: "starvation_alert" | "starvation_recovered" | null;
+  last_at: string | null;
+}
+
 export interface IStore {
   createNodeEnrollment(a: NodeEnrollmentInput): Awaitable<NodeEnrollment | NodeError>;
   listNodeEnrollments(): Awaitable<any[]>;
@@ -177,5 +187,7 @@ export interface IStore {
   intakeTasks(): Awaitable<IntakeTaskRow[]>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
+  /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
+  fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
   close(): Awaitable<void>;
 }

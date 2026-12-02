@@ -63,6 +63,12 @@ export function unattendedIssue(id: string, h: { executable?: string; args?: str
     : `harness "${id}" args lack ${rule.hint} — non-interactive jobs will have every tool call refused (recommended: ${JSON.stringify(NATIVE_ARGS[id])})`;
 }
 
+/** Separator placed between a harness's config args and the appended prompt so
+ *  the prompt binds to the prompt positional, never a PATH one (gh-247). */
+const PROMPT_SEP: Record<string, string> = {
+  devin: "--",
+};
+
 /** Harness id → omnigent's harness name (verified against omnigent 0.22.0's
  *  supported list; command-code and plain 'opencode' are NOT omnigent-covered). */
 const OMNI_HARNESSES: Record<string, string> = {
@@ -185,8 +191,8 @@ export function validateConfig(config: unknown, pathEnv?: string): ConfigReport 
 }
 
 /** Probe PATH for known harness CLIs and omni; return a harnesses section. */
-export function probeHarnesses(pathEnv = process.env.PATH ?? ""): Record<string, { executable: string; args: string[] }> {
-  const found: Record<string, { executable: string; args: string[] }> = {};
+export function probeHarnesses(pathEnv = process.env.PATH ?? ""): Record<string, { executable: string; args: string[]; promptSep?: string }> {
+  const found: Record<string, { executable: string; args: string[]; promptSep?: string }> = {};
   const omni = which("omni", pathEnv);
   for (const [id, bins] of Object.entries(HARNESS_BINARIES)) {
     for (const bin of bins) {
@@ -196,7 +202,7 @@ export function probeHarnesses(pathEnv = process.env.PATH ?? ""): Record<string,
       if (omni && OMNI_HARNESSES[id] && !NATIVE_ARGS[id]) {
         found[id] = { executable: omni, args: ["run", "--harness", OMNI_HARNESSES[id], "-p"] };
       } else {
-        found[id] = { executable: exe, args: NATIVE_ARGS[id] ?? [] };
+        found[id] = { executable: exe, args: NATIVE_ARGS[id] ?? [], ...(PROMPT_SEP[id] ? { promptSep: PROMPT_SEP[id] } : {}) };
       }
       break;
     }
@@ -218,7 +224,10 @@ export function initConfig(opts: { workspaces?: Record<string, string>; concurre
     scripts: { smoke: { executable: "echo", args: ["node-ok"] } },
     ...(Object.keys(harnesses).length ? { harnesses } : {}),
     concurrency: opts.concurrency ?? 1,
-    timeoutMs: 600000,
+    // gh-332: operator ceiling, not the per-job budget — dispatch sets an
+    // estimate-scaled timeout_seconds (S 30m … L 2h) and the executor uses
+    // min(spec, this). 4h lets every default tier through.
+    timeoutMs: 14_400_000,
   };
 }
 

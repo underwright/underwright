@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { SqliteStore } from "../src/store.js";
 import {
+  syncIssues,
   syncPRs,
   checkPRGate,
   postEvidenceComment,
@@ -505,5 +506,128 @@ describe("automerge: PR green + independent review -> merge to main", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+
+describe("gh-171: label → task field mapping in syncIssues", () => {
+  const issueRunner = (open: any[], closed: any[] = []) => (cmd: string) => {
+    if (cmd.startsWith("issue list") && cmd.includes("--state open")) return open;
+    if (cmd.startsWith("issue list") && cmd.includes("--state closed")) return closed;
+    throw new Error(`Unexpected command: ${cmd}`);
+  };
+
+  const auraIssue = (labels: string[]) => ({
+    number: 501,
+    title: "Aura fixture issue",
+    body: "body",
+    url: "https://github.com/covasant/Aura/issues/501",
+    state: "OPEN",
+    labels: labels.map((name) => ({ name })),
+  });
+
+  it("maps the Aura label set on import: sp→estimate, P→priority, cluster→cluster, type label→type", async () => {
+    const runner = issueRunner([auraIssue(["sp-5", "P1", "cluster:auth", "bug"])]);
+    const res = await syncIssues(store, "covasant/Aura", "test-agent", { runner });
+    expect(res.imported).toBe(1);
+
+    const task = store.getTask("gh-501");
+    expect(task.estimate).toBe("M");
+    expect(task.priority).toBe(1);
+    expect(task.cluster).toBe("auth");
+    expect(task.type).toBe("bug");
+  });
+
+  it("re-sync updates drifted fields but never clears values labels don't name", async () => {
+    await syncIssues(store, "covasant/Aura", "test-agent", {
+      runner: issueRunner([auraIssue(["sp-3", "P2", "cluster:auth"])]),
+    });
+    let task = store.getTask("gh-501");
+    expect(task.estimate).toBe("M");
+    expect(task.priority).toBe(2);
+
+    const res = await syncIssues(store, "covasant/Aura", "test-agent", {
+      runner: issueRunner([auraIssue(["sp-8", "P0", "cluster:billing"])]),
+    });
+    expect(res.updated).toEqual(["gh-501"]);
+    task = store.getTask("gh-501");
+    expect(task.estimate).toBe("L");
+    expect(task.priority).toBe(0);
+    expect(task.cluster).toBe("billing");
+
+    // Labels removed → no opinion → triaged values survive the next sync.
+    const quiet = await syncIssues(store, "covasant/Aura", "test-agent", {
+      runner: issueRunner([auraIssue([])]),
+    });
+    expect(quiet.updated).toEqual([]);
+    task = store.getTask("gh-501");
+    expect(task.estimate).toBe("L");
+    expect(task.priority).toBe(0);
+    expect(task.cluster).toBe("billing");
+  });
+
+  it("never rewrites a hand-triaged type; moves type only while it holds the default", async () => {
+    await syncIssues(store, "covasant/Aura", "test-agent", {
+      runner: issueRunner([auraIssue(["feature"])]),
+    });
+    expect(store.getTask("gh-501").type).toBe("feature");
+
+    // Still the schema default → the bug label moves it.
+    await syncIssues(store, "covasant/Aura", "test-agent", {
+      runner: issueRunner([auraIssue(["bug"])]),
+    });
+    expect(store.getTask("gh-501").type).toBe("bug");
+
+    // Triaged away from default → label no longer rewrites it.
+    store.updateTask("gh-501", { type: "architecture" }, "human");
+    await syncIssues(store, "covasant/Aura", "test-agent", {
+      runner: issueRunner([auraIssue(["docs"])]),
+    });
+    expect(store.getTask("gh-501").type).toBe("architecture");
+  });
+
+  it("honors a per-repo github_labels policy table with field-level fallback to defaults", async () => {
+    const policy = {
+      dod: {},
+      enforcement: "observe" as const,
+      github_labels: {
+        "covasant/Aura": {
+          estimate: { "size:s": "S", "size:l": "L" },
+          priority: { urgent: 0 },
+          cluster_prefix: "epic:",
+        },
+      },
+    };
+    const runner = issueRunner([auraIssue(["size:l", "urgent", "epic:payments", "bug"])]);
+    await syncIssues(store, "covasant/Aura", "test-agent", { runner, policy });
+
+    const task = store.getTask("gh-501");
+    expect(task.estimate).toBe("L");      // repo table
+    expect(task.priority).toBe(0);        // repo table
+    expect(task.cluster).toBe("payments"); // repo prefix
+    expect(task.type).toBe("bug");        // default table still applies
+
+    // A different repo sees none of it — defaults only.
+    const other = await syncIssues(store, "org/other", "test-agent", {
+      runner: issueRunner([{ ...auraIssue(["size:l", "urgent", "epic:payments", "sp-1", "p3"]), number: 502, url: "https://github.com/org/other/issues/502" }]),
+      policy,
+    });
+    expect(other.imported).toBe(1);
+    const otherTask = store.getTask("gh-502");
+    expect(otherTask.estimate).toBe("S");
+    expect(otherTask.priority).toBe(3);
+    expect(otherTask.cluster).toBe("");
+  });
+
+  it("string labels (webhook shape) map the same as {name} objects", async () => {
+    const res = await syncIssues(store, "covasant/Aura", "test-agent", {
+      runner: issueRunner([{ ...auraIssue([]), labels: ["sp-13", "P3", "cluster:infra", "tech-debt"] as any }]),
+    });
+    expect(res.imported).toBe(1);
+    const task = store.getTask("gh-501");
+    expect(task.estimate).toBe("L");
+    expect(task.priority).toBe(3);
+    expect(task.cluster).toBe("infra");
+    expect(task.type).toBe("tech-debt");
   });
 });

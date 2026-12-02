@@ -161,3 +161,21 @@ it('attributes revoked credentials to their node and decays auth backoff instead
   expect(JSON.parse(sessionDenials[1].data)).toMatchObject({ reason: 'session_mismatch', failure_count: 2, retry_after_seconds: 2 });
   expect(JSON.parse(sessionDenials[0].data)).toMatchObject({ reason: 'session_mismatch', failure_count: 1, retry_after_seconds: 1 });
 });
+it('gh-333: heartbeats slide the node session so a live daemon never hard-expires hourly', async () => {
+  const { store } = fixture();
+  vi.useFakeTimers();
+  const { e, secret } = await enrollment(store);
+  await store.approveNodeEnrollment(e.id, e.code, { allowed_task_types: ['run-script'], workspace_ids: [] }, 'admin');
+  const token = (await store.exchangeNodeEnrollment(e.id, secret)).token;
+  const { session_id } = await store.startNodeSession(token);
+  // Heartbeat every 15 min for 3h — past the 1h TTL set at session start.
+  for (let i = 0; i < 12; i++) {
+    vi.setSystemTime(Date.now() + 15 * 60 * 1000);
+    expect((await store.nodeHeartbeat(token, session_id, {})).error).toBeUndefined();
+  }
+  expect((await store.authenticateNode(token, session_id)).node_id).toBeTruthy();
+  // A silent daemon still expires one TTL after its last heartbeat.
+  vi.setSystemTime(Date.now() + 3601 * 1000);
+  expect((await store.authenticateNode(token, session_id)).error).toBeTruthy();
+  expect((await store.nodeHeartbeat(token, session_id, {})).error).toBeTruthy();
+});

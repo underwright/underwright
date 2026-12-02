@@ -12,6 +12,7 @@ import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
 import { intakeDigest } from "./intake.js";
 import { startLeaseSweeper } from "./sweeper.js";
+import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
@@ -110,6 +111,8 @@ Rules of engagement:
       .describe("code waits on the subject; design does not. Defaults from the subject type."),
     severity: z.enum(["low", "normal", "high", "critical"]).optional(),
     estimate: z.enum(["S", "M", "L"]).optional().describe("effort in agent-sessions"),
+    cluster: z.string().optional()
+      .describe("batching key for shared-branch clustering (gh-85); github sync sets it from cluster:<name> labels"),
     template: z.string().optional()
       .describe("task template id — expands AC scaffold, type, and a DoR checklist (builtin: feature/bug/architecture/tdd, or policy-defined)"),
     created_by: z.string().optional(),
@@ -129,6 +132,7 @@ Rules of engagement:
     type: z.enum(["feature", "bug", "deploy", "architecture", "docs", "tdd", "triage", "review"]).optional(),
     severity: z.enum(["low", "normal", "high", "critical"]).optional(),
     estimate: z.enum(["S", "M", "L"]).optional(),
+    cluster: z.string().optional().describe("batching key for shared-branch clustering (gh-85); \"\" clears it"),
   }, async (a) => {
     const { task_id, actor, ...patch } = a;
     return text(await store.updateTask(task_id, patch, actor ?? "unknown"));
@@ -346,9 +350,12 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
   const stopSweeper = startLeaseSweeper(store);
+  // gh-275: starvation alerting runs only on the shared control plane, not
+  // per-agent stdio servers.
+  const stopStarvation = startStarvationMonitor(store);
   startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000));
   const stopSync = deps.githubSync?.issues ? startGithubSyncScheduler(store, deps.githubSync.issues) : async () => {};
-  const stopAll = async () => { await stopSync(); await stopSweeper(); };
+  const stopAll = async () => { await stopSync(); await stopStarvation(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();
@@ -367,7 +374,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       const workerToken = req.headers.authorization?.match(/^Bearer (uw_worker_[a-f0-9]{64})$/)?.[1];
       const auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' };
       if (auth.error) { res.writeHead(401).end(); return; }
-      const server = createWorkerServer(store, workerToken!);
+      const server = createWorkerServer(store, workerToken!, auth.scope === 'groom' ? 'groom' : 'task');
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
       res.on('close', () => { void transport.close(); void server.close(); });
       await server.connect(transport);

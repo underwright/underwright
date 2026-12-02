@@ -24,12 +24,16 @@ export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.str
 export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 export const NODE_RESULT_LIMIT = 64000;
 export const NODE_POLL_MAX_WAIT = 25;
+/** gh-333: node session TTL. Sliding — every authenticated heartbeat extends it,
+ *  so a live daemon's session never hard-expires mid-job (which 401'd every
+ *  poll/renew and aborted every running child once an hour). */
+export const NODE_SESSION_SECONDS = 3600;
 export const NODE_LEASE_SECONDS = 60;
 export const nodeSpecSchema = z.object({
   version: z.literal(1),
   kind: z.enum(NODE_JOB_KINDS),
   workspace_id: z.string().min(1).max(128).optional(),
-  timeout_seconds: z.number().int().min(1).max(3600).optional(),
+  timeout_seconds: z.number().int().min(1).max(14400).optional(), // gh-332: L/XL tasks need >1h
   idempotency_key: z.string().min(1).max(128).optional(),
   payload: z.record(z.string(), z.unknown()).default({}),
 }).strict().superRefine((value, ctx) => {
@@ -82,6 +86,18 @@ export const NODE_STALE_MS = 120_000;
  *  lease_lost while its runner heartbeats it as active, but never beyond this
  *  total runtime — a bound against a runner that claims a job it cannot finish. */
 export const NODE_JOB_GRACE_MAX_MS = 30 * 60 * 1000;
+/** gh-332: the grace ceiling for one job. A job whose spec budgets more than
+ *  30 minutes (estimate-scaled launch-agent timeouts reach 4h) keeps the stall
+ *  grace for its whole budget plus a margin for the executor's kill path —
+ *  otherwise a 45-minute-old L job hit by a DB stall is failed lease_lost. */
+export const NODE_JOB_GRACE_SLACK_MS = 5 * 60 * 1000;
+export function nodeJobGraceMs(nodeSpec: unknown): number {
+  let spec: any = nodeSpec;
+  if (typeof spec === 'string') { try { spec = JSON.parse(spec); } catch { spec = undefined; } }
+  const secs = Number(spec?.timeout_seconds);
+  if (!Number.isFinite(secs) || secs <= 0) return NODE_JOB_GRACE_MAX_MS;
+  return Math.max(NODE_JOB_GRACE_MAX_MS, secs * 1000 + NODE_JOB_GRACE_SLACK_MS);
+}
 /** Daemon-side give-up valve: while a job runs, renew failures are transient
  *  (5xx/429/network/timeout — the server-side live-claimed grace keeps the
  *  lease recoverable), but if no renew has been server-confirmed for this long
@@ -304,4 +320,14 @@ export function selectNode(candidates: NodeCandidate[], spec: NodeSpec, now = Da
   };
   eligible.sort((a, b) => rank(b) - rank(a) || a.id.localeCompare(b.id));
   return eligible[0].id;
+}
+
+/** gh-332: daemon-reported failure causes persisted to jobs.outcome_reason, so
+ *  healing watches can route a timeout kill (retry at same tier / raise the
+ *  budget) differently from a harness crash. Anything else is dropped. */
+export const NODE_OUTCOME_REASONS = ['timeout', 'aborted', 'exit_nonzero', 'spawn_error'] as const;
+export function nodeOutcomeReason(status: 'done' | 'failed', metadata: Record<string, unknown> | undefined): string | null {
+  if (status !== 'failed') return null;
+  const r = metadata?.outcome_reason;
+  return typeof r === 'string' && (NODE_OUTCOME_REASONS as readonly string[]).includes(r) ? r : null;
 }

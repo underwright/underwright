@@ -1,20 +1,21 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, NODE_SCOPES, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, quotaAllows, smokeBlocks, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, type NodeAuthContext } from "./node-protocol.js";
-import { NODES_SCHEMA } from "./schema.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { NODES_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
+import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
-import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
+import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
+import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -402,7 +403,7 @@ export class SqliteStore implements IStore {
       const principal = s.authenticateNode(token, undefined, context);
       if ('error' in principal) return principal;
       const session_id = randomUUID();
-      const expires_at = nodeExpiry(3600);
+      const expires_at = nodeExpiry(NODE_SESSION_SECONDS);
       s.nodeQuery('UPDATE nodes SET session_epoch=?,session_expires_at=? WHERE id=?', [session_id, expires_at, principal.node_id]);
       s.nodeAudit(principal.node_id, 'session_started');
       return { policy: principal.policy, node_id: principal.node_id, session_id, expires_at, server_time: new Date().toISOString(), heartbeat_seconds: 15, lease_seconds: NODE_LEASE_SECONDS };
@@ -518,11 +519,30 @@ export class SqliteStore implements IStore {
         AND n.state IN ('approved','draining') AND n.session_expires_at>?
         AND t.revoked_at IS NULL AND t.expires_at>?`, [nodeHash(token), now, now, now])[0];
       if (!w) return nodeError();
-      if ((args.task_id !== undefined && args.task_id !== w.task_id) || (args.agent_id !== undefined && args.agent_id !== w.agent_id)) return nodeError('worker scope mismatch', 403);
       const task = s.getTask(w.task_id);
+      // gh-154: scope by task type — groom/triage tasks read board-wide and
+      // may update DoR fields on their named subjects; others stay task-scoped.
+      const scope = workerScope(task);
+      const target = typeof args.task_id === 'string' ? args.task_id : undefined;
+      if ((args.task_id !== undefined && args.task_id !== w.task_id && !crossTaskAllowed(scope, name)) || (args.agent_id !== undefined && args.agent_id !== w.agent_id)) return nodeError('worker scope mismatch', 403);
       switch (name) {
-        case 'get_task': return task;
-        case 'board': return { tasks: task ? [task] : [] };
+        case 'get_task': return target && target !== w.task_id ? (s.getTask(target) ?? { error: `task ${target} not found` }) : task;
+        case 'board': return { scope, tasks: task ? [task] : [] };
+        case 'list_tasks': {
+          if (scope !== 'groom') return nodeError('worker tool denied', 403);
+          const status = typeof args.status === 'string' ? args.status as TaskStatus : undefined;
+          return s.listTasks(status);
+        }
+        case 'update_task': {
+          if (scope !== 'groom') return nodeError('worker tool denied', 403);
+          if (!target || target === w.task_id) return nodeError('update_task names a subject task_id, not the groom task', 403);
+          if (!groomSubjects(task).includes(target)) return nodeError(`task ${target} is not a subject of ${w.task_id}`, 403);
+          const { patch, error } = groomPatch(args);
+          if (error) return nodeError(error, 403);
+          const updated = s.updateTaskAtomic(target, patch as Partial<CreateTaskArgs>, w.agent_id);
+          if (!updated?.error) s.log('task', target, 'subject_updated', w.agent_id, { groom_task_id: w.task_id, subject_task_id: target, job_id: w.job_id, attempt_id: w.attempt_id, fields: Object.keys(patch) });
+          return updated;
+        }
         case 'get_evidence': return s.getEvidence(w.task_id);
         case 'list_artifacts': return s.listArtifacts(w.task_id);
         case 'claim_task': return s.claimTask(w.task_id, w.agent_id);
@@ -553,11 +573,11 @@ export class SqliteStore implements IStore {
    *  it? The daemon heartbeats its claimed job set every ~15s, so a fresh
    *  last_seen_at naming this job means "renew blocked" (e.g. a server-side DB
    *  stall), not "runner dead" — the sweeper must extend, not fail. Bounded by
-   *  NODE_JOB_GRACE_MAX_MS so a runner claiming a job it cannot finish cannot
+   *  nodeJobGraceMs (30m, or the spec budget + 5m — gh-332) so a runner claiming a job it cannot finish cannot
    *  hold the lease forever. */
   private nodeJobLiveClaimed(s: SqliteStore, job: any): boolean {
     if (!job.target_node_id || !job.started_at) return false;
-    if (Date.now() - Date.parse(job.started_at) > NODE_JOB_GRACE_MAX_MS) return false;
+    if (Date.now() - Date.parse(job.started_at) > nodeJobGraceMs(job.node_spec)) return false;
     const node = (s.nodeQuery("SELECT last_seen_at, active_job_ids FROM nodes WHERE id=?", [job.target_node_id]))[0];
     if (!node || !node.last_seen_at) return false;
     if (Date.now() - Date.parse(node.last_seen_at) > NODE_STALE_MS) return false;
@@ -647,8 +667,12 @@ export class SqliteStore implements IStore {
         if (Number.isFinite(advertised)) maxConcurrency = Math.max(1, Math.min(8, Math.floor(advertised)));
       } catch { /* default 1 */ }
       const held = running.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
-      // Prefer leasing new queued work while capacity remains; fall back to the
-      // session's already-running job (idempotent re-delivery after restart).
+      // gh-250: re-deliver the session's already-running job before leasing new
+      // work. A slot whose /finish failed transiently drops the job from its
+      // held_job_ids; returning it here lets the next poll report the journaled
+      // outcome before the lease expires. Slots that still hold a job exclude
+      // it via held_job_ids, so idle slots cannot livelock on it.
+      if (held) return publicNodeJob(held);
       const queuedSql = "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1";
       let queued = running.length < maxConcurrency ? (s.nodeQuery(queuedSql, [principal.node_id]))[0] : undefined;
       // Throttle pull-through matching: the poll retry loop calls us every
@@ -664,11 +688,11 @@ export class SqliteStore implements IStore {
         const meta = this.dispatchToNode(s, principal.node_id, node, now);
         if (meta.formed) queued = (s.nodeQuery(queuedSql, [principal.node_id]))[0];
         if (!queued) {
-          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", held: !!held, ...matchAttrs(meta) });
-          return held ? publicNodeJob(held) : { empty: true, status_code: 204, match: meta };
+          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(meta) });
+          return { empty: true, status_code: 204, match: meta };
         }
       }
-      if (!queued) return held ? publicNodeJob(held) : { empty: true, status_code: 204 };
+      if (!queued) return { empty: true, status_code: 204 };
       let spec: any = {};
       try { spec = JSON.parse(queued.node_spec || "{}"); } catch { spec = {}; }
       if (!s.nodePolicyAllows(JSON.parse(node.policy_json), spec, node.capabilities_json, node.capabilities_observed_at)) {
@@ -720,15 +744,20 @@ export class SqliteStore implements IStore {
       ? Number((s.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const candidates = s.nodeQuery(
+    const pool = s.nodeQuery(
       `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
            : ""})
-       ORDER BY ${dispatch.review_first ? "(type='review') DESC," : ""} priority ASC, updated_at ASC LIMIT 25`,
+       ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
       [...myAgents],
     ) as DispatchTask[];
+    // gh-175: rank by fan-out (unfinished dependents), priority, age, review boost.
+    const edges = s.nodeQuery(
+      "SELECT d.task_id, d.blocker_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id WHERE t.status<>'done'", [],
+    ) as DependencyEdge[];
+    const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now)).slice(0, DISPATCH_CANDIDATE_WINDOW);
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
     const policy = JSON.parse(node.policy_json || "{}");
@@ -797,6 +826,7 @@ export class SqliteStore implements IStore {
         workspace: m.workspace, harness: m.harness, model: m.model, model_flag: m.model_flag,
         promptExtra: rubric?.prompt,
         resumeContext: resumeRow?.content,
+        timeoutSeconds: launchTimeoutSeconds(task.estimate),
       });
       try {
         s.nodeQuery(
@@ -888,9 +918,9 @@ export class SqliteStore implements IStore {
       const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const updated = s.nodeQuery(
-        `UPDATE jobs SET status=?, result=?, finished_at=?, lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?
+        `UPDATE jobs SET status=?, result=?, finished_at=?, lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
          WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>? RETURNING id`,
-        [status, bounded, now, digest, status, metadata, jobId, leaseToken, sessionId, now],
+        [status, bounded, now, digest, status, metadata, nodeOutcomeReason(status, metaObj), jobId, leaseToken, sessionId, now],
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
       s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
@@ -937,6 +967,9 @@ export class SqliteStore implements IStore {
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
     this.nodeQuery("UPDATE nodes SET last_seen_at=? WHERE id=?", [now, principal.node_id]);
+    // gh-333: slide the session so a heartbeating daemon never hits a hard
+    // hourly expiry (which 401s polls/renews and aborts every running job).
+    this.nodeQuery("UPDATE nodes SET session_expires_at=? WHERE id=? AND session_epoch=?", [nodeExpiry(NODE_SESSION_SECONDS), principal.node_id, sessionId]);
     // The claimed-job set drives gh-192 sweeper grace: persist it whenever the
     // heartbeat carries one (new daemons send the full list; old daemons send
     // active_job_id only). Absent keys leave the last claim in place.
@@ -1122,6 +1155,15 @@ export class SqliteStore implements IStore {
       if (!cols.has("active_job_ids")) this.db.exec("ALTER TABLE nodes ADD COLUMN active_job_ids TEXT;");
       this.db.exec("PRAGMA user_version = 12;");
     }
+    if (v < 13) {
+      // v13: cluster batching key on tasks, set from cluster:<name> labels by
+      // github sync (gh-171) and consumed by shared-branch batching (gh-85).
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('tasks')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
+      this.db.exec("PRAGMA user_version = 13;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1243,15 +1285,15 @@ export class SqliteStore implements IStore {
     if (invalid) return { error: invalid };
     this.db
       .prepare(
-        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         id, a.title, a.description ?? "", a.spec_ref ?? null,
         JSON.stringify(a.ac_ids ?? []), a.priority ?? 2,
         JSON.stringify(a.ownership ?? {}), a.created_by ?? "human",
         a.type ?? "feature", a.severity ?? "normal", a.estimate ?? "",
-        linked.reviewOf, a.review_kind ?? null
+        linked.reviewOf, a.review_kind ?? null, a.cluster ?? ""
       );
     this.replaceDependencies(id, a.blocked_by ?? []);
     this.log("task", id, "created", a.created_by ?? "human", a);
@@ -1324,7 +1366,7 @@ export class SqliteStore implements IStore {
     const hadUnfinished = (t.unfinished_blockers as string[]).length > 0;
     const sets: string[] = [];
     const vals: any[] = [];
-    for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate"] as const) {
+    for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate", "priority", "cluster"] as const) {
       if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push("ac_ids=?"); vals.push(JSON.stringify(patch.ac_ids)); }
@@ -2211,6 +2253,20 @@ export class SqliteStore implements IStore {
 
   auditLog(limit = 50) {
     return this.db.prepare("SELECT * FROM events ORDER BY id DESC LIMIT ?").all(limit);
+  }
+
+  fleetActivity(sinceIso: string): FleetActivity {
+    const counts = this.db.prepare(`SELECT action, COUNT(*) AS n FROM events
+      WHERE entity_type='job' AND action IN ('done','failed') AND created_at >= ? GROUP BY action`).all(sinceIso) as any[];
+    const last = this.db.prepare(`SELECT action, created_at FROM events
+      WHERE entity_type=? AND entity_id=? AND action IN ('starvation_alert','starvation_recovered')
+      ORDER BY id DESC LIMIT 1`).get(STARVATION_ENTITY, STARVATION_ENTITY_ID) as any;
+    return {
+      jobs_done: Number(counts.find(c => c.action === "done")?.n ?? 0),
+      jobs_failed: Number(counts.find(c => c.action === "failed")?.n ?? 0),
+      last_action: last?.action ?? null,
+      last_at: last ? normalizeTimestamp(last.created_at) : null,
+    };
   }
 
   close() {
