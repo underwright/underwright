@@ -1,6 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseCoverage, checkCoverage, type CoverageRequirement, type CoverageSummary } from "./coverage.js";
+import { parseSchedule, ScheduleConfigError } from "./schedule-policy.js";
 
 // Definition-of-Done policy: per task-type requirements evaluated at completion.
 // Enforcement is progressive: "observe" and "warn" annotate results; "block" refuses.
@@ -349,6 +350,9 @@ export interface Policy {
   /** Per-agent preferred harness+backend for agent jobs, plus the omnigent
    *  coverage table. Exact agent_id wins over "*". */
   harness_matrix?: HarnessMatrixRule;
+  /** gh-64: declarative scheduled activities fired by serve — see
+   *  schedule-policy.ts. Validated by loadPolicy. */
+  schedule?: unknown;
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
@@ -526,6 +530,12 @@ export function loadPolicy(path?: string): Policy {
   const p = path ?? process.env.UNDERWRIGHT_POLICY ?? resolve(process.cwd(), "underwright.policy.json");
   if (!p || !existsSync(p)) return DEFAULT_POLICY;
   const parsed = JSON.parse(readFileSync(p, "utf8"));
+  // gh-64: fail at load, naming every bad entry, rather than at first firing.
+  try { parseSchedule(parsed?.schedule); }
+  catch (error) {
+    if (error instanceof ScheduleConfigError) throw new ScheduleConfigError(error.problems.map(m => `${p}: ${m}`));
+    throw error;
+  }
   return {
     ...parsed,
     dod: parsed.dod ?? {},
