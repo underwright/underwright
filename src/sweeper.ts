@@ -2,13 +2,41 @@ import type { IStore } from "./istore.js";
 import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
 import { loadPolicy } from "./policy.js";
 
-/** gh-326: push outbox events to policy webhook subscribers. Runs on the
- *  sweeper tick, after (never inside) any Store transaction. */
-async function deliverOutbox(store: Partial<OutboxStore>) {
-  if (!store.listOutboxEvents || !store.outboxHead || !store.getOutboxDelivery || !store.saveOutboxDelivery) return;
-  const subscribers = getWebhookSubscribers(loadPolicy());
-  if (!subscribers.length) return;
-  await deliverWebhooks(store as OutboxStore, subscribers);
+/** gh-326: push outbox events to policy webhook subscribers on their own
+ *  timer, so a slow subscriber never delays lease/dispatch sweeps. Started
+ *  only by the shared HTTP control plane (serveHttp) — per-agent stdio
+ *  processes must not race each other on subscriber cursors. Runs outside
+ *  any Store transaction. */
+export function startOutboxDelivery(
+  store: OutboxStore,
+  intervalMs = 15_000,
+  onError: (error: unknown) => void = error => console.error("[underwright] webhook delivery failed:", error),
+) {
+  let stopped = false;
+  let running = false;
+  let pending = Promise.resolve();
+  const tick = () => {
+    if (stopped || running) return;
+    running = true;
+    pending = (async () => {
+      try {
+        const subscribers = getWebhookSubscribers(loadPolicy());
+        if (subscribers.length) await deliverWebhooks(store, subscribers, { budgetMs: Math.max(1_000, intervalMs * 2) });
+      } catch (error) {
+        onError(error);
+      } finally {
+        running = false;
+      }
+    })();
+  };
+  const timer = setInterval(tick, intervalMs);
+  timer.unref();
+  tick();
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    await pending;
+  };
 }
 
 /** Close-out drain: in_review is the parking lot for delivered work (gh-224
@@ -44,8 +72,7 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
 
 /** One sweep at startup, then every minute. Stop waits for in-flight work. */
 export function startLeaseSweeper(
-  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "listTaskIds" | "completeTask" | "reconcileInReview"
-    | "listOutboxEvents" | "outboxHead" | "getOutboxDelivery" | "saveOutboxDelivery">>,
+  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "listTaskIds" | "completeTask" | "reconcileInReview">>,
   intervalMs = 60_000,
   onError: (error: unknown) => void = error => console.error("[underwright] lease sweep failed:", error),
 ) {
@@ -77,11 +104,6 @@ export function startLeaseSweeper(
         }
         try {
           await sweepInReview(store, onError);
-        } catch (error) {
-          onError(error);
-        }
-        try {
-          await deliverOutbox(store as Partial<OutboxStore>);
         } catch (error) {
           onError(error);
         }

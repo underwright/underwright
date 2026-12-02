@@ -240,6 +240,8 @@ export interface DeliverOptions {
   /** Max events a subscriber is sent per call (one sweeper tick). */
   batch?: number;
   timeoutMs?: number;
+  /** Wall-clock budget for the whole pass; remaining work waits for the next call. */
+  budgetMs?: number;
 }
 
 export interface DeliveryReport { subscriber: string; delivered: number; dead_lettered: number; retry_at?: string; skipped?: boolean }
@@ -257,6 +259,7 @@ export async function deliverWebhooks(store: OutboxStore, subscribers: WebhookSu
   const now = opts.now ?? (() => new Date());
   const env = opts.env ?? process.env;
   const batch = opts.batch ?? 50;
+  const deadline = opts.budgetMs === undefined ? Infinity : Date.now() + opts.budgetMs;
   const reports: DeliveryReport[] = [];
   for (const sub of subscribers) {
     let state = await store.getOutboxDelivery(sub.id);
@@ -271,13 +274,14 @@ export async function deliverWebhooks(store: OutboxStore, subscribers: WebhookSu
       report.skipped = true; report.retry_at = state.next_attempt_at; continue;
     }
     const secret = sub.secret_env ? env[sub.secret_env] : undefined;
-    let sent = 0;
-    outer: while (sent < batch) {
+    let sent = 0; let scanned = 0;
+    outer: while (sent < batch && scanned < batch * 20 && Date.now() < deadline) {
       const page = await store.listOutboxEvents({ after: state.cursor, limit: batch });
       if (!page.events.length) break;
       for (const ev of page.events) {
+        scanned++;
         if (!matchesEventFilter(sub.events, ev.type)) { state.cursor = ev.id; continue; }
-        if (sent >= batch) break outer;
+        if (sent >= batch || Date.now() >= deadline) break outer;
         sent++;
         const body = JSON.stringify(ev);
         const headers: Record<string, string> = {
@@ -293,6 +297,7 @@ export async function deliverWebhooks(store: OutboxStore, subscribers: WebhookSu
         try {
           const res = await fetchImpl(sub.url, { method: "POST", headers, body, signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000) });
           status = res.status;
+          await res.body?.cancel().catch(() => undefined);
           if (!res.ok) error = `HTTP ${res.status}`;
         } catch (e: any) {
           error = String(e?.message ?? e);

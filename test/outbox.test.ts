@@ -40,7 +40,10 @@ if (PG_URL) backends.push({
   name: "postgres",
   open: async () => {
     const s = await PgStore.connect(PG_URL);
+    // Dedicated test DB: reset outbox state and park leftover queued/running jobs so
+    // nextJob() leases the job this suite submits.
     await (s as any).sql`TRUNCATE outbox_events, outbox_deliveries`;
+    await (s as any).sql`UPDATE jobs SET status='failed', result='parked by outbox test' WHERE status IN ('queued','running')`;
     return s;
   },
   atomicFail: async (s, title) => {
@@ -69,10 +72,11 @@ describe.each(backends)("outbox contract ($name)", (backend) => {
     await store.setTaskStatus(t.id, "in_review", "agent-A");
     const done = await store.completeTask(t.id, "agent-A");
     expect(done).not.toHaveProperty("error");
-    const job = await store.submitJob({ agent_id: "agent-A", type: "test", command: "true", task_id: t.id } as any);
-    const leased = await store.nextJob("runner", "host");
+    const runner = `runner-${t.id}`; // targeted so stale queued jobs in a shared test DB are not leased
+    const job = await store.submitJob({ agent_id: "agent-A", type: "test", command: "true", task_id: t.id, target_agent_id: runner } as any);
+    const leased = await store.nextJob(runner, "host");
     expect(leased.id).toBe(job.id);
-    await store.finishJob(leased.id, "done", "ok", "runner", leased.lease_token);
+    await store.finishJob(leased.id, "done", "ok", runner, leased.lease_token);
 
     const evs = (await allEvents(store)).filter(e => e.task_id === t.id);
     const types = evs.map(e => e.type);
@@ -326,6 +330,16 @@ describe("webhook delivery", () => {
     expect(store.listOutboxEvents({ types: ["task.claimed"] }).events.some(e => e.task_id === t.id)).toBe(true);
     release();
     await pending;
+  });
+
+  it("ac3: a pass respects its wall-clock budget so a slow subscriber cannot hog the loop", async () => {
+    for (let i = 0; i < 5; i++) store.createTask({ title: `slow ${i}` });
+    const fetchImpl = (async () => { await new Promise(r => setTimeout(r, 40)); return new Response(null, { status: 200 }); }) as unknown as typeof fetch;
+    const [r] = await deliverWebhooks(store, [sub()], { fetchImpl, budgetMs: 60 });
+    expect(r.delivered).toBeGreaterThan(0);
+    expect(r.delivered).toBeLessThan(5);
+    const [r2] = await deliverWebhooks(store, [sub()], { fetchImpl });
+    expect(r.delivered + r2.delivered).toBe(5);
   });
 
   it("new 'latest' subscribers start at the head instead of replaying history", async () => {
