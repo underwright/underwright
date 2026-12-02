@@ -621,7 +621,7 @@ it("gh-175: poll dispatches the high-fan-out task before an older same-priority 
   store.db.prepare("UPDATE tasks SET updated_at=datetime('now') WHERE id<>?").run(leaf.id);
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(hub.id);
-  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.task_id).toBe(leaf.id);
   // hub's dependents are blocked (hub not done) — a fresh node finds nothing
   // dispatchable: hub/leaf have live jobs, the three dependents are skipped
@@ -679,7 +679,7 @@ it("review-first: a review task outranks an older open feature (gh-255)", async 
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(rev.id);
   // Second slot: the feature forms a job once the review is running.
-  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.task_id).toBe(feat.id);
 });
 
