@@ -13,6 +13,8 @@ import { startLeaseSweeper } from "./sweeper.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
+import { startPartylineSync } from "./partyline.js";
+import { getDispatchPolicy } from "./policy.js";
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
@@ -320,7 +322,17 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
-  const stopSweeper = startLeaseSweeper(store);
+  const stopLeases = startLeaseSweeper(store);
+  // gh-165: refresh the Partyline claims snapshot off the poll path when any
+  // workspace is partyline-shared. UNDERWRIGHT_PARTYLINE_SYNC=0 disables it
+  // (e.g. when an external cron runs 'underwright partyline sync').
+  let stopPartyline: (() => Promise<void>) | undefined;
+  try {
+    const d = getDispatchPolicy();
+    if (d.enabled && d.partyline_shared.length && process.env.UNDERWRIGHT_PARTYLINE_SYNC !== "0")
+      stopPartyline = startPartylineSync(store, { profile: d.partyline.profile, intervalMs: d.partyline.sync_seconds * 1000 });
+  } catch (error) { console.error("[underwright] partyline sync not started:", error); }
+  const stopSweeper = async () => { await Promise.all([stopLeases(), stopPartyline?.()]); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     if (req.url?.startsWith("/nodes/")) {

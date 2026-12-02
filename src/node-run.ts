@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
 import { sleepSignal, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
+import { PARTYLINE_FEATURE, probePartyline } from "./partyline.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
@@ -83,6 +84,8 @@ export async function runNode(opts: {
   heartbeatMs?: number;
   capabilitiesMs?: number;
   sleep?: typeof sleepSignal;
+  /** gh-165: partyline prerequisite probe (default: local PATH + profile check). */
+  partylineProbe?: () => { status: "ready" | "missing"; detail?: string };
 } = {}) {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
@@ -175,7 +178,12 @@ export async function runNode(opts: {
                 probed.supported_operation_kinds = configSupportedKinds(opts.config);
                 probed.approved_workspace_ids = Object.keys(opts.config.workspaces ?? {});
               }
-              const inventory = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
+              // gh-165: a ready partyline client (PATH + Databricks profile)
+              // is attested as a feature token — old servers ignore it, and
+              // dispatch only sends partyline-shared work to nodes that have it.
+              let partylineReady = false;
+              try { partylineReady = (opts.partylineProbe ?? probePartyline)().status === "ready"; } catch { /* missing */ }
+              const inventory = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp", ...(partylineReady ? [PARTYLINE_FEATURE] : [])] };
               capabilities_version += 1;
               const result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }

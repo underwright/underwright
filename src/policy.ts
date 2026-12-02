@@ -1,6 +1,7 @@
 import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseCoverage, checkCoverage, type CoverageRequirement, type CoverageSummary } from "./coverage.js";
+import { parsePartylineOptions, parsePartylineShared, type PartylineOptions } from "./partyline.js";
 
 // Definition-of-Done policy: per task-type requirements evaluated at completion.
 // Enforcement is progressive: "observe" and "warn" annotate results; "block" refuses.
@@ -161,6 +162,12 @@ export interface DispatchRule {
   workspaces?: Record<string, string>;
   harness_order?: string[];
   free_fallback?: string[];
+  /** gh-165: workspace ids (or "*") whose repos are shared with the
+   *  Partyline fleet. Only these get the dispatch claim check and the
+   *  launch-prompt claim protocol. */
+  partyline_shared?: string[];
+  /** gh-165: Partyline bridge options (profile, snapshot sync/max age). */
+  partyline?: Partial<PartylineOptions>;
 }
 
 export interface ModelRoutingRule {
@@ -586,15 +593,17 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 }
 
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
-export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<DispatchRule> & { workspaces: Record<string, string> } {
+export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "partyline">> & { workspaces: Record<string, string>; partyline: PartylineOptions } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [] };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], partyline_shared: [], partyline: parsePartylineOptions(undefined) };
   return {
     enabled: d.enabled !== false,
     default_workspace: typeof d.default_workspace === "string" ? d.default_workspace : "",
     workspaces: d.workspaces && typeof d.workspaces === "object" ? d.workspaces : {},
     harness_order: Array.isArray(d.harness_order) ? d.harness_order.filter(h => typeof h === "string") : [],
     free_fallback: Array.isArray(d.free_fallback) ? d.free_fallback.filter(h => typeof h === "string") : ["devin", "cmdc", "command-code", "opencode"],
+    partyline_shared: parsePartylineShared(d.partyline_shared),
+    partyline: parsePartylineOptions(d.partyline),
   };
 }
 

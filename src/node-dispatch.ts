@@ -25,7 +25,9 @@ export interface DispatchTask {
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure"
+  // gh-165 Partyline bridge: issue held on the line / snapshot too old / node lacks a ready client.
+  | "pl-claimed" | "pl-stale" | "pl-missing";
 
 export interface DispatchMeta {
   eligible: number;

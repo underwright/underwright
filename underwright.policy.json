@@ -298,7 +298,15 @@
       "command-code",
       "opencode",
       "cline"
-    ]
+    ],
+    "partyline_shared": [
+      "auraa_0"
+    ],
+    "partyline": {
+      "profile": "dev-eastus2",
+      "sync_seconds": 60,
+      "max_age_seconds": 300
+    }
   },
   "rubrics": {
     "covasant/Aura": {

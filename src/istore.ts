@@ -1,3 +1,4 @@
+import type { PartylineClaim, PartylineSnapshot } from "./partyline.js";
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
@@ -159,5 +160,8 @@ export interface IStore {
   digest(args?: string | DigestArgs): Awaitable<DigestResult>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
+  /** gh-165: cached Partyline claims snapshot (dispatch reads, sync writes). */
+  getPartylineSnapshot(): Awaitable<PartylineSnapshot | undefined>;
+  setPartylineSnapshot(claims: PartylineClaim[], source: string, fetchedAt?: string): Awaitable<{ claims: number; fetched_at: string; acquired: string[]; released: string[] }>;
   close(): Awaitable<void>;
 }

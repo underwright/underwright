@@ -4,10 +4,11 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, workspaceForTask, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
+import { partylineGate, partylineClause, isPartylineShared, PARTYLINE_SNAPSHOT_ID, type PartylineClaim, type PartylineSnapshot } from "./partyline.js";
 import { parseCoverage } from "./coverage.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
@@ -140,6 +141,44 @@ export class SqliteStore implements IStore {
       [nodeId, provider, "broken", strikes, retryAt, lastError, jobId, new Date().toISOString()],
     );
     this.log("harness", provider, "broken", "health-monitor", { node_id: nodeId, strikes, retry_at: retryAt, kind, job_id: jobId });
+  }
+
+  /** gh-165: cached Partyline claims snapshot read by dispatch (no line I/O
+   *  on the poll path). undefined until the first sync lands. */
+  getPartylineSnapshot(): PartylineSnapshot | undefined {
+    const row = (this.nodeQuery("SELECT claims_json, fetched_at, source FROM partyline_snapshot WHERE id=?", [PARTYLINE_SNAPSHOT_ID]))[0];
+    if (!row) return undefined;
+    let claims: PartylineClaim[] = [];
+    try { claims = JSON.parse(row.claims_json || "[]"); } catch { claims = []; }
+    return { claims, fetched_at: typeof row.fetched_at === "string" ? row.fetched_at : new Date(row.fetched_at).toISOString(), source: row.source ?? null };
+  }
+
+  /** gh-165: replace the claims snapshot. Audits issue claims acquired or
+   *  released on the line since the last sync — not every refresh. */
+  setPartylineSnapshot(claims: PartylineClaim[], source: string, fetchedAt = new Date().toISOString()): { claims: number; fetched_at: string; acquired: string[]; released: string[] } {
+    const prev = this.getPartylineSnapshot();
+    const key = (c: PartylineClaim) => `${c.resource_path.toLowerCase()}@${c.agent_id}`;
+    const issues = (list: PartylineClaim[]) => new Set(list.filter(c => c.resource_path.toLowerCase().startsWith("issue:")).map(key));
+    const before = issues(prev?.claims ?? []), after = issues(claims);
+    const acquired = [...after].filter(k => !before.has(k)), released = [...before].filter(k => !after.has(k));
+    this.nodeQuery(
+      `INSERT INTO partyline_snapshot(id,claims_json,fetched_at,source) VALUES (?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET claims_json=excluded.claims_json, fetched_at=excluded.fetched_at, source=excluded.source`,
+      [PARTYLINE_SNAPSHOT_ID, JSON.stringify(claims), fetchedAt, source],
+    );
+    if (!prev || acquired.length || released.length)
+      this.log("partyline", PARTYLINE_SNAPSHOT_ID, "synced", "partyline-sync", { claims: claims.length, issue_claims: after.size, acquired, released, fetched_at: fetchedAt });
+    return { claims: claims.length, fetched_at: fetchedAt, acquired, released };
+  }
+
+  /** gh-165: audit a `pl-claimed` dispatch skip. Deduped per task+holder for
+   *  10 minutes — dispatch re-evaluates every poll throttle tick. */
+  private plSkipLogged = new Map<string, number>();
+  logPartylineSkip(taskId: string, resource: string, holder: string, nodeId: string): void {
+    const k = `${taskId}|${holder}`, last = this.plSkipLogged.get(k) ?? 0;
+    if (Date.now() - last < 10 * 60_000) return;
+    this.plSkipLogged.set(k, Date.now());
+    this.log("task", taskId, "pl-claimed", "dispatch", { resource, holder, node_id: nodeId });
   }
 
   /** Providers currently observed-exhausted (reset window not yet passed).
@@ -661,6 +700,7 @@ export class SqliteStore implements IStore {
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    let plSnapshot: PartylineSnapshot | null | undefined;
     for (const task of candidates) {
       meta.considered++;
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
@@ -676,6 +716,22 @@ export class SqliteStore implements IStore {
       // still open means the agent couldn't complete it via the board —
       // re-dispatching instantly just reruns the same dead-end session.
       if ((s.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND datetime(finished_at) > datetime('now','-5 minutes') LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
+      // gh-165: Partyline-shared workspace — consult the cached claims
+      // snapshot (never the line itself: ADR-0013) and skip issues held there.
+      const plWorkspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace);
+      if (isPartylineShared(dispatch, plWorkspace)) {
+        plSnapshot ??= (s.getPartylineSnapshot()) ?? null;
+        const gate = partylineGate({
+          workspace: plWorkspace, specRef: task.spec_ref, dispatch, snapshot: plSnapshot ?? undefined,
+          capabilitiesJson: node.capabilities_json == null || typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json),
+          nodeName: node.name ?? nodeId, now: Date.parse(now),
+        });
+        if (gate) {
+          skip(gate.skip);
+          if (gate.skip === "pl-claimed") s.logPartylineSkip(task.id, gate.resource!, gate.holder!, nodeId);
+          continue;
+        }
+      }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness. Unconstrained,
       // harness_order picks claude first and the claim check then rejects the
@@ -700,7 +756,12 @@ export class SqliteStore implements IStore {
       const spec = buildLaunchSpec({
         taskId: task.id, agentId: m.agent_id, host: node.name ?? nodeId, jobId: id,
         workspace: m.workspace, harness: m.harness, model: m.model, model_flag: m.model_flag,
-        promptExtra: rubric?.prompt,
+        promptExtra: [
+          isPartylineShared(dispatch, m.workspace)
+            ? partylineClause({ specRef: task.spec_ref, node: node.name ?? nodeId, taskId: task.id, harness: m.harness, profile: dispatch.partyline.profile })
+            : "",
+          rubric?.prompt ?? "",
+        ].filter(Boolean).join(" ") || undefined,
       });
       try {
         s.nodeQuery(

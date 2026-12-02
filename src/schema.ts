@@ -319,4 +319,13 @@ CREATE TABLE IF NOT EXISTS harness_health (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (node_id, harness)
 );
+/** gh-165: cached Partyline claims snapshot (one row, id='claims'). Written
+ *  by the off-poll sync; dispatch reads it so pollNodeJob never calls the
+ *  line (ADR-0013). */
+CREATE TABLE IF NOT EXISTS partyline_snapshot (
+  id TEXT PRIMARY KEY,
+  claims_json TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  source TEXT
+);
 `;

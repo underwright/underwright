@@ -96,6 +96,19 @@ switch (cmd) {
         }
         if (!report.ok) throw new Error(`node config invalid: ${report.issues.filter(i => i.level === 'error').length} error(s) — fix ${configPath} or run 'underwright node config validate --config ${configPath}'`);
         await runNode({ signal: shutdown.signal, config, dir: nodeDir });
+      } else if (args[0] === "preflight") {
+        // gh-165: harness readiness plus the partyline prerequisite, the
+        // same view the daemon attests (partyline ready => feature token).
+        const { probePartyline } = await import("./partyline.js");
+        const cfgPath = flag("config") ?? DEFAULT_NODE_CONFIG_PATH;
+        let harnesses: any[] = [];
+        if (existsSync(cfgPath)) {
+          try { harnesses = ((attestHarnesses(JSON.parse(readFileSync(cfgPath, "utf8"))) as any).inventory?.harnesses ?? []); } catch { /* unreadable config */ }
+        }
+        for (const h of harnesses) console.log(`${h.id}: ${h.installed && h.auth_status === "ready" ? "ready" : h.installed ? `installed (auth ${h.auth_status})` : "missing"}`);
+        const pl = probePartyline({ profile: flag("profile") });
+        console.log(`partyline: ${pl.status} (${pl.detail})`);
+        if (args.includes("--require-partyline") && pl.status !== "ready") process.exitCode = 1;
       } else if (args[0] === "config") {
         const sub = args[1];
         const configPath = resolve(flag("config") ?? DEFAULT_NODE_CONFIG_PATH);
@@ -233,6 +246,34 @@ switch (cmd) {
         else report(installService(opts));
       }
     } catch (error) { console.error(error instanceof Error ? error.message : "service command failed"); process.exitCode = 1; }
+    break;
+  }
+
+  case "partyline": {
+    // gh-165: underwright partyline sync|status — refresh/inspect the cached
+    // Partyline claims snapshot dispatch consults for shared workspaces.
+    const { syncPartylineClaims, probePartyline, issueResource, issueFromSpecRef } = await import("./partyline.js");
+    const { getDispatchPolicy } = await import("./policy.js");
+    const d = getDispatchPolicy();
+    const store = await openStore(dbPath);
+    try {
+      if (args[0] === "sync") {
+        console.log(JSON.stringify(await syncPartylineClaims(store, { profile: flag("profile") ?? d.partyline.profile }), null, 2));
+      } else if (args[0] === "status" || !args[0]) {
+        const snap = await store.getPartylineSnapshot();
+        const issueClaims = (snap?.claims ?? []).filter(c => c.resource_path.toLowerCase().startsWith("issue:"));
+        const held = flag("issue");
+        const ref = held ? issueFromSpecRef(held.includes("github.com") ? held : `https://github.com/${held.replace("#", "/issues/")}`) : null;
+        console.log(JSON.stringify({
+          partyline_shared: d.partyline_shared, profile: d.partyline.profile,
+          max_age_seconds: d.partyline.max_age_seconds,
+          snapshot: snap ? { fetched_at: snap.fetched_at, age_seconds: Math.round((Date.now() - Date.parse(snap.fetched_at)) / 1000), claims: snap.claims.length, issue_claims: issueClaims.length } : null,
+          ...(ref ? { issue: issueResource(ref.repo, ref.number), holders: issueClaims.filter(c => c.resource_path.toLowerCase() === issueResource(ref.repo, ref.number).toLowerCase()).map(c => c.agent_id) } : {}),
+          local_client: probePartyline({ profile: d.partyline.profile }),
+        }, null, 2));
+      } else throw new Error("usage: underwright partyline sync [--profile P] | partyline status [--issue owner/repo#N]");
+    } catch (error) { console.error(error instanceof Error ? error.message : "partyline command failed"); process.exitCode = 1; }
+    finally { await store.close(); }
     break;
   }
 
@@ -391,6 +432,9 @@ Usage:
   underwright node status        Show local credential identity/expiry without secrets. --dir selects the state dir.
   underwright node run           Outbound daemon: session, poll, heartbeat and capability inventory. --dir selects the state dir.
                                    (UNDERWRIGHT_NODE_DIR also selects the state dir — one daemon per board per host.)
+  underwright node preflight     Report harness readiness and 'partyline: ready|missing' (gh-165).
+                                 [--config FILE] [--profile P] [--require-partyline] exits 1 when missing.
+  underwright partyline sync     Refresh the cached Partyline claims snapshot (gh-165); 'partyline status [--issue o/r#N]'.
   underwright node config        Manage node-executors.json: validate|init|set|add|remove|attest|set-auth
                                  [--config FILE] (default ~/.config/underwright/node-executors.json).
   underwright service install    Install a systemd unit for autostart on reboot:
