@@ -18,6 +18,9 @@ import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } 
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
+import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
+import { timingSafeEqual } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
 
 /** Adapters wired by the entrypoint (cli.ts / pro serve) — the depcruise
  *  github-adapter-only rule keeps server.ts from importing github.ts. */
@@ -341,6 +344,35 @@ export async function serve(dbPath: string, deps: ServeDeps = {}) {
   return server;
 }
 
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const a = Buffer.from(header ?? ""); const b = Buffer.from(`Bearer ${token}`);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** gh-326 pull cursor: GET /events?after=<id>&types=<csv>&limit=<n>. Bearer
+ *  UNDERWRIGHT_TOKEN when configured (scoped node/worker tokens are refused
+ *  upstream). Returns strictly ascending events and `next_after`; consumers
+ *  persist next_after and resend it — at-least-once, no server-side state. */
+export async function handleEventsHttp(store: IStore, req: IncomingMessage, res: ServerResponse, token: string | undefined) {
+  const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers }).end(JSON.stringify(body));
+  if (token && !bearerMatches(req.headers.authorization, token)) {
+    json(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" }); return;
+  }
+  if (req.method !== "GET") { json(405, { error: "method not allowed" }, { allow: "GET" }); return; }
+  let query;
+  try { query = normalizeOutboxQuery(parseEventsQuery(new URL(req.url ?? "/", "http://underwright.local").searchParams)); }
+  catch (error: any) { json(400, { error: String(error?.message ?? error) }); return; }
+  try {
+    const page = await store.listOutboxEvents(query);
+    json(200, { ...page, has_more: page.events.length === query.limit });
+  } catch (error: any) {
+    if (error instanceof RangeError) { json(400, { error: error.message }); return; }
+    console.error("[underwright] /events failed:", error);
+    json(500, { error: "events query failed" });
+  }
+}
+
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
@@ -397,6 +429,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
           res.writeHead(500, { "content-type": "application/json" }).end('{"error":"webhook handler failed"}');
         }
       }
+      return;
+    }
+    if (req.url === "/events" || req.url?.startsWith("/events?")) {
+      await handleEventsHttp(store, req, res, token);
       return;
     }
     if (token && req.url === "/mcp") {

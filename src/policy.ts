@@ -336,6 +336,9 @@ export interface Policy {
   model_routing?: ModelRoutingRule;
   watch?: WatchRule;
   human_notify?: string | HumanNotifyRule;
+  /** gh-326 outbox webhook subscribers (array or id-keyed map); see outbox.ts. */
+  webhooks?: unknown;
+  integrations?: { webhooks?: unknown; [k: string]: unknown };
   "human-notify"?: string | HumanNotifyRule;
   notifications?: string | HumanNotifyRule;
   notify?: string | HumanNotifyRule;

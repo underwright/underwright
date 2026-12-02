@@ -1,4 +1,15 @@
 import type { IStore } from "./istore.js";
+import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
+import { loadPolicy } from "./policy.js";
+
+/** gh-326: push outbox events to policy webhook subscribers. Runs on the
+ *  sweeper tick, after (never inside) any Store transaction. */
+async function deliverOutbox(store: Partial<OutboxStore>) {
+  if (!store.listOutboxEvents || !store.outboxHead || !store.getOutboxDelivery || !store.saveOutboxDelivery) return;
+  const subscribers = getWebhookSubscribers(loadPolicy());
+  if (!subscribers.length) return;
+  await deliverWebhooks(store as OutboxStore, subscribers);
+}
 
 /** Close-out drain: in_review is the parking lot for delivered work (gh-224
  *  showed nothing exits it on its own). Each tick attempts completeTask on a
@@ -33,7 +44,8 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
 
 /** One sweep at startup, then every minute. Stop waits for in-flight work. */
 export function startLeaseSweeper(
-  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "listTaskIds" | "completeTask" | "reconcileInReview">>,
+  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "listTaskIds" | "completeTask" | "reconcileInReview"
+    | "listOutboxEvents" | "outboxHead" | "getOutboxDelivery" | "saveOutboxDelivery">>,
   intervalMs = 60_000,
   onError: (error: unknown) => void = error => console.error("[underwright] lease sweep failed:", error),
 ) {
@@ -65,6 +77,11 @@ export function startLeaseSweeper(
         }
         try {
           await sweepInReview(store, onError);
+        } catch (error) {
+          onError(error);
+        }
+        try {
+          await deliverOutbox(store as Partial<OutboxStore>);
         } catch (error) {
           onError(error);
         }

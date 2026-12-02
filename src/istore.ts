@@ -1,6 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
+import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -157,6 +158,12 @@ export interface IStore {
   watchTask(agentId: string, taskId: string): Awaitable<any>;
   notifyWatchers(taskId: string, body: string): Awaitable<void>;
   log(entityType: string, entityId: string, action: string, actor: string, data?: unknown): Awaitable<void>;
+  /** gh-326 pull cursor over the durable outbox: events with id > after, ascending. */
+  listOutboxEvents(q?: OutboxQuery): Awaitable<OutboxPage>;
+  /** Highest visible outbox id (0 when empty). */
+  outboxHead(): Awaitable<number>;
+  getOutboxDelivery(subscriber: string): Awaitable<OutboxDeliveryState | null>;
+  saveOutboxDelivery(state: OutboxDeliveryState): Awaitable<void>;
   postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }): Awaitable<any>;
   recordProgress(a: { task_id: string; agent_id: string; status: string; summary: string; details?: string; operation_id?: string; job_id?: string; attempt_id?: string }): Awaitable<any>;
   listLedger(taskId: string, limit?: number): Awaitable<any[]>;
