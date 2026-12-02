@@ -1,6 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
+import type { BlockedWaitArgs, ListWaitsArgs, WaitOnArgs, WakeMode } from "./waits.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -38,6 +39,10 @@ export interface AgentJobSpec {
 export interface SubmitJobArgs {
   task_id?: string; agent_id: string; type: string; command?: string;
   host?: string; target_agent_id?: string; agent?: AgentJobSpec;
+  /** gh-325: with task_id, register a job_done wait for agent_id (default true). */
+  auto_wait?: boolean;
+  /** gh-325: how the auto-registered job_done wait wakes the submitter (default inbox). */
+  wake_mode?: WakeMode;
 }
 
 export interface SubmitNodeTaskArgs {
@@ -143,7 +148,8 @@ export interface IStore {
   listTaskIds(status: TaskStatus): Awaitable<string[]>;
   /** gh-286: move evidence-less in_review tasks to 'blocked'. */
   reconcileInReview(actor?: string): Awaitable<{ reconciled: string[] }>;
-  claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object): Awaitable<any>;
+  /** Refusal on unfinished blockers auto-registers an all_blockers wait unless opts.auto_wait === false (gh-325). */
+  claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object, opts?: { auto_wait?: boolean; wake_mode?: WakeMode }): Awaitable<any>;
   updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string): Awaitable<any>;
   releaseTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
   renewLease(taskId: string, agentId: string, ttlSeconds?: number): Awaitable<any>;
@@ -157,9 +163,17 @@ export interface IStore {
   inbox(agentId: string, unreadOnly?: boolean): Awaitable<any[]>;
   watchTask(agentId: string, taskId: string): Awaitable<any>;
   notifyWatchers(taskId: string, body: string): Awaitable<void>;
+  /** gh-325: register a typed wait (idempotent per task/agent/kind/target). */
+  waitOn(a: WaitOnArgs): Awaitable<any>;
+  /** gh-325: open waits (or all with include_resolved), filtered by task/agent. */
+  listWaits(a?: ListWaitsArgs): Awaitable<any[]>;
+  /** gh-325: cancel one of your own open waits. */
+  cancelWait(waitId: string, agentId: string): Awaitable<any>;
   log(entityType: string, entityId: string, action: string, actor: string, data?: unknown): Awaitable<void>;
-  postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }): Awaitable<any>;
-  recordProgress(a: { task_id: string; agent_id: string; status: string; summary: string; details?: string; operation_id?: string; job_id?: string; attempt_id?: string }): Awaitable<any>;
+  /** kind=blocked auto-registers a wait (wait_for, else all_blockers, else a bare "blocked" wait) — gh-325. */
+  postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string } & BlockedWaitArgs): Awaitable<any>;
+  /** status=blocked auto-registers a wait like a blocked artifact does — gh-325. */
+  recordProgress(a: { task_id: string; agent_id: string; status: string; summary: string; details?: string; operation_id?: string; job_id?: string; attempt_id?: string } & BlockedWaitArgs): Awaitable<any>;
   listLedger(taskId: string, limit?: number): Awaitable<any[]>;
   importSpecKit(a: {
     path?: string;

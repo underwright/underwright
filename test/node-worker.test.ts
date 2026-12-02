@@ -87,3 +87,20 @@ it('reserves task/agent launches despite client dedupe changes and denies stale/
   f.store.putNodeCapabilities(f.node.token, f.session.session_id, 2, { harnesses: [{ id: 'fixture', installed: true, auth_status: 'missing' }] });
   expect(f.store.submitNodeTask(next).error).toContain('fresh ready');
 });
+
+it('gh-325 ac4: scoped workers attach wait_for on blocked posts, defaulting to wake_mode=redispatch', async () => {
+  const f = await fixture(); const c = await f.client();
+  const parse = (r: any) => JSON.parse(r.content[0].text);
+  const derived = parse(await c.callTool({ name: 'post_artifact', arguments: { kind: 'blocked', content: 'need a human' } }));
+  expect(derived.wait).toMatchObject({ task_id: 'mine', agent_id: 'worker', wait_kind: 'external_context', target_ref: 'blocked', wake_mode: 'redispatch', blocker_artifact_id: derived.id });
+  const explicit = parse(await c.callTool({ name: 'post_artifact', arguments: { kind: 'blocked', content: 'ci red', wait_for: { kind: 'ci_check', target_ref: 'e2e' } } }));
+  expect(explicit.wait).toMatchObject({ wait_kind: 'ci_check', target_ref: 'e2e', wake_mode: 'redispatch', blocker_artifact_id: explicit.id });
+  const inbox = parse(await c.callTool({ name: 'post_artifact', arguments: { kind: 'blocked', content: 'x', wait_for: { kind: 'task_done', target_ref: 'other', wake_mode: 'inbox' } } }));
+  expect(inbox.wait).toMatchObject({ wait_kind: 'task_done', target_ref: 'other', wake_mode: 'inbox' });
+  const progress = parse(await c.callTool({ name: 'record_progress', arguments: { status: 'blocked', summary: 'still blocked' } }));
+  expect(progress.wait).toMatchObject({ id: derived.wait.id, deduped: true, wake_mode: 'redispatch' });
+  // Waits are scoped to the worker's own task and identity.
+  expect(f.store.listWaits({ task_id: 'mine' })).toHaveLength(3);
+  expect(f.store.listWaits({ task_id: 'other' })).toHaveLength(0);
+  expect(f.store.listWaits({ task_id: 'mine' }).every((w: any) => w.agent_id === 'worker')).toBe(true);
+});

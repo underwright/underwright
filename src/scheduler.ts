@@ -101,6 +101,7 @@ const BUILTIN: Record<string, ScheduleHook> = {
     const res = await store.submitJob({
       type: job.type, command: job.command, host: job.host, target_agent_id: job.target_agent_id,
       task_id: job.task_id, agent: job.agent, agent_id: SCHEDULER_ACTOR,
+      auto_wait: false, // the scheduler has no inbox to wake (gh-325)
     });
     if (res?.error) throw new Error(`submitJob: ${res.error}`);
     return { job_id: res?.id, slot };
