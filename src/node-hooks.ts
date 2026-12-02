@@ -81,13 +81,18 @@ export function safeHookEnv(env: Record<string, string> | undefined): { env: Rec
 
 /** Redact every string (keys and values) in a JSON-like value. Applied per
  *  string, never to serialized JSON — `token=\S+` would eat the closing quote. */
+const SECRET_KEY = /(token|secret|passw(or)?d|api[_-]?key|credential|auth(orization)?|private[_-]?key|cookie|session)/i;
+
 export function redactDeep(value: unknown, redact: (s: string) => string, depth = 0): unknown {
   if (depth > 8) return '[truncated]';
   if (typeof value === 'string') return redact(value).slice(0, 8192);
   if (Array.isArray(value)) return value.slice(0, 100).map(v => redactDeep(v, redact, depth + 1));
   if (value && typeof value === 'object') {
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value).slice(0, 100)) out[redact(k)] = redactDeep(v, redact, depth + 1);
+    // A secret under a secret-named key carries no `key=` prefix in its own
+    // string, so string-level redact() would miss it: blank the whole value.
+    for (const [k, v] of Object.entries(value).slice(0, 100))
+      out[redact(k)] = SECRET_KEY.test(k) && v != null && typeof v !== 'object' ? '[redacted]' : redactDeep(v, redact, depth + 1);
     return out;
   }
   return typeof value === 'number' || typeof value === 'boolean' || value === null ? value : undefined;

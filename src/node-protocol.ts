@@ -353,3 +353,5 @@ export function nodeOutcomeReason(status: 'done' | 'failed', metadata: Record<st
   const r = metadata?.outcome_reason;
   return typeof r === 'string' && (NODE_OUTCOME_REASONS as readonly string[]).includes(r) ? r : null;
 }
+/** gh-327: outcomes decided by a node hook rather than the harness. */
+export const isHookOutcome = (reason: string | null | undefined): boolean => typeof reason === 'string' && reason.startsWith('hook_');

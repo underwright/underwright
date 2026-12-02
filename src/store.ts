@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
@@ -797,11 +797,11 @@ export class SqliteStore implements IStore {
     for (const [h, st] of this.observedBrokenHarnesses(nodeId)) observed.set(h, st);
     const capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
     // Per-(node,harness) backoff: dispatch-formed failures in the last 15 min
-    // park that harness — attested quota/readiness can lie (out-of-credits,
+    // (excluding gh-327 hook-decided outcomes) park that harness — attested quota/readiness can lie (out-of-credits,
     // bad node-local config) and only execution reveals it.
     const avoid = new Set(
       (s.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND datetime(finished_at) > datetime('now','-15 minutes')",
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-15 minutes')",
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
@@ -952,7 +952,9 @@ export class SqliteStore implements IStore {
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
       s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
-      s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
+      // gh-327: a hook-decided outcome (block/skip/hook failure) says nothing about
+      // the harness or provider — hook text must never quarantine or mark quota.
+      if (!isHookOutcome(nodeOutcomeReason(status, metaObj))) s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
       if (job.task_id) s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
       let finishedSpec: any = job.node_spec;
       if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
@@ -2239,7 +2241,7 @@ export class SqliteStore implements IStore {
     const nodes = this.listNodes();
     const providers = aggregateProviders(
       nodes,
-      this.db.prepare("SELECT agent_id,substr(result,-800) result,finished_at FROM jobs WHERE type='node' AND status='failed' AND datetime(finished_at) > datetime('now','-6 hours')").all() as any[],
+      this.db.prepare("SELECT agent_id,substr(result,-800) result,finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-6 hours')").all() as any[],
       this.db.prepare("SELECT agent_id,status,COUNT(*) n FROM jobs WHERE type='node' AND datetime(created_at) > datetime('now','-6 hours') GROUP BY agent_id,status").all() as any[],
     );
     return {

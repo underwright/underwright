@@ -387,8 +387,8 @@ async function executeWithHooks(task: NodeTask, plan: Plan, cfg: ExecutorConfig,
     summary.pre_exec.push({ id: spec.id, ok: true, decision: o.decision ?? 'allow', elapsed_ms: r.elapsed_ms, ...(rejected.length ? { rejected_env: rejected } : {}) });
     merge(o.metadata);
     const why = o.reason ? `: ${o.reason}` : '';
-    // Neither text matches classifyFailure's auth/config patterns by design:
-    // a hook decision must never quarantine the harness.
+    // A hook decision must never quarantine the harness: the control plane
+    // skips provider/harness health observation for hook_* outcome reasons.
     if (o.decision === 'block') return denied('hook_blocked', `blocked by pre_exec hook ${spec.id}${why}`);
     if (o.decision === 'skip') return denied('hook_skipped', `skipped by pre_exec hook ${spec.id}${why}`);
     if (o.prompt_append) appends.push(o.prompt_append);

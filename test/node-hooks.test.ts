@@ -139,7 +139,7 @@ describe('node hooks: post_exec (ac3)', () => {
     expect('head_sha' in input && 'branch' in input).toBe(true);
     expect(input.result_tail).toContain('UW-RESULT');
     expect(input.result_tail).not.toContain(TOKEN);
-    expect(r.metadata).toMatchObject({ sprint_event: 'recorded', note: 'token=[redacted]', auth: 'Bearer [redacted]' });
+    expect(r.metadata).toMatchObject({ sprint_event: 'recorded', note: 'token=[redacted]', auth: '[redacted]' });
     expect(JSON.stringify(r.metadata)).not.toContain(TOKEN);
   });
   it('executor keys win over hook metadata', async () => {
@@ -219,6 +219,10 @@ describe('node hooks: runner edge cases (ac4)', () => {
   it('redactDeep keeps JSON valid where string-level redaction would not', () => {
     const v = redactDeep({ a: 'token=xyz"}', n: 1, b: [true, null] }, redact);
     expect(v).toEqual({ a: 'token=[redacted]', n: 1, b: [true, null] });
+  });
+  it('redactDeep blanks values under secret-named keys', () => {
+    const v = redactDeep({ api_key: 'sk-live-abc', Password: 'p', nested: { access_token: 42 }, count: 3, note: 'fine' }, redact);
+    expect(v).toEqual({ api_key: '[redacted]', Password: '[redacted]', nested: { access_token: '[redacted]' }, count: 3, note: 'fine' });
   });
   it('safeHookEnv rejects identity, loader and malformed names', () => {
     expect(safeHookEnv({ OK_VAR: '1', NODE_OPTIONS: '--require x', DYLD_INSERT_LIBRARIES: 'x', 'BAD-NAME': 'x', UNDERWRIGHT_MCP_URL: 'x' })).toEqual({

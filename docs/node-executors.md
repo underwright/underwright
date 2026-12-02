@@ -146,9 +146,11 @@ Stdout (all optional):
 - `decision: "block"` fails the job before the harness runs: result
   `blocked by pre_exec hook <id>: <reason>`, `outcome_reason: hook_blocked`.
 - `decision: "skip"` declines the job cleanly: `outcome_reason: hook_skipped`.
-  Neither text matches the auth/config failure classes, so a hook decision
-  never quarantines the harness on this node.
 - A `fail_closed` hook failure fails the job with `outcome_reason: hook_failed`.
+- Hook-decided outcomes (`hook_*`) never quarantine the harness, never mark
+  provider quota, and never trigger the 15-minute per-harness dispatch
+  backoff: the control plane skips failure classification for them, whatever
+  text the hook's reason or stderr contains.
 
 **`post_exec`** runs after the harness exits and before the outcome is
 uploaded to `finishNodeJob`. Stdin is the pre_exec context plus:
@@ -164,6 +166,13 @@ post_exec failure turns a `done` job `failed` (`hook_failed`).
 
 **Metadata and redaction.** Every string (keys and values) in hook metadata,
 reasons, and error tails goes through `redact()` before leaving the node.
+Scalar values under secret-named keys (`*token*`, `*secret*`, `password`,
+`api_key`, `auth*`, `credential*`, `cookie`, `session`, …) are replaced with
+`[redacted]` outright.
+
+**Config pushes.** Hooks are local-only: the remote `configure-node` push
+schema has no `hooks` key (a push naming one is refused), and applying a push
+carries the hooks already in the on-disk config forward unchanged.
 Executor keys (`outcome_reason`, `exit_code`, `timeout_ms`, …) always win over
 hook keys. A `hooks` summary (`{pre_exec: [{id, ok, decision|kind, error?,
 elapsed_ms}], post_exec: […]}`) is attached. `result_metadata` is capped at
