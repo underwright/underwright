@@ -28,8 +28,8 @@ export type NodeError = { error: string; status_code: number; retry_after?: numb
 export interface NodeAuthContext { remote_addr?: string; user_agent?: string; presented_node_id?: string; presented_build_time?: string }
 export interface NodePrincipal { node_id: string; token_id: string; expires_at: string; session_id: string | null; policy: NodePolicy }
 export interface NodeEnrollment { id: string; code: string; expires_at: string; retry_after: number }
-export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
-export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean() }).strict();
+export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean; urls?: string[] }
+export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean(), urls: z.array(z.string().url()).optional() }).strict();
 export const NODE_RESULT_LIMIT = 64000;
 export const NODE_CONFIG_PAYLOAD_LIMIT = 32768;
 /** Daemon feature token: this daemon can apply configure-node pushes. */

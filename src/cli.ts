@@ -17,7 +17,8 @@ import {
 import { runNode } from "./node-run.js";
 import { hostname } from "node:os";
 import { executeLeasedJob } from "./runner.js";
-import { openStore, serve, serveHttp } from "./server.js";
+import { openStore, serve, serveHttp, serveHa } from "./server.js";
+import { migrateHa } from "./ha.js";
 import { formatInitResult, initWorkspace } from "./init.js";
 import {
   syncIssues,
@@ -36,6 +37,13 @@ const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
 const flag = (name: string) => {
   const i = args.indexOf(`--${name}`);
   return i === -1 ? undefined : args[i + 1];
+};
+
+/** Every occurrence of `--name value` — for repeatable flags like --url. */
+const flagAll = (name: string) => {
+  const out: string[] = [];
+  args.forEach((a, i) => { if (a === `--${name}` && args[i + 1] !== undefined) out.push(args[i + 1]); });
+  return out;
 };
 
 switch (cmd) {
@@ -72,10 +80,61 @@ switch (cmd) {
     const httpIdx = args.indexOf("--http");
     if (httpIdx !== -1) {
       const [host, port] = (args[httpIdx + 1] ?? "127.0.0.1:8741").split(":");
-      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs } });
+      const deps = { githubSync: { issues: syncIssues, prs: syncPRs } };
+      // gh-266: HA mode — fenced active/passive over the shared Postgres
+      // store. Enabled by UNDERWRIGHT_HA_DOMAIN + UNDERWRIGHT_HA_INSTANCE
+      // (or the matching --ha-* flags).
+      const haDomain = flag("ha-domain") ?? process.env.UNDERWRIGHT_HA_DOMAIN;
+      const haInstance = flag("ha-instance") ?? process.env.UNDERWRIGHT_HA_INSTANCE;
+      if (haDomain || haInstance) {
+        if (!haDomain || !haInstance) throw new Error("HA mode requires both --ha-domain and --ha-instance");
+        const adminUrl = process.env.DATABASE_URL;
+        if (!adminUrl) throw new Error("HA mode requires DATABASE_URL (admin Postgres URL)");
+        const rolePassword = process.env.UNDERWRIGHT_HA_PASSWORD;
+        if (!rolePassword) throw new Error("HA mode requires UNDERWRIGHT_HA_PASSWORD (shared member role password)");
+        const http = await serveHa({
+          domainId: haDomain, instanceId: haInstance, adminUrl, rolePassword,
+          host, port: Number(port), token: process.env.UNDERWRIGHT_TOKEN, deps,
+          advertiseUrl: flag("ha-advertise") ?? process.env.UNDERWRIGHT_HA_ADVERTISE_URL,
+          ttlMs: Number(flag("ha-ttl-ms") ?? process.env.UNDERWRIGHT_HA_TTL_MS) || undefined,
+          heartbeatMs: Number(flag("ha-heartbeat-ms") ?? process.env.UNDERWRIGHT_HA_HEARTBEAT_MS) || undefined,
+        });
+        // Close the listener on SIGTERM so onClose → controller.stop() →
+        // release() fences this instance immediately, without waiting a TTL.
+        const shutdown = () => { http.close(); };
+        process.once("SIGTERM", shutdown);
+        process.once("SIGINT", shutdown);
+      } else {
+        await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, deps);
+      }
     } else {
       await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs } });
     }
+    break;
+  }
+
+  case "ha": {
+    // underwright ha init --domain D --instances a,b [--urls a=http://h1:8741,b=http://h2:8741]
+    // DATABASE_URL = admin connection; UNDERWRIGHT_HA_PASSWORD = member role password.
+    if (args[0] !== "init") {
+      console.error("usage: underwright ha init --domain D --instances a,b [--urls id=ORIGIN,...]");
+      process.exit(1);
+    }
+    const adminUrl = process.env.DATABASE_URL;
+    if (!adminUrl) { console.error("ha init requires DATABASE_URL (admin Postgres URL)"); process.exit(1); }
+    const rolePassword = process.env.UNDERWRIGHT_HA_PASSWORD;
+    if (!rolePassword) { console.error("ha init requires UNDERWRIGHT_HA_PASSWORD (shared member role password)"); process.exit(1); }
+    const domainId = flag("domain");
+    const instanceIds = (flag("instances") ?? "").split(",").map(s => s.trim()).filter(Boolean);
+    if (!domainId || !instanceIds.length) { console.error("ha init requires --domain D --instances a,b"); process.exit(1); }
+    const advertiseUrls: Record<string, string> = {};
+    for (const pair of (flag("urls") ?? "").split(",").filter(Boolean)) {
+      const [id, ...rest] = pair.split("=");
+      if (!id || !rest.length) { console.error(`bad --urls entry: ${pair}`); process.exit(1); }
+      advertiseUrls[id] = rest.join("=");
+    }
+    await migrateHa(adminUrl!, { domainId: domainId!, instanceIds, rolePassword: rolePassword!, advertiseUrls });
+    console.log(`ha init ok: domain=${domainId} members=${instanceIds.join(",")}`);
     break;
   }
 
@@ -83,7 +142,9 @@ switch (cmd) {
     try {
       const nodeDir = flag("dir") ?? process.env.UNDERWRIGHT_NODE_DIR;
       if (args[0] === "enroll") {
-        await enrollNode(flag("url") ?? "", flag("name") ?? hostname(), args.includes("--allow-insecure"), nodeDir);
+        // Repeatable --url: first is primary, the rest are HA failover origins.
+        const urls = flagAll("url");
+        await enrollNode(urls.length ? urls : "", flag("name") ?? hostname(), args.includes("--allow-insecure"), nodeDir);
       } else if (args[0] === "status") console.log(JSON.stringify(nodeStatus(nodeDir), null, 2));
       else if (args[0] === "run") {
         const shutdown = new AbortController();
@@ -430,8 +491,12 @@ Usage:
                                  [--remote http://host:8741] writes the http client variant; [--force] overwrites.
   underwright serve              MCP server over stdio (local agent config).
   underwright serve --http H:P   MCP over HTTP at host:port (/mcp, POST /github/webhook, GET /board) — shared across machines.
+                                 HA mode: --ha-domain D --ha-instance ID [--ha-advertise URL] (or UNDERWRIGHT_HA_*
+                                 env) with DATABASE_URL + UNDERWRIGHT_HA_PASSWORD — see docs/ha.md.
+  underwright ha init            One-time HA bootstrap: --domain D --instances a,b [--urls id=ORIGIN,...].
   underwright run                Execute queued jobs locally (including agent jobs).
   underwright node enroll        Enroll this machine with a scoped credential; --url ORIGIN --name NAME [--dir STATE_DIR].
+                                 Repeat --url to seed HA failover origins.
   underwright node status        Show local credential identity/expiry without secrets. --dir selects the state dir.
   underwright node run           Outbound daemon: session, poll, heartbeat and capability inventory. --dir selects the state dir.
                                    (UNDERWRIGHT_NODE_DIR also selects the state dir — one daemon per board per host.)
