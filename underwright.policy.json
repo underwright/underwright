@@ -265,6 +265,7 @@
       }
     },
     "flags": {
+      "claude": "--model",
       "grok": "-m",
       "cursor": "--model",
       "devin": "--model"

@@ -307,6 +307,10 @@ export function buildHumanNotifyPayload(input: HumanNotifyEventInput): HumanNoti
       content: text,
     };
   }
+  if (input.event === "model_escalation_exhausted") {
+    const text = `[underwright] Needs a human: ${input.task_id}${title ? ` (${title})` : ""} asked for a stronger model past the top tier (${input.agent_id})`;
+    return { event: "model_escalation_exhausted", task_id: input.task_id, title, agent_id: input.agent_id, timestamp, text, content: text };
+  }
   const leaseExpires = input.lease_expires ? (normalizeTimestamp(input.lease_expires) ?? String(input.lease_expires)) : null;
   const text = `[underwright] Claim reclaimed: ${input.task_id}${title ? ` (${title})` : ""} from ${input.agent_id}${input.reopened ? " → open" : ""}`;
   return {

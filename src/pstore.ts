@@ -3,8 +3,8 @@ import { NODES_SCHEMA } from "./schema.js";
 import postgres from "postgres";
 import { TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, STRONGER_MODEL_MARKER, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { matchTaskToNode, planModelEscalation, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
@@ -586,7 +586,7 @@ export class PgStore implements IStore {
         if (h.installed && h.auth_status === "ready") myAgents.add(`${h.id}@${node.name ?? nodeId}`);
     } catch { /* capabilities unreadable — matcher decides harness anyway */ }
     const candidates = (await this.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,ownership,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
@@ -626,7 +626,8 @@ export class PgStore implements IStore {
       const matchDispatch = claim
         ? { ...dispatch, harness_order: [claim.agent_id.split("@")[0]], free_fallback: [] }
         : dispatch;
-      const result = matchTaskToNode(task, {
+      const esc = await this.modelEscalationState(task.id);
+      const result = matchTaskToNode({ ...task, escalations: esc.steps, escalation_exhausted: esc.exhausted }, {
         name: node.name ?? nodeId,
         policy,
         capabilitiesJson: capsJson,
@@ -1161,8 +1162,56 @@ export class PgStore implements IStore {
     if (a.kind === "blocked" && a.task_id) {
       await this.log("task", a.task_id, "blocked", a.agent_id, { artifact_id: id });
       await this.notifyWatchers(a.task_id, `task ${a.task_id} escalation: blocked artifact ${id}`);
+      if (a.content.includes(STRONGER_MODEL_MARKER)) {
+        const escalation = await this.recordModelEscalation(a.task_id, a.agent_id, id);
+        if (escalation) return { id, escalation };
+      }
     }
     return { id };
+  }
+
+  /** Stronger-model escalations recorded against a task — pg twin of SqliteStore. */
+  private async modelEscalationState(taskId: string): Promise<{ steps: number; exhausted: boolean }> {
+    const rows = await this.sql<{ action: string }[]>`
+      SELECT action FROM events WHERE entity_type='task' AND entity_id=${taskId}
+        AND action IN ('model_escalated','model_escalation_exhausted')`;
+    return {
+      steps: rows.filter(r => r.action === "model_escalated").length,
+      exhausted: rows.some(r => r.action === "model_escalation_exhausted"),
+    };
+  }
+
+  /** See SqliteStore.recordModelEscalation. The task row lock serializes
+   *  concurrent markers so one attempt escalates once across servers. */
+  private async recordModelEscalation(taskId: string, agentId: string, artifactId: string) {
+    const result = await this.sql.begin(async sql => {
+      const [task] = await sql<any[]>`SELECT title,type,estimate,ac_ids,review_kind,ownership FROM tasks WHERE id=${taskId} FOR UPDATE`;
+      if (!task) return undefined;
+      const [job] = await sql<{ id: string }[]>`
+        SELECT id FROM jobs WHERE task_id=${taskId} AND dedupe_key=${`dispatch:${taskId}`}
+        ORDER BY created_at DESC LIMIT 1`;
+      const prior = await sql<{ action: string; data: unknown }[]>`
+        SELECT action, data FROM events WHERE entity_type='task' AND entity_id=${taskId}
+          AND action IN ('model_escalated','model_escalation_exhausted') ORDER BY id`;
+      const plan = planModelEscalation(task, job?.id ?? null, [...prior], getModelRouting());
+      if (plan.action !== "duplicate") {
+        await sql`INSERT INTO events (entity_type, entity_id, action, actor, data)
+          VALUES ('task',${taskId},${plan.action},${agentId},
+            ${sql.json({ artifact_id: artifactId, job: plan.job, from: plan.from, to: plan.to, steps: plan.steps })})`;
+      }
+      return plan;
+    });
+    if (!result) return undefined;
+    if (result.action === "duplicate") return { status: "duplicate" as const, job: result.job, tier: result.tier };
+    if (result.action === "model_escalated") {
+      await this.notifyWatchers(taskId, `task ${taskId} model escalated ${result.from} → ${result.to} (next dispatch)`);
+      return { status: "escalated" as const, from: result.from, to: result.to, steps: result.steps };
+    }
+    const body = `task ${taskId} needs a human: stronger-model escalation exhausted at tier ${result.from} (artifact ${artifactId})`;
+    await this.sendMessage("human", "underwright", body, taskId);
+    await this.notifyWatchers(taskId, body);
+    void sendHumanNotification({ event: "model_escalation_exhausted", task_id: taskId, title: result.title, agent_id: agentId });
+    return { status: "exhausted" as const, tier: result.from };
   }
 
   /** Append a progress event to the task ledger (gh-112). Idempotent by

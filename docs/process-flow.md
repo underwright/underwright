@@ -144,12 +144,19 @@ node's live state — attested vendors, free slot, per-harness quota, node
 policy allowlist. Eligible tasks are `open` + DoR fields (estimate, ACs) +
 no unfinished blockers + no active claim + no live node job. The job spec
 emitted carries **task + vendor + concrete model + prompt** — tier resolved
-from `model_routing` rules (type/estimate/min-ac/review-kind → tier, then
-`models[harness][tier]`), flag from `model_routing.flags` and applied
-node-side — which is both the dispatch decision and the usage-attribution
-key (gh-61). Empty polls return `match` metadata explaining starvation
-(eligible count + skip reasons: `no_workspace`, `blocked_deps`, `live_job`,
-`no_harness`) instead of bare empty.
+from `model_routing` rules (type/estimate/min-ac/review-kind/ownership
+paths → tier, then `models[harness][tier]`), flag from `model_routing.flags`
+and applied node-side — which is both the dispatch decision and the
+usage-attribution key (gh-61). A harness with no flag gets no model (its own
+default runs); `model_routing.enabled: false` ships no model at all. Each
+`needs-stronger-model` blocked artifact moves the task one step up
+`model_routing.tiers` (default light → standard → heavy) for its next
+dispatch — once per dispatch attempt, recorded as a `model_escalated` event.
+A request past the top tier records `model_escalation_exhausted`, mails the
+human, and parks the task out of pull-through (gh-152). Empty polls return
+`match` metadata explaining starvation (eligible count + skip reasons:
+`no_workspace`, `blocked_deps`, `live_job`, `no_harness`, `needs_human`)
+instead of bare empty.
 
 Placement is policy-driven, not hard-coded: `dispatch` in
 `underwright.policy.json` carries `workspaces` (repo slug → workspace_id,

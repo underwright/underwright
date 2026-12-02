@@ -7,10 +7,15 @@ import {
   getDispatchPolicy,
   getModelRouting,
   tierForTask,
+  escalateTier,
+  ownershipPaths,
   modelForHarness,
   loadPolicy,
 } from "./policy.js";
 import { nodeSpecAllowed, quotaAllows } from "./node-protocol.js";
+
+/** ac_ids as stored: JSON text (SQLite) or an already-decoded array (pg JSONB). */
+const acList = (v: unknown): unknown[] => Array.isArray(v) ? v : (JSON.parse(String(v || "[]")) as unknown[]);
 
 export interface DispatchTask {
   id: string;
@@ -20,12 +25,18 @@ export interface DispatchTask {
   ac_ids: string;
   spec_ref: string | null;
   review_kind?: string | null;
+  /** Ownership JSON — its paths feed model_routing `paths` rules. */
+  ownership?: unknown;
+  /** Recorded stronger-model escalations (model_escalated events). */
+  escalations?: number;
+  /** A stronger-model request already ran past the top tier: human-owned. */
+  escalation_exhausted?: boolean;
   priority: number;
   updated_at: string;
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "needs_human";
 
 export interface DispatchMeta {
   eligible: number;
@@ -142,7 +153,8 @@ export interface DispatchMatch {
   workspace: string;
   harness: string;
   agent_id: string;
-  tier: string;
+  /** Routed tier; absent when model_routing is disabled. */
+  tier?: string;
   model?: string;
   model_flag?: string;
 }
@@ -173,16 +185,27 @@ export function matchTaskToNode(
     try { return (JSON.parse(node.capabilitiesJson || "{}").features ?? []).includes("launch-model-flag"); }
     catch { return false; }
   })();
-  const acCount = (() => {
-    try { return (JSON.parse(task.ac_ids || "[]") as unknown[]).length; } catch { return 0; }
-  })();
-  const tier = tierForTask(
-    { type: task.type, estimate: task.estimate, ac_count: acCount, review_kind: task.review_kind ?? undefined },
-    routing,
-  );
+  // model_routing.enabled=false: no tier, no model, no flag — the harness's
+  // own configured model selection stays untouched.
+  let tier: string | undefined;
+  if (routing.enabled) {
+    // Escalated past the strongest tier: the human owns it (AGENTS.md).
+    if (task.escalation_exhausted) return { skip: "needs_human" };
+    const acCount = (() => {
+      try { return acList(task.ac_ids).length; } catch { return 0; }
+    })();
+    const base = tierForTask(
+      { type: task.type, estimate: task.estimate, ac_count: acCount, review_kind: task.review_kind ?? undefined, paths: ownershipPaths(task.ownership) },
+      routing,
+    );
+    const escalated = escalateTier(base, task.escalations ?? 0, routing);
+    if (escalated.exhausted) return { skip: "needs_human" };
+    tier = escalated.tier;
+  }
   for (const harness of ready) {
-    const resolved = modelForHarness(routing, harness, tier);
-    const { model, model_flag } = modelFlagOk ? resolved : { model: undefined, model_flag: undefined };
+    const resolved = tier !== undefined && modelFlagOk ? modelForHarness(routing, harness, tier) : undefined;
+    const model = resolved?.model;
+    const model_flag = resolved?.model ? resolved.model_flag : undefined;
     const agent_id = `${harness}@${node.name}`;
     // probe spec: harness+workspace decide admissibility; prompt/model don't
     // affect nodeSpecAllowed
@@ -197,4 +220,47 @@ export function matchTaskToNode(
     }
   }
   return { skip: "no_harness" };
+}
+
+export type ModelEscalationPlan =
+  | { action: "duplicate"; job: string; tier?: string }
+  | { action: "model_escalated" | "model_escalation_exhausted"; job: string; from: string; to: string; steps: number; title: string };
+
+/**
+ * Decide what a `needs-stronger-model` marker does (gh-152). Pure: the store
+ * supplies the task row, its latest dispatch job id (null when the task never
+ * ran through pull-through) and prior escalation events in order.
+ *
+ * - Each dispatch attempt escalates at most once: a prior event keyed to the
+ *   same job makes this marker a duplicate.
+ * - Otherwise the next tier is one ladder step above the current one; past
+ *   the strongest tier the escalation is exhausted (human-owned).
+ * - Once exhausted, further markers are duplicates — the human is told once.
+ */
+export function planModelEscalation(
+  task: { title?: string; type?: string; estimate?: string; ac_ids?: unknown; review_kind?: string | null; ownership?: unknown },
+  jobId: string | null,
+  prior: Array<{ action: string; data: unknown }>,
+  routing = getModelRouting(loadPolicy()),
+): ModelEscalationPlan {
+  const job = jobId ?? "none";
+  const parsed = prior.map(p => {
+    let d: any = p.data;
+    if (typeof d === "string") { try { d = JSON.parse(d); } catch { d = {}; } }
+    return { action: p.action, job: d?.job as string | undefined };
+  });
+  const acCount = (() => { try { return acList(task.ac_ids).length; } catch { return 0; } })();
+  const base = tierForTask(
+    { type: task.type, estimate: task.estimate, ac_count: acCount, review_kind: task.review_kind ?? undefined, paths: ownershipPaths(task.ownership) },
+    routing,
+  );
+  const steps = parsed.filter(p => p.action === "model_escalated").length;
+  const current = escalateTier(base, steps, routing);
+  if (parsed.some(p => p.action === "model_escalation_exhausted") || parsed.some(p => p.job === job)) {
+    return { action: "duplicate", job, tier: current.tier };
+  }
+  const next = escalateTier(base, steps + 1, routing);
+  return next.exhausted
+    ? { action: "model_escalation_exhausted", job, from: current.tier, to: current.tier, steps, title: task.title ?? "" }
+    : { action: "model_escalated", job, from: current.tier, to: next.tier, steps: steps + 1, title: task.title ?? "" };
 }

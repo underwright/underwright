@@ -106,7 +106,7 @@ function reviewRoutingFrom(raw: DispatcherRule | undefined): ReviewRoutingPolicy
   };
 }
 
-export type HumanNotifyEventKind = "task_completed" | "claim_reclaimed";
+export type HumanNotifyEventKind = "task_completed" | "claim_reclaimed" | "model_escalation_exhausted";
 
 /** Preferred launch configuration for agent jobs, from the policy harness_matrix. */
 export interface HarnessBackend {
@@ -176,6 +176,10 @@ export interface ModelRoutingRule {
   }>;
   models?: Record<string, Record<string, string>>;
   flags?: Record<string, string>;
+  /** Escalation ladder, weakest → strongest. A `needs-stronger-model` blocked
+   *  artifact moves the task one step up; past the last step it goes to the
+   *  human. Default: light → standard → heavy. */
+  tiers?: string[];
 }
 
 export interface Policy {
@@ -283,7 +287,7 @@ export function getHarnessBackend(agentId: string, policy: Policy = loadPolicy()
   return agents[agentId] ?? agents["*"] ?? {};
 }
 
-const DEFAULT_NOTIFY_EVENTS: HumanNotifyEventKind[] = ["task_completed", "claim_reclaimed"];
+const DEFAULT_NOTIFY_EVENTS: HumanNotifyEventKind[] = ["task_completed", "claim_reclaimed", "model_escalation_exhausted"];
 
 function normalizeNotifyEvent(raw: string): HumanNotifyEventKind | null {
   const v = raw.trim().toLowerCase();
@@ -298,6 +302,9 @@ function normalizeNotifyEvent(raw: string): HumanNotifyEventKind | null {
     v === "claim.reclaimed"
   ) {
     return "claim_reclaimed";
+  }
+  if (v === "model_escalation_exhausted" || v === "model-escalation-exhausted" || v === "needs_human" || v === "needs-human") {
+    return "model_escalation_exhausted";
   }
   return null;
 }
@@ -598,28 +605,48 @@ export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Dispa
   };
 }
 
+export const DEFAULT_MODEL_TIERS = ["light", "standard", "heavy"];
+
 export function getModelRouting(policy: Policy = loadPolicy()): Required<Omit<ModelRoutingRule, "rules" | "models" | "flags">> & Pick<ModelRoutingRule, "rules" | "models" | "flags"> {
   const m = policy.model_routing;
-  if (!m || typeof m !== "object") return { enabled: false, default_tier: "standard", rules: [], models: {}, flags: {} };
+  if (!m || typeof m !== "object") return { enabled: false, default_tier: "standard", rules: [], models: {}, flags: {}, tiers: [...DEFAULT_MODEL_TIERS] };
+  const tiers = Array.isArray(m.tiers) ? m.tiers.filter(t => typeof t === "string" && t) : [];
   return {
     enabled: m.enabled !== false,
     default_tier: typeof m.default_tier === "string" && m.default_tier ? m.default_tier : "standard",
     rules: Array.isArray(m.rules) ? m.rules : [],
     models: m.models && typeof m.models === "object" ? m.models : {},
     flags: m.flags && typeof m.flags === "object" ? m.flags : {},
+    tiers: tiers.length ? tiers : [...DEFAULT_MODEL_TIERS],
   };
 }
 
+const globRe = (g: string) => new RegExp("^" + g.replace(/[.+^${}()|[\]\\]/g, "\\$&")
+  .replace(/\*\*\/?/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]")
+  .replace(/\u0000/g, ".*") + "$");
+const normPath = (p: string) => p.trim().replace(/^\.\//, "");
+
+/** True when two path globs can name the same file: either glob matches the
+ *  other literally, or one is a directory prefix of the other. Ownership
+ *  paths are globs/folders ("src/**", "src/"), rule paths usually files. */
+export function pathsOverlap(a: string, b: string): boolean {
+  const x = normPath(a), y = normPath(b);
+  if (!x || !y) return false;
+  if (x === y || globRe(x).test(y) || globRe(y).test(x)) return true;
+  const dir = (p: string) => p.endsWith("/") ? p : `${p}/`;
+  return y.startsWith(dir(x)) || x.startsWith(dir(y));
+}
+
 /** Resolve the model tier for a task from model_routing rules. First matching
- *  rule wins; fields present on a rule must all match (paths rules are skipped —
- *  tasks carry no path set at dispatch time). */
+ *  rule wins; fields present on a rule must all match. A `paths` rule matches
+ *  when any of the task's ownership paths overlaps any rule path. */
 export function tierForTask(
-  task: { type?: string; estimate?: string; ac_count?: number; review_kind?: string },
+  task: { type?: string; estimate?: string; ac_count?: number; review_kind?: string; paths?: string[] },
   routing = getModelRouting(),
 ): string {
   for (const r of routing.rules ?? []) {
     if (!r?.tier) continue;
-    if (r.paths?.length) continue;
+    if (r.paths?.length && !r.paths.some(rp => (task.paths ?? []).some(tp => pathsOverlap(rp, tp)))) continue;
     if (r.type?.length && !r.type.includes(task.type ?? "")) continue;
     if (r.estimate?.length && !r.estimate.includes(task.estimate ?? "")) continue;
     if (r.review_kind?.length && !r.review_kind.includes(task.review_kind ?? "")) continue;
@@ -629,9 +656,41 @@ export function tierForTask(
   return routing.default_tier;
 }
 
+/** Apply `steps` stronger-model escalations to a base tier along the ladder.
+ *  `exhausted` means the steps run past the strongest tier — the task belongs
+ *  to the human, not another dispatch. A base tier off the ladder cannot be
+ *  escalated, so any step exhausts it. */
+export function escalateTier(
+  base: string,
+  steps: number,
+  routing: { tiers?: string[] } = getModelRouting(),
+): { tier: string; exhausted: boolean } {
+  const ladder = routing.tiers?.length ? routing.tiers : DEFAULT_MODEL_TIERS;
+  const n = Math.max(0, Math.floor(steps));
+  if (n === 0) return { tier: base, exhausted: false };
+  const i = ladder.indexOf(base);
+  if (i < 0) return { tier: base, exhausted: true };
+  const j = i + n;
+  return j < ladder.length ? { tier: ladder[j], exhausted: false } : { tier: ladder[ladder.length - 1], exhausted: true };
+}
+
+/** Marker an agent puts in a `blocked` artifact to ask for a stronger model. */
+export const STRONGER_MODEL_MARKER = "needs-stronger-model";
+
+/** Ownership JSON (TEXT in SQLite, JSONB in Postgres) → its path list. */
+export function ownershipPaths(ownership: unknown): string[] {
+  try {
+    const o = typeof ownership === "string" ? JSON.parse(ownership || "{}") : ownership;
+    const paths = (o as { paths?: unknown })?.paths;
+    return Array.isArray(paths) ? paths.filter((p): p is string => typeof p === "string") : [];
+  } catch { return []; }
+}
+
 /** Concrete model + CLI flag for a harness at a tier. `*` entries apply to any
- *  harness without an explicit row; flag is omitted when the harness takes no
- *  model flag (flag shipped in the job spec, applied node-side). */
+ *  harness without an explicit row. Both or neither: a harness with no
+ *  model_routing.flags entry gets no model (flag shipped in the job spec,
+ *  applied node-side). codex has no flag on purpose — it launches through the
+ *  omnigent wrapper, where a leading model flag would precede `run`. */
 export function modelForHarness(
   routing: ReturnType<typeof getModelRouting>,
   harness: string,
@@ -640,5 +699,7 @@ export function modelForHarness(
   const table = routing.models?.[harness] ?? routing.models?.["*"];
   const model = table?.[tier] ?? table?.[routing.default_tier];
   const flag = routing.flags?.[harness] ?? routing.flags?.["*"];
-  return model ? { tier, model, ...(flag ? { model_flag: flag } : {}) } : { tier };
+  // No flag → the harness can't be told the model; shipping/recording one it
+  // never receives would misreport what ran (gh-152). Its own default stands.
+  return model && flag ? { tier, model, model_flag: flag } : { tier };
 }

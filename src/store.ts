@@ -3,8 +3,8 @@ import { NODES_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, STRONGER_MODEL_MARKER, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { matchTaskToNode, planModelEscalation, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
@@ -634,7 +634,7 @@ export class SqliteStore implements IStore {
         if (h.installed && h.auth_status === "ready") myAgents.add(`${h.id}@${node.name ?? nodeId}`);
     } catch { /* capabilities unreadable — matcher decides harness anyway */ }
     const candidates = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,ownership,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
@@ -683,7 +683,8 @@ export class SqliteStore implements IStore {
       const matchDispatch = claim
         ? { ...dispatch, harness_order: [claim.agent_id.split("@")[0]], free_fallback: [] }
         : dispatch;
-      const result = matchTaskToNode(task, {
+      const esc = this.modelEscalationState(task.id);
+      const result = matchTaskToNode({ ...task, escalations: esc.steps, escalation_exhausted: esc.exhausted }, {
         name: node.name ?? nodeId,
         policy,
         capabilitiesJson,
@@ -1387,8 +1388,56 @@ export class SqliteStore implements IStore {
     if (args.kind === "blocked" && args.task_id) {
       this.log("task", args.task_id, "blocked", args.agent_id, { artifact_id: id });
       this.notifyWatchers(args.task_id, `task ${args.task_id} escalation: blocked artifact ${id}`);
+      if (args.content.includes(STRONGER_MODEL_MARKER)) {
+        const escalation = this.recordModelEscalation(args.task_id, args.agent_id, id);
+        if (escalation) return { id, escalation };
+      }
     }
     return { id };
+  }
+
+  /** Stronger-model escalations recorded against a task (gh-152). */
+  private modelEscalationState(taskId: string): { steps: number; exhausted: boolean } {
+    const rows = this.db.prepare(
+      "SELECT action FROM events WHERE entity_type='task' AND entity_id=? AND action IN ('model_escalated','model_escalation_exhausted')",
+    ).all(taskId) as Array<{ action: string }>;
+    return {
+      steps: rows.filter(r => r.action === "model_escalated").length,
+      exhausted: rows.some(r => r.action === "model_escalation_exhausted"),
+    };
+  }
+
+  /** A `needs-stronger-model` marker moves the task one tier up for its next
+   *  dispatch. Idempotent per dispatch attempt: the escalation is keyed by the
+   *  task's latest dispatch job, so a retried or repeated marker within one
+   *  attempt does not double-step. Past the strongest tier the task goes to
+   *  the human (mailbox + webhook) and pull-through stops dispatching it. */
+  private recordModelEscalation(taskId: string, agentId: string, artifactId: string) {
+    const result = this.db.transaction(() => {
+      const task = this.db.prepare("SELECT title,type,estimate,ac_ids,review_kind,ownership FROM tasks WHERE id=?").get(taskId) as any;
+      if (!task) return undefined;
+      const job = this.db.prepare(
+        "SELECT id FROM jobs WHERE task_id=? AND dedupe_key=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      ).get(taskId, `dispatch:${taskId}`) as { id: string } | undefined;
+      const prior = (this.db.prepare(
+        "SELECT action, data FROM events WHERE entity_type='task' AND entity_id=? AND action IN ('model_escalated','model_escalation_exhausted') ORDER BY id",
+      ).all(taskId) as Array<{ action: string; data: string }>);
+      const plan = planModelEscalation(task, job?.id ?? null, prior, getModelRouting());
+      if (plan.action !== "duplicate")
+        this.log("task", taskId, plan.action, agentId, { artifact_id: artifactId, job: plan.job, from: plan.from, to: plan.to, steps: plan.steps });
+      return plan;
+    }).immediate();
+    if (!result) return undefined;
+    if (result.action === "duplicate") return { status: "duplicate" as const, job: result.job, tier: result.tier };
+    if (result.action === "model_escalated") {
+      this.notifyWatchers(taskId, `task ${taskId} model escalated ${result.from} → ${result.to} (next dispatch)`);
+      return { status: "escalated" as const, from: result.from, to: result.to, steps: result.steps };
+    }
+    const body = `task ${taskId} needs a human: stronger-model escalation exhausted at tier ${result.from} (artifact ${artifactId})`;
+    this.sendMessage("human", "underwright", body, taskId);
+    this.notifyWatchers(taskId, body);
+    void sendHumanNotification({ event: "model_escalation_exhausted", task_id: taskId, title: result.title, agent_id: agentId });
+    return { status: "exhausted" as const, tier: result.from };
   }
 
   importSpecKit(args: ImportSpecKitArgs) {
