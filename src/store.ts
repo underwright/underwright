@@ -657,6 +657,7 @@ export class SqliteStore implements IStore {
           [now, reason, job.id],
         );
         s.log("job", job.id, "failed", "lease-sweeper", { reason, ...(successor ? { successor } : {}) });
+        s.resolveJobWaits(job.id, "failed", "lease-sweeper");
       }
       return { expired: expired.map((row: any) => row.id as string), retried, graced };
     });
@@ -728,6 +729,7 @@ export class SqliteStore implements IStore {
           [now, queued.id],
         );
         s.log("job", queued.id, "failed", principal.node_id, { reason: "policy_denied" });
+        s.resolveJobWaits(queued.id, "failed", principal.node_id);
         return { empty: true, status_code: 204 };
       }
       const attempt_id = randomUUID();
@@ -985,6 +987,9 @@ export class SqliteStore implements IStore {
             s.unblockDependents(job.task_id, principal.node_id, "open");
             s.resolveTaskWaits(job.task_id, "in_review", principal.node_id);
             taskForReview = job.task_id;
+          } else {
+            // gh-325: a redispatch wait that resolved while the job ran.
+            s.redispatchIfSettled(job.task_id, principal.node_id);
           }
         }
       }
@@ -1428,6 +1433,8 @@ export class SqliteStore implements IStore {
       const updatedType = patch.type ?? t.type;
       const remaining = this.dependencies(id, raw.status, updatedType).unfinished_blockers;
       if (remaining.length === 0) {
+        // gh-325: edges cleared by edit — nothing left for all_blockers waits to wait on.
+        this.resolveWaitsWhere("all_blockers", { task_id: id }, () => true, { reason: "all_blockers_done", cleared_by: actor }, actor);
         let reopened = false;
         if (raw.status === "blocked" && shouldReopenOnDepSatisfied(loadPolicy())) {
           this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(id);
@@ -1498,7 +1505,7 @@ export class SqliteStore implements IStore {
       const res = this.claimTaskAtomic(taskId, agentId, ttlSeconds, scope) as any;
       // gh-325: refused on blockers → subscribe the caller to all_blockers.
       if (res?.error && res.unfinished_blockers?.length && opts.auto_wait !== false) {
-        const wait = this.registerWait({ task_id: taskId, agent_id: agentId, wait_kind: "all_blockers", wake_mode: opts.wake_mode ?? "inbox" }) as any;
+        const wait = this.registerWait({ task_id: taskId, agent_id: agentId, wait_kind: "all_blockers", default_wake_mode: opts.wake_mode ?? "inbox" }) as any;
         if (!wait?.error) return { ...res, wait };
       }
       return res;
@@ -1628,8 +1635,8 @@ export class SqliteStore implements IStore {
       const existing = this.db.prepare(`SELECT * FROM task_waits WHERE task_id=? AND agent_id=? AND wait_kind=? AND target_ref=? AND resolved_at IS NULL`)
         .get(n.task_id, n.agent_id, n.wait_kind, n.target_ref) as any;
       if (!existing) return { error: "wait registration conflicted; retry" };
-      const updated = this.db.prepare(`UPDATE task_waits SET wake_mode=?, blocker_artifact_id=COALESCE(?, blocker_artifact_id), resume_ref=COALESCE(?, resume_ref)
-        WHERE id=? RETURNING *`).get(n.wake_mode, n.blocker_artifact_id, n.resume_ref, existing.id) as any;
+      const updated = this.db.prepare(`UPDATE task_waits SET wake_mode=COALESCE(?, wake_mode), blocker_artifact_id=COALESCE(?, blocker_artifact_id), resume_ref=COALESCE(?, resume_ref)
+        WHERE id=? RETURNING *`).get(n.explicit_wake_mode, n.blocker_artifact_id, n.resume_ref, existing.id) as any;
       return { ...publicWait(updated), deduped: true };
     }
     this.log("wait", id, "wait_registered", n.agent_id, {
@@ -1701,16 +1708,36 @@ export class SqliteStore implements IStore {
       if (row.wake_mode === "inbox") {
         this.sendMessage(row.agent_id, "underwright", waitWakeMessage(row, resolution), row.task_id);
       } else if (row.wake_mode === "redispatch") {
-        // Return the parked task to the dispatch pool once nothing blocks it.
-        const t = this.db.prepare("SELECT * FROM tasks WHERE id=?").get(row.task_id) as any;
-        if (t?.status === "blocked" && !this.dependencies(row.task_id, t.status, t.type).unfinished_blockers.length) {
-          this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(row.task_id);
-          this.log("task", row.task_id, "status:open", actor, { reason: "wait_resolved", wait_id: row.id });
-        }
+        const t = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(row.task_id) as any;
+        if (t?.status === "blocked") this.redispatchIfSettled(row.task_id, actor, row.id);
+        // Someone holds the task: a redispatch can't help, so tell them directly.
+        else if (t?.status === "claimed") this.sendMessage(row.agent_id, "underwright", waitWakeMessage(row, resolution), row.task_id);
+        // open (job still running): finishNodeJob re-checks via redispatchIfSettled.
       }
       // partyline: the wait_resolved event itself is the signal (event outbox).
     }
     return publicWait(row);
+  }
+
+  /** Return a parked task to the dispatch pool once nothing it waits on is
+   *  outstanding: no unfinished blockers, no open waits, and at least one
+   *  resolved redispatch wait tied to its latest blocked post. Clears the bare
+   *  "blocked" wait it supersedes. */
+  private redispatchIfSettled(taskId: string, actor: string, waitId?: string) {
+    const t = this.db.prepare("SELECT * FROM tasks WHERE id=?").get(taskId) as any;
+    if (t?.status !== "blocked") return false;
+    if (this.dependencies(taskId, t.status, t.type).unfinished_blockers.length) return false;
+    const open = this.db.prepare("SELECT * FROM task_waits WHERE task_id=? AND resolved_at IS NULL").all(taskId) as any[];
+    if (open.some(w => !(w.wait_kind === "external_context" && w.target_ref === BLOCKED_TARGET))) return false;
+    const resolvedRedispatch = waitId ?? (this.db.prepare(`SELECT w.id FROM task_waits w WHERE w.task_id=? AND w.wake_mode='redispatch'
+      AND w.resolved_at IS NOT NULL AND w.blocker_artifact_id = (SELECT id FROM artifacts WHERE task_id=? AND kind='blocked' ORDER BY created_at DESC, rowid DESC LIMIT 1)
+      LIMIT 1`).get(taskId, taskId) as any)?.id;
+    if (!resolvedRedispatch) return false;
+    for (const w of open) this.resolveWait(w, { reason: "redispatched", wait_id: resolvedRedispatch }, actor, false);
+    this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(taskId);
+    this.log("task", taskId, "status:open", actor, { reason: "wait_resolved", wait_id: resolvedRedispatch });
+    this.notifyWatchers(taskId, `task ${taskId} → open (wait ${resolvedRedispatch} resolved; redispatching)`);
+    return true;
   }
 
   private resolveWaitsWhere(kind: WaitKind, filter: { task_id?: string; target_ref?: string }, match: (w: any) => boolean, resolution: WaitResolution, actor: string) {
@@ -2368,7 +2395,7 @@ export class SqliteStore implements IStore {
     this.log("job", id, "submitted", args.agent_id, args);
     // gh-325: the submitter is woken when its job finishes.
     if (args.task_id && args.auto_wait !== false) {
-      const wait = this.registerWait({ task_id: args.task_id, agent_id: args.agent_id, wait_kind: "job_done", target_ref: id, wake_mode: args.wake_mode ?? "inbox" }) as any;
+      const wait = this.registerWait({ task_id: args.task_id, agent_id: args.agent_id, wait_kind: "job_done", target_ref: id, wake_mode: args.wake_mode }) as any;
       if (wait && !wait.error) return { id, status: "queued", wait };
     }
     return { id, status: "queued" };

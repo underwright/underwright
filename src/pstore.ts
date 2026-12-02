@@ -631,6 +631,7 @@ export class PgStore implements IStore {
           [reason, job.id],
         );
         await s.log("job", job.id, "failed", "lease-sweeper", { reason, ...(successor ? { successor } : {}) });
+        await s.resolveJobWaits(job.id, "failed", "lease-sweeper");
       }
       return { expired: expired.map((row: any) => row.id as string), retried, graced };
     });
@@ -699,6 +700,7 @@ export class PgStore implements IStore {
           [queued.id],
         );
         await s.log("job", queued.id, "failed", principal.node_id, { reason: "policy_denied" });
+        await s.resolveJobWaits(queued.id, "failed", principal.node_id);
         return { empty: true, status_code: 204 };
       }
       const attempt_id = randomUUID();
@@ -941,6 +943,8 @@ export class PgStore implements IStore {
             await s.unblockDependents(job.task_id, principal.node_id, "open");
             await s.resolveTaskWaits(job.task_id, "in_review", principal.node_id);
             taskForReview = job.task_id;
+          } else {
+            await s.redispatchIfSettled(job.task_id, principal.node_id);
           }
         }
       }
@@ -1240,6 +1244,7 @@ export class PgStore implements IStore {
       const updatedType = patch.type ?? t.type;
       const remaining = (await this.dependencies(id, raw.status, updatedType)).unfinished_blockers;
       if (remaining.length === 0) {
+        await this.resolveWaitsWhere("all_blockers", { task_id: id }, () => true, { reason: "all_blockers_done", cleared_by: actor }, actor);
         let reopened = false;
         if (raw.status === "blocked" && shouldReopenOnDepSatisfied(loadPolicy())) {
           await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${id} AND status='blocked'`;
@@ -1308,7 +1313,7 @@ export class PgStore implements IStore {
   private async claimTaskWithWait(taskId: string, agentId: string, ttlSeconds: number, scope: object, opts: { auto_wait?: boolean; wake_mode?: WakeMode }) {
     const res = await this.claimTaskAtomic(taskId, agentId, ttlSeconds, scope) as any;
     if (res?.error && res.unfinished_blockers?.length && opts.auto_wait !== false) {
-      const wait = await this.registerWait({ task_id: taskId, agent_id: agentId, wait_kind: "all_blockers", wake_mode: opts.wake_mode ?? "inbox" }) as any;
+      const wait = await this.registerWait({ task_id: taskId, agent_id: agentId, wait_kind: "all_blockers", default_wake_mode: opts.wake_mode ?? "inbox" }) as any;
       if (!wait?.error) return { ...res, wait };
     }
     return res;
@@ -1444,6 +1449,14 @@ export class PgStore implements IStore {
 
   async postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string } & BlockedWaitArgs) {
     if (!isArtifactKind(a.kind)) return { error: `unknown artifact kind: ${a.kind}` };
+    // gh-325: a blocked post registers a wait — serialize with completions
+    // (dependency lock) so a blocker finishing concurrently can't lose the wake.
+    // On a transaction-bound store, postgres.js nests this as a savepoint.
+    if (a.kind === "blocked" && a.task_id) return this.dependencyTransaction(store => store.postArtifactAtomic(a));
+    return this.postArtifactAtomic(a);
+  }
+
+  private async postArtifactAtomic(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string } & BlockedWaitArgs) {
     if (a.kind === "blocked" && a.task_id && !(await this.sql`SELECT 1 FROM tasks WHERE id=${a.task_id}`).length) {
       return { error: `task ${a.task_id} not found` };
     }
@@ -1500,6 +1513,7 @@ export class PgStore implements IStore {
       // gh-325: a blocked transition subscribes the agent, tied to the latest
       // blocked artifact on the task if one exists.
       if (a.status === "blocked") {
+        await sql`LOCK TABLE task_dependencies IN SHARE ROW EXCLUSIVE MODE`;
         const [art] = await sql<any[]>`SELECT id FROM artifacts WHERE task_id=${a.task_id} AND kind='blocked' ORDER BY created_at DESC, id DESC LIMIT 1`;
         const wait = await new PgStore(sql as unknown as postgres.Sql).registerBlockedWait(a.task_id, a.agent_id, a, art?.id);
         if (wait) return { ...row, wait };
@@ -2029,6 +2043,11 @@ export class PgStore implements IStore {
     if (a.type === "node") return { error: "use submit_node_task for node jobs" };
     if (a.type === "agent" ? !a.agent?.executable || !a.agent.prompt : !a.command)
       return { error: "command required, or executable and prompt for agent jobs" };
+    // One transaction: the job is not leasable before its job_done wait exists.
+    return this.sql.begin(sql => new PgStore(sql as unknown as postgres.Sql).submitJobAtomic(a));
+  }
+
+  private async submitJobAtomic(a: SubmitJobArgs) {
     const id = `job-${randomUUID().slice(0, 8)}`;
     await this.sql`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
       VALUES (${id},${a.task_id ?? null},${a.agent_id},${a.type},${a.command ?? ""},${a.host ?? null},
@@ -2036,7 +2055,7 @@ export class PgStore implements IStore {
     await this.log("job", id, "submitted", a.agent_id, a);
     // gh-325: the submitter is woken when its job finishes.
     if (a.task_id && a.auto_wait !== false) {
-      const wait = await this.registerWait({ task_id: a.task_id, agent_id: a.agent_id, wait_kind: "job_done", target_ref: id, wake_mode: a.wake_mode ?? "inbox" }) as any;
+      const wait = await this.registerWait({ task_id: a.task_id, agent_id: a.agent_id, wait_kind: "job_done", target_ref: id, wake_mode: a.wake_mode }) as any;
       if (wait && !wait.error) return { id, status: "queued", wait };
     }
     return { id, status: "queued" };
@@ -2168,7 +2187,7 @@ export class PgStore implements IStore {
       const [existing] = await this.sql<any[]>`SELECT * FROM task_waits WHERE task_id=${n.task_id} AND agent_id=${n.agent_id}
         AND wait_kind=${n.wait_kind} AND target_ref=${n.target_ref} AND resolved_at IS NULL`;
       if (!existing) return { error: "wait registration conflicted; retry" };
-      const [updated] = await this.sql<any[]>`UPDATE task_waits SET wake_mode=${n.wake_mode},
+      const [updated] = await this.sql<any[]>`UPDATE task_waits SET wake_mode=COALESCE(${n.explicit_wake_mode}::text, wake_mode),
         blocker_artifact_id=COALESCE(${n.blocker_artifact_id}::text, blocker_artifact_id), resume_ref=COALESCE(${n.resume_ref}::text, resume_ref)
         WHERE id=${existing.id} RETURNING *`;
       return { ...publicWait(updated), deduped: true };
@@ -2240,15 +2259,35 @@ export class PgStore implements IStore {
       if (row.wake_mode === "inbox") {
         await this.sendMessage(row.agent_id, "underwright", waitWakeMessage(row, resolution), row.task_id);
       } else if (row.wake_mode === "redispatch") {
-        const [t] = await this.sql<any[]>`SELECT status, type FROM tasks WHERE id=${row.task_id}`;
-        if (t?.status === "blocked" && !(await this.dependencies(row.task_id, t.status, t.type)).unfinished_blockers.length) {
-          await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${row.task_id} AND status='blocked'`;
-          await this.log("task", row.task_id, "status:open", actor, { reason: "wait_resolved", wait_id: row.id });
-        }
+        const [t] = await this.sql<any[]>`SELECT status FROM tasks WHERE id=${row.task_id}`;
+        if (t?.status === "blocked") await this.redispatchIfSettled(row.task_id, actor, row.id);
+        else if (t?.status === "claimed") await this.sendMessage(row.agent_id, "underwright", waitWakeMessage(row, resolution), row.task_id);
       }
       // partyline: the wait_resolved event itself is the signal (event outbox).
     }
     return publicWait(row);
+  }
+
+  /** See SqliteStore.redispatchIfSettled. */
+  private async redispatchIfSettled(taskId: string, actor: string, waitId?: string) {
+    const [t] = await this.sql<any[]>`SELECT status, type FROM tasks WHERE id=${taskId}`;
+    if (t?.status !== "blocked") return false;
+    if ((await this.dependencies(taskId, t.status, t.type)).unfinished_blockers.length) return false;
+    const open = await this.sql<any[]>`SELECT * FROM task_waits WHERE task_id=${taskId} AND resolved_at IS NULL`;
+    if (open.some(w => !(w.wait_kind === "external_context" && w.target_ref === BLOCKED_TARGET))) return false;
+    let resolvedRedispatch = waitId;
+    if (!resolvedRedispatch) {
+      const [r] = await this.sql<any[]>`SELECT w.id FROM task_waits w WHERE w.task_id=${taskId} AND w.wake_mode='redispatch'
+        AND w.resolved_at IS NOT NULL AND w.blocker_artifact_id = (SELECT id FROM artifacts WHERE task_id=${taskId} AND kind='blocked' ORDER BY created_at DESC, id DESC LIMIT 1)
+        LIMIT 1`;
+      resolvedRedispatch = r?.id;
+    }
+    if (!resolvedRedispatch) return false;
+    for (const w of open) await this.resolveWait(w, { reason: "redispatched", wait_id: resolvedRedispatch }, actor, false);
+    await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${taskId} AND status='blocked'`;
+    await this.log("task", taskId, "status:open", actor, { reason: "wait_resolved", wait_id: resolvedRedispatch });
+    await this.notifyWatchers(taskId, `task ${taskId} → open (wait ${resolvedRedispatch} resolved; redispatching)`);
+    return true;
   }
 
   private async resolveWaitsWhere(kind: WaitKind, filter: { task_id?: string; target_ref?: string }, match: (w: any) => boolean, resolution: WaitResolution, actor: string) {

@@ -25,6 +25,10 @@ export interface WaitOnArgs {
   wake_mode?: WakeMode | string;
   resume_ref?: string;
   blocker_artifact_id?: string;
+  /** Wake mode for a new row when wake_mode is not given. A repeat
+   *  registration only changes an existing row's wake_mode when wake_mode
+   *  is given explicitly (auto-subscription never clobbers the waiter's choice). */
+  default_wake_mode?: WakeMode;
 }
 
 export interface ListWaitsArgs {
@@ -78,11 +82,11 @@ export function isWakeMode(v: unknown): v is WakeMode {
 
 /** Normalise + validate a wait registration. Existence checks (task, job)
  *  are the store's job; this covers shape. */
-export function normalizeWait(a: WaitOnArgs): { error: string } | Required<Pick<WaitOnArgs, "task_id" | "agent_id" | "target_ref">> & { wait_kind: WaitKind; wake_mode: WakeMode; resume_ref: string | null; blocker_artifact_id: string | null } {
+export function normalizeWait(a: WaitOnArgs): { error: string } | Required<Pick<WaitOnArgs, "task_id" | "agent_id" | "target_ref">> & { wait_kind: WaitKind; wake_mode: WakeMode; explicit_wake_mode: WakeMode | null; resume_ref: string | null; blocker_artifact_id: string | null } {
   if (!a.task_id) return { error: "task_id is required" };
   if (!a.agent_id) return { error: "agent_id is required" };
   if (!isWaitKind(a.wait_kind)) return { error: `unknown wait_kind: ${a.wait_kind} (expected ${WAIT_KINDS.join(" | ")})` };
-  const wake_mode = a.wake_mode ?? "inbox";
+  const wake_mode = a.wake_mode ?? a.default_wake_mode ?? "inbox";
   if (!isWakeMode(wake_mode)) return { error: `unknown wake_mode: ${wake_mode} (expected ${WAKE_MODES.join(" | ")})` };
   const target_ref = (a.target_ref ?? "").trim();
   if (a.wait_kind === "all_blockers" && target_ref) return { error: "all_blockers waits take no target_ref" };
@@ -92,6 +96,7 @@ export function normalizeWait(a: WaitOnArgs): { error: string } | Required<Pick<
   if (target_ref.length > 512) return { error: "target_ref exceeds 512 characters" };
   return {
     task_id: a.task_id, agent_id: a.agent_id, wait_kind: a.wait_kind, target_ref, wake_mode,
+    explicit_wake_mode: (a.wake_mode as WakeMode | undefined) ?? null,
     resume_ref: a.resume_ref ?? null, blocker_artifact_id: a.blocker_artifact_id ?? null,
   };
 }
@@ -103,9 +108,9 @@ export function planBlockedWait(
   taskId: string, agentId: string, unfinishedBlockers: string[], args: BlockedWaitArgs, defaultWake: WakeMode, blockerArtifactId?: string,
 ): WaitOnArgs | null {
   if (args.auto_wait === false) return null;
-  const wake_mode = args.wait_for?.wake_mode ?? args.wake_mode ?? defaultWake;
+  const wake_mode = args.wait_for?.wake_mode ?? args.wake_mode;
   const resume_ref = args.wait_for?.resume_ref ?? args.resume_ref;
-  const base = { task_id: taskId, agent_id: agentId, wake_mode, resume_ref, blocker_artifact_id: blockerArtifactId };
+  const base = { task_id: taskId, agent_id: agentId, wake_mode, default_wake_mode: defaultWake, resume_ref, blocker_artifact_id: blockerArtifactId };
   if (args.wait_for) return { ...base, wait_kind: args.wait_for.kind, target_ref: args.wait_for.target_ref };
   if (unfinishedBlockers.length) return { ...base, wait_kind: "all_blockers" };
   return { ...base, wait_kind: "external_context", target_ref: BLOCKED_TARGET };
@@ -113,9 +118,10 @@ export function planBlockedWait(
 
 /** Evidence → the wait kind it can satisfy on its own task (passing runs only). */
 export function evidenceWaitKind(kind: string, exitCode?: number | null): WaitKind | null {
-  if (exitCode != null && exitCode !== 0) return null;
-  if (kind === "ci_check") return "ci_check";
-  if (kind === "review") return "pr_review";
+  // A CI check only counts as passed with an explicit exit 0; a review
+  // verdict often carries no exit code, so only a non-zero one disqualifies it.
+  if (kind === "ci_check") return exitCode === 0 ? "ci_check" : null;
+  if (kind === "review") return exitCode == null || exitCode === 0 ? "pr_review" : null;
   return null;
 }
 

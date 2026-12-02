@@ -181,6 +181,33 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(await store.postArtifact({ task_id: t.id, agent_id: "w", kind: "blocked", content: "x", auto_wait: false })).not.toHaveProperty("wait");
     });
 
+    it("review fixes: clearing blocked_by resolves all_blockers; re-registration keeps wake_mode; claimed redispatch falls back to inbox", async () => {
+      const a = await store.createTask({ id: uid("a"), title: "blocker" });
+      const b = await store.createTask({ id: uid("b"), title: "dependent", blocked_by: [a.id] });
+      const agent = uid("agent");
+      const worker = await store.postArtifact({ task_id: b.id, agent_id: agent, kind: "blocked", content: "x", wake_mode: "redispatch" });
+      expect(worker.wait.wake_mode).toBe("redispatch");
+      const refused = await store.claimTask(b.id, agent);
+      expect(refused.wait).toMatchObject({ id: worker.wait.id, wake_mode: "redispatch", deduped: true });
+      await store.updateTask(b.id, { blocked_by: [] }, "groomer");
+      const [w] = await store.listWaits({ task_id: b.id, include_resolved: true });
+      expect(w.resolution).toMatchObject({ reason: "all_blockers_done", cleared_by: "groomer" });
+
+      const c = await store.createTask({ id: uid("c"), title: "claimed waiter" });
+      const holder = uid("holder");
+      expect(await store.claimTask(c.id, holder)).not.toHaveProperty("error");
+      await store.waitOn({ task_id: c.id, agent_id: holder, wait_kind: "pr_review", wake_mode: "redispatch" });
+      await store.reportEvidence({ task_id: c.id, agent_id: "rev", kind: "review", output: "LGTM" });
+      expect((await store.inbox(holder)).some((m: any) => m.body.includes("pr_review"))).toBe(true);
+    });
+
+    it("review fixes: ci_check evidence without an explicit exit 0 does not resolve", async () => {
+      const t = await store.createTask({ id: uid("t"), title: "ci" });
+      await store.waitOn({ task_id: t.id, agent_id: "a", wait_kind: "ci_check" });
+      await store.reportEvidence({ task_id: t.id, agent_id: "ci", kind: "ci_check", output: "pending?" });
+      expect(await store.listWaits({ task_id: t.id })).toHaveLength(1);
+    });
+
     it("closing the waiting task retires its open waits without waking anyone", async () => {
       const t = await store.createTask({ id: uid("t"), title: "t", ac_ids: ["ac"] });
       await store.waitOn({ task_id: t.id, agent_id: "impl", wait_kind: "ci_check" });
