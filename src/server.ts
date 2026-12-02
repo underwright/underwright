@@ -12,7 +12,7 @@ import type { IStore } from "./istore.js";
 import { WAIT_KINDS, WAKE_MODES, blockedWaitShape } from "./waits.js";
 import { indexWorkspace } from "./codeindex.js";
 import { intakeDigest } from "./intake.js";
-import { startLeaseSweeper } from "./sweeper.js";
+import { startLeaseSweeper, startOutboxDelivery } from "./sweeper.js";
 import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
@@ -20,6 +20,9 @@ import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } 
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
+import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
+import { timingSafeEqual } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
 
 /** Adapters wired by the entrypoint (cli.ts / pro serve) — the depcruise
  *  github-adapter-only rule keeps server.ts from importing github.ts. */
@@ -370,6 +373,35 @@ export async function serve(dbPath: string, deps: ServeDeps = {}) {
   return server;
 }
 
+function bearerMatches(header: string | undefined, token: string): boolean {
+  const a = Buffer.from(header ?? ""); const b = Buffer.from(`Bearer ${token}`);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** gh-326 pull cursor: GET /events?after=<id>&types=<csv>&limit=<n>. Bearer
+ *  UNDERWRIGHT_TOKEN when configured (scoped node/worker tokens are refused
+ *  upstream). Returns strictly ascending events and `next_after`; consumers
+ *  persist next_after and resend it — at-least-once, no server-side state. */
+export async function handleEventsHttp(store: IStore, req: IncomingMessage, res: ServerResponse, token: string | undefined) {
+  const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers }).end(JSON.stringify(body));
+  if (token && !bearerMatches(req.headers.authorization, token)) {
+    json(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" }); return;
+  }
+  if (req.method !== "GET") { json(405, { error: "method not allowed" }, { allow: "GET" }); return; }
+  let query;
+  try { query = normalizeOutboxQuery(parseEventsQuery(new URL(req.url ?? "/", "http://underwright.local").searchParams)); }
+  catch (error: any) { json(400, { error: String(error?.message ?? error) }); return; }
+  try {
+    const page = await store.listOutboxEvents(query);
+    json(200, { ...page, has_more: page.events.length === query.limit });
+  } catch (error: any) {
+    if (error instanceof RangeError) { json(400, { error: error.message }); return; }
+    console.error("[underwright] /events failed:", error);
+    json(500, { error: "events query failed" });
+  }
+}
+
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
@@ -382,12 +414,15 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-275: starvation alerting runs only on the shared control plane, not
   // per-agent stdio servers.
   const stopStarvation = startStarvationMonitor(store);
+  // gh-326: outbox webhook delivery is likewise control-plane only, so
+  // stdio processes never race on subscriber cursors.
+  const stopOutbox = startOutboxDelivery(store);
   startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000));
   const stopSync = deps.githubSync?.issues ? startGithubSyncScheduler(store, deps.githubSync.issues) : async () => {};
   // gh-64: declarative policy `schedule` cadences fire from inside the shared
   // control plane (like starvation, not per-agent stdio servers).
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
-  const stopAll = async () => { await stopSchedule(); await stopSync(); await stopStarvation(); await stopSweeper(); };
+  const stopAll = async () => { await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();
@@ -429,6 +464,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
           res.writeHead(500, { "content-type": "application/json" }).end('{"error":"webhook handler failed"}');
         }
       }
+      return;
+    }
+    if (req.url === "/events" || req.url?.startsWith("/events?")) {
+      await handleEventsHttp(store, req, res, token);
       return;
     }
     if (token && req.url === "/mcp") {

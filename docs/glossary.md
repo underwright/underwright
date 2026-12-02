@@ -167,6 +167,15 @@ The policy-driven state machine (`lifecycle.pipelines`) mapping SDLC phases
 evidence, architecture requires a design artifact, docs skip verification.
 See `docs/process-flow.md` for the canonical pipeline.
 
+## Groom phase
+
+The lifecycle stage before a task is claimable (gh-84, `src/groom.ts`). A
+`type: groom` task blocks its subject; the groomer sets the subject's DoR
+fields (`update_task`, audited `subject_updated`) and cannot complete until
+the subject passes the DoR — the phase exit gate. The `groom` schedule action
+is the producer: it enqueues groom tasks for untriaged, stale, and
+long-blocked items and escalates undecidable ones with lettered options.
+
 ## Lease Sweeper
 
 The periodic pass that reclaims claims and node-job leases whose

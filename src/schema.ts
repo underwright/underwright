@@ -366,3 +366,67 @@ CREATE TABLE IF NOT EXISTS task_waits (
 CREATE UNIQUE INDEX IF NOT EXISTS task_waits_open ON task_waits(task_id, agent_id, wait_kind, target_ref) WHERE resolved_at IS NULL;
 CREATE INDEX IF NOT EXISTS task_waits_target ON task_waits(wait_kind, target_ref) WHERE resolved_at IS NULL;
 `;
+
+
+/** gh-326: durable event outbox. One row per canonical lifecycle transition,
+ *  written by Store.log() inside the same transaction as the state change.
+ *  `id` is the monotonic cursor consumers tail with GET /events?after=<id>;
+ *  `outbox_deliveries` holds each webhook subscriber's cursor + retry state. */
+export const OUTBOX_SCHEMA_SQLITE = `
+CREATE TABLE IF NOT EXISTS outbox_events (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id     TEXT NOT NULL UNIQUE,
+  event_type   TEXT NOT NULL,
+  entity_type  TEXT NOT NULL,
+  entity_id    TEXT NOT NULL,
+  task_id      TEXT,
+  actor        TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_events_type ON outbox_events(event_type, id);
+CREATE TABLE IF NOT EXISTS outbox_deliveries (
+  subscriber      TEXT PRIMARY KEY,
+  cursor          INTEGER NOT NULL DEFAULT 0,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT,
+  last_status     INTEGER,
+  last_error      TEXT,
+  delivered       INTEGER NOT NULL DEFAULT 0,
+  dead_lettered   INTEGER NOT NULL DEFAULT 0,
+  updated_at      TEXT NOT NULL
+);
+`;
+
+/** Postgres sequences commit out of order across concurrent transactions, so
+ *  a tailing reader could skip a row whose id commits late. Rows land with
+ *  id NULL; PgStore.sequenceOutbox() assigns the cursor id after commit under
+ *  an advisory lock, so a visible id N implies every id < N is visible too. */
+export const OUTBOX_SCHEMA_PG = `
+CREATE TABLE IF NOT EXISTS outbox_events (
+  row_id       BIGSERIAL PRIMARY KEY,
+  id           BIGINT UNIQUE,
+  event_id     TEXT NOT NULL UNIQUE,
+  event_type   TEXT NOT NULL,
+  entity_type  TEXT NOT NULL,
+  entity_id    TEXT NOT NULL,
+  task_id      TEXT,
+  actor        TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_events_type ON outbox_events(event_type, id);
+CREATE INDEX IF NOT EXISTS outbox_events_unsequenced ON outbox_events(row_id) WHERE id IS NULL;
+CREATE TABLE IF NOT EXISTS outbox_deliveries (
+  subscriber      TEXT PRIMARY KEY,
+  cursor          BIGINT NOT NULL DEFAULT 0,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT,
+  last_status     INTEGER,
+  last_error      TEXT,
+  delivered       INTEGER NOT NULL DEFAULT 0,
+  dead_lettered   INTEGER NOT NULL DEFAULT 0,
+  updated_at      TEXT NOT NULL
+
+);
+`;

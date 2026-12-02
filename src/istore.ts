@@ -2,6 +2,7 @@
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
 import type { BlockedWaitArgs, ListWaitsArgs, WaitOnArgs, WakeMode } from "./waits.js";
+import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -170,6 +171,12 @@ export interface IStore {
   /** gh-325: cancel one of your own open waits. */
   cancelWait(waitId: string, agentId: string): Awaitable<any>;
   log(entityType: string, entityId: string, action: string, actor: string, data?: unknown): Awaitable<void>;
+  /** gh-326 pull cursor over the durable outbox: events with id > after, ascending. */
+  listOutboxEvents(q?: OutboxQuery): Awaitable<OutboxPage>;
+  /** Highest visible outbox id (0 when empty). */
+  outboxHead(): Awaitable<number>;
+  getOutboxDelivery(subscriber: string): Awaitable<OutboxDeliveryState | null>;
+  saveOutboxDelivery(state: OutboxDeliveryState): Awaitable<void>;
   /** kind=blocked auto-registers a wait (wait_for, else all_blockers, else a bare "blocked" wait) — gh-325. */
   postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string } & BlockedWaitArgs): Awaitable<any>;
   /** status=blocked auto-registers a wait like a blocked artifact does — gh-325. */

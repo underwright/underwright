@@ -46,6 +46,11 @@
         "review"
       ]
     },
+    "groom": {
+      "artifacts": [
+        "review"
+      ]
+    },
     "default": {
       "evidence": [
         "test_run"
@@ -58,7 +63,13 @@
     "design_estimates": [
       "L"
     ],
-    "pipelines": {}
+    "pipelines": {},
+    "groom": {
+      "stale_days": 14,
+      "blocked_reeval_hours": 24,
+      "max_per_run": 10,
+      "escalate_to": "human"
+    }
   },
   "sdlc": {
     "retro": {

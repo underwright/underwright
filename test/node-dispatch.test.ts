@@ -569,6 +569,25 @@ it("a failed job that emitted UW-RESULT is task-level, not harness breakage", as
   expect(row.c).toBe(0);
 });
 
+it("gh-327: hook-decided failures never quarantine the harness or mark quota", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store, "box");
+  await attest(store, node);
+  for (const [reason, text] of [
+    ["hook_blocked", "blocked by pre_exec hook gate: requires approval\ncommand not found"],
+    ["hook_skipped", "skipped by pre_exec hook gate: rate limit window"],
+    ["hook_failed", "pre_exec hook gate failed (fail_closed): 402 Payment Required"],
+  ] as const) {
+    await store.createTask(task());
+    const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
+    expect(j.agent_id).toBe("claude@box");
+    await store.finishNodeJob(node.token, node.session.session_id, j.id, j.lease_token, "failed", text, { outcome_reason: reason });
+    expect((store.db.prepare("SELECT outcome_reason FROM jobs WHERE id=?").get(j.id) as any).outcome_reason).toBe(reason);
+  }
+  expect((store.db.prepare("SELECT COUNT(*) c FROM harness_health WHERE node_id=?").get(node.node_id) as any).c).toBe(0);
+  expect((store.db.prepare("SELECT COUNT(*) c FROM provider_quota").get() as any).c).toBe(0);
+});
+
 it("promotes free_fallback harnesses while any ready harness is quota-blocked", async () => {
   const { store } = fixture();
   const node = await enrolled(store, "box");
