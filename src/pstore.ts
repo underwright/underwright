@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import postgres from "postgres";
@@ -502,7 +502,9 @@ export class PgStore implements IStore {
       await s.nodeQuery('DELETE FROM node_workers WHERE job_id=?', [jobId]);
       await s.nodeQuery('INSERT INTO node_workers(secret_hash,node_id,token_id,session_id,task_id,agent_id,job_id,attempt_id) VALUES (?,?,?,?,?,?,?,?)', [nodeHash(worker), principal.node_id, principal.token_id, sessionId, job.task_id, job.agent_id, jobId, job.attempt_id]);
       await s.log('job', jobId, 'worker_issued', principal.node_id, { attempt_id: job.attempt_id });
-      return { token: worker, task_id: job.task_id, agent_id: job.agent_id, job_id: jobId, attempt_id: job.attempt_id, ...(env ? { env } : {}) };
+      // gh-327: the governing spec ref (issue URL) for node pre_exec/post_exec hooks.
+      const specRef = (await s.getTask(job.task_id))?.spec_ref;
+      return { token: worker, task_id: job.task_id, agent_id: job.agent_id, job_id: jobId, attempt_id: job.attempt_id, ...(specRef ? { spec_ref: specRef } : {}), ...(env ? { env } : {}) };
     });
   }
 
@@ -764,7 +766,7 @@ export class PgStore implements IStore {
     const now = new Date().toISOString();
     const avoid = new Set(
       ((await this.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND finished_at > now() - interval '15 minutes'",
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
@@ -908,7 +910,9 @@ export class PgStore implements IStore {
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
       await s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
-      await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
+      // gh-327: a hook-decided outcome (block/skip/hook failure) says nothing about
+      // the harness or provider — hook text must never quarantine or mark quota.
+      if (!isHookOutcome(nodeOutcomeReason(status, metaObj))) await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
       if (job.task_id) await s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
       let finishedSpec: any = job.node_spec;
       if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
@@ -2042,7 +2046,7 @@ export class PgStore implements IStore {
     const unread = await this.sql`SELECT to_agent, COUNT(*)::int AS n FROM messages WHERE read=false GROUP BY to_agent`;
     const activity = await this.sql`SELECT actor, MAX(created_at) AS last_at FROM events GROUP BY actor ORDER BY last_at DESC LIMIT 50`;
     const nodes = await this.listNodes();
-    const failures = await this.sql`SELECT agent_id, right(result,-800) AS result, finished_at FROM jobs WHERE type='node' AND status='failed' AND finished_at::timestamptz > now() - interval '6 hours'`;
+    const failures = await this.sql`SELECT agent_id, right(result,-800) AS result, finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at::timestamptz > now() - interval '6 hours'`;
     const counts = await this.sql`SELECT agent_id, status, COUNT(*)::int AS n FROM jobs WHERE type='node' AND created_at::timestamptz > now() - interval '6 hours' GROUP BY agent_id, status`;
     return {
       tasks: await Promise.all(tasks.map(async t => ({ ...t, ...await this.dependencies(t.id, t.status, t.type) }))),

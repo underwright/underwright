@@ -174,3 +174,16 @@ it("applyNodeConfig keeps a .bak and boundMetadata keeps receipts under the prot
   expect(JSON.stringify(bounded).length).toBeLessThanOrEqual(4000);
   expect(bounded).toMatchObject({ config_hash: "h", truncated: true });
 });
+
+it("gh-327: a push can neither carry hooks nor drop the operator's local hooks", () => {
+  const dir = tmp("uw-apply-hooks-");
+  const path = join(dir, "cfg.json");
+  const hooks = { pre_exec: [{ id: "ctx", executable: process.execPath, args: ["-e", ""] }] };
+  writeFileSync(path, JSON.stringify({ workspaces: { d: dir }, hooks }, null, 2) + "\n");
+  // The wire schema is strict: a pushed doc naming hooks is refused outright.
+  expect(executorConfigSchema.safeParse({ workspaces: { d: dir }, hooks }).success).toBe(false);
+  const applied = applyNodeConfig(path, { workspaces: { d: dir }, scripts: { e: { executable: "echo" } } });
+  expect(applied.ok).toBe(true);
+  expect(applied.config!.hooks).toEqual(hooks);
+  expect(JSON.parse(readFileSync(path, "utf8")).hooks).toEqual(hooks);
+});
