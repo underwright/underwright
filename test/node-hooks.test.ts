@@ -36,8 +36,8 @@ describe('node hooks: config locality (ac1)', () => {
     expect(r.status).toBe('failed');
     expect(r.result).toBe('invalid task parameters');
   });
-  it('hook task types mirror NODE_TASK_TYPES', () => {
-    expect([...HOOK_TASK_TYPES]).toEqual([...NODE_TASK_TYPES]);
+  it('hook task types mirror NODE_TASK_TYPES (configure-node never runs hooks)', () => {
+    expect([...HOOK_TASK_TYPES]).toEqual(NODE_TASK_TYPES.filter(t => t !== 'configure-node'));
   });
   it('defaults to launch-agent only; task_types widens scope', async () => {
     const h = [hook('a', ''), hook('b', '', { task_types: ['run-script'] })];

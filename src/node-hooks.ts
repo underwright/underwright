@@ -10,8 +10,9 @@
  */
 import { spawn } from 'node:child_process';
 import { z } from 'zod';
-// Mirrors NODE_TASK_TYPES in node-executors (which imports this module, so
-// importing back would form a cycle); a type test pins the two together.
+// NODE_TASK_TYPES minus configure-node (node-executors imports this module,
+// so importing back would form a cycle; a test pins the two together).
+// configure-node is applied in-process by the daemon and never runs hooks.
 export const HOOK_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 type NodeTaskType = (typeof HOOK_TASK_TYPES)[number];
 
@@ -60,8 +61,8 @@ export type PreExecOutput = z.infer<typeof preOutputSchema>;
 export type PostExecOutput = z.infer<typeof postOutputSchema>;
 
 /** Hooks that apply to a task type (default scope: launch-agent only). */
-export const hooksFor = (hooks: HookSpec[] | undefined, type: NodeTaskType): HookSpec[] =>
-  (hooks ?? []).filter(h => (h.task_types?.length ? h.task_types : ['launch-agent']).includes(type));
+export const hooksFor = (hooks: HookSpec[] | undefined, type: string): HookSpec[] =>
+  (hooks ?? []).filter(h => (h.task_types?.length ? h.task_types : ['launch-agent'] as string[]).includes(type));
 
 export const hookTimeoutMs = (h: HookSpec) =>
   Math.max(100, Math.min(MAX_HOOK_TIMEOUT_MS, Number.isFinite(h.timeout_ms) && (h.timeout_ms as number) > 0 ? h.timeout_ms as number : DEFAULT_HOOK_TIMEOUT_MS));

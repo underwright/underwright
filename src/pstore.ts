@@ -1,5 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
-import { NODES_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
+import { checkConfigurePush } from "./node-executors.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
@@ -271,6 +272,22 @@ export class PgStore implements IStore {
     return rows.map(row => projectNode(row, now));
   }
 
+  /** gh-151: replace an approved node's policy (e.g. flip allow_remote_config).
+   *  Takes effect for submit + lease immediately; audit records the before/after flags. */
+  async setNodePolicy(id: string, policy: NodePolicy, actor: string): Promise<any> {
+    const parsed = nodePolicySchema.safeParse(policy);
+    if (!parsed.success) return nodeError('invalid node policy', 400);
+    return this.nodeTransaction(async (s: any) => {
+      const node = (await s.nodeQuery("SELECT policy_json FROM nodes WHERE id=? AND state='approved'", [id]))[0];
+      if (!node) return nodeError('node unavailable', 404);
+      let before: any = {};
+      try { before = typeof node.policy_json === 'string' ? JSON.parse(node.policy_json) : node.policy_json ?? {}; } catch { before = {}; }
+      await s.nodeQuery('UPDATE nodes SET policy_json=? WHERE id=?', [JSON.stringify(parsed.data), id]);
+      await s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types });
+      return { node_id: id, policy: parsed.data };
+    });
+  }
+
   async revokeNode(id: string, actor: string): Promise<any> {
     return this.nodeTransaction(async s => {
       const rows = await s.nodeQuery("UPDATE nodes SET state='revoked',session_epoch=NULL,session_expires_at=NULL WHERE id=? RETURNING id", [id]);
@@ -394,6 +411,12 @@ export class PgStore implements IStore {
           .map((n: any) => ({ ...n, policy_json: typeof n.policy_json === "string" ? n.policy_json : JSON.stringify(n.policy_json), capabilities_json: typeof n.capabilities_json === "string" ? n.capabilities_json : JSON.stringify(n.capabilities_json ?? {}) })) as NodeCandidate[],
         spec,
       );
+      let configPush: { config_hash: string; sections: string[] } | undefined;
+      if (spec.kind === "configure-node") {
+        const checked = checkConfigurePush(spec, args.target_node_id, args.agent_id);
+        if ("error" in checked) { await s.nodeAudit(args.target_node_id ?? "node", "config_push_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
+        configPush = checked;
+      }
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
       const node = (await s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
       if (!node) return nodeError("node unavailable", 404);
@@ -446,6 +469,9 @@ export class PgStore implements IStore {
         throw error;
       }
       await s.log("job", id, "submitted", args.agent_id ?? "admin", { type: "node", target_node_id: targetId, kind: spec.kind, retry_of: args.retry_of ?? null });
+      // gh-151: every config push is audit-logged on the node with the pushed
+      // content hash (the version ref); finish records what was applied.
+      if (configPush) await s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
       return { id, status: "queued", target_node_id: targetId };
     });
   }
@@ -886,6 +912,15 @@ export class PgStore implements IStore {
       await s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
       await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
       if (job.task_id) await s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
+      let finishedSpec: any = job.node_spec;
+      if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
+      if (finishedSpec?.kind === "configure-node") {
+        const m = (metaObj ?? {}) as Record<string, unknown>;
+        await s.nodeAudit(principal.node_id, status === "done" ? "config_push_applied" : "config_push_failed", principal.node_id, {
+          job_id: jobId, config_hash: m.config_hash ?? null, pushed_hash: m.pushed_hash ?? null,
+          previous_hash: m.previous_hash ?? null, backup_path: m.backup_path ?? null,
+        });
+      }
       // A dispatch-formed job that reports done on a still-open task could not
       // close it (worker jobs hold no control-plane credential). Leaving the
       // task 'open' re-dispatches it after every cooldown — deterministic quota
@@ -988,6 +1023,7 @@ export class PgStore implements IStore {
     await sql.unsafe(PG_JOBS_MIGRATION);
     await sql.unsafe(PG_ARTIFACTS_MIGRATION);
     await sql.unsafe(LEDGER_SCHEMA);
+    await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
@@ -2081,6 +2117,28 @@ export class PgStore implements IStore {
 
   async auditLog(limit = 50) {
     return this.sql`SELECT * FROM events ORDER BY id DESC LIMIT ${limit}`;
+  }
+
+  async claimScheduleSlot(name: string, slot: string, actor: string, data: unknown = {}): Promise<boolean> {
+    return this.sql.begin(async sql => {
+      const rows = await sql`INSERT INTO schedule_firings (name, slot, fired_at) VALUES (${name}, ${slot}, ${new Date().toISOString()})
+        ON CONFLICT (name, slot) DO NOTHING RETURNING name`;
+      if (!rows.length) return false;
+      const payload = { slot, ...(data && typeof data === "object" ? data : { data }) };
+      await sql`INSERT INTO events (entity_type, entity_id, action, actor, data) VALUES ('schedule', ${name}, 'fired', ${actor}, ${sql.json(payload as any)})`;
+      return true;
+    }) as Promise<boolean>;
+  }
+
+  async finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string) {
+    await this.sql`UPDATE schedule_firings SET status=${status}, detail=${JSON.stringify(detail ?? null)}, finished_at=${new Date().toISOString()}
+      WHERE name=${name} AND slot=${slot}`;
+    await this.log("schedule", name, status === "done" ? "completed" : "failed", actor, { slot, detail });
+  }
+
+  async lastScheduleFiring(name: string) {
+    const rows = await this.sql`SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=${name} ORDER BY fired_at DESC LIMIT 1`;
+    return (rows[0] as any) ?? null;
   }
 
   async fleetActivity(sinceIso: string): Promise<FleetActivity> {

@@ -118,6 +118,7 @@ export interface IStore {
   exchangeNodeEnrollment(id: string, secret: string): Awaitable<any>;
   listNodes(): Awaitable<any[]>;
   revokeNode(id: string, actor: string): Awaitable<any>;
+  setNodePolicy(id: string, policy: NodePolicy, actor: string): Awaitable<any>;
   authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Awaitable<NodePrincipal | NodeError>;
   startNodeSession(token: string, context?: NodeAuthContext): Awaitable<any>;
   submitNodeTask(a: SubmitNodeTaskArgs): Awaitable<any>;
@@ -189,5 +190,13 @@ export interface IStore {
   auditLog(limit?: number): Awaitable<any[]>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
   fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
+  /** gh-64: atomically claim one cadence slot for a scheduled activity.
+   *  Returns true only for the single caller that inserted the receipt (and
+   *  audit-logs `schedule/<name>/fired`); false when the slot already fired. */
+  claimScheduleSlot(name: string, slot: string, actor: string, data?: unknown): Awaitable<boolean>;
+  /** Record the outcome of a claimed slot and audit-log it. */
+  finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string): Awaitable<void>;
+  /** Most recent receipt for a schedule name, or null. */
+  lastScheduleFiring(name: string): Awaitable<{ name: string; slot: string; fired_at: string; status: string; detail: string | null } | null>;
   close(): Awaitable<void>;
 }

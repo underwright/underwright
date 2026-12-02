@@ -1,7 +1,8 @@
 /** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
 import { BUILD_INFO } from "./build-info.js";
-import { createExecutorRegistry, effectiveTimeoutMs, redact, type ExecutorConfig } from './node-executors.js';
-import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS } from './node-protocol.js';
+import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult } from './node-executors.js';
+import { applyNodeConfig } from './node-config.js';
+import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
@@ -10,7 +11,7 @@ import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-
 import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
-export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string }>;
+export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
 
 function acquireDaemonLock(dir: string) {
@@ -71,6 +72,24 @@ export function defaultInventoryProbe(): Record<string, unknown> {
   };
 }
 
+/** Keep receipt metadata under the protocol's 4096-byte cap: a finish the
+ *  server rejects as too large would retry forever. Drop bulky arrays first,
+ *  then fall back to scalar fields only. */
+export function boundMetadata(meta: Record<string, unknown> | undefined, limit = 4000): Record<string, unknown> | undefined {
+  if (!meta || JSON.stringify(meta).length <= limit) return meta;
+  const trimmed: Record<string, unknown> = { ...meta, truncated: true };
+  for (const k of ["issues", "attestation"]) {
+    if (JSON.stringify(trimmed).length <= limit) break;
+    if (Array.isArray(trimmed[k])) trimmed[k] = (trimmed[k] as unknown[]).slice(0, 3);
+    else if (trimmed[k] && typeof trimmed[k] === "object") {
+      const { harnesses: _h, ...rest } = trimmed[k] as Record<string, unknown>;
+      trimmed[k] = rest;
+    }
+  }
+  if (JSON.stringify(trimmed).length <= limit) return trimmed;
+  return Object.fromEntries(Object.entries(trimmed).filter(([, v]) => v === null || typeof v !== "object").map(([k, v]) => [k, typeof v === "string" ? v.slice(0, 256) : v]));
+}
+
 function configSupportedKinds(config: ExecutorConfig): string[] {
   const kinds: string[] = [];
   if (Object.keys(config.scripts ?? {}).length) kinds.push('run-script');
@@ -85,6 +104,12 @@ export async function runNode(opts: {
   signal?: AbortSignal;
   executor?: NodeExecutor;
   config?: ExecutorConfig;
+  /** gh-151: where `config` lives on disk. When set, the daemon accepts
+   *  configure-node pushes: validated, written atomically here (previous file
+   *  kept as .bak), hot-reloaded and re-attested without a restart. */
+  configPath?: string;
+  /** PATH used to validate/attest pushed configs (tests). */
+  pathEnv?: string;
   renewMs?: number;
   probe?: NodeProbe;
   heartbeatMs?: number;
@@ -103,7 +128,10 @@ export async function runNode(opts: {
   const tel = initTelemetry({ backend: process.env.UNDERWRIGHT_TELEMETRY ?? "file", file: join(dir, "telemetry.jsonl"), resource: { node: cred.node_id } });
   // config.inventory attests harness readiness; the operational arrays are
   // derived from what the executor registry can actually run.
-  const probe = opts.probe ?? (() => ({ ...defaultInventoryProbe(), ...(opts.config?.inventory as object | undefined) }));
+  // gh-151: the live config is mutable — a configure-node push swaps it in
+  // place; every loop reads `config` rather than opts.config.
+  let config = opts.config;
+  const probe = opts.probe ?? (() => ({ ...defaultInventoryProbe(), ...(config?.inventory as object | undefined) }));
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const capabilitiesMs = opts.capabilitiesMs ?? 60_000;
   const abort = new AbortController();
@@ -156,11 +184,12 @@ export async function runNode(opts: {
         sessionFailures = 0;
         session_id = session.session_id;
         const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
-          if (!opts.config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
+          if (!config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
-            ...opts.config,
-            timeoutMs: effectiveTimeoutMs(opts.config.timeoutMs, job.node_spec.timeout_seconds),
+            ...config,
+            timeoutMs: effectiveTimeoutMs(config.timeoutMs, job.node_spec.timeout_seconds),
             onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
+            applyConfig: opts.configPath ? applyPushedConfig : undefined,
           });
           let worker: Record<string, string> | undefined;
           if (job.node_spec.kind === 'launch-agent') {
@@ -183,36 +212,78 @@ export async function runNode(opts: {
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
           }
         };
+        // One capabilities PUT. Serialized so a configure-node re-attest and
+        // the periodic loop never race versions against each other.
+        let attesting: Promise<unknown> = Promise.resolve();
+        const attestOnce = async (): Promise<{ version: number; status: number; error?: string; inventory: any }> => {
+          const probed: any = await Promise.race([
+            Promise.resolve(probe()),
+            sleep(5_000, sessionAbort.signal).then(() => { throw Object.assign(new Error("probe timeout"), { timeout: true }); }),
+          ]);
+          // Live numbers always win over whatever the probe advertises (gh-91).
+          if (config) {
+            probed.supported_operation_kinds = configSupportedKinds(config);
+            probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
+          }
+          const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
+          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
+          capabilities_version += 1;
+          let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
+          // gh-288 compat: servers predating the harness `smoke` field
+          // reject it (strict schema). attest already folded the smoke
+          // outcome into auth_status/quota, so re-send without it.
+          const hs = (inventory as { harnesses?: Array<Record<string, unknown>> }).harnesses;
+          if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
+            capabilities_version += 1;
+            const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
+            result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+          }
+          if ([401, 409].includes(result.status)) sessionAbort.abort();
+          // Surface silent attestation failures — a schema/policy rejection
+          // otherwise retries invisibly forever while heartbeats keep the
+          // node looking healthy (the 19h stale-capability incident).
+          else if (result.error || (result.status ?? 0) >= 400)
+            console.error(`[underwright-node] capabilities PUT v${capabilities_version} rejected (${result.status ?? "?"}): ${result.error ?? "unknown"}`);
+          return { version: capabilities_version, status: result.status ?? 200, error: result.error, inventory };
+        };
+        const attest = () => {
+          const run = attesting.then(attestOnce, attestOnce);
+          attesting = run.catch(() => undefined);
+          return run;
+        };
+        // gh-151: persist + hot-reload a pushed config, then re-attest now so
+        // the control plane routes to the new capabilities without a restart.
+        const applyPushedConfig = async (plan: ConfigurePlan): Promise<NodeResult> => {
+          const applied = applyNodeConfig(opts.configPath!, plan.config, opts.pathEnv);
+          const base = { pushed_hash: applied.pushed_hash, previous_hash: applied.previous_hash };
+          if (!applied.ok) {
+            const errors = applied.issues.filter(i => i.level === "error");
+            tel.event("config.push", { outcome: "rejected", pushed_hash: applied.pushed_hash, errors: errors.length });
+            return { status: "failed", result: `config rejected on host: ${JSON.stringify(errors)}`.slice(0, 8000), metadata: { config_applied: false, ...base, issues: errors.slice(0, 20) } };
+          }
+          const restart_required = (applied.config!.concurrency ?? 1) !== (config?.concurrency ?? 1) ? ["concurrency"] : [];
+          config = { ...applied.config!, onSpawn: undefined, applyConfig: undefined };
+          let attestation: Record<string, unknown>;
+          try {
+            const r = await attest();
+            attestation = { version: r.version, status: r.status, ...(r.error ? { error: String(r.error).slice(0, 200) } : {}),
+              supported_operation_kinds: r.inventory.supported_operation_kinds ?? [],
+              harnesses: (r.inventory.harnesses ?? []).map((h: any) => ({ id: h.id, installed: Boolean(h.installed), auth_status: h.auth_status ?? "unknown" })).slice(0, 16) };
+          } catch (error) { attestation = { status: 0, error: error instanceof Error ? error.message : String(error) }; }
+          tel.event("config.push", { outcome: "applied", config_hash: applied.config_hash, previous_hash: applied.previous_hash });
+          console.error(`[underwright-node] applied pushed config ${applied.config_hash!.slice(0, 12)} (was ${applied.previous_hash?.slice(0, 12) ?? "none"}); re-attested v${attestation.version ?? "?"}`);
+          const warnings = applied.issues.filter(i => i.level === "warning").length;
+          return {
+            status: "done",
+            result: `config applied ${applied.config_hash} (previous ${applied.previous_hash ?? "none"}); backup ${applied.backup_path ?? "none"}; re-attested v${attestation.version ?? "?"} status ${attestation.status}${warnings ? `; ${warnings} warning(s)` : ""}${restart_required.length ? `; restart required for ${restart_required.join(",")}` : ""}`,
+            metadata: { config_applied: true, config_hash: applied.config_hash, ...base, backup_path: applied.backup_path, restart_required, attestation },
+          };
+        };
         const caps = async () => {
           while (!sessionAbort.signal.aborted) {
             try {
-              const probed: any = await Promise.race([
-                Promise.resolve(probe()),
-                sleep(5_000, sessionAbort.signal).then(() => { throw Object.assign(new Error("probe timeout"), { timeout: true }); }),
-              ]);
-              // Live numbers always win over whatever the probe advertises (gh-91).
-              if (opts.config) {
-                probed.supported_operation_kinds = configSupportedKinds(opts.config);
-                probed.approved_workspace_ids = Object.keys(opts.config.workspaces ?? {});
-              }
-              const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
-              capabilities_version += 1;
-              let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
-              // gh-288 compat: servers predating the harness `smoke` field
-              // reject it (strict schema). attest already folded the smoke
-              // outcome into auth_status/quota, so re-send without it.
-              const hs = (inventory as { harnesses?: Array<Record<string, unknown>> }).harnesses;
-              if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
-                capabilities_version += 1;
-                const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
-                result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
-              }
-              if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
-              // Surface silent attestation failures — a schema/policy rejection
-              // otherwise retries invisibly forever while heartbeats keep the
-              // node looking healthy (the 19h stale-capability incident).
-              if (result.error || (result.status ?? 0) >= 400)
-                console.error(`[underwright-node] capabilities PUT v${capabilities_version} rejected (${result.status ?? "?"}): ${result.error ?? "unknown"}`);
+              const r = await attest();
+              if ([401, 409].includes(r.status)) return;
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(capabilitiesMs, sessionAbort.signal).catch(() => undefined);
           }
@@ -284,7 +355,7 @@ export async function runNode(opts: {
               finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };
               const receipt = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/finish`, {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
-                result_metadata: finished.metadata,
+                result_metadata: boundMetadata(finished.metadata),
               });
               if (receipt.error) { if ([401, 409].includes(receipt.status)) sessionAbort.abort(); else throw new Error('finish failed'); }
             } catch (error) {

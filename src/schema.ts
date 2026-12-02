@@ -328,3 +328,18 @@ CREATE TABLE IF NOT EXISTS harness_health (
   PRIMARY KEY (node_id, harness)
 );
 `;
+
+/** gh-64: durable receipts for scheduled activities. One row per
+ *  (schedule name, cadence slot); the primary key is the no-double-fire
+ *  guarantee across serve restarts and concurrent servers. Portable DDL. */
+export const SCHEDULE_FIRINGS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS schedule_firings (
+  name        TEXT NOT NULL,
+  slot        TEXT NOT NULL,
+  fired_at    TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'running',
+  detail      TEXT,
+  finished_at TEXT,
+  PRIMARY KEY (name, slot)
+);
+`;
