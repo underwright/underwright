@@ -120,6 +120,18 @@ it("poll forms a launch-agent job from an eligible task on an empty queue", asyn
   expect(again.match.skipped.live_job).toBe(1);
 });
 
+it("gh-348: the jobs schema rejects a second active dispatch job for one task across nodes", async () => {
+  const { store } = fixture();
+  const t = await store.createTask(task());
+  const insert = (id: string, nodeId: string) => store.nodeQuery(
+    `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key)
+     VALUES (?,?,?,'node','',?,?,'dispatch:'||?)`,
+    [id, t.id, `claude@${nodeId}`, nodeId, '{}', t.id],
+  );
+  insert('job-first', 'node-a');
+  expect(() => insert('job-second', 'node-b')).toThrow();
+});
+
 it("resolves heavy tier model for L tasks and falls back per harness", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
