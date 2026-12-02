@@ -145,7 +145,7 @@ describe("scheduler firing", () => {
     expect((store.inbox("human") as any[]).some(m => m.from_agent === "scheduler" && /Board digest/.test(m.body))).toBe(true);
     const triage = store.inbox("triage") as any[];
     expect(triage).toHaveLength(1);
-    expect(triage[0].body).toMatch(/t-raw raw idea \(missing: ac_ids, estimate\)/);
+    expect(triage[0].body).toMatch(/t-raw raw idea \(missing: estimate, ac_ids\) → groom-t-raw-/);
     const jobs = (store as any).db.prepare("SELECT type, command, agent_id FROM jobs").all();
     expect(jobs).toEqual([{ type: "build", command: "npm run build", agent_id: "scheduler" }]);
     expect(hookCalls).toEqual(["every:3600s@2026-12-01T09:00:00.000Z"]);
@@ -198,7 +198,7 @@ describe("scheduler firing", () => {
     store.close();
   });
 
-  it("lets a groom hook override the built-in report (gh-84 hook point)", async () => {
+  it("lets a groom hook override the built-in producer (gh-84 hook point)", async () => {
     const store = new SqliteStore(":memory:");
     const seen: string[] = [];
     const sched = createScheduler(store, {
