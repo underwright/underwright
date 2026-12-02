@@ -307,6 +307,24 @@ export interface ModelRoutingRule {
   flags?: Record<string, string>;
 }
 
+export interface WatchUnblockRule {
+  dep_satisfied?: boolean;
+  match?: string;
+  match_regex?: string;
+  action?: "reopen" | "escalate" | string;
+  note?: string;
+}
+
+export interface WatchRule {
+  unblock?: {
+    enabled?: boolean;
+    stale_hours?: number;
+    reblock_hours?: number;
+    escalate_to?: string;
+    rules?: WatchUnblockRule[];
+  };
+}
+
 export interface Policy {
   dod: Record<string, DodRule>;
   enforcement: "observe" | "warn" | "block";
@@ -316,6 +334,7 @@ export interface Policy {
   dispatch?: DispatchRule;
   github_sync?: GithubSyncRule;
   model_routing?: ModelRoutingRule;
+  watch?: WatchRule;
   human_notify?: string | HumanNotifyRule;
   "human-notify"?: string | HumanNotifyRule;
   notifications?: string | HumanNotifyRule;
@@ -330,6 +349,14 @@ export interface Policy {
   /** Per-agent preferred harness+backend for agent jobs, plus the omnigent
    *  coverage table. Exact agent_id wins over "*". */
   harness_matrix?: HarnessMatrixRule;
+}
+
+/** True when policy watch.unblock enables automatic reopening of explicitly
+ *  blocked tasks once all task_dependencies are satisfied (gh-324). */
+export function shouldReopenOnDepSatisfied(policy: Policy = loadPolicy()): boolean {
+  const unblock = policy.watch?.unblock;
+  if (!unblock?.enabled || !Array.isArray(unblock.rules)) return false;
+  return unblock.rules.some((r) => r?.dep_satisfied === true && r?.action === "reopen");
 }
 
 const DEFAULT_POLICY: Policy = { dod: {}, enforcement: "observe" };

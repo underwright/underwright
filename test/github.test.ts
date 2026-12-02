@@ -489,15 +489,15 @@ describe("automerge: PR green + independent review -> merge to main", () => {
       expect(commentCmd).toContain("pr comment 73 --repo org/repo");
       expect(commentBody).toMatch(/conflict/i);
 
-      // Notified task watchers
+      // Notified task watchers (includes evidence notifications + merge conflict)
       const watcherMsgs = store.inbox("watcher-1");
-      expect(watcherMsgs).toHaveLength(1);
-      expect(watcherMsgs[0].body).toMatch(/conflict/i);
-      expect(watcherMsgs[0].body).toContain("73");
+      const conflictMsg = watcherMsgs.find((m: any) => /merge conflict/i.test(m.body));
+      expect(conflictMsg).toBeTruthy();
+      expect(conflictMsg.body).toContain("73");
 
       const authorMsgs = store.inbox("agent-author");
-      expect(authorMsgs).toHaveLength(1);
-      expect(authorMsgs[0].body).toMatch(/conflict/i);
+      const authorConflict = authorMsgs.find((m: any) => /merge conflict/i.test(m.body));
+      expect(authorConflict).toBeTruthy();
 
       // Left to agent: still claimed by agent-author, not marked done
       const updated = store.getTask("task-am-conflict");

@@ -2,8 +2,8 @@ import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpir
 import { NODES_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -772,10 +772,18 @@ export class PgStore implements IStore {
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
       const id = `job-${randomUUID().slice(0, 8)}`;
       const rubric = getRubric(repoFromSpecRef(task.spec_ref));
+      const resumeRow = (await this.nodeQuery(
+        `SELECT content FROM artifacts
+         WHERE task_id=? AND kind='note' AND agent_id='underwright' AND title LIKE ?
+           AND created_at >= COALESCE((SELECT MAX(finished_at) FROM jobs WHERE task_id=? AND status IN ('done','failed')), '1970-01-01T00:00:00Z'::timestamptz)
+         ORDER BY created_at DESC, id DESC LIMIT 1`,
+        [task.id, `${BLOCKER_RESOLVED_TITLE_PREFIX}%`, task.id],
+      ))[0] as { content?: string } | undefined;
       const spec = buildLaunchSpec({
         taskId: task.id, agentId: m.agent_id, host: node.name ?? nodeId, jobId: id,
         workspace: m.workspace, harness: m.harness, model: m.model, model_flag: m.model_flag,
         promptExtra: rubric?.prompt,
+        resumeContext: resumeRow?.content,
         timeoutSeconds: launchTimeoutSeconds(task.estimate),
       });
       try {
@@ -892,7 +900,10 @@ export class PgStore implements IStore {
           await s.log("task", job.task_id, next, principal.node_id, undelivered
             ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
             : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
-          if (!undelivered) taskForReview = job.task_id;
+          if (!undelivered) {
+            await s.unblockDependents(job.task_id, principal.node_id, "open");
+            taskForReview = job.task_id;
+          }
         }
       }
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
@@ -1032,18 +1043,51 @@ export class PgStore implements IStore {
     }
   }
 
-  private async unblockDependents(blockerId: string, actor: string) {
+  private async unblockDependents(blockerId: string, actor: string, prevBlockerStatus?: string) {
     const dependents = await this.sql`SELECT t.id, t.status, t.type FROM task_dependencies d
       JOIN tasks t ON t.id=d.task_id WHERE d.blocker_id=${blockerId}`;
+    if (!dependents.length) return;
+    const [blocker] = await this.sql<{ title?: string; spec_ref?: string | null }[]>`SELECT title, spec_ref FROM tasks WHERE id=${blockerId}`;
+    const [latestEv] = await this.sql<{ kind?: string; command?: string; exit_code?: number | null; output?: string }[]>`
+      SELECT kind, command, exit_code, output FROM evidence WHERE task_id=${blockerId} ORDER BY created_at DESC, id DESC LIMIT 1`;
+    const evFirst = (latestEv?.output ?? "").split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? "";
+    const evidenceSummary = latestEv
+      ? `${latestEv.kind}${latestEv.exit_code != null ? ` (exit ${latestEv.exit_code})` : ""}${evFirst || latestEv.command ? `: ${evFirst || latestEv.command}` : ""}`
+      : null;
+    const reopenBlocked = shouldReopenOnDepSatisfied(loadPolicy());
     for (const t of dependents) {
       if (t.status === "done") continue;
+      if (prevBlockerStatus === "in_review" && t.type === "review") continue;
       const remaining = (await this.dependencies(t.id, t.status, t.type)).unfinished_blockers;
-      const unblocked = t.status === "open" && remaining.length === 0;
-      await this.log("task", t.id, unblocked ? "unblocked" : "blocker_completed", actor,
-        { blocker_id: blockerId, unfinished_blockers: remaining });
+      if (remaining.includes(blockerId)) continue;
+      let reopened = false;
+      if (t.status === "blocked" && remaining.length === 0 && reopenBlocked) {
+        await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${t.id} AND status='blocked'`;
+        reopened = true;
+      }
+      const unblocked = (t.status === "open" || reopened) && remaining.length === 0;
+      await this.log("task", t.id, unblocked ? "unblocked" : "blocker_completed", actor, {
+        blocker_id: blockerId,
+        unfinished_blockers: remaining,
+        ...(reopened ? { reopened: true } : {}),
+      });
       await this.notifyWatchers(t.id, unblocked
-        ? `task ${t.id} unblocked: all blockers done (completed ${blockerId})`
+        ? `task ${t.id} unblocked${reopened ? " (reopened → open)" : ""}: all blockers done (completed ${blockerId})`
         : `task ${t.id}: blocker ${blockerId} completed; remaining blockers: ${remaining.join(", ") || "none"}`);
+      if (unblocked) {
+        const [priorBlocked] = await this.sql<{ id?: string }[]>`
+          SELECT id FROM artifacts WHERE task_id=${t.id} AND kind='blocked' ORDER BY created_at DESC, id DESC LIMIT 1`;
+        const note = formatBlockerResolvedArtifact({
+          blockerId,
+          blockerTitle: blocker?.title,
+          blockerSpecRef: blocker?.spec_ref,
+          actor,
+          reopened,
+          evidenceSummary,
+          priorBlockedArtifactId: priorBlocked?.id ?? null,
+        });
+        await this.postArtifact({ task_id: t.id, agent_id: "underwright", kind: "note", title: note.title, content: note.content });
+      }
     }
   }
 
@@ -1119,7 +1163,9 @@ export class PgStore implements IStore {
     await this.sql`UPDATE tasks SET status=${status}, updated_at=now() WHERE id=${id}`;
     await this.log("task", id, `status:${status}`, actor);
     await this.notifyWatchers(id, `task ${id} → ${status}`);
-    if (status === "done" && t.status !== "done") await this.unblockDependents(id, actor);
+    if ((status === "done" || status === "in_review") && raw.status !== status) {
+      await this.unblockDependents(id, actor, raw.status);
+    }
     return { id, status };
   }
 
@@ -1130,6 +1176,8 @@ export class PgStore implements IStore {
   private async updateTaskAtomic(id: string, patch: Partial<CreateTaskArgs>, actor: string) {
     const t = await this.getTask(id);
     if (!t) return { error: `task ${id} not found` };
+    const [raw] = await this.sql<{ status: TaskStatus }[]>`SELECT status FROM tasks WHERE id=${id}`;
+    const hadUnfinished = (t.unfinished_blockers as string[]).length > 0;
     const sets: string[] = [];
     const vals: any[] = [];
     for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate", "priority", "cluster"] as const) {
@@ -1144,6 +1192,34 @@ export class PgStore implements IStore {
     if (!sets.length && patch.blocked_by === undefined) return { id, unchanged: true };
     await this.sql.unsafe(`UPDATE tasks SET ${[...sets, "updated_at=now()"].join(",")} WHERE id=$1`, [id, ...vals]);
     await this.log("task", id, "updated", actor, patch);
+    if (patch.blocked_by !== undefined && hadUnfinished && raw.status !== "done") {
+      const updatedType = patch.type ?? t.type;
+      const remaining = (await this.dependencies(id, raw.status, updatedType)).unfinished_blockers;
+      if (remaining.length === 0) {
+        let reopened = false;
+        if (raw.status === "blocked" && shouldReopenOnDepSatisfied(loadPolicy())) {
+          await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${id} AND status='blocked'`;
+          reopened = true;
+        }
+        if (raw.status === "open" || reopened) {
+          await this.log("task", id, "unblocked", actor, {
+            cleared_blockers: true,
+            unfinished_blockers: [],
+            ...(reopened ? { reopened: true } : {}),
+          });
+          await this.notifyWatchers(id, `task ${id} unblocked${reopened ? " (reopened → open)" : ""}: dependencies cleared by ${actor}`);
+          const [priorBlocked] = await this.sql<{ id?: string }[]>`
+            SELECT id FROM artifacts WHERE task_id=${id} AND kind='blocked' ORDER BY created_at DESC, id DESC LIMIT 1`;
+          const note = formatBlockerResolvedArtifact({
+            blockerId: "dependencies cleared",
+            actor,
+            reopened,
+            priorBlockedArtifactId: priorBlocked?.id ?? null,
+          });
+          await this.postArtifact({ task_id: id, agent_id: "underwright", kind: "note", title: note.title, content: note.content });
+        }
+      }
+    }
     return this.getTask(id);
   }
 
@@ -1370,6 +1446,8 @@ export class PgStore implements IStore {
     await this.sql`INSERT INTO evidence (id, task_id, agent_id, kind, command, exit_code, output, ac_ids)
       VALUES (${id},${a.task_id},${a.agent_id},${a.kind},${a.command ?? ""},${a.exit_code ?? null},${a.output ?? ""},${this.sql.json(a.ac_ids ?? [])})`;
     await this.log("evidence", id, "reported", a.agent_id, { task_id: a.task_id, kind: a.kind });
+    const note = formatEvidenceNotification(a);
+    if (note) await this.notifyWatchers(a.task_id, note);
     if (a.kind !== "coverage") return { id };
     const coverage = parseCoverage(a.output ?? "");
     return coverage
@@ -1428,7 +1506,7 @@ export class PgStore implements IStore {
     await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
     await this.log("task", taskId, "completed", agentId, { dod: dod.missing });
     await this.notifyWatchers(taskId, `task ${taskId} → done`);
-    await this.unblockDependents(taskId, agentId);
+    await this.unblockDependents(taskId, agentId, task.status);
     await this.spawnRubricReview(task, rubric);
     const dispatched = scoped ? undefined : await this.dispatchNext(agentId, taskId, "complete");
     return {
