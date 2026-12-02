@@ -47,7 +47,8 @@ describe("groom phase metadata (groom-phase)", () => {
     const raw = { id: "s", status: "open", type: "feature", estimate: "", ac_ids: [] };
     const ready = { id: "s", status: "open", type: "feature", estimate: "S", ac_ids: ["a"] };
     expect(groomExitGate(groom, [raw], pol())).toMatch(/groom exit gate \(DoR\): subject not ready: s \(.*acceptance criteria.*estimate/);
-    expect(groomExitGate({ id: "t", type: "triage" }, [raw], pol())).toMatch(/exit gate/);
+    // Legacy triage tasks are used as plain blockers — no exit gate for them.
+    expect(groomExitGate({ id: "t", type: "triage" }, [raw], pol())).toBeNull();
     expect(groomExitGate(groom, [ready], pol())).toBeNull();
     expect(groomExitGate(groom, [{ ...raw, status: "done" }], pol())).toBeNull();
     expect(groomExitGate({ id: "f", type: "feature" }, [raw], pol())).toBeNull();

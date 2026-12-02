@@ -103,7 +103,7 @@ export function needsGroom(type: string | null | undefined, policy: Policy): boo
 export const isGroomTask = (task: { type?: string | null } | null | undefined) =>
   !!task?.type && GROOM_TASK_TYPES.includes(task.type);
 
-/** Phase-exit gate for completing a groom task. `subjects` are the tasks it
+/** Phase-exit gate for completing a `type: groom` task. `subjects` are the tasks it
  *  blocks (already loaded). Returns an error string or null. Done subjects
  *  are skipped — nothing left to make ready. */
 export function groomExitGate(
@@ -111,7 +111,10 @@ export function groomExitGate(
   subjects: Array<{ id: string; status?: string; type?: string | null; [k: string]: unknown } | null | undefined>,
   policy: Policy,
 ): string | null {
-  if (!isGroomTask(groomTask)) return null;
+  // Only the groom phase's own task type. Legacy `triage` tasks share the
+  // groom worker scope (gh-154) but are also used as plain blockers, so they
+  // do not inherit the exit gate.
+  if (groomTask.type !== GROOM_TYPE) return null;
   const s = groomSettings(policy);
   if (!s.enabled) return null;
   const notReady: string[] = [];
