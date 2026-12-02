@@ -346,9 +346,12 @@ export function selectNode(candidates: NodeCandidate[], spec: NodeSpec, now = Da
 /** gh-332: daemon-reported failure causes persisted to jobs.outcome_reason, so
  *  healing watches can route a timeout kill (retry at same tier / raise the
  *  budget) differently from a harness crash. Anything else is dropped. */
-export const NODE_OUTCOME_REASONS = ['timeout', 'aborted', 'exit_nonzero', 'spawn_error'] as const;
+// gh-327: hook_blocked / hook_skipped / hook_failed come from node pre_exec/post_exec hooks.
+export const NODE_OUTCOME_REASONS = ['timeout', 'aborted', 'exit_nonzero', 'spawn_error', 'hook_blocked', 'hook_skipped', 'hook_failed'] as const;
 export function nodeOutcomeReason(status: 'done' | 'failed', metadata: Record<string, unknown> | undefined): string | null {
   if (status !== 'failed') return null;
   const r = metadata?.outcome_reason;
   return typeof r === 'string' && (NODE_OUTCOME_REASONS as readonly string[]).includes(r) ? r : null;
 }
+/** gh-327: outcomes decided by a node hook rather than the harness. */
+export const isHookOutcome = (reason: string | null | undefined): boolean => typeof reason === 'string' && reason.startsWith('hook_');

@@ -11,6 +11,9 @@ import { fileURLToPath } from 'node:url';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
+import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
+
+export type { ExecutorHooks, HookSpec } from './node-hooks.js';
 
 export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node'] as const;
 export type NodeTaskType = (typeof NODE_TASK_TYPES)[number];
@@ -45,6 +48,10 @@ export interface ExecutorConfig {
   timeoutMs?: number;
   onSpawn?: (pid: number) => void;
   maxOutput?: number;
+  /** gh-327: locally approved pre_exec/post_exec hooks. Only the operator's
+   *  config names them — node_spec can neither add, select nor parameterize a
+   *  hook (ADR-0011). See node-hooks.ts and docs/node-executors.md. */
+  hooks?: ExecutorHooks;
   /** gh-151: daemon hook that persists + hot-reloads a validated pushed
    *  config. Absent = this runner cannot apply configure-node. */
   applyConfig?: (plan: ConfigurePlan) => Promise<NodeResult>;
@@ -150,7 +157,12 @@ export function containedPath(root: string, sub: string): string {
   return target;
 }
 
-interface Plan { executable: string; args: string[]; cwd?: string; env?: Record<string, string> }
+interface Plan {
+  executable: string; args: string[]; cwd?: string; env?: Record<string, string>;
+  /** Launch context for hooks: where the prompt sits in args, and the job's
+   *  workspace/harness/branch (launch-agent only). */
+  launch?: { promptIndex: number; workspace_id: string; harness: string; branch?: string };
+}
 
 /** Best-effort git plumbing: failures never block a job — the fallback is a
  *  per-job directory that still isolates the worker MCP configs. */
@@ -239,7 +251,8 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
       const tail = sep ? [sep, p.prompt] : [p.prompt];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
-      return { executable: h.executable, args: [...modelArgs, ...(h.args ?? []), ...tail], cwd: prep.cwd };
+      const args = [...modelArgs, ...(h.args ?? []), ...tail];
+      return { executable: h.executable, args, cwd: prep.cwd, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
     }
     case 'provision': {
       if (!(policy.repository_ids ?? []).includes(p.repository_id)) throw new PolicyError(`repository ${p.repository_id} not approved`);
@@ -313,6 +326,104 @@ export function runPlan(plan: Plan, cfg: ExecutorConfig, signal?: AbortSignal, o
   });
 }
 
+/** Best-effort HEAD of the launch dir for post_exec (null outside a repo). */
+const headSha = (cwd?: string) => { try { return cwd ? git(cwd, ['rev-parse', 'HEAD']) : null; } catch { return null; } };
+
+/** Headroom under the protocol's 4096-byte result_metadata cap. */
+const METADATA_BUDGET = 3800;
+
+type HookSummary = { id: string; ok: boolean; decision?: string; error?: string; kind?: string; elapsed_ms: number; rejected_env?: string[] };
+
+/**
+ * gh-327: pre_exec → runPlan → post_exec. pre_exec runs after the launch dir
+ * is prepared (planTask) and before the harness spawns; post_exec runs after
+ * the harness exits and before the outcome goes to finishNodeJob. Hook
+ * metadata is redacted and merged under the executor's own keys, which win.
+ */
+async function executeWithHooks(task: NodeTask, plan: Plan, cfg: ExecutorConfig, signal?: AbortSignal): Promise<NodeResult> {
+  const pre = hooksFor(cfg.hooks?.pre_exec, task.type);
+  const post = hooksFor(cfg.hooks?.post_exec, task.type);
+  const w = task.worker ?? {};
+  // Hooks get the sanitized base env plus this job's UNDERWRIGHT_* worker vars.
+  const hookEnv = { ...sanitizedEnv(cfg.envAllow), ...Object.fromEntries(Object.entries(w).filter(([k]) => /^UNDERWRIGHT_/.test(k))) };
+  const base = {
+    job_id: w.UNDERWRIGHT_JOB_ID ?? task.id, attempt_id: w.UNDERWRIGHT_ATTEMPT_ID ?? null,
+    task_id: w.UNDERWRIGHT_TASK_ID ?? null, agent_id: w.UNDERWRIGHT_AGENT_ID ?? null,
+    task_type: task.type, workspace_id: plan.launch?.workspace_id ?? (task.params as any)?.workspace_id ?? null,
+    cwd: plan.cwd ?? null, branch: plan.launch?.branch ?? null, harness: plan.launch?.harness ?? null,
+    spec_ref: w.UNDERWRIGHT_SPEC_REF ?? null,
+  };
+  const hookMeta: Record<string, unknown> = {};
+  const summary: { pre_exec: HookSummary[]; post_exec: HookSummary[] } = { pre_exec: [], post_exec: [] };
+  const run = (spec: HookSpec, input: Record<string, unknown>, schema: any) =>
+    runHook<any>(spec, input, { cwd: plan.cwd, env: hookEnv, schema, redact, signal });
+  const merge = (m: unknown) => { if (m && typeof m === 'object') Object.assign(hookMeta, redactDeep(m, redact) as object); };
+  const withHooks = (r: NodeResult, extra: Record<string, unknown> = {}): NodeResult => {
+    const hooks = Object.fromEntries(Object.entries(summary).filter(([, v]) => v.length));
+    const core = { ...(r.metadata ?? {}), ...extra };
+    const withSummary = { ...core, ...(Object.keys(hooks).length ? { hooks } : {}) };
+    // The finish endpoint rejects result_metadata over 4096 bytes, which would
+    // strand the job: shed hook metadata first, then the summary, never core.
+    const fits = (o: object) => JSON.stringify(o).length <= METADATA_BUDGET;
+    const metadata = [{ ...hookMeta, ...withSummary }, { ...withSummary, hook_metadata_dropped: true }, { ...core, hook_metadata_dropped: true }]
+      .find(fits) ?? core;
+    return { ...r, ...(Object.keys(metadata).length ? { metadata } : {}) };
+  };
+  const denied = (outcome_reason: string, text: string): NodeResult =>
+    withHooks({ status: 'failed', result: redact(text) }, { outcome_reason });
+
+  const appends: string[] = [];
+  const extraEnv: Record<string, string> = {};
+  for (const spec of pre) {
+    const r = await run(spec, { event: 'pre_exec', ...base }, preExecOutputSchema);
+    if (!r.ok) {
+      summary.pre_exec.push({ id: spec.id, ok: false, kind: r.kind, error: r.error.slice(0, 300), elapsed_ms: r.elapsed_ms });
+      if (r.kind === 'aborted') return denied('aborted', `aborted during pre_exec hook ${spec.id}`);
+      if ((spec.on_error ?? 'fail_open') === 'fail_closed') return denied('hook_failed', `pre_exec hook ${spec.id} failed (fail_closed): ${r.error}`);
+      continue;
+    }
+    const o = r.output;
+    const { env, rejected } = safeHookEnv(o.env);
+    summary.pre_exec.push({ id: spec.id, ok: true, decision: o.decision ?? 'allow', elapsed_ms: r.elapsed_ms, ...(rejected.length ? { rejected_env: rejected } : {}) });
+    merge(o.metadata);
+    const why = o.reason ? `: ${o.reason}` : '';
+    // A hook decision must never quarantine the harness: the control plane
+    // skips provider/harness health observation for hook_* outcome reasons.
+    if (o.decision === 'block') return denied('hook_blocked', `blocked by pre_exec hook ${spec.id}${why}`);
+    if (o.decision === 'skip') return denied('hook_skipped', `skipped by pre_exec hook ${spec.id}${why}`);
+    if (o.prompt_append) appends.push(o.prompt_append);
+    Object.assign(extraEnv, env);
+  }
+  if (appends.length && plan.launch) {
+    const i = plan.launch.promptIndex;
+    plan.args = plan.args.map((a, j) => (j === i ? `${a}\n\n${appends.join('\n\n')}` : a));
+  }
+  // Worker vars win over hook env: a hook cannot rebind the job's identity.
+  if (Object.keys(extraEnv).length) plan.env = { ...extraEnv, ...(plan.env ?? {}) };
+
+  let result = await runPlan(plan, cfg, signal);
+  if (!post.length) return withHooks(result);
+  const m = result.metadata ?? {};
+  const outcome = {
+    event: 'post_exec', ...base,
+    status: result.status, outcome_reason: m.outcome_reason ?? null, exit_code: m.exit_code ?? (result.status === 'done' ? 0 : null),
+    head_sha: headSha(plan.cwd), result_tail: result.result.slice(-4000), uw_result: parseUwResult(result.result),
+  };
+  for (const spec of post) {
+    const r = await run(spec, outcome, postExecOutputSchema);
+    if (!r.ok) {
+      summary.post_exec.push({ id: spec.id, ok: false, kind: r.kind, error: r.error.slice(0, 300), elapsed_ms: r.elapsed_ms });
+      if ((spec.on_error ?? 'fail_open') === 'fail_closed' && result.status === 'done') {
+        result = { status: 'failed', result: redact(`${result.result}\npost_exec hook ${spec.id} failed (fail_closed): ${r.error}`), metadata: { ...m, outcome_reason: 'hook_failed' } };
+      }
+      continue;
+    }
+    summary.post_exec.push({ id: spec.id, ok: true, elapsed_ms: r.elapsed_ms });
+    merge(r.output.metadata);
+  }
+  return withHooks(result);
+}
+
 export interface ExecutorRegistry {
   execute(task: NodeTask, signal?: AbortSignal): Promise<NodeResult>;
   /** Poll once, execute, finish. Returns false when idle. */
@@ -335,7 +446,8 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = task.worker;
-    return runPlan(plan, cfg, signal);
+    if (!cfg.hooks) return runPlan(plan, cfg, signal);
+    return executeWithHooks(task, plan, cfg, signal);
   };
   return {
     execute,

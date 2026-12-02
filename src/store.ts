@@ -1,6 +1,8 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
+
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
@@ -529,7 +531,9 @@ export class SqliteStore implements IStore {
       s.nodeQuery('DELETE FROM node_workers WHERE job_id=?', [jobId]);
       s.nodeQuery('INSERT INTO node_workers(secret_hash,node_id,token_id,session_id,task_id,agent_id,job_id,attempt_id) VALUES (?,?,?,?,?,?,?,?)', [nodeHash(worker), principal.node_id, principal.token_id, sessionId, job.task_id, job.agent_id, jobId, job.attempt_id]);
       s.log('job', jobId, 'worker_issued', principal.node_id, { attempt_id: job.attempt_id });
-      return { token: worker, task_id: job.task_id, agent_id: job.agent_id, job_id: jobId, attempt_id: job.attempt_id, ...(env ? { env } : {}) };
+      // gh-327: the governing spec ref (issue URL) for node pre_exec/post_exec hooks.
+      const specRef = (s.getTask(job.task_id))?.spec_ref;
+      return { token: worker, task_id: job.task_id, agent_id: job.agent_id, job_id: jobId, attempt_id: job.attempt_id, ...(specRef ? { spec_ref: specRef } : {}), ...(env ? { env } : {}) };
     });
   }
 
@@ -796,11 +800,11 @@ export class SqliteStore implements IStore {
     for (const [h, st] of this.observedBrokenHarnesses(nodeId)) observed.set(h, st);
     const capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
     // Per-(node,harness) backoff: dispatch-formed failures in the last 15 min
-    // park that harness — attested quota/readiness can lie (out-of-credits,
+    // (excluding gh-327 hook-decided outcomes) park that harness — attested quota/readiness can lie (out-of-credits,
     // bad node-local config) and only execution reveals it.
     const avoid = new Set(
       (s.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND datetime(finished_at) > datetime('now','-15 minutes')",
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-15 minutes')",
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
@@ -951,7 +955,9 @@ export class SqliteStore implements IStore {
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
       s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
-      s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
+      // gh-327: a hook-decided outcome (block/skip/hook failure) says nothing about
+      // the harness or provider — hook text must never quarantine or mark quota.
+      if (!isHookOutcome(nodeOutcomeReason(status, metaObj))) s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
       if (job.task_id) s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
       let finishedSpec: any = job.node_spec;
       if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
@@ -1053,6 +1059,7 @@ export class SqliteStore implements IStore {
     this.db.exec(SCHEMA);
     this.db.exec(NODES_SCHEMA);   // before migrate: v10 alters nodes
     this.db.exec(SCHEDULE_FIRINGS_SCHEMA);
+    this.db.exec(OUTBOX_SCHEMA_SQLITE);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
   }
@@ -1209,10 +1216,48 @@ export class SqliteStore implements IStore {
     for (const w of watchers) stmt.run(w.agent_id, "underwright", taskId, body);
   }
 
+  /** Audit write — and, for canonical lifecycle actions, the gh-326 outbox
+   *  row. Callers run this on the mutation's transaction, so the event lands
+   *  atomically with the state change. */
   log(entityType: string, entityId: string, action: string, actor: string, data: unknown = {}) {
+    const now = new Date().toISOString();
     this.db
       .prepare("INSERT INTO events (entity_type, entity_id, action, actor, data, created_at) VALUES (?,?,?,?,?,?)")
-      .run(entityType, entityId, action, actor, JSON.stringify(data), new Date().toISOString());
+      .run(entityType, entityId, action, actor, JSON.stringify(data), now);
+    const ev = outboxRecordFor(entityType, entityId, action, actor, data, now);
+    if (ev) {
+      if (ev.task_id === null && entityType === "job")
+        ev.task_id = (this.db.prepare("SELECT task_id FROM jobs WHERE id=?").get(entityId) as any)?.task_id ?? null;
+      this.db.prepare(`INSERT INTO outbox_events (event_id, event_type, entity_type, entity_id, task_id, actor, payload_json, created_at)
+        VALUES (?,?,?,?,?,?,?,?)`).run(ev.event_id, ev.event_type, ev.entity_type, ev.entity_id, ev.task_id, ev.actor, ev.payload_json, ev.created_at);
+    }
+  }
+
+  /** gh-326 pull cursor: events with id > after, oldest first. */
+  listOutboxEvents(q: OutboxQuery = {}): OutboxPage {
+    const { after, types, limit } = normalizeOutboxQuery(q);
+    const filter = types.length ? ` AND event_type IN (${types.map(() => "?").join(",")})` : "";
+    const rows = this.db.prepare(`SELECT * FROM outbox_events WHERE id > ?${filter} ORDER BY id LIMIT ?`)
+      .all(after, ...types, limit) as any[];
+    const events = rows.map(rowToOutboxEvent);
+    return { events, next_after: events.length ? events[events.length - 1].id : after };
+  }
+
+  outboxHead(): number {
+    return (this.db.prepare("SELECT COALESCE(MAX(id),0) AS m FROM outbox_events").get() as any).m as number;
+  }
+
+  getOutboxDelivery(subscriber: string): OutboxDeliveryState | null {
+    const r = this.db.prepare("SELECT * FROM outbox_deliveries WHERE subscriber=?").get(subscriber) as any;
+    return r ? { ...r, cursor: Number(r.cursor) } : null;
+  }
+
+  saveOutboxDelivery(st: OutboxDeliveryState): void {
+    this.db.prepare(`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(subscriber) DO UPDATE SET cursor=excluded.cursor, attempts=excluded.attempts,
+      next_attempt_at=excluded.next_attempt_at, last_status=excluded.last_status, last_error=excluded.last_error,
+      delivered=excluded.delivered, dead_lettered=excluded.dead_lettered, updated_at=excluded.updated_at`)
+      .run(st.subscriber, st.cursor, st.attempts, st.next_attempt_at, st.last_status, st.last_error, st.delivered, st.dead_lettered, new Date().toISOString());
   }
 
   private index(entityType: string, entityId: string, title: string, content: string) {
@@ -1654,6 +1699,10 @@ export class SqliteStore implements IStore {
 
   postArtifact(args: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }) {
     if (!isArtifactKind(args.kind)) return { error: `unknown artifact kind: ${args.kind}` };
+    return this.db.transaction(() => this.postArtifactAtomic(args)).immediate();
+  }
+
+  private postArtifactAtomic(args: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }) {
     const id = `art-${randomUUID().slice(0, 8)}`;
     this.db
       .prepare("INSERT INTO artifacts (id, task_id, agent_id, kind, title, content) VALUES (?,?,?,?,?,?)")
@@ -1708,6 +1757,13 @@ export class SqliteStore implements IStore {
   }
 
   reportEvidence(args: {
+    task_id: string; agent_id: string; kind: string; command?: string;
+    exit_code?: number; output?: string; ac_ids?: string[];
+  }) {
+    return this.db.transaction(() => this.reportEvidenceAtomic(args)).immediate();
+  }
+
+  private reportEvidenceAtomic(args: {
     task_id: string; agent_id: string; kind: string; command?: string;
     exit_code?: number; output?: string; ac_ids?: string[];
   }) {
@@ -2174,10 +2230,12 @@ export class SqliteStore implements IStore {
     if (args.type === "agent" ? !args.agent?.executable || !args.agent.prompt : !args.command)
       return { error: "command required, or executable and prompt for agent jobs" };
     const id = `job-${randomUUID().slice(0, 8)}`;
-    this.db.prepare(`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
-      VALUES (?,?,?,?,?,?,?,?)`).run(id, args.task_id ?? null, args.agent_id, args.type,
-        args.command ?? "", args.host ?? null, args.target_agent_id ?? null, args.agent ? JSON.stringify(args.agent) : null);
-    this.log("job", id, "submitted", args.agent_id, args);
+    this.db.transaction(() => {
+      this.db.prepare(`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
+        VALUES (?,?,?,?,?,?,?,?)`).run(id, args.task_id ?? null, args.agent_id, args.type,
+          args.command ?? "", args.host ?? null, args.target_agent_id ?? null, args.agent ? JSON.stringify(args.agent) : null);
+      this.log("job", id, "submitted", args.agent_id, args);
+    }).immediate();
     return { id, status: "queued" };
   }
 
@@ -2242,7 +2300,7 @@ export class SqliteStore implements IStore {
     const nodes = this.listNodes();
     const providers = aggregateProviders(
       nodes,
-      this.db.prepare("SELECT agent_id,substr(result,-800) result,finished_at FROM jobs WHERE type='node' AND status='failed' AND datetime(finished_at) > datetime('now','-6 hours')").all() as any[],
+      this.db.prepare("SELECT agent_id,substr(result,-800) result,finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-6 hours')").all() as any[],
       this.db.prepare("SELECT agent_id,status,COUNT(*) n FROM jobs WHERE type='node' AND datetime(created_at) > datetime('now','-6 hours') GROUP BY agent_id,status").all() as any[],
     );
     return {
