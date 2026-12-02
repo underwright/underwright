@@ -1371,6 +1371,7 @@ export class SqliteStore implements IStore {
       .run(
         id, a.title, a.description ?? "", a.spec_ref ?? null,
         JSON.stringify(a.ac_ids ?? []), a.priority ?? 2,
+        JSON.stringify(a.external_context ?? {}),
         JSON.stringify(a.ownership ?? {}), a.created_by ?? "human",
         a.type ?? "feature", a.severity ?? "normal", a.estimate ?? "",
         linked.reviewOf, a.review_kind ?? null, a.cluster ?? ""
@@ -1390,12 +1391,24 @@ export class SqliteStore implements IStore {
     const claim = this.db.prepare("SELECT * FROM claims WHERE task_id = ?").get(id) ?? null;
     return {
       ...t, ...this.dependencies(id, t.status, t.type),
-      ac_ids: JSON.parse(t.ac_ids), ownership: JSON.parse(t.ownership), claim,
+      ac_ids: JSON.parse(t.ac_ids), ownership: JSON.parse(t.ownership), external_context: JSON.parse(t.external_context), claim,
       artifacts: this.listArtifacts(id),
       ledger: this.listLedger(id),
       reviews: this.reviewIds(id),
       usage: this.taskUsage(id),
     };
+  }
+
+  /** Get the external_context JSON for a task */
+  getExternalContext(taskId: string): string {
+    const row = this.db.prepare("SELECT external_context FROM tasks WHERE id=?").get(taskId) as any;
+    return row ? row.external_context : '{}';
+  }
+
+  /** Set the external_context JSON for a task */
+  setExternalContext(taskId: string, context: string): void {
+    this.db.prepare("UPDATE tasks SET external_context=?, updated_at=datetime('now') WHERE id=?")
+      .run(context, taskId);
   }
 
   taskUsage(id: string) {

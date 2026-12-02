@@ -99,8 +99,9 @@ CREATE TABLE IF NOT EXISTS tasks (
                 CHECK (status IN ('open','claimed','in_review','done','blocked')),
   priority      INTEGER NOT NULL DEFAULT 2,
   ownership     TEXT NOT NULL DEFAULT '{}',  -- {"paths": [...globs], "symbols": [...]}
-  created_by    TEXT NOT NULL DEFAULT 'human',
+  external_context TEXT NOT NULL DEFAULT '{}',  -- JSON map of external context for integrations (PartyLine, etc.)\n  
   created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+  created_by    TEXT NOT NULL DEFAULT 'human',
   updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
