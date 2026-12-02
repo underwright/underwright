@@ -621,7 +621,7 @@ it("gh-175: poll dispatches the high-fan-out task before an older same-priority 
   store.db.prepare("UPDATE tasks SET updated_at=datetime('now') WHERE id<>?").run(leaf.id);
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(hub.id);
-  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.task_id).toBe(leaf.id);
   // hub's dependents are blocked (hub not done) — a fresh node finds nothing
   // dispatchable: hub/leaf have live jobs, the three dependents are skipped
@@ -631,6 +631,8 @@ it("gh-175: poll dispatches the high-fan-out task before an older same-priority 
   expect(j3.empty).toBe(true);
   expect(j3.match.skipped.blocked_deps).toBe(3);
   expect(j3.match.skipped.live_job).toBe(2);
+});
+
 // gh-250: a slot whose /finish failed transiently drops the job from its
 // held_job_ids. The next poll must re-deliver that held job (so the journaled
 // outcome gets reported) rather than lease new queued work while capacity
@@ -662,6 +664,7 @@ it("re-delivers a held job after a failed finish instead of leasing new work (gh
   const z = await store.pollNodeJob(node.token, sid, 0, undefined, [y.id]);
   expect(z.task_id).toBe(tz.id);
   expect(z.id).not.toBe(y.id);
+});
 
 it("review-first: a review task outranks an older open feature (gh-255)", async () => {
   const { store } = fixture();
@@ -676,7 +679,7 @@ it("review-first: a review task outranks an older open feature (gh-255)", async 
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(rev.id);
   // Second slot: the feature forms a job once the review is running.
-  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.task_id).toBe(feat.id);
 });
 
