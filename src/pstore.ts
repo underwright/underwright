@@ -10,6 +10,7 @@ import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, se
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
+import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
@@ -1528,6 +1529,11 @@ export class PgStore implements IStore {
     }
 
     const policy = loadPolicy();
+    // gh-84: the DoR is the groom phase's exit gate (see groom.ts).
+    const groomSubjectRows = [];
+    for (const id of groomSubjects(task)) groomSubjectRows.push(await this.getTask(id));
+    const groomGate = groomExitGate(task, groomSubjectRows, policy);
+    if (groomGate) return { error: groomGate };
     const rubric = getRubric(repoFromSpecRef(task.spec_ref), policy);
     const artifacts = await this.listArtifacts(taskId);
     const dod = evaluateDoD({
