@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join, isAbsolute, delimiter } from "node:path";
 import { runPlan, type ExecutorConfig, type NodeResult } from "./node-executors.js";
 import { classifyFailure, parseResetAt, type IssueKind } from "./provider-health.js";
+import { executorHooksSchema } from "./node-hooks.js";
 
 export const DEFAULT_NODE_CONFIG_PATH = join(homedir(), ".config", "underwright", "node-executors.json");
 
@@ -80,7 +81,7 @@ const OMNI_HARNESSES: Record<string, string> = {
 const KNOWN_SECTIONS = new Set([
   "workspaces", "repositories", "harnesses", "installers", "scripts",
   "inventory", "concurrency", "timeoutMs", "envAllow", "maxOutput",
-  "prepareHarnesses",
+  "prepareHarnesses", "hooks",
 ]);
 
 export interface ConfigIssue {
@@ -138,6 +139,26 @@ export function validateConfig(config: unknown, pathEnv?: string): ConfigReport 
       if (section === "installers" && entry?.executable === "packaged-install-agents") continue;
       if (!entry || !whichHere(entry.executable ?? "")) {
         issues.push({ level: "error", section, id, message: `executable not found: ${entry?.executable ?? "(missing)"}` });
+      }
+    }
+  }
+
+  // gh-327: hooks are local-only executables; validate shape and resolvability.
+  if (c.hooks !== undefined) {
+    const parsed = executorHooksSchema.safeParse(c.hooks);
+    if (!parsed.success) {
+      for (const i of parsed.error.issues) issues.push({ level: "error", section: "hooks", message: `${i.path.join(".") || "hooks"}: ${i.message}` });
+    } else {
+      for (const phase of ["pre_exec", "post_exec"] as const) {
+        const seen = new Set<string>();
+        for (const h of parsed.data[phase] ?? []) {
+          if (seen.has(h.id)) issues.push({ level: "error", section: "hooks", id: h.id, message: `duplicate ${phase} hook id "${h.id}"` });
+          seen.add(h.id);
+          if (!whichHere(h.executable)) issues.push({ level: "error", section: "hooks", id: h.id, message: `${phase} hook executable not found: ${h.executable}` });
+          if (h.timeout_ms !== undefined && (h.timeout_ms < 100 || h.timeout_ms > 120_000)) {
+            issues.push({ level: "warning", section: "hooks", id: h.id, message: `timeout_ms ${h.timeout_ms} will be clamped to [100,120000]` });
+          }
+        }
       }
     }
   }

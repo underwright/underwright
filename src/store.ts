@@ -502,7 +502,9 @@ export class SqliteStore implements IStore {
       s.nodeQuery('DELETE FROM node_workers WHERE job_id=?', [jobId]);
       s.nodeQuery('INSERT INTO node_workers(secret_hash,node_id,token_id,session_id,task_id,agent_id,job_id,attempt_id) VALUES (?,?,?,?,?,?,?,?)', [nodeHash(worker), principal.node_id, principal.token_id, sessionId, job.task_id, job.agent_id, jobId, job.attempt_id]);
       s.log('job', jobId, 'worker_issued', principal.node_id, { attempt_id: job.attempt_id });
-      return { token: worker, task_id: job.task_id, agent_id: job.agent_id, job_id: jobId, attempt_id: job.attempt_id, ...(env ? { env } : {}) };
+      // gh-327: the governing spec ref (issue URL) for node pre_exec/post_exec hooks.
+      const specRef = (s.getTask(job.task_id))?.spec_ref;
+      return { token: worker, task_id: job.task_id, agent_id: job.agent_id, job_id: jobId, attempt_id: job.attempt_id, ...(specRef ? { spec_ref: specRef } : {}), ...(env ? { env } : {}) };
     });
   }
 

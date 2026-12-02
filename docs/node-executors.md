@@ -87,6 +87,125 @@ and shutdown abort the group with TERM followed by KILL. Server leases mark
 unacknowledged work `lease_lost/outcome_unknown`; this is not exactly-once
 execution of arbitrary external side effects.
 
+## Execution hooks (`pre_exec` / `post_exec`, gh-327)
+
+The local config can name hooks that run around a job. Hooks exist only in
+`node-executors.json`: `node_spec` payloads are strict and cannot add,
+select, or parameterize a hook, so workspace-local integrations (sprint
+context, cross-fleet locks, customer auth profiles) never cross to the
+control plane (ADR-0011).
+
+```json
+{
+  "hooks": {
+    "pre_exec":  [{"id": "partyline", "executable": "/home/user/bin/uw-partyline-hook", "args": ["pre"], "timeout_ms": 10000, "on_error": "fail_open"}],
+    "post_exec": [{"id": "partyline", "executable": "/home/user/bin/uw-partyline-hook", "args": ["post"]}]
+  }
+}
+```
+
+| field | default | meaning |
+|---|---|---|
+| `id` | — | `[A-Za-z0-9_.-]{1,64}`, unique per phase |
+| `executable`, `args` | — | literal argv, spawned with `shell: false` |
+| `task_types` | `["launch-agent"]` | task types the hook runs for |
+| `timeout_ms` | `10000` | clamped to [100, 120000]; the hook's process group is killed on expiry |
+| `on_error` | `"fail_open"` | `fail_open` records the failure and continues; `fail_closed` fails the job |
+
+A hook failure is a spawn error, timeout, non-zero exit, or malformed stdout
+(stdout that is not a JSON object, or does not match the contract below).
+Empty stdout is a no-op allow. `node config validate` checks the shape and
+that every hook executable resolves.
+
+**Environment.** Hooks get the same sanitized env as jobs (`PATH`, `HOME`,
+`LANG`, `TZ`, `TMPDIR`, plus `envAllow`) and the job's `UNDERWRIGHT_*`
+worker vars (`UNDERWRIGHT_TOKEN`, `UNDERWRIGHT_MCP_URL`, task/agent/job/attempt
+IDs, `UNDERWRIGHT_SPEC_REF`). The cwd is the job's launch dir.
+
+**`pre_exec`** runs after the launch dir/worktree is prepared and before the
+harness spawns, in config order. Stdin:
+
+```json
+{"event": "pre_exec", "job_id": "…", "attempt_id": "…", "task_id": "gh-327", "agent_id": "claude@host",
+ "task_type": "launch-agent", "workspace_id": "project", "cwd": "/…/.uw/wt/job-…", "branch": "uw/gh-327",
+ "harness": "claude", "spec_ref": "https://github.com/org/repo/issues/327"}
+```
+
+Stdout (all optional):
+
+```json
+{"decision": "allow", "reason": "…", "prompt_append": "…", "env": {"NAME": "value"}, "metadata": {}}
+```
+
+- `prompt_append` is appended to the launch prompt (blank-line separated;
+  multiple hooks append in order).
+- `env` merges extra vars into the harness env. Unsafe names are dropped and
+  listed under `hooks.pre_exec[].rejected_env`: `UNDERWRIGHT_*`, `LD_*`,
+  `DYLD_*`, `PATH`, `HOME`, `NODE_OPTIONS`, interpreter/git loader knobs.
+  Worker vars always win.
+- `decision: "block"` fails the job before the harness runs: result
+  `blocked by pre_exec hook <id>: <reason>`, `outcome_reason: hook_blocked`.
+- `decision: "skip"` declines the job cleanly: `outcome_reason: hook_skipped`.
+  Neither text matches the auth/config failure classes, so a hook decision
+  never quarantines the harness on this node.
+- A `fail_closed` hook failure fails the job with `outcome_reason: hook_failed`.
+
+**`post_exec`** runs after the harness exits and before the outcome is
+uploaded to `finishNodeJob`. Stdin is the pre_exec context plus:
+
+```json
+{"event": "post_exec", "status": "done", "outcome_reason": null, "exit_code": 0, "head_sha": "…",
+ "result_tail": "…last 4000 chars, redacted…",
+ "uw_result": {"branch": "uw/gh-327", "head": "abc123", "pr": "https://…", "tests": "…"}}
+```
+
+Stdout `{"metadata": {…}}` is merged into `result_metadata`. A `fail_closed`
+post_exec failure turns a `done` job `failed` (`hook_failed`).
+
+**Metadata and redaction.** Every string (keys and values) in hook metadata,
+reasons, and error tails goes through `redact()` before leaving the node.
+Executor keys (`outcome_reason`, `exit_code`, `timeout_ms`, …) always win over
+hook keys. A `hooks` summary (`{pre_exec: [{id, ok, decision|kind, error?,
+elapsed_ms}], post_exec: […]}`) is attached. `result_metadata` is capped at
+4096 bytes by the protocol; oversized hook metadata is dropped
+(`hook_metadata_dropped: true`) rather than stranding the job.
+
+### Example: PartyLine hook
+
+A single script handles both phases. It (a) pulls Sprint ledger context into
+`prompt_append`, (b) checks/acquires the cross-fleet issue lock with
+`partyline claim-issue`, and (c) records sprint events on start and finish.
+It reads `.partyline/config.json` from the workspace — that file never leaves
+the machine.
+
+```js
+#!/usr/bin/env node
+// /home/user/bin/uw-partyline-hook  (chmod +x)  — args: pre | post
+const { execFileSync } = require('node:child_process');
+const phase = process.argv[2];
+const pl = (...args) => execFileSync('partyline', args, { encoding: 'utf8', timeout: 4000 }).trim();
+let raw = '';
+process.stdin.on('data', d => (raw += d)).on('end', () => {
+  const job = JSON.parse(raw);
+  const issue = (job.spec_ref ?? '').match(/issues\/(\d+)/)?.[1];
+  const reply = (o) => process.stdout.write(JSON.stringify(o));
+  if (!issue) return reply({});                                    // not an issue-backed task
+  if (phase === 'pre') {
+    try { pl('claim-issue', issue, '--agent', job.agent_id); }
+    catch (e) { return reply({ decision: 'block', reason: `issue ${issue} is claimed elsewhere` }); }
+    pl('sprint', 'record-event', '--issue', issue, '--event', 'started', '--job', job.job_id);
+    const context = pl('sprint', 'context', '--issue', issue);
+    return reply({ prompt_append: `Sprint context:\n${context}`, metadata: { partyline_issue: issue } });
+  }
+  pl('sprint', 'record-event', '--issue', issue, '--event', job.status === 'done' ? 'finished' : 'failed',
+     '--job', job.job_id, ...(job.uw_result?.pr ? ['--pr', job.uw_result.pr] : []));
+  reply({ metadata: { partyline_event: 'recorded' } });
+});
+```
+
+Keep the pre_exec hook `fail_open` unless the lock is mandatory; a PartyLine
+outage then degrades to "no sprint context" instead of stopping the fleet.
+
 For a Linux user service, `underwright service install node --config
 /absolute/path/node-executors.json` writes and enables the unit below (user
 manager, lingering enabled). To install by hand instead, create
