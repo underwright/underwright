@@ -2,7 +2,7 @@
 # install-ai-agents.sh
 # Install, authenticate, verify, and inspect quota/usage for:
 #   Codex CLI, Claude Code, Google Antigravity (agy), Kimi Code CLI,
-#   OpenCode, Command Code, Cline CLI, Grok Build CLI, and Cursor Agent.
+#   OpenCode, Command Code, Cline CLI, Grok Build CLI, Cursor Agent, and Muse Code.
 #
 # Security model:
 #   - This script never asks for, reads, prints, writes, or copies API keys/tokens.
@@ -27,7 +27,7 @@ OPEN_DASHBOARDS=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor muse)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -49,6 +49,9 @@ URL_GROK_DOCS="https://docs.x.ai/build/overview"
 URL_XAI_CONSOLE="https://console.x.ai/"
 URL_CURSOR_DOCS="https://cursor.com/docs/cli/overview"
 URL_CURSOR_DASHBOARD="https://cursor.com/dashboard"
+URL_MUSE_DOCS="https://dev.meta.ai/docs/muse-code"
+URL_MUSE_AUTH="https://dev.meta.ai/docs/muse-code/auth"
+URL_MUSE_PRICING="https://dev.meta.ai/docs/pricing-rate-limits"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -85,7 +88,7 @@ Actions:
 Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
-                            command-code,cline,grok,cursor
+                            command-code,cline,grok,cursor,muse
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -129,6 +132,7 @@ agent_label() {
     cline) echo "Cline CLI" ;;
     grok) echo "Grok Build CLI" ;;
     cursor) echo "Cursor Agent" ;;
+    muse) echo "Muse Code" ;;
     *) echo "$1" ;;
   esac
 }
@@ -196,6 +200,7 @@ resolve_bin() {
     cline) native_bin cline 2>/dev/null || true ;;
     grok) native_bin grok 2>/dev/null || true ;;
     cursor) native_bin agent 2>/dev/null || true ;;
+    muse) native_bin muse 2>/dev/null || true ;;
   esac
 }
 
@@ -308,6 +313,7 @@ install_agent() {
       ;;
     grok) run_official_installer "$label" "https://x.ai/cli/install.sh" ;;
     cursor) run_official_installer "$label" "https://cursor.com/install" ;;
+    muse) run_official_installer "$label" "https://dev.meta.ai/install.sh" ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -388,6 +394,10 @@ auth_agent() {
       say "Cursor opens its browser login. Set NO_OPEN_BROWSER=1 yourself for a printed URL in headless environments."
       "$bin" login || rc=$?
       ;;
+    muse)
+      say "Muse Code can sign in through the browser with 'muse login'. For CI/headless use, set META_API_KEY or run 'muse auth set' so the credential stays in Muse's own store."
+      "$bin" login || rc=$?
+      ;;
   esac
 
   if (( rc == 0 )); then ok "$label authentication flow completed or returned successfully."; else warn "$label authentication flow exited with status $rc."; fi
@@ -457,6 +467,11 @@ verify_auth_agent() {
     cursor)
       "$bin" status || rc=$?
       print_env_presence CURSOR_API_KEY
+      ;;
+    muse)
+      print_env_presence META_API_KEY
+      say "Checking Muse subscription allowance without a model turn ('muse usage'). PAYG API-key auth may still require a minimal 'muse exec' smoke run to prove end-to-end."
+      "$bin" usage || rc=$?
       ;;
   esac
 
@@ -552,6 +567,12 @@ quota_agent() {
       say "Cursor account/usage dashboard: $URL_CURSOR_DASHBOARD"
       open_url "$URL_CURSOR_DASHBOARD" || true
       ;;
+    muse)
+      say "Muse subscription allowance is available without a model turn via 'muse usage'. PAYG API-key billing may instead require the Meta billing/console flow."
+      "$bin" usage || warn "'muse usage' did not succeed; sign in or use PAYG billing references below."
+      say "Muse authentication/billing guide: $URL_MUSE_AUTH"
+      say "Muse pricing/rate limits: $URL_MUSE_PRICING"
+      ;;
   esac
 }
 
@@ -567,6 +588,7 @@ Official references used by this script:
   Cline CLI:          $URL_CLINE_DOCS
   Grok Build CLI:     $URL_GROK_DOCS
   Cursor CLI:         $URL_CURSOR_DOCS
+  Muse Code:          $URL_MUSE_DOCS
 EOF
 }
 

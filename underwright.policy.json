@@ -192,7 +192,8 @@
       "pi": true,
       "grok": true,
       "cursor": true,
-      "cline": true
+      "cline": true,
+      "muse": false
     }
   },
   "github_status": {
@@ -273,12 +274,18 @@
         "light": "swe-2-high",
         "standard": "swe-2-high",
         "heavy": "swe-2-high"
+      },
+      "muse": {
+        "light": "muse-spark-1.2",
+        "standard": "muse-spark-1.2",
+        "heavy": "muse-spark-1.3"
       }
     },
     "flags": {
       "grok": "-m",
       "cursor": "--model",
-      "devin": "--model"
+      "devin": "--model",
+      "muse": "--model"
     }
   },
   "dispatch": {
@@ -308,7 +315,8 @@
       "devin",
       "command-code",
       "copilot",
-      "pi"
+      "pi",
+      "muse"
     ],
     "free_fallback": [
       "devin",

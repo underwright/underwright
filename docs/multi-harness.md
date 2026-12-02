@@ -233,6 +233,45 @@ grok mcp add --transport http --scope user \
 writes `./.grok/config.toml` in the checkout. User scope is the right
 default: a project file would travel with the clone.
 
+### Muse Code
+
+Install the native `muse` binary with the reviewed fleet installer
+(`scripts/install-agents.sh install --agents muse --yes --no-open`) or the
+vendor installer (`https://dev.meta.ai/install.sh`). Browser sign-in is
+`muse login`; non-interactive nodes should use `META_API_KEY` or store the
+key with `muse auth set --api-key-stdin`. `muse usage` is a read-only
+subscription-allowance check, but pay-as-you-go API-key auth is proven only
+by a minimal authenticated `muse exec` run.
+
+Muse Code 1.4.x reads Streamable HTTP MCP servers from `mcpServers`. Fleet
+jobs normally do **not** need user-level Muse MCP setup: the node daemon
+already writes a git-excluded, per-job `.mcp.json` containing the scoped
+worker URL/token, and the default Muse argv includes `--trust-workspace` so
+that project file is loaded. (`http` and `streamable-http` both normalize to
+Streamable HTTP in Muse 1.4.25.)
+
+For interactive sessions, configure user scope with the CLI rather than
+editing settings by hand:
+
+```bash
+muse mcp add underwright \
+  --url http://100.120.201.70:8741/mcp \
+  --bearer-token-env-var UNDERWRIGHT_TOKEN \
+  --user
+```
+
+That writes `~/.config/muse/settings.json` with `schema_version: 1` and an
+`Authorization` header interpolating `${UNDERWRIGHT_TOKEN}`; the secret is
+not stored in the settings file. For a fleet node using `META_API_KEY`
+instead of a stored browser credential, add `META_API_KEY` to the node
+config's `envAllow` (or preferably use Muse's own credential store, for
+example `muse auth set --api-key-stdin`). Linux headless shell use requires
+a working bubblewrap helper; if shell commands fail as environment errors,
+check the host's `bwrap` version/availability before blaming the model or
+credentials. Because a saved subscription session can enable Contributor
+mode, fleet jobs pass `--contributor-mode off` on every run rather than
+relying on machine-local settings.
+
 ### Command Code (`cmdc`)
 
 On Windows the binary is `cmdc` (`cmd` is the shell). It reads the same
@@ -363,6 +402,10 @@ grok --single "You are grok@alandesktop. Read AGENTS.md and follow it. Work the 
 cmdc -p --yolo "You are cmdc@winbox. Read AGENTS.md and follow it. Work the board until idle."
 
 agy --print "You are agy@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
+
+muse exec --contributor-mode off --disable-approval --trust-workspace \
+  --sandbox-network enabled \
+  "You are muse@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
 ```
 
 `claude -p` is Claude Code's non-interactive print mode.
@@ -373,6 +416,20 @@ agy --print "You are agy@alandesktop. Read AGENTS.md and follow it. Work the boa
 shell commands unless the process is also started with `--yolo` (permission
 bypass for that run). A headless Command Code worker that must edit the
 tree uses both flags: `cmdc -p --yolo`.
+`muse exec` is Muse Code's headless one-prompt mode. The Underwright default
+uses `--disable-approval` while keeping Muse's OS sandbox enabled;
+`--trust-workspace` makes each fresh job worktree load project instructions
+and the scoped worker `.mcp.json`, and `--sandbox-network enabled` permits
+git/package/network operations inside that sandbox. `--contributor-mode off`
+is mandatory in the fleet default: Muse subscriptions otherwise default to
+Contributor mode, which permits prompts/code/context to train Meta models.
+Do not use Muse `--yolo` as the fleet default: it disables both approval and
+the sandbox. `muse exec` exits `0` when a turn completes, `1` on
+failure/cancellation, `2` on usage errors, and `130`/`143` on SIGINT/SIGTERM;
+Underwright's node executor owns the actual timeout/cancellation
+process-group handling. Dispatch may add `--model` immediately after `exec`
+(`muse-spark-1.2` for light/standard tasks, `muse-spark-1.3` for heavy
+tasks); Muse rejects model flags placed before the `exec` subcommand.
 
 ## Omnigent backend (uw-runner)
 
@@ -407,7 +464,7 @@ which may override these defaults):
 | codex | yes | yes |
 | claude-sdk | yes | yes |
 | cmdc | pending the new support landing | yes (`cmdc -p --yolo`) |
-| grok, agy, kimi, cline, opencode, cursor | not yet | yes |
+| grok, agy, kimi, cline, opencode, cursor, muse | not yet | yes |
 
 When omnigent drives the job, the runner captures the session it prints
 (`omnigent session: <url-or-id>`, or an omnigent transcript URL) into the
@@ -462,7 +519,7 @@ Rules:
 - [ ] Client config has no `command` / stdio `serve` and no `UNDERWRIGHT_DB`
 - [ ] `agent_id` is `<harness>@<host>`, stable, one live worker per id
 - [ ] Code lives in a worktree or a separate clone on a `feat/<topic>` branch
-- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --single`, `cmdc -p --yolo`, `agy --print`, `devin -p -- <prompt>`)
+- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --single`, `cmdc -p --yolo`, `agy --print`, `devin -p -- <prompt>`, `muse exec --contributor-mode off --disable-approval ...`)
 - [ ] `main` is not the branch being committed
 
 ## Cost tiers (dispatch guidance for #53)
@@ -473,7 +530,7 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 | Tier | Harnesses | Notes |
 |---|---|---|
 | free | devin (swe-2), cmdc (command-code), opencode (free models) | devin@swe-2 has no marginal cost; cmdc/opencode have usable free tiers |
-| low | codex, grok | subscription/quota-bound |
+| low | codex, grok, muse | subscription/quota-bound; Muse must run with Contributor mode off for fleet code, so do not treat Contributor pricing as free capacity |
 | high | claude, agy (Gemini), kimi | reserve for design/epics/review |
 
 Free tier does not mean unreviewed: free/low-tier implementations still

@@ -133,6 +133,26 @@ it("resolves heavy tier model for L tasks and falls back per harness", async () 
   expect(spec.timeout_seconds).toBe(7200);                // gh-332: L → 2h, not the 600s cap
 });
 
+it("dispatches an attested Muse harness with its routed model flag", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node, READY_CAPS([{ id: "muse" }]));
+  const p = JSON.parse(readFileSync(policyFile, "utf8"));
+  p.dispatch.harness_order = ["muse"];
+  p.model_routing.models = { muse: { light: "muse-spark-1.2", standard: "muse-spark-1.2", heavy: "muse-spark-1.3" } };
+  p.model_routing.flags = { muse: "--model" };
+  writeFileSync(policyFile, JSON.stringify(p));
+  await store.createTask(task({ estimate: "S" }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.node_spec.payload).toMatchObject({
+    harness: "muse",
+    model: "muse-spark-1.2",
+    model_flag: "--model",
+  });
+  expect(leased.agent_id).toBe("muse@node");
+});
+
 it("gh-332: policy dispatch.timeouts overrides the estimate budget, clamped to the protocol max", async () => {
   const { launchTimeoutSeconds, LAUNCH_TIMEOUT_MAX_SECONDS } = await import("../src/policy.js");
   const base: any = { dod: {}, enforcement: "observe" };

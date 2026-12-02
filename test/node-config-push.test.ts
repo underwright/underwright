@@ -162,6 +162,26 @@ it("policy: allow_remote_config defaults false and gates configure-node routing"
   expect(executorConfigSchema.safeParse({ workspaces: { a: "/x" }, onSpawn: "x" }).success).toBe(false);
 });
 
+it("config schema round-trips harness launch shaping fields", () => {
+  const parsed = executorConfigSchema.safeParse({
+    workspaces: { a: "/x" },
+    harnesses: {
+      muse: {
+        executable: "muse",
+        args: ["exec", "--disable-approval"],
+        modelArgsAfter: 1,
+      },
+      devin: { executable: "devin", args: ["-p"], promptSep: "--" },
+    },
+  });
+  expect(parsed.success).toBe(true);
+  const installerShaping = executorConfigSchema.safeParse({
+    workspaces: { a: "/x" },
+    installers: { muse: { executable: "packaged-install-agents", modelArgsAfter: 1 } },
+  });
+  expect(installerShaping.success).toBe(false);
+});
+
 it("applyNodeConfig keeps a .bak and boundMetadata keeps receipts under the protocol cap", () => {
   const dir = tmp("uw-apply-");
   const path = join(dir, "cfg.json");

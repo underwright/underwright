@@ -140,32 +140,52 @@ function scriptBin(name: string, body: string) {
 
 describe("gh-288 probe defaults", () => {
   it("native harness defaults are unattended (tool use without a terminal)", () => {
-    const bin = fakeBin(["claude", "agent", "copilot", "grok", "devin"]);
+    const bin = fakeBin(["claude", "agent", "copilot", "grok", "devin", "muse"]);
     const found = probeHarnesses(bin);
     expect(found.claude.args).toEqual(["-p", "--dangerously-skip-permissions"]);
     expect(found.cursor.args).toEqual(["-p", "--force"]);
     expect(found.copilot.args).toEqual(["-p", "--allow-all-tools"]);
     expect(found.grok.args).toEqual(["--single"]);
     expect(found.devin.args).toEqual(["-p"]);
+    expect(found.muse.args).toEqual(["exec", "--contributor-mode", "off", "--disable-approval", "--trust-workspace", "--sandbox-network", "enabled"]);
+    expect(found.muse.modelArgsAfter).toBe(1);
     const report = validateConfig({ workspaces: { home: tmp() }, harnesses: found }, bin);
     expect(report.issues.filter((i) => i.section === "harnesses")).toEqual([]);
   });
 
   it("validate warns when a native harness lacks its unattended flag (the production failure)", () => {
-    const bin = fakeBin(["claude", "agent", "omni"]);
+    const bin = fakeBin(["claude", "agent", "muse", "omni"]);
     const report = validateConfig({
       workspaces: { home: tmp() },
       harnesses: {
         claude: { executable: join(bin, "claude"), args: ["-p"] },
         cursor: { executable: join(bin, "agent"), args: ["-p"] },
+        muse: { executable: join(bin, "muse"), args: ["exec"] },
         codex: { executable: join(bin, "omni"), args: ["run", "--harness", "codex", "-p"] },
       },
     }, bin);
     const warn = report.issues.filter((i) => i.section === "harnesses");
-    expect(warn.map((i) => i.id).sort()).toEqual(["claude", "cursor"]);
+    expect(warn.map((i) => i.id).sort()).toEqual(["claude", "cursor", "muse"]);
     expect(warn.find((i) => i.id === "claude")!.message).toContain("--dangerously-skip-permissions");
+    expect(warn.find((i) => i.id === "muse")!.message).toContain("--disable-approval");
     const alt = validateConfig({ workspaces: { home: tmp() }, harnesses: { claude: { executable: join(bin, "claude"), args: ["-p", "--permission-mode", "bypassPermissions"] } } }, bin);
     expect(alt.issues.filter((i) => i.section === "harnesses")).toEqual([]);
+    const museNever = validateConfig({ workspaces: { home: tmp() }, harnesses: { muse: { executable: join(bin, "muse"), args: ["exec", "--approval-mode", "never", "--contributor-mode", "off"] } } }, bin);
+    expect(museNever.issues.filter((i) => i.section === "harnesses")).toEqual([]);
+  });
+
+  it("validate warns when Muse does not pin Contributor mode off", () => {
+    const bin = fakeBin(["muse"]);
+    const report = validateConfig({
+      workspaces: { home: tmp() },
+      harnesses: {
+        muse: { executable: join(bin, "muse"), args: ["exec", "--disable-approval", "--trust-workspace", "--sandbox-network", "enabled"] },
+      },
+    }, bin);
+    const warn = report.issues.find((i) => i.section === "harnesses" && i.id === "muse");
+    expect(warn?.message).toContain("--contributor-mode off");
+    const inline = validateConfig({ workspaces: { home: tmp() }, harnesses: { muse: { executable: join(bin, "muse"), args: ["exec", "--disable-approval", "--contributor-mode=off"] } } }, bin);
+    expect(inline.issues.filter((i) => i.section === "harnesses")).toEqual([]);
   });
 });
 
