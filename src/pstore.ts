@@ -27,9 +27,49 @@ import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, 
 function jsonbArray(v: unknown): string[] {
   if (Array.isArray(v)) return v as string[];
   if (typeof v === "string") {
-    try { const p = JSON.parse(v); return Array.isArray(p) ? p : []; } catch { /* fall through */ }
+    // postgres.js surfaces a jsonb string scalar as its raw JSON text, so a
+    // double-encoded value needs up to two unwraps before an array shows.
+    try {
+      let p: unknown = JSON.parse(v);
+      if (typeof p === "string") p = JSON.parse(p);
+      return Array.isArray(p) ? p as string[] : [];
+    } catch { /* fall through */ }
   }
   return [];
+}
+
+/** Same double-encode tolerance for jsonb object columns (tasks.ownership):
+ *  string scalars are unwrapped, anything else becomes {}. */
+function jsonbObject(v: unknown): Record<string, unknown> {
+  if (typeof v === "string") {
+    try {
+      let p: unknown = JSON.parse(v);
+      if (typeof p === "string") p = JSON.parse(p);
+      if (p && typeof p === "object" && !Array.isArray(p)) return p as Record<string, unknown>;
+    } catch { /* fall through */ }
+    return {};
+  }
+  return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : {};
+}
+
+/** gh-224: undo double-encoded JSONB string scalars left behind by the
+ *  sqlite→pg migration and the pre-fix updateTask (a JSONB string holding
+ *  serialized JSON instead of a real array/object). Idempotent — only rows
+ *  still typed as string are touched — and values that do not re-parse are
+ *  reported and left in place rather than crashing startup. */
+async function repairJsonbStrings(sql: postgres.Sql) {
+  for (const [table, col, pk] of [["tasks", "ac_ids", "id"], ["tasks", "ownership", "id"], ["evidence", "ac_ids", "id"]] as const) {
+    const rows = await sql.unsafe(`SELECT ${pk} AS pk, ${col} AS v FROM ${table} WHERE jsonb_typeof(${col})='string'`);
+    for (const r of rows) {
+      try {
+        let parsed: unknown = JSON.parse(String(r.v));
+        if (typeof parsed === "string") parsed = JSON.parse(parsed);
+        await sql.unsafe(`UPDATE ${table} SET ${col}=$1::jsonb WHERE ${pk}=$2`, [parsed, r.pk]);
+      } catch (e) {
+        console.warn(`underwright: could not repair double-encoded ${table}.${col} for ${pk}=${r.pk}: ${(e as Error).message}`);
+      }
+    }
+  }
 }
 
 /** Credential bridge (Lakebase OAuth): UW_PG_TOKEN_CMD is a shell command
@@ -1041,6 +1081,7 @@ export class PgStore implements IStore {
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
+    await repairJsonbStrings(sql);
     return new PgStore(sql);
   }
 
@@ -1230,7 +1271,7 @@ export class PgStore implements IStore {
     if (!t) return null;
     const [claim] = await this.sql<any[]>`SELECT * FROM claims WHERE task_id = ${id}`;
     return {
-      ...t, ac_ids: jsonbArray(t.ac_ids), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
+      ...t, ac_ids: jsonbArray(t.ac_ids), ownership: jsonbObject(t.ownership), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
       artifacts: await this.listArtifacts(id), ledger: await this.listLedger(id), reviews: await this.reviewIds(id),
       usage: await this.taskUsage(id),
     };
@@ -1286,7 +1327,9 @@ export class PgStore implements IStore {
     for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate", "priority", "cluster"] as const) {
       if (patch[k] !== undefined) { sets.push(`${k}=$${vals.length + 2}`); vals.push(patch[k]); }
     }
-    if (patch.ac_ids !== undefined) { sets.push(`ac_ids=$${vals.length + 2}`); vals.push(JSON.stringify(patch.ac_ids)); }
+    // Pass the value, not JSON.stringify(value): postgres.js serializes
+    // jsonb-typed params itself, so a string param would double-encode (gh-224).
+    if (patch.ac_ids !== undefined) { sets.push(`ac_ids=$${vals.length + 2}::jsonb`); vals.push(patch.ac_ids); }
     if (patch.blocked_by !== undefined) {
       const invalid = await this.validateDependencies(id, patch.blocked_by);
       if (invalid) return { error: invalid };

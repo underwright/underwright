@@ -86,7 +86,7 @@ for (const table of ORDER) {
   const flush = async () => {
     if (!batch.length) return;
     const ph = batch.map((_, i) => `(${cols.map((_, j) => `$${i * cols.length + j + 1}`).join(",")})`).join(",");
-    const flat = batch.flatMap((row) => cols.map((c) => coerce(row[c], colInfo[c])));
+    const flat = batch.flatMap((row) => cols.map((c) => coerce(row[c], colInfo[c], `${table}.${c}`)));
     const overriding = identityCols[table] ? " OVERRIDING SYSTEM VALUE" : "";
     // Upsert converges mutable tables on rerun; events stay append-only.
     const pk = pkMap[table];
@@ -114,8 +114,14 @@ console.log(`total: ${totalRows} rows ${DRY ? "(dry-run, nothing written)" : "co
 await sql.end();
 
 function q(name) { return `"${name.replace(/"/g, '""')}"`; }
-function coerce(v, udt) {
+function coerce(v, udt, ctx) {
   if (v === null || v === undefined) return null;
   if (udt === "bool") return !!v;
+  if (udt === "jsonb" && typeof v === "string") {
+    // gh-224: SQLite stores JSON as TEXT; inserting the raw string would
+    // double-encode it as a JSONB string scalar. Parse it so PG stores the
+    // real array/object. Unparseable values pass through unchanged.
+    try { return JSON.parse(v); } catch { console.warn(`  warn ${ctx}: unparseable JSONB left as string`); return v; }
+  }
   return v;
 }
