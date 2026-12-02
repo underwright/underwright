@@ -1,4 +1,43 @@
 import type { IStore } from "./istore.js";
+import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
+import { loadPolicy } from "./policy.js";
+
+/** gh-326: push outbox events to policy webhook subscribers on their own
+ *  timer, so a slow subscriber never delays lease/dispatch sweeps. Started
+ *  only by the shared HTTP control plane (serveHttp) — per-agent stdio
+ *  processes must not race each other on subscriber cursors. Runs outside
+ *  any Store transaction. */
+export function startOutboxDelivery(
+  store: OutboxStore,
+  intervalMs = 15_000,
+  onError: (error: unknown) => void = error => console.error("[underwright] webhook delivery failed:", error),
+) {
+  let stopped = false;
+  let running = false;
+  let pending = Promise.resolve();
+  const tick = () => {
+    if (stopped || running) return;
+    running = true;
+    pending = (async () => {
+      try {
+        const subscribers = getWebhookSubscribers(loadPolicy());
+        if (subscribers.length) await deliverWebhooks(store, subscribers, { budgetMs: Math.max(1_000, intervalMs * 2) });
+      } catch (error) {
+        onError(error);
+      } finally {
+        running = false;
+      }
+    })();
+  };
+  const timer = setInterval(tick, intervalMs);
+  timer.unref();
+  tick();
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    await pending;
+  };
+}
 
 /** Close-out drain: in_review is the parking lot for delivered work (gh-224
  *  showed nothing exits it on its own). Each tick attempts completeTask on a
