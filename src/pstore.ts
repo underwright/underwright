@@ -1,6 +1,8 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
+
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
@@ -1026,6 +1028,7 @@ export class PgStore implements IStore {
     await sql.unsafe(PG_ARTIFACTS_MIGRATION);
     await sql.unsafe(LEDGER_SCHEMA);
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
+    await sql.unsafe(OUTBOX_SCHEMA_PG);
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
@@ -1040,8 +1043,67 @@ export class PgStore implements IStore {
     return new PgStore(sql);
   }
 
+  /** Audit write plus the gh-326 outbox row for canonical lifecycle actions.
+   *  Runs on whatever connection this store wraps — inside a transaction the
+   *  outbox row commits (or rolls back) with the state change. The cursor id
+   *  is assigned post-commit by sequenceOutbox(). */
   async log(entityType: string, entityId: string, action: string, actor: string, data: unknown = {}) {
     await this.sql`INSERT INTO events (entity_type, entity_id, action, actor, data) VALUES (${entityType},${entityId},${action},${actor},${this.sql.json(data as any)})`;
+    const ev = outboxRecordFor(entityType, entityId, action, actor, data, new Date().toISOString());
+    if (ev) {
+      if (ev.task_id === null && entityType === "job")
+        ev.task_id = (await this.sql<any[]>`SELECT task_id FROM jobs WHERE id=${entityId}`)[0]?.task_id ?? null;
+      await this.sql`INSERT INTO outbox_events (event_id, event_type, entity_type, entity_id, task_id, actor, payload_json, created_at)
+        VALUES (${ev.event_id},${ev.event_type},${ev.entity_type},${ev.entity_id},${ev.task_id},${ev.actor},${ev.payload_json},${ev.created_at})`;
+    }
+  }
+
+  /** Run `work` in a transaction, or inline when this store already wraps one
+   *  (postgres.js transaction handles have no begin()). */
+  private async atomic<T>(work: (store: PgStore) => Promise<T>): Promise<T> {
+    if (typeof (this.sql as any).begin !== "function") return work(this);
+    return this.sql.begin(sql => work(new PgStore(sql as unknown as postgres.Sql))) as Promise<T>;
+  }
+
+  /** Assign cursor ids to committed, unsequenced outbox rows. Serialized by
+   *  an advisory lock and committed before the next sequencer runs, so ids
+   *  become visible strictly in order — a tailing reader never skips one. */
+  async sequenceOutbox(): Promise<void> {
+    await this.atomic(async tx => {
+      await tx.sql`SELECT pg_advisory_xact_lock(326326)`;
+      await tx.sql`WITH base AS (SELECT COALESCE(MAX(id),0) AS m FROM outbox_events),
+        s AS (SELECT row_id, ROW_NUMBER() OVER (ORDER BY row_id) AS rn FROM outbox_events WHERE id IS NULL)
+        UPDATE outbox_events o SET id = base.m + s.rn FROM s, base WHERE o.row_id = s.row_id`;
+    });
+  }
+
+  async listOutboxEvents(q: OutboxQuery = {}): Promise<OutboxPage> {
+    const { after, types, limit } = normalizeOutboxQuery(q);
+    await this.sequenceOutbox();
+    const rows = types.length
+      ? await this.sql<any[]>`SELECT * FROM outbox_events WHERE id > ${after} AND event_type IN ${this.sql(types)} ORDER BY id LIMIT ${limit}`
+      : await this.sql<any[]>`SELECT * FROM outbox_events WHERE id > ${after} ORDER BY id LIMIT ${limit}`;
+    const events = rows.map(rowToOutboxEvent);
+    return { events, next_after: events.length ? events[events.length - 1].id : after };
+  }
+
+  async outboxHead(): Promise<number> {
+    await this.sequenceOutbox();
+    const [r] = await this.sql<any[]>`SELECT COALESCE(MAX(id),0) AS m FROM outbox_events`;
+    return Number(r.m);
+  }
+
+  async getOutboxDelivery(subscriber: string): Promise<OutboxDeliveryState | null> {
+    const [r] = await this.sql<any[]>`SELECT * FROM outbox_deliveries WHERE subscriber=${subscriber}`;
+    return r ? { ...r, cursor: Number(r.cursor) } as OutboxDeliveryState : null;
+  }
+
+  async saveOutboxDelivery(st: OutboxDeliveryState): Promise<void> {
+    await this.sql`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
+      VALUES (${st.subscriber},${st.cursor},${st.attempts},${st.next_attempt_at},${st.last_status},${st.last_error},${st.delivered},${st.dead_lettered},${new Date().toISOString()})
+      ON CONFLICT(subscriber) DO UPDATE SET cursor=EXCLUDED.cursor, attempts=EXCLUDED.attempts, next_attempt_at=EXCLUDED.next_attempt_at,
+      last_status=EXCLUDED.last_status, last_error=EXCLUDED.last_error, delivered=EXCLUDED.delivered,
+      dead_lettered=EXCLUDED.dead_lettered, updated_at=EXCLUDED.updated_at`;
   }
 
   private async dependencyTransaction(work: (store: PgStore) => Promise<any>): Promise<any> {
@@ -1273,6 +1335,10 @@ export class PgStore implements IStore {
 
   /** gh-286 reconciliation — see SqliteStore.reconcileInReview. */
   async reconcileInReview(actor = "sweeper") {
+    return this.atomic(tx => tx.reconcileInReviewAtomic(actor));
+  }
+
+  private async reconcileInReviewAtomic(actor: string) {
     const rows = await this.sql.unsafe(
       `UPDATE tasks AS t SET status='blocked', updated_at=now()
        WHERE t.status='in_review' AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.task_id=t.id) AND ${undeliveredSql("pg")}
@@ -1401,10 +1467,8 @@ export class PgStore implements IStore {
           UPDATE tasks SET status='open', updated_at=now()
           WHERE id=${claim.task_id} AND status='claimed' RETURNING id`;
         const [taskRow] = await sql<{ title: string }[]>`SELECT title FROM tasks WHERE id=${claim.task_id}`;
-        await sql`
-          INSERT INTO events (entity_type, entity_id, action, actor, data)
-          VALUES ('task',${claim.task_id},'lease_expired','lease-sweeper',
-            ${sql.json({ agent_id: claim.agent_id, lease_expires: claim.lease_expires, reopened: reopened.length > 0 })})`;
+        await new PgStore(sql as unknown as postgres.Sql).log("task", claim.task_id, "lease_expired", "lease-sweeper",
+          { agent_id: claim.agent_id, lease_expires: claim.lease_expires, reopened: reopened.length > 0 });
         const body = `task ${claim.task_id} lease expired (${claim.agent_id})${reopened.length ? " → open" : ""}`;
         await sql`
           INSERT INTO messages (to_agent, from_agent, task_id, body)
@@ -1430,6 +1494,10 @@ export class PgStore implements IStore {
 
   async postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }) {
     if (!isArtifactKind(a.kind)) return { error: `unknown artifact kind: ${a.kind}` };
+    return this.atomic(tx => tx.postArtifactAtomic(a));
+  }
+
+  private async postArtifactAtomic(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }) {
     const id = `art-${randomUUID().slice(0, 8)}`;
     await this.sql`INSERT INTO artifacts (id, task_id, agent_id, kind, title, content)
       VALUES (${id},${a.task_id ?? null},${a.agent_id},${a.kind},${a.title ?? ""},${a.content})`;
@@ -1482,6 +1550,10 @@ export class PgStore implements IStore {
 
   async reportEvidence(a: { task_id: string; agent_id: string; kind: string; command?: string; exit_code?: number; output?: string; ac_ids?: string[] }) {
     if (!EVIDENCE_KINDS.includes(a.kind)) return { error: `unknown evidence kind ${a.kind}` };
+    return this.atomic(tx => tx.reportEvidenceAtomic(a));
+  }
+
+  private async reportEvidenceAtomic(a: { task_id: string; agent_id: string; kind: string; command?: string; exit_code?: number; output?: string; ac_ids?: string[] }) {
     const id = `ev-${randomUUID().slice(0, 8)}`;
     await this.sql`INSERT INTO evidence (id, task_id, agent_id, kind, command, exit_code, output, ac_ids)
       VALUES (${id},${a.task_id},${a.agent_id},${a.kind},${a.command ?? ""},${a.exit_code ?? null},${a.output ?? ""},${this.sql.json(a.ac_ids ?? [])})`;
@@ -1988,14 +2060,20 @@ export class PgStore implements IStore {
     if (a.type === "agent" ? !a.agent?.executable || !a.agent.prompt : !a.command)
       return { error: "command required, or executable and prompt for agent jobs" };
     const id = `job-${randomUUID().slice(0, 8)}`;
-    await this.sql`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
-      VALUES (${id},${a.task_id ?? null},${a.agent_id},${a.type},${a.command ?? ""},${a.host ?? null},
-      ${a.target_agent_id ?? null},${a.agent ? JSON.stringify(a.agent) : null})`;
-    await this.log("job", id, "submitted", a.agent_id, a);
+    await this.atomic(async tx => {
+      await tx.sql`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
+        VALUES (${id},${a.task_id ?? null},${a.agent_id},${a.type},${a.command ?? ""},${a.host ?? null},
+        ${a.target_agent_id ?? null},${a.agent ? JSON.stringify(a.agent) : null})`;
+      await tx.log("job", id, "submitted", a.agent_id, a);
+    });
     return { id, status: "queued" };
   }
 
   async nextJob(agentId: string, host?: string, ttlSeconds = 60) {
+    return this.atomic(tx => tx.nextJobAtomic(agentId, host, ttlSeconds));
+  }
+
+  private async nextJobAtomic(agentId: string, host?: string, ttlSeconds = 60) {
     const expires = new Date(Date.now() + Math.max(1, ttlSeconds) * 1000);
     const [job] = await this.sql<any[]>`
       UPDATE jobs SET status='running', started_at=now(), finished_at=NULL, result='',
@@ -2020,6 +2098,10 @@ export class PgStore implements IStore {
   }
 
   async finishJob(jobId: string, status: "done" | "failed", result: string, agentId: string, token: string) {
+    return this.atomic(tx => tx.finishJobAtomic(jobId, status, result, agentId, token));
+  }
+
+  private async finishJobAtomic(jobId: string, status: "done" | "failed", result: string, agentId: string, token: string) {
     const [job] = await this.sql`UPDATE jobs SET status=${status}, result=${result.slice(-64000)},
       finished_at=now(), lease_expires=NULL WHERE id=${jobId} AND status='running'
       AND runner_id=${agentId} AND lease_token=${token} AND lease_expires>now() RETURNING *`;
