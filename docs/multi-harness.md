@@ -335,6 +335,38 @@ Build in the checkout you are editing (`npm install && npm run build`) so
 `dist/cli.js` exists if anything on that machine still uses stdio. HTTP
 clients do not need the server build locally; they need the URL and the token.
 
+## Fleet job MCP config generation
+
+For `launch-agent` node jobs the daemon writes a job-local MCP config set into
+the isolated worktree before spawning the harness. These configs point at the
+scoped `/worker/mcp` endpoint and prefer environment-variable indirection over
+embedding the `uw_worker_...` token:
+
+| harness | generated config | token handling |
+|---|---|---|
+| Claude / Command Code | `.mcp.json`, `.claude/settings.local.json` | `${UNDERWRIGHT_TOKEN}` |
+| Cursor | `.cursor/mcp.json` | `${env:UNDERWRIGHT_TOKEN}` |
+| OpenCode | `.uw/mcp/opencode.json` + `OPENCODE_CONFIG` | `{env:UNDERWRIGHT_TOKEN}` |
+| Cline | `.uw/mcp/cline_mcp_settings.json` + `CLINE_MCP_SETTINGS_PATH` | `${env:UNDERWRIGHT_TOKEN}` |
+| Codex | `.codex/config.toml` | `bearer_token_env_var` |
+| Grok | `.grok/config.toml` | `${UNDERWRIGHT_TOKEN}` |
+| Kimi | `.kimi-code/mcp.json` + `KIMI_CODE_TRUST_WORKSPACE=1` | `bearerTokenEnvVar` |
+| Antigravity | `.agents/mcp_config.json` | raw job-scoped token — Antigravity does not currently expand env vars in remote headers |
+
+The generated paths are excluded from git. If a path is already tracked (the
+repo's `.mcp.json` is the important example), the job worktree marks it
+`skip-worktree`, so a routine `git add -A` cannot commit the job override.
+This is leak prevention, not authorization to treat the files as safe: the
+Antigravity config necessarily contains a live job-scoped bearer while the job
+runs.
+
+Caveats: project-scoped Codex config is only loaded for trusted projects, and
+Kimi project MCP requires workspace trust (the daemon sets the documented
+headless trust variable for Kimi launches). Harnesses launched through another
+runner must pass the child environment through unchanged for
+`OPENCODE_CONFIG`, `CLINE_MCP_SETTINGS_PATH`, and `KIMI_CODE_TRUST_WORKSPACE`
+to work.
+
 ## Headless invocation
 
 Run these from the checkout, with `UNDERWRIGHT_TOKEN` exported and the HTTP
