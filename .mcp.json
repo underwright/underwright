@@ -1,15 +1,10 @@
 {
   "mcpServers": {
     "underwright": {
-      "command": "node",
-      "args": [
-        "dist/cli.js",
-        "serve"
-      ],
-      "env": {
-        "UNDERWRIGHT_DB": "underwright.db",
-        "DATABASE_URL": "postgres://alan_l_dennis%40outlook.com@ep-cool-cake-ebbchz6t.database.southcentralus.azuredatabricks.net:5432/underwright?sslmode=require",
-        "UW_PG_TOKEN_CMD": "/home/alan/.local/bin/uw-pg-token underwright dev"
+      "type": "http",
+      "url": "http://100.120.201.70:8741/worker/mcp",
+      "headers": {
+        "Authorization": "Bearer uw_worker_8f6528b22b3dd24b85ec617469f2ae0f4b65d49e5db34c57efdc00721d7481ec"
       }
     }
   }
