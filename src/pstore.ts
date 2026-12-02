@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
@@ -1021,6 +1021,7 @@ export class PgStore implements IStore {
     await sql.unsafe(PG_JOBS_MIGRATION);
     await sql.unsafe(PG_ARTIFACTS_MIGRATION);
     await sql.unsafe(LEDGER_SCHEMA);
+    await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
@@ -2114,6 +2115,28 @@ export class PgStore implements IStore {
 
   async auditLog(limit = 50) {
     return this.sql`SELECT * FROM events ORDER BY id DESC LIMIT ${limit}`;
+  }
+
+  async claimScheduleSlot(name: string, slot: string, actor: string, data: unknown = {}): Promise<boolean> {
+    return this.sql.begin(async sql => {
+      const rows = await sql`INSERT INTO schedule_firings (name, slot, fired_at) VALUES (${name}, ${slot}, ${new Date().toISOString()})
+        ON CONFLICT (name, slot) DO NOTHING RETURNING name`;
+      if (!rows.length) return false;
+      const payload = { slot, ...(data && typeof data === "object" ? data : { data }) };
+      await sql`INSERT INTO events (entity_type, entity_id, action, actor, data) VALUES ('schedule', ${name}, 'fired', ${actor}, ${sql.json(payload as any)})`;
+      return true;
+    }) as Promise<boolean>;
+  }
+
+  async finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string) {
+    await this.sql`UPDATE schedule_firings SET status=${status}, detail=${JSON.stringify(detail ?? null)}, finished_at=${new Date().toISOString()}
+      WHERE name=${name} AND slot=${slot}`;
+    await this.log("schedule", name, status === "done" ? "completed" : "failed", actor, { slot, detail });
+  }
+
+  async lastScheduleFiring(name: string) {
+    const rows = await this.sql`SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=${name} ORDER BY fired_at DESC LIMIT 1`;
+    return (rows[0] as any) ?? null;
   }
 
   async fleetActivity(sinceIso: string): Promise<FleetActivity> {

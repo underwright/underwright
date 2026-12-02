@@ -14,6 +14,7 @@ import { intakeDigest } from "./intake.js";
 import { startLeaseSweeper } from "./sweeper.js";
 import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
+import { startScheduler, type ScheduleHook } from "./scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
@@ -26,6 +27,8 @@ export interface ServeDeps {
     issues?: SyncIssues;
     prs?: (store: IStore, repo: string) => Promise<unknown>;
   };
+  /** gh-64: named hooks for policy `schedule` actions (e.g. a `groom` override). */
+  scheduleHooks?: Record<string, ScheduleHook>;
 }
 
 const isDashboardPath = (path: string | undefined): boolean => {
@@ -358,7 +361,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   const stopStarvation = startStarvationMonitor(store);
   startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000));
   const stopSync = deps.githubSync?.issues ? startGithubSyncScheduler(store, deps.githubSync.issues) : async () => {};
-  const stopAll = async () => { await stopSync(); await stopStarvation(); await stopSweeper(); };
+  // gh-64: declarative policy `schedule` cadences fire from inside the shared
+  // control plane (like starvation, not per-agent stdio servers).
+  const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
+  const stopAll = async () => { await stopSchedule(); await stopSync(); await stopStarvation(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();

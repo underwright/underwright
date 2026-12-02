@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
@@ -1051,6 +1051,7 @@ export class SqliteStore implements IStore {
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
     this.db.exec(NODES_SCHEMA);   // before migrate: v10 alters nodes
+    this.db.exec(SCHEDULE_FIRINGS_SCHEMA);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
   }
@@ -2288,6 +2289,30 @@ export class SqliteStore implements IStore {
 
   auditLog(limit = 50) {
     return this.db.prepare("SELECT * FROM events ORDER BY id DESC LIMIT ?").all(limit);
+  }
+
+  claimScheduleSlot(name: string, slot: string, actor: string, data: unknown = {}): boolean {
+    return this.db.transaction(() => {
+      const now = new Date().toISOString();
+      const r = this.db.prepare("INSERT OR IGNORE INTO schedule_firings (name, slot, fired_at) VALUES (?,?,?)").run(name, slot, now);
+      if (r.changes === 0) return false;
+      this.log("schedule", name, "fired", actor, { slot, ...(data && typeof data === "object" ? data : { data }) });
+      return true;
+    })();
+  }
+
+  finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string) {
+    const json = JSON.stringify(detail ?? null);
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE schedule_firings SET status=?, detail=?, finished_at=? WHERE name=? AND slot=?")
+        .run(status, json, new Date().toISOString(), name, slot);
+      this.log("schedule", name, status === "done" ? "completed" : "failed", actor, { slot, detail });
+    })();
+  }
+
+  lastScheduleFiring(name: string) {
+    return (this.db.prepare("SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=? ORDER BY fired_at DESC LIMIT 1")
+      .get(name) as any) ?? null;
   }
 
   fleetActivity(sinceIso: string): FleetActivity {

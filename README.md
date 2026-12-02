@@ -121,6 +121,40 @@ Each run writes `sync_completed` or `sync_failed` to the audit log (and emits a
 `github_sync` telemetry event), so a repo that stops syncing is visible.
 Manual `underwright github sync --repo o/n` is unchanged.
 
+Recurring activities run from inside the HTTP `serve` process, not external
+timers. Declare them in the policy `schedule` list. Each entry has a unique
+`name`, exactly one cadence, and an `action`. The cadence is either `cron`
+(five fields, UTC) or `interval` (seconds, or `"90s"`, `"10m"`, `"2h"`, `"1d"`,
+minimum 60s):
+
+```json
+"schedule": [
+  { "name": "daily-digest", "cron": "0 9 * * 1-5", "action": { "type": "digest", "to": "human", "since": "24h" } },
+  { "name": "build-check", "interval": "1h", "action": { "type": "job", "job": { "type": "build", "command": "npm run build" } } },
+  { "name": "groom", "interval": "6h", "action": { "type": "groom", "to": "triage" } },
+  { "name": "nodes", "interval": "15m", "action": { "type": "node_health", "to": "human" } }
+]
+```
+
+These are the action types:
+
+- `digest` sends the board digest to a mailbox.
+- `job` submits a queue job.
+- `node_task` submits a node job, deduplicated per slot.
+- `groom` reports open, unclaimed tasks that lack `ac_ids` or an estimate. A
+  registered `groom` hook can replace it.
+- `node_health` reports approved nodes that are not healthy.
+- `hook` runs a named hook passed to `serveHttp` as `deps.scheduleHooks`.
+
+`loadPolicy` validates the schedule and fails with every problem listed, for
+example `schedule[2] "nightly": hour field "25": values must be within 0-23`.
+Before an action runs, serve claims its slot in the `schedule_firings` table:
+an epoch-aligned interval window, or a cron minute. The `(name, slot)` key is
+unique, so restarts, overlapping ticks, and several servers sharing a database
+cannot fire a slot twice. Each firing writes `schedule/<name>` audit events
+`fired`, then `completed` or `failed`. Failed slots are not retried, and missed
+slots are not caught up after an outage.
+
 Tasks can declare `blocked_by: [task_ids]` in `create_task` or `update_task`.
 Updating this field replaces the dependency list; `[]` clears it, while omitting
 it preserves existing edges. Task reads, lists, and the board expose `blocked_by`,
