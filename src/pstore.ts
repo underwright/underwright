@@ -1010,6 +1010,8 @@ export class PgStore implements IStore {
     await this.sql`INSERT INTO events (entity_type, entity_id, action, actor, data) VALUES (${entityType},${entityId},${action},${actor},${this.sql.json(data as any)})`;
     const ev = outboxRecordFor(entityType, entityId, action, actor, data, new Date().toISOString());
     if (ev) {
+      if (ev.task_id === null && entityType === "job")
+        ev.task_id = (await this.sql<any[]>`SELECT task_id FROM jobs WHERE id=${entityId}`)[0]?.task_id ?? null;
       await this.sql`INSERT INTO outbox_events (event_id, event_type, entity_type, entity_id, task_id, actor, payload_json, created_at)
         VALUES (${ev.event_id},${ev.event_type},${ev.entity_type},${ev.entity_id},${ev.task_id},${ev.actor},${ev.payload_json},${ev.created_at})`;
     }

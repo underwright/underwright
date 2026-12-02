@@ -1184,6 +1184,8 @@ export class SqliteStore implements IStore {
       .run(entityType, entityId, action, actor, JSON.stringify(data), now);
     const ev = outboxRecordFor(entityType, entityId, action, actor, data, now);
     if (ev) {
+      if (ev.task_id === null && entityType === "job")
+        ev.task_id = (this.db.prepare("SELECT task_id FROM jobs WHERE id=?").get(entityId) as any)?.task_id ?? null;
       this.db.prepare(`INSERT INTO outbox_events (event_id, event_type, entity_type, entity_id, task_id, actor, payload_json, created_at)
         VALUES (?,?,?,?,?,?,?,?)`).run(ev.event_id, ev.event_type, ev.entity_type, ev.entity_id, ev.task_id, ev.actor, ev.payload_json, ev.created_at);
     }
