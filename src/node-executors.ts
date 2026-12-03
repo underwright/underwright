@@ -12,6 +12,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
+import { HARNESS_USAGE_PROFILES, extractAnyHarnessUsage, extractOmnigentSession, harvestOmnigentUsage } from './node-usage.js';
 
 export type { ExecutorHooks, HookSpec } from './node-hooks.js';
 
@@ -251,7 +252,19 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
       const tail = sep ? [sep, p.prompt] : [p.prompt];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
-      const args = [...modelArgs, ...(h.args ?? []), ...tail];
+      // gh-404: native harnesses with a usage-capture profile get their
+      // machine-output format injected when the operator has not already
+      // chosen one — the extractor restores the human-readable text as the
+      // job result, so nothing about the visible result regresses.
+      const execBase = h.executable.split('/').pop() ?? '';
+      const profile = HARNESS_USAGE_PROFILES[execBase];
+      const harnessArgs = [...(h.args ?? [])];
+      if (profile) {
+        const flag = profile.formatFlags[0];
+        const present = harnessArgs.some(a => a === flag || a.startsWith(flag + '='));
+        if (!present) harnessArgs.push(...profile.formatFlags);
+      }
+      const args = [...modelArgs, ...harnessArgs, ...tail];
       return { executable: h.executable, args, cwd: prep.cwd, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
     }
     case 'provision': {
@@ -424,6 +437,51 @@ async function executeWithHooks(task: NodeTask, plan: Plan, cfg: ExecutorConfig,
   return withHooks(result);
 }
 
+/**
+ * gh-404: attach token/cost usage to a launch-agent result. Two paths:
+ * native harness machine output (claude --output-format json envelope, codex
+ * exec --json JSONL) parsed out of the captured stdout, and omnigent-backed
+ * runs harvested with a usage-only session read. The human-readable result is
+ * preserved: when the output was a machine envelope, its own text becomes the
+ * job result. Nothing is fabricated — harnesses without a usage surface
+ * simply carry no `usage` key (docs/usage-capture.md gap matrix).
+ */
+async function withCapturedUsage(result: NodeResult, plan: Plan): Promise<NodeResult> {
+  const extra: Record<string, unknown> = {};
+  let usage: Record<string, unknown> | undefined;
+  let text = result.result;
+  const extracted = extractAnyHarnessUsage(result.result);
+  if (extracted?.usage) {
+    usage = { ...extracted.usage };
+    if (extracted.text) text = extracted.text;
+    extra.usage_parser = extracted.parser;
+  }
+  const execBase = plan.executable.split('/').pop() ?? '';
+  if (execBase === 'omni') {
+    const session = extractOmnigentSession(result.result);
+    if (session) {
+      extra.omnigent_session = session.slice(0, 256);
+      const args = plan.args;
+      const si = args.indexOf('--server');
+      const server = si !== -1 ? args[si + 1] : undefined;
+      if (server) {
+        const harvest = await harvestOmnigentUsage(server, session).catch((e): { session_id: string; usage?: undefined; error: string } => ({ session_id: session, error: String(e) }));
+        if (harvest.usage) {
+          usage = { ...harvest.usage };
+          extra.omnigent_session = harvest.session_id;
+        } else if (harvest.error) {
+          extra.omnigent_usage_error = String(harvest.error).slice(0, 200);
+        }
+      } else {
+        extra.omnigent_usage_error = 'no --server in harness args; usage-only read impossible';
+      }
+    }
+  }
+  if (!usage && !Object.keys(extra).length) return result;
+  const metadata = { ...(result.metadata ?? {}), ...(usage ? { usage } : {}), ...extra };
+  return { ...result, result: text, metadata };
+}
+
 export interface ExecutorRegistry {
   execute(task: NodeTask, signal?: AbortSignal): Promise<NodeResult>;
   /** Poll once, execute, finish. Returns false when idle. */
@@ -446,8 +504,9 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = task.worker;
-    if (!cfg.hooks) return runPlan(plan, cfg, signal);
-    return executeWithHooks(task, plan, cfg, signal);
+    const result = !cfg.hooks ? await runPlan(plan, cfg, signal) : await executeWithHooks(task, plan, cfg, signal);
+    if (task.type === 'launch-agent') return withCapturedUsage(result, plan);
+    return result;
   };
   return {
     execute,
