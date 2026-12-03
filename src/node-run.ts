@@ -357,7 +357,7 @@ export async function runNode(opts: {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
                 result_metadata: boundMetadata(finished.metadata),
               });
-              if (receipt.error) { if ([401, 409].includes(receipt.status)) sessionAbort.abort(); else throw new Error('finish failed'); }
+              if (receipt.error) { if (receipt.status === 401) sessionAbort.abort(); else if (receipt.status === 409) { /* stale/duplicate lease for this child only — invalidate it, do not abort the whole node session */ activeJobs.delete(job?.id); } else throw new Error('finish failed'); }
             } catch (error) {
               if (sessionAbort.signal.aborted) return;
               await backoff(error, sessionAbort.signal);
