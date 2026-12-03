@@ -1022,7 +1022,13 @@ export class PgStore implements IStore {
 
   static async connect(url: string) {
     const pw = pgPasswordProvider();
-    const sql = postgres(url, { max: 5, ...(pw ? { password: pw } : {}) });
+    // Notices (IF NOT EXISTS DDL fires one per object per connection) must not
+    // reach stdout: CLI commands print JSON there and consumers parse it.
+    const sql = postgres(url, {
+      max: 5,
+      onnotice: (n) => console.error("pg notice:", n.message ?? n),
+      ...(pw ? { password: pw } : {}),
+    });
     await sql.unsafe(DDL);
     await sql.unsafe(NODES_SCHEMA);
     await sql.unsafe(PG_JOBS_MIGRATION);
