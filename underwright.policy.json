@@ -139,6 +139,7 @@
     "enabled": true,
     "max_tasks_per_agent": 3,
     "idle_minutes": 15,
+    "sprint_boost": 0,
     "review": {
       "require_different_harness": true,
       "prefer_stronger": true
