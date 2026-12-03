@@ -338,7 +338,11 @@ export async function runNode(opts: {
         };
         const reap = async () => {
           while (!sessionAbort.signal.aborted) {
-            await sleep(reconcileMs, sessionAbort.signal).catch(() => undefined);
+            // Real sleepSignal, never the injectable test sleep: reconcile passes
+            // over an empty journal are microtask-only, so an instant fake sleep
+            // here starves the event loop outright — the abort itself can never
+            // be delivered. No test compresses the reconcile interval.
+            await sleepSignal(reconcileMs, sessionAbort.signal).catch(() => undefined);
             if (sessionAbort.signal.aborted) return;
             try {
               const entries = await reconciler.pass(activeJobs);
