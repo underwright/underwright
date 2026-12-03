@@ -51,6 +51,7 @@
     "dev": "tsc --watch",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
+    "test:pg": "vitest run test/store.test.ts test/dispatcher.test.ts test/dependencies.test.ts test/digest.test.ts test/lease-sweeper.test.ts test/speckit.test.ts test/webhook.test.ts test/node-postgres.test.ts --no-file-parallelism --reporter=default --reporter=json --outputFile.json=pg-results.json && node scripts/check-pg-ran.mjs pg-results.json",
     "report:coverage": "node scripts/report-coverage.mjs",
     "test:contract": "node scripts/test-contract.mjs",
     "depcruise": "depcruise --config .dependency-cruiser.cjs src"

@@ -270,6 +270,9 @@ for (const backend of ["sqlite", "postgres"] as const) {
         await flushNotifications();
 
         expect(received).toHaveLength(2);
+        // The two POSTs race; assert by event, not arrival order.
+        const order = ["task_completed", "claim_reclaimed"];
+        received.sort((a, b) => order.indexOf(a.body.event) - order.indexOf(b.body.event));
         expect(received[0].method).toBe("POST");
         expect(received[0].headers["content-type"]).toContain("application/json");
         expect(received[0].body).toMatchObject({
