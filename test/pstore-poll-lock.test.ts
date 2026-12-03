@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -385,6 +385,28 @@ describe("PgStore node poll lock ordering", () => {
     expect(PG_JOBS_MIGRATION).toContain("jobs_active_node_task");
     expect(PG_JOBS_MIGRATION).toContain("jobs_node_dispatch_recent_failures");
     expect(PG_JOBS_MIGRATION).toContain("jobs_node_task_finished");
+  });
+
+
+  it("backs off empty long-poll lease retries instead of hot-polling Postgres", async () => {
+    vi.useFakeTimers();
+    try {
+      const sql: any = () => Promise.resolve([]);
+      sql.unsafe = () => Promise.resolve([]);
+      sql.begin = async (work: any) => work(sql);
+      sql.json = (value: unknown) => value;
+      const store = new (PgStore as any)(sql);
+      let leases = 0;
+      store.leaseNodeJob = async () => { leases++; return { empty: true, status_code: 204 }; };
+
+      const pending = store.pollNodeJob("token", "session", 25);
+      await vi.advanceTimersByTimeAsync(25000);
+      const result = await pending;
+      expect(result.empty).toBe(true);
+      expect(leases).toBeLessThanOrEqual(10);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
 });
