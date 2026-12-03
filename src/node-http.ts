@@ -40,8 +40,10 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
   };
   if (!adminConfigured) { reply(503, { error: 'Configure UNDERWRIGHT_TOKEN before enrolling nodes or approving enrollment' }); return; }
   const allowPut = req.url === '/nodes/v1/capabilities' && req.method === 'PUT';
-  if (!allowPut && req.method !== 'POST') { reply(405, { error: 'POST required' }); return; }
-  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) { reply(415, { error: 'JSON required' }); return; }
+  // gh-299: the read-only job-status probe is the one GET on this surface.
+  const allowGet = /^\/nodes\/v1\/jobs\/job-[a-f0-9]{8}\/status$/.test(req.url ?? '') && req.method === 'GET';
+  if (!allowPut && !allowGet && req.method !== 'POST') { reply(405, { error: 'POST required' }); return; }
+  if (!allowGet && !/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) { reply(415, { error: 'JSON required' }); return; }
   const jobRoute = /^\/nodes\/v1\/jobs\//.test(req.url ?? '');
   const limit = jobRoute ? 400000 : 8192;
   const timeout = setTimeout(() => { reply(408, { error: 'request timeout' }); req.destroy(); }, 10000);
@@ -57,7 +59,8 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       chunks.push(buf);
     }
     clearTimeout(timeout);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const body = rawBody ? JSON.parse(rawBody) : {};
     let result: any;
     if (req.url === '/nodes/v1/enrollments') {
       result = await store.createNodeEnrollment(nodeEnrollmentSchema.parse(body));

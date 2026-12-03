@@ -51,19 +51,27 @@ export function processInfo(pid: number): ProcessInfo {
   } catch { return { alive: false, zombie: false }; }
 }
 
-/** Count members of a process group by scanning /proc (linux). */
+/** Count members of a process group by scanning /proc (linux). Scans are
+ *  memoized for 250ms: a reconciliation pass checks many entries at once and
+ *  must not rescan all of /proc per entry (gh-299 CI cost). */
+let groupScanCache: { at: number; counts: Map<number, number> } = { at: 0, counts: new Map() };
 export function groupMembers(pgid: number): number {
-  let count = 0;
-  try {
-    for (const entry of readdirSync('/proc')) {
-      if (!/^\d+$/.test(entry)) continue;
-      try {
-        const stat = readFileSync(`/proc/${entry}/stat`, 'utf8').split(') ')[1].split(' ');
-        if (Number(stat[2]) === pgid) count += 1;
-      } catch { /* racing exit */ }
-    }
-  } catch { /* non-linux or restricted /proc */ }
-  return count;
+  const now = Date.now();
+  if (now - groupScanCache.at > 250) {
+    const counts = new Map<number, number>();
+    try {
+      for (const entry of readdirSync('/proc')) {
+        if (!/^\d+$/.test(entry)) continue;
+        try {
+          const stat = readFileSync(`/proc/${entry}/stat`, 'utf8').split(') ')[1].split(' ');
+          const group = Number(stat[2]);
+          if (group) counts.set(group, (counts.get(group) ?? 0) + 1);
+        } catch { /* racing exit */ }
+      }
+    } catch { /* non-linux or restricted /proc */ }
+    groupScanCache = { at: now, counts };
+  }
+  return groupScanCache.counts.get(pgid) ?? 0;
 }
 
 /** gh-299: group-aware inspection — a dead leader with surviving group members
