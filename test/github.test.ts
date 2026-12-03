@@ -5,9 +5,12 @@ import {
   syncPRs,
   checkPRGate,
   postEvidenceComment,
+  mirrorEvidenceComment,
+  mirrorEvidenceForTask,
   linkPR,
   evidencePack,
   autoMergePR,
+  EVIDENCE_MIRROR_MARKER_PREFIX,
 } from "../src/github.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 
@@ -221,6 +224,7 @@ describe("evidence-comment: postEvidenceComment", () => {
     let postedCmd = "";
     let postedInput = "";
     const runner = (cmd: string, input?: string) => {
+      if (cmd.includes("api repos/org/repo/issues/60/comments --paginate")) return [];
       postedCmd = cmd;
       postedInput = input ?? "";
       return "";
@@ -242,6 +246,98 @@ describe("evidence-comment: postEvidenceComment", () => {
   });
 });
 
+
+describe("gh-311: evidence mirror", () => {
+  it("mirror-comment-full-substance: mirror comment includes full evidence substance", async () => {
+    store.createTask({
+      id: "gh-311-substance",
+      title: "Mirror substance",
+      spec_ref: "https://github.com/org/repo/issues/311",
+      ac_ids: ["mirror-comment-full-substance"],
+    });
+    const longOutput = "line\\n".repeat(400);
+    store.reportEvidence({
+      task_id: "gh-311-substance",
+      agent_id: "agent-1",
+      kind: "test_run",
+      command: "npm test -- --run",
+      exit_code: 0,
+      output: longOutput,
+      ac_ids: ["mirror-comment-full-substance"],
+    });
+
+    const calls: { cmd: string; input?: string }[] = [];
+    const runner = (cmd: string, input?: string) => {
+      calls.push({ cmd, input });
+      if (cmd.includes("comments --paginate")) return [];
+      return {};
+    };
+    const res = await mirrorEvidenceComment(store, "org/repo", "gh-311-substance", { runner });
+    expect(res).toMatchObject({ posted: "issue#311", created: true });
+    const post = calls.find((c) => c.cmd.includes("/issues/311/comments --input -"));
+    expect(post).toBeDefined();
+    const body = JSON.parse(post!.input ?? "{}").body as string;
+    expect(body).toContain(`<!-- ${EVIDENCE_MIRROR_MARKER_PREFIX}gh-311-substance -->`);
+    expect(body).toContain("**test_run** by agent-1");
+    expect(body).toContain("`npm test -- --run`");
+    expect(body).toContain("exit_code: 0");
+    expect(body).toContain("`mirror-comment-full-substance`");
+    expect(body).toContain("line");
+    expect(body.length).toBeGreaterThan(1200);
+  });
+
+  it("ledger-write-survives-github-down: reportEvidence succeeds and mirror failure is isolated", async () => {
+    store.createTask({
+      id: "gh-311-down",
+      title: "GH down",
+      spec_ref: "https://github.com/org/repo/issues/311",
+      ac_ids: ["ledger-write-survives-github-down"],
+    });
+    (store as any).evidenceMirror = async (taskId: string) => {
+      return mirrorEvidenceForTask(store, taskId, {
+        runner: () => { throw new Error("GitHub unreachable"); },
+      });
+    };
+
+    const res = store.reportEvidence({
+      task_id: "gh-311-down",
+      agent_id: "agent-1",
+      kind: "test_run",
+      command: "npm test",
+      exit_code: 0,
+      output: "ok",
+      ac_ids: ["ledger-write-survives-github-down"],
+    });
+    expect(res).toHaveProperty("id");
+    expect(res).not.toHaveProperty("error");
+    await new Promise((r) => setTimeout(r, 20));
+    const ev = store.getEvidence("gh-311-down");
+    expect(ev).toHaveLength(1);
+    expect(JSON.parse(ev[0].ac_ids)).toContain("ledger-write-survives-github-down");
+  });
+
+  it("mirror-idempotent-no-duplicates: second mirror updates existing marker comment", async () => {
+    store.createTask({
+      id: "gh-311-idem",
+      title: "Idempotent mirror",
+      spec_ref: "https://github.com/org/repo/issues/311",
+      ac_ids: ["mirror-idempotent-no-duplicates"],
+    });
+    store.reportEvidence({ task_id: "gh-311-idem", agent_id: "a", kind: "test_run", command: "npm test", exit_code: 0, output: "first" });
+    const calls: { cmd: string; input?: string }[] = [];
+    const runner = (cmd: string, input?: string) => {
+      calls.push({ cmd, input });
+      if (cmd.includes("comments --paginate")) return [{ id: 99, body: `<!-- ${EVIDENCE_MIRROR_MARKER_PREFIX}gh-311-idem --> old` }];
+      return {};
+    };
+    const res = await mirrorEvidenceComment(store, "org/repo", "gh-311-idem", { runner });
+    expect(res).toMatchObject({ posted: "issue#311", updated: true, comment_id: 99 });
+    expect(calls.filter((c) => c.cmd.includes("issues/311/comments --input -")).length).toBe(0);
+    const patch = calls.find((c) => c.cmd.includes("issues/comments/99 -X PATCH"));
+    expect(patch).toBeDefined();
+    expect(JSON.parse(patch!.input ?? "{}").body).toContain("first");
+  });
+});
 describe("automerge: PR green + independent review -> merge to main", () => {
   const greenRollup = {
     statusCheckRollup: [

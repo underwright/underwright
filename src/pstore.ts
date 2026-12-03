@@ -164,6 +164,8 @@ export class PgStore implements IStore {
   private lastDispatchAttempt = new Map<string, number>();
   private lastPollWrite = new Map<string, number>();
   private lastJobSweep = 0;
+  /** gh-311: best-effort post-commit evidence mirror hook; never blocks ledger writes. */
+  public evidenceMirror?: (taskId: string) => void | Promise<void>;
 
   private async nodeTransaction(work: (s: PgStore) => Promise<any>): Promise<any> {
     return this.sql.begin(async sql => {
@@ -1551,7 +1553,13 @@ export class PgStore implements IStore {
 
   async reportEvidence(a: { task_id: string; agent_id: string; kind: string; command?: string; exit_code?: number; output?: string; ac_ids?: string[] }) {
     if (!EVIDENCE_KINDS.includes(a.kind)) return { error: `unknown evidence kind ${a.kind}` };
-    return this.atomic(tx => tx.reportEvidenceAtomic(a));
+    const res = await this.atomic(tx => tx.reportEvidenceAtomic(a));
+    if (!(res as any)?.error && this.evidenceMirror) {
+      void Promise.resolve(this.evidenceMirror(a.task_id)).catch((e) => {
+        console.error(`[underwright] evidence mirror failed for ${a.task_id}:`, e?.message ?? e);
+      });
+    }
+    return res;
   }
 
   private async reportEvidenceAtomic(a: { task_id: string; agent_id: string; kind: string; command?: string; exit_code?: number; output?: string; ac_ids?: string[] }) {
