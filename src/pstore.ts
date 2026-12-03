@@ -915,8 +915,18 @@ export class PgStore implements IStore {
     const now = new Date().toISOString();
     const taskRow = (await this.nodeQuery("SELECT status, type, estimate, ac_ids, spec_ref, review_kind FROM tasks WHERE id=?", [selection.task.id]))[0];
     if (!taskRow || (taskRow.status !== "open" && taskRow.status !== "claimed")) return false;
+    const jsonInputEqual = (a: unknown, b: unknown) => {
+      const normalize = (value: unknown) => {
+        if (typeof value === "string") {
+          try { return JSON.parse(value); } catch { return value; }
+        }
+        return value ?? null;
+      };
+      return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
+    };
     for (const key of ["type", "estimate", "ac_ids", "spec_ref", "review_kind"] as const) {
-      if ((taskRow[key] ?? null) !== (selection.task[key] ?? null)) return false;
+      const same = key === "ac_ids" ? jsonInputEqual(taskRow[key], selection.task[key]) : (taskRow[key] ?? null) === (selection.task[key] ?? null);
+      if (!same) return false;
     }
 
     const claim = ((await this.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [selection.task.id, now])) as any[])[0];

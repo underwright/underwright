@@ -274,6 +274,8 @@ CREATE INDEX IF NOT EXISTS jobs_active_node_task ON jobs(task_id)
   WHERE type='node' AND status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS jobs_node_dispatch_recent_failures ON jobs(target_node_id, finished_at)
   WHERE type='node' AND status='failed' AND substr(dedupe_key,1,9)='dispatch:';
+CREATE INDEX IF NOT EXISTS jobs_node_task_finished ON jobs(task_id, finished_at)
+  WHERE type='node' AND status IN ('failed','done');
 UPDATE jobs SET status='queued' WHERE status='running' AND lease_expires IS NULL AND type <> 'node';
 `;
 

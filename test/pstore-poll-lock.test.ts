@@ -150,7 +150,7 @@ describe("PgStore node poll lock ordering", () => {
     };
     const sql: any = () => Promise.resolve([]);
     sql.unsafe = (query: string) => {
-      if (query.includes("SELECT status, type, estimate")) return Promise.resolve([{ status: "open", type: "feature", estimate: "M", ac_ids: '["ac"]', spec_ref: "https://github.com/underwright/underwright/issues/1", review_kind: null }]);
+      if (query.includes("SELECT status, type, estimate")) return Promise.resolve([{ status: "open", type: "feature", estimate: "M", ac_ids: ["ac"], spec_ref: "https://github.com/underwright/underwright/issues/1", review_kind: null }]);
       if (query.includes("substr(dedupe_key,1,9)='dispatch:' AND status='failed'")) return Promise.resolve([{ agent_id: "claude@n1" }]);
       if (query.includes("INSERT INTO jobs")) return Promise.resolve([{ id: "job-fallback" }]);
       return Promise.resolve([]);
@@ -159,7 +159,7 @@ describe("PgStore node poll lock ordering", () => {
     const store = new (PgStore as any)(sql);
     const selection = {
       id: "job-fallback",
-      task: { id: "t-fallback", title: "fallback", type: "feature", estimate: "M", ac_ids: '["ac"]', spec_ref: "https://github.com/underwright/underwright/issues/1", priority: 2, updated_at: new Date().toISOString() },
+      task: { id: "t-fallback", title: "fallback", type: "feature", estimate: "M", ac_ids: ["ac"], spec_ref: "https://github.com/underwright/underwright/issues/1", priority: 2, updated_at: new Date().toISOString() },
       match: { task: null, workspace: "underwright", harness: "codex", agent_id: "codex@n1", tier: "standard" },
       spec: { version: 1, kind: "launch-agent", workspace_id: "underwright", payload: { workspace_id: "underwright", harness: "codex", prompt: "x" } },
     };
@@ -384,6 +384,7 @@ describe("PgStore node poll lock ordering", () => {
   it("defines index support for locked dispatch revalidation lookups", () => {
     expect(PG_JOBS_MIGRATION).toContain("jobs_active_node_task");
     expect(PG_JOBS_MIGRATION).toContain("jobs_node_dispatch_recent_failures");
+    expect(PG_JOBS_MIGRATION).toContain("jobs_node_task_finished");
   });
 
 });
