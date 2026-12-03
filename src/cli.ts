@@ -194,12 +194,14 @@ switch (cmd) {
   case "service": {
     // underwright service install [serve|node|run|runner] [--http H:P] [--config FILE]
     //   [--url URL] [--host NAME] [--agent-id ID]
-    //   [--name N] [--system] [--run-as USER] [--env-file PATH] [--no-start]
+    //   [--name N] [--system] [--run-as USER] [--env-file PATH] [--no-start] [--check]
+    //   Install refuses when the same unit exists in the other scope (gh-284);
+    //   --check runs only that preflight. status reports both scopes and exits 1 on a duplicate.
     // underwright service status|uninstall|print [target] [--name N] [--system]
     const sub = args[0];
     const target = (args[1] && !args[1].startsWith("--") ? args[1] : "serve") as ServiceTarget;
     if (!["install", "uninstall", "status", "print"].includes(sub ?? "") || !["serve", "node", "run", "runner"].includes(target)) {
-      console.error("usage: underwright service install [serve|node|run|runner] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--name N] [--system] [--run-as USER] [--env-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner] [--name N] [--system]");
+      console.error("usage: underwright service install [serve|node|run|runner] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--name N] [--system] [--run-as USER] [--env-file PATH] [--entrypoint CLI_JS] [--no-start] [--check]\n       underwright service status|uninstall|print [serve|node|run|runner] [--name N] [--system]");
       process.exit(1);
     }
     const report = (r: ServiceResult) => {
@@ -209,7 +211,12 @@ switch (cmd) {
     };
     try {
       const base = { target, name: flag("name"), system: args.includes("--system") };
-      if (sub === "status") console.log(JSON.stringify(serviceStatus(base), null, 2));
+      if (sub === "status") {
+        const status = serviceStatus(base);
+        console.log(JSON.stringify(status, null, 2));
+        for (const w of status.warnings) console.error(`warning: ${w}`);
+        if (status.duplicate) process.exitCode = 1;
+      }
       else if (sub === "uninstall") report(uninstallService(base));
       else {
         const config = flag("config");
@@ -227,6 +234,7 @@ switch (cmd) {
           envFile: flag("env-file"),
           entrypoint,
           start: !args.includes("--no-start"),
+          check: args.includes("--check"),
           environment: target === "node" || target === "runner" ? undefined : { UNDERWRIGHT_DB: resolve(dbPath) },
         };
         if (sub === "print") process.stdout.write(renderUnit(opts));
@@ -395,8 +403,9 @@ Usage:
                                  [--config FILE] (default ~/.config/underwright/node-executors.json).
   underwright service install    Install a systemd unit for autostart on reboot:
                                  [serve|node|run|runner] [--http H:P] [--config FILE]
-                                 [--url URL] [--system] [--no-start].
-                                 status/uninstall/print too.
+                                 [--url URL] [--system] [--no-start] [--check].
+                                 Refuses if the unit exists in the other scope; --check = preflight only.
+                                 status (both scopes, exit 1 on duplicate)/uninstall/print too.
   underwright board              Print the task board.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
   underwright create             Create a task, optionally from a template (--template feature).
