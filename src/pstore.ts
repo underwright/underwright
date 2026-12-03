@@ -6,7 +6,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -157,11 +157,25 @@ CREATE INDEX IF NOT EXISTS artifacts_search ON artifacts USING gin(to_tsvector('
 
 const EVIDENCE_KINDS = ["test_run","ci_check","review","coverage","deploy","contract_test","security_scan","smoke_test","mutation"];
 
+type PullThroughSelection = {
+  id: string;
+  task: DispatchTask;
+  match: DispatchMatch;
+  spec: unknown;
+};
+
+type PullThroughMatch = DispatchMeta & {
+  formed: boolean;
+  selection?: PullThroughSelection;
+};
+
 /** Postgres control-plane store — also works against Databricks Lakebase
  *  (managed Postgres) unchanged: point DATABASE_URL at the instance. */
 export class PgStore implements IStore {
   private sql: postgres.Sql;
   private lastDispatchAttempt = new Map<string, number>();
+  private lastDispatchPreflight = new Map<string, number>();
+  private dispatchInFlight = new Set<string>();
   private lastPollWrite = new Map<string, number>();
   private lastJobSweep = 0;
 
@@ -640,12 +654,59 @@ export class PgStore implements IStore {
     });
   }
 
-  private async leaseNodeJob(token: string, sessionId: string, exclude: string[] = []) {
+  private async leaseNodeJob(token: string, sessionId: string, exclude: string[] = [], seededDispatchMeta?: PullThroughMatch): Promise<any> {
     const lastSweep = this.lastJobSweep ?? 0;
     if (Date.now() - lastSweep >= 1000) { this.lastJobSweep = Date.now(); await this.sweepExpiredNodeJobs(); }
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
-    return this.sql.begin(async sql => {
+
+    const maxConcurrencyOf = (node: any) => {
+      let maxConcurrency = 1;
+      try {
+        const capsJson = typeof node.capabilities_json === "string" ? JSON.parse(node.capabilities_json) : (node.capabilities_json ?? {});
+        const advertised = Number(capsJson.max_concurrency);
+        if (Number.isFinite(advertised)) maxConcurrency = Math.max(1, Math.min(8, Math.floor(advertised)));
+      } catch { /* default 1 */ }
+      return maxConcurrency;
+    };
+
+    // gh-417: pull-through matching is read-heavy on network Postgres. Run it
+    // outside the lease transaction/node row lock so it cannot block heartbeats
+    // or capability writes; the transaction below rechecks everything before leasing.
+    let dispatchMeta: PullThroughMatch | undefined = seededDispatchMeta;
+    const throttleMs = Number(process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS ?? NODE_DISPATCH_THROTTLE_MS);
+    const lastMatch = this.lastDispatchAttempt.get(principal.node_id) ?? 0;
+    const lastPreflight = this.lastDispatchPreflight.get(principal.node_id) ?? 0;
+    if (!dispatchMeta?.selection && Date.now() - lastMatch >= throttleMs && Date.now() - lastPreflight >= throttleMs && !this.dispatchInFlight.has(principal.node_id)) {
+      this.lastDispatchPreflight.set(principal.node_id, Date.now());
+      const preNode = (await this.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=?", [principal.node_id]))[0];
+      if (preNode && (preNode.state === "approved" || preNode.state === "draining")) {
+        const preRunning = (await this.nodeQuery(
+          "SELECT id, session_id FROM jobs WHERE type='node' AND target_node_id=? AND status='running' AND lease_expires>now()",
+          [principal.node_id],
+        )) as any[];
+        const preHeld = preRunning.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
+        const preQueued = preRunning.length < maxConcurrencyOf(preNode)
+          ? (await this.nodeQuery("SELECT id FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1", [principal.node_id]))[0]
+          : undefined;
+        // Recheck after the awaits: overlapping poll slots must not both enter
+        // a full match because both read the pre-cooldown timestamp.
+        const currentLastMatch = this.lastDispatchAttempt.get(principal.node_id) ?? 0;
+        if (!preHeld && !preQueued && preRunning.length < maxConcurrencyOf(preNode) && Date.now() - currentLastMatch >= throttleMs && !this.dispatchInFlight.has(principal.node_id)) {
+          this.dispatchInFlight.add(principal.node_id);
+          try {
+            this.lastDispatchAttempt.set(principal.node_id, Date.now());
+            dispatchMeta = await this.matchForNode(principal.node_id, preNode);
+          } finally {
+            this.dispatchInFlight.delete(principal.node_id);
+          }
+        }
+      }
+    }
+
+    let lockedFreeCapacity = false;
+    let lockedNode: any;
+    const leaseResult: any = await this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
       const lastPollWrite = this.lastPollWrite.get(principal.node_id) ?? 0;
       if (Date.now() - lastPollWrite >= 1000) {
@@ -653,46 +714,40 @@ export class PgStore implements IStore {
         await s.nodeQuery("UPDATE nodes SET last_seen_at=now(), last_poll_at=now() WHERE id=?", [principal.node_id]);
       }
       // gh-251: lock the node row unconditionally before counting running jobs.
-      // Locking only the running-job rows does not stop a concurrent poll from
-      // leasing a new row — two slots under READ COMMITTED both count
-      // running<max and SKIP LOCKED hands each a different queued row. The
-      // node row lock serializes the whole capacity check + lease (and the
-      // pull-through dispatchToNode below) per node; the throttled
-      // last_poll_at write above no longer provides that serialization.
-      const node = (await s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=? FOR UPDATE", [principal.node_id]))[0];
+      // The lock now covers only the short authoritative recheck + lease; the
+      // expensive pull-through match already happened outside the transaction.
+      const node = (await s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state, session_epoch, session_expires_at FROM nodes WHERE id=? FOR UPDATE", [principal.node_id]))[0];
       if (!node || (node.state !== "approved" && node.state !== "draining")) return nodeError();
+      const sessionExpires = node.session_expires_at ? Date.parse(String(node.session_expires_at)) : NaN;
+      if (node.session_epoch !== sessionId || !Number.isFinite(sessionExpires) || sessionExpires <= Date.now()) return nodeError();
       // gh-91: capacity is the node's attested max_concurrency, not 1.
       const running = (await s.nodeQuery(
         "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='running' AND lease_expires>now() FOR UPDATE",
         [principal.node_id],
       )) as any[];
-      let maxConcurrency = 1;
-      try {
-        const capsJson = typeof node.capabilities_json === "string" ? JSON.parse(node.capabilities_json) : (node.capabilities_json ?? {});
-        const advertised = Number(capsJson.max_concurrency);
-        if (Number.isFinite(advertised)) maxConcurrency = Math.max(1, Math.min(8, Math.floor(advertised)));
-      } catch { /* default 1 */ }
+      const maxConcurrency = maxConcurrencyOf(node);
       const held = running.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
       // gh-250: re-deliver the held job before leasing new work (see SqliteStore).
       if (held) return publicNodeJob(held);
       const queuedSql =
         "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED";
       let queued = running.length < maxConcurrency ? (await s.nodeQuery(queuedSql, [principal.node_id]))[0] : undefined;
-      // Throttle pull-through matching (same reason as SqliteStore): the ~50ms
-      // poll retry loop must not run full dispatchToNode every iteration.
-      const throttleMs = Number(process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS ?? NODE_DISPATCH_THROTTLE_MS);
-      const lastMatch = this.lastDispatchAttempt.get(principal.node_id) ?? 0;
-      if (!queued && running.length < maxConcurrency && Date.now() - lastMatch >= throttleMs) {
-        // gh-126 pull-through dispatch: match eligible tasks to this node.
-        this.lastDispatchAttempt.set(principal.node_id, Date.now());
-        const meta = await s.dispatchToNode(principal.node_id, node);
-        if (meta.formed) queued = (await s.nodeQuery(queuedSql, [principal.node_id]))[0];
-        if (!queued) {
-          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(meta) });
-          return { empty: true, status_code: 204, match: meta };
-        }
+      if (!queued && running.length < maxConcurrency && dispatchMeta?.selection) {
+        const inserted = await s.insertMatchedDispatch(principal.node_id, node, dispatchMeta.selection);
+        if (inserted) {
+          dispatchMeta.formed = true;
+          queued = (await s.nodeQuery(queuedSql, [principal.node_id]))[0];
+        } else dispatchMeta.formed = false;
       }
-      if (!queued) return { empty: true, status_code: 204 };
+      if (!queued) {
+        lockedFreeCapacity = running.length < maxConcurrency;
+        lockedNode = node;
+        if (dispatchMeta) {
+          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(dispatchMeta) });
+          return { empty: true, status_code: 204, match: dispatchMeta };
+        }
+        return { empty: true, status_code: 204 };
+      }
       let spec: any = queued.node_spec;
       if (typeof spec === "string") { try { spec = JSON.parse(spec); } catch { spec = {}; } }
       const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json) : node.policy_json;
@@ -718,11 +773,37 @@ export class PgStore implements IStore {
       await s.log("job", queued.id, "started", principal.node_id, { attempt_id, lease_expires });
       return publicNodeJob(updated[0]);
     });
+    if (dispatchMeta?.formed && dispatchMeta.selection) {
+      telemetry().event("dispatch.formed", {
+        node_id: principal.node_id, job_id: dispatchMeta.selection.id, task_id: dispatchMeta.selection.task.id,
+        harness: dispatchMeta.selection.match.harness, tier: dispatchMeta.selection.match.tier,
+        model: dispatchMeta.selection.match.model ?? null, workspace: dispatchMeta.selection.match.workspace,
+      });
+    }
+    // A preflight can legitimately see the node busy, then the short locked
+    // transaction can observe a just-finished job. Do not wait a full dispatch
+    // cooldown in that case: match once here, outside the released lock, then
+    // re-enter the authoritative lease path with the selection.
+    const currentLastMatch = this.lastDispatchAttempt.get(principal.node_id) ?? 0;
+    if (!seededDispatchMeta && leaseResult?.empty && lockedFreeCapacity && lockedNode && !dispatchMeta &&
+        Date.now() - currentLastMatch >= throttleMs && !this.dispatchInFlight.has(principal.node_id)) {
+      this.dispatchInFlight.add(principal.node_id);
+      let retryMeta: PullThroughMatch | undefined;
+      try {
+        this.lastDispatchAttempt.set(principal.node_id, Date.now());
+        retryMeta = await this.matchForNode(principal.node_id, lockedNode);
+      } finally {
+        this.dispatchInFlight.delete(principal.node_id);
+      }
+      if (retryMeta?.selection) return this.leaseNodeJob(token, sessionId, exclude, retryMeta);
+      if (leaseResult && typeof leaseResult === "object") return { ...leaseResult, match: retryMeta };
+    }
+    return leaseResult;
   }
 
   /** gh-126 pull-through dispatch — pg twin of SqliteStore.dispatchToNode.
    *  Postgres `?` placeholders translate to $n in nodeQuery. */
-  private async dispatchToNode(nodeId: string, node: any): Promise<DispatchMeta & { formed: boolean }> {
+  private async matchForNode(nodeId: string, node: any): Promise<PullThroughMatch> {
     const span = telemetry().span("dispatch.match", { node_id: nodeId, node: node.name ?? nodeId });
     const meta: DispatchMeta & { formed: boolean } = { formed: false, eligible: 0, considered: 0, skipped: {} };
     const dispatch = getDispatchPolicy();
@@ -769,7 +850,7 @@ export class PgStore implements IStore {
     const now = new Date().toISOString();
     const avoid = new Set(
       ((await this.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
@@ -817,23 +898,91 @@ export class PgStore implements IStore {
         resumeContext: resumeRow?.content,
         timeoutSeconds: launchTimeoutSeconds(task.estimate),
       });
-      try {
-        await this.nodeQuery(
-          `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key)
-           VALUES (?,?,?,'node','',?,?,'dispatch:'||?)`,
-          [id, task.id, m.agent_id, nodeId, JSON.stringify(spec), task.id],
-        );
-      } catch { skip("live_job"); continue; }
-      await this.log("job", id, "submitted", "dispatch", {
-        type: "node", via: "pull-through", target_node_id: nodeId, task_id: task.id,
-        harness: m.harness, tier: m.tier, model: m.model ?? null, workspace: m.workspace,
-      });
-      meta.formed = true;
-      span.end("ok", undefined, { ...matchAttrs(meta), task_id: task.id, harness: m.harness, tier: m.tier, model: m.model ?? null, job_id: id });
-      return meta;
+      // A selected candidate is not a formed job until the locked insertion
+      // commits. Report selection here; lease marks meta.formed after insert.
+      span.end("ok", undefined, { ...matchAttrs(meta), selected: true, task_id: task.id, harness: m.harness, tier: m.tier, model: m.model ?? null, candidate_job_id: id });
+      return { ...meta, selection: { id, task, match: m, spec } };
     }
     span.end("ok", undefined, matchAttrs(meta));
     return meta;
+  }
+
+  /** Validate a pull-through match against fresh locked node state, then commit
+   *  job + audit/outbox in the caller's short lease transaction. The expensive
+   *  candidate search happened outside the transaction; only this bounded
+   *  revalidation/insertion runs under the node row lock. */
+  private async insertMatchedDispatch(nodeId: string, node: any, selection: PullThroughSelection): Promise<boolean> {
+    const now = new Date().toISOString();
+    const taskRow = (await this.nodeQuery("SELECT status, type, estimate, ac_ids, spec_ref, review_kind FROM tasks WHERE id=?", [selection.task.id]))[0];
+    if (!taskRow || (taskRow.status !== "open" && taskRow.status !== "claimed")) return false;
+    const jsonInputEqual = (a: unknown, b: unknown) => {
+      const normalize = (value: unknown) => {
+        if (typeof value === "string") {
+          try { return JSON.parse(value); } catch { return value; }
+        }
+        return value ?? null;
+      };
+      return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
+    };
+    for (const key of ["type", "estimate", "ac_ids", "spec_ref", "review_kind"] as const) {
+      const same = key === "ac_ids" ? jsonInputEqual(taskRow[key], selection.task[key]) : (taskRow[key] ?? null) === (selection.task[key] ?? null);
+      if (!same) return false;
+    }
+
+    const claim = ((await this.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [selection.task.id, now])) as any[])[0];
+    if (claim && claim.agent_id !== selection.match.agent_id) return false;
+
+    const depSatisfied = taskRow.type === "review" ? "('done','in_review')" : "('done')";
+    if ((await this.nodeQuery(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [selection.task.id]))[0]) return false;
+    if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND status IN ('queued','running') LIMIT 1", [selection.task.id]))[0]) return false;
+    if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND finished_at > now() - interval '5 minutes' LIMIT 1", [selection.task.id, `dispatch:${selection.task.id}`]))[0]) return false;
+
+    // Re-run the one-candidate placement against the locked node row and fresh
+    // observed quota/health. This is bounded constant work, unlike the candidate search.
+    const dispatch = getDispatchPolicy();
+    if (!dispatch.enabled) return false;
+    if (dispatch.review_wip_limit > 0 && taskRow.type !== "review") {
+      const inReview = Number(((await this.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'")) as any[])[0]?.c ?? 0);
+      if (inReview > dispatch.review_wip_limit) return false;
+    }
+    const routing = getModelRouting();
+    const observed = await this.observedExhaustedProviders();
+    for (const [h, st] of await this.observedBrokenHarnesses(nodeId)) observed.set(h, st);
+    const capsJson = mergeObservedQuota(
+      typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {}),
+      observed,
+    );
+    const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json || "{}") : node.policy_json;
+    const matchDispatch = claim
+      ? { ...dispatch, harness_order: [claim.agent_id.split("@")[0]], free_fallback: [] }
+      : dispatch;
+    const avoid = new Set(
+      ((await this.nodeQuery(
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
+        [nodeId],
+      )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
+    );
+    const fresh = matchTaskToNode(selection.task, {
+      name: node.name ?? nodeId,
+      policy,
+      capabilitiesJson: capsJson,
+      capabilitiesObservedAt: node.capabilities_observed_at,
+    }, matchDispatch, routing, Date.parse(now), avoid);
+    if (!("match" in fresh) || fresh.match.agent_id !== selection.match.agent_id || fresh.match.workspace !== selection.match.workspace) return false;
+    if (fresh.match.model !== selection.match.model || fresh.match.model_flag !== selection.match.model_flag) return false;
+
+    const inserted = await this.nodeQuery(
+      `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key)
+       VALUES (?,?,?,'node','',?,?,'dispatch:'||?)
+       ON CONFLICT DO NOTHING RETURNING id`,
+      [selection.id, selection.task.id, selection.match.agent_id, nodeId, JSON.stringify(selection.spec), selection.task.id],
+    );
+    if (!inserted.length) return false;
+    await this.log("job", selection.id, "submitted", "dispatch", {
+      type: "node", via: "pull-through", target_node_id: nodeId, task_id: selection.task.id,
+      harness: selection.match.harness, tier: selection.match.tier, model: selection.match.model ?? null, workspace: selection.match.workspace,
+    });
+    return true;
   }
 
   async pollNodeJob(token: string, sessionId: string, waitSeconds = 0, signal?: AbortSignal, exclude: string[] = []) {
