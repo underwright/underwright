@@ -37,6 +37,7 @@ const TOKEN = opt('token', process.env.UNDERWRIGHT_TOKEN);
 // reported as EXCEPTION rows (and FAIL in --strict) instead of silently dropped.
 const EXCEPTIONS = [
   { match: n => n.id.startsWith('node-f236eaad'), why: 'minipc node daemon: no remote deploy path (ssh refused; run-script approves only "smoke"; configure-node not permitted; no harnesses)' },
+  { match: n => n.id.startsWith('node-d2203bfa'), why: 'alandennis node daemon: serves from dirty ~/code/underwright checkout — skipped per no-dirty-overwrite rule (see exceptions-rollback artifact)' },
   { match: n => n.liveness !== 'online', why: 'offline — not a confirmed reachable host' },
   { match: n => n.state !== 'approved', why: 'not approved' },
 ];
