@@ -187,6 +187,16 @@ task repo parsed from `spec_ref`), `default_workspace`, and `harness_order`
 preference. `submit_node_task`/`submit_job` remain valid producers —
 pre-queued jobs are always leased first.
 
+Workspace ids are logical fleet capabilities, not local directory names.
+Every `dispatch.workspaces` value must be present in at least one approved
+node's `policy.workspace_ids`, and that node's `node-executors.json` must
+resolve the same id to a clone of the project. Local paths may differ by
+machine, but the id and project meaning must not. When adding or renaming a
+workspace, align the central dispatch mapping, node policies, and executor
+configs together; otherwise pull-through dispatch skips otherwise ready work
+as `no_workspace`. Use empty-poll `match.skipped` metadata as the operational
+validation signal.
+
 ### 5. Work — claim, context, build ✅
 
 The agent claims (lease, not flag — renews, expires, gets reclaimed),

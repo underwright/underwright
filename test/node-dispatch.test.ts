@@ -120,6 +120,22 @@ it("poll forms a launch-agent job from an eligible task on an empty queue", asyn
   expect(again.match.skipped.live_job).toBe(1);
 });
 
+it("gh-424: pull-through dispatch treats an active legacy agent job as live work", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task());
+  store.nodeQuery(
+    `INSERT INTO jobs (id,task_id,agent_id,type,command,runner_id,dedupe_key)
+     VALUES (?,?,?,'agent','',?,?)`,
+    ["job-legacy-live", t.id, "local-runner", "local-runner", `manual:${t.id}`],
+  );
+
+  const polled = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(polled.empty).toBe(true);
+  expect(polled.match.skipped.live_job).toBe(1);
+});
+
 it("gh-348: the jobs schema rejects a second active dispatch job for one task across nodes", async () => {
   const { store } = fixture();
   const t = await store.createTask(task());
