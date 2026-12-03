@@ -3,7 +3,8 @@ import { BUILD_INFO } from "./build-info.js";
 import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult } from './node-executors.js';
 import { applyNodeConfig } from './node-config.js';
 import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE } from './node-protocol.js';
-import { AttemptJournal, processStart } from './node-journal.js';
+import { AttemptJournal, processStart, processInfo, processInfoGroup, processSessionIds } from './node-journal.js';
+import { Reconciler, reconcileMetrics, DEFAULT_RECONCILE, type ClassifiedEntry } from './node-reconcile.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { join } from "node:path";
@@ -47,7 +48,7 @@ async function nodeCall(cred: NodeCredential, path: string, body: unknown, metho
       "x-underwright-node-id": cred.node_id,
       "x-underwright-node-build": BUILD_INFO.build_time ?? "unstamped",
     },
-    body: JSON.stringify(body),
+    ...(method === 'GET' || method === 'HEAD' ? {} : { body: JSON.stringify(body) }),
     signal: controller.signal,
   });
   if (res.status === 204) return { empty: true, status: 204 };
@@ -131,9 +132,36 @@ export async function runNode(opts: {
   let journal: AttemptJournal;
   try { journal = new AttemptJournal(join(dir, 'attempts')); journal.reconcile(); }
   catch (error) { release(); throw error; }
+  // gh-299: job→process reconciliation. Dry-run unless the operator opts in —
+  // classification/audit/metrics always run, signals only in enforce mode.
+  const reapMode = (process.env.UNDERWRIGHT_REAP_MODE ?? 'dry-run') === 'enforce' ? 'enforce' as const : 'dry-run' as const;
+  const reconcileOpts = {
+    ...DEFAULT_RECONCILE,
+    mode: reapMode,
+    graceMs: Number(process.env.UNDERWRIGHT_REAP_GRACE_MS) || DEFAULT_RECONCILE.graceMs,
+    killGraceMs: Number(process.env.UNDERWRIGHT_REAP_KILL_GRACE_MS) || DEFAULT_RECONCILE.killGraceMs,
+    hungMs: Number(process.env.UNDERWRIGHT_REAP_HUNG_MS) || DEFAULT_RECONCILE.hungMs,
+  };
+  const reconcileMs = Number(process.env.UNDERWRIGHT_RECONCILE_MS) || 60_000;
+  let latestProcessMetrics: Record<string, unknown> = {};
+  let reconciler!: Reconciler;
   // gh-136: daemon-local telemetry — the file that answers "why did the loop die"
   // when the control plane only sees heartbeat stop.
   const tel = initTelemetry({ backend: process.env.UNDERWRIGHT_TELEMETRY ?? "file", file: join(dir, "telemetry.jsonl"), resource: { node: cred.node_id } });
+  reconciler = new Reconciler(journal, reconcileOpts, {
+    inspect: (pid, pgid) => processInfoGroup(pid, pgid),
+    probeBoard: async jobId => {
+      const r = await nodeCall(cred, `/nodes/v1/jobs/${jobId}/status`, undefined, 'GET');
+      if (r.error || !r.state) return undefined;   // unreachable/denied: never reap
+      return r.state;
+    },
+    signal: (pid, sig) => { process.platform === 'win32' ? process.kill(pid, sig) : process.kill(-pid, sig); },
+    emit: e => {
+      tel.event(e.event, { node_id: cred.node_id, job_id: e.job_id, attempt_id: e.attempt_id, pid: e.pid ?? null, detail: e.detail ?? null, mode: reapMode });
+      if (['reap.term', 'reap.kill', 'reap.hung_escalated', 'reap.pid_reuse_avoided', 'reap.error'].includes(e.event))
+        console.error(`[underwright-node] ${e.event} job=${e.job_id} pid=${e.pid ?? '?'} ${e.detail ?? ''}`.trim());
+    },
+  });
   // config.inventory attests harness readiness; the operational arrays are
   // derived from what the executor registry can actually run.
   // gh-151: the live config is mutable — a configure-node push swaps it in
@@ -191,12 +219,33 @@ export async function runNode(opts: {
         }
         sessionFailures = 0;
         session_id = session.session_id;
+        // gh-299: startup reconciliation BEFORE accepting new work — compare the
+        // durable journal with live processes and board job state. Failures here
+        // never block the daemon; they are journaled and retried by the loop.
+        try {
+          const startupEntries = await reconciler.pass(activeJobs);
+          latestProcessMetrics = reconcileMetrics(startupEntries);
+          tel.event('process.metrics', { node_id: cred.node_id, pass: 'startup', mode: reapMode, ...latestProcessMetrics });
+          const counts = startupEntries.reduce((m, e) => { m[e.classification] = (m[e.classification] ?? 0) + 1; return m; }, {} as Record<string, number>);
+          if (startupEntries.length) console.error(`[underwright-node] startup reconciliation: ${JSON.stringify(counts)} mode=${reapMode}`);
+        } catch (error) {
+          tel.event('reconcile.pass_error', { node_id: cred.node_id, pass: 'startup', error: error instanceof Error ? error.message : String(error) });
+        }
         const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
           if (!config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
             ...config,
             timeoutMs: effectiveTimeoutMs(config.timeoutMs, job.node_spec.timeout_seconds),
-            onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
+            onSpawn: pid => {
+              const payload = (job.node_spec?.payload ?? {}) as Record<string, unknown>;
+              const ids = processSessionIds(pid);
+              journal.write({
+                job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid),
+                kind: job.node_spec.kind, executor: typeof payload.harness === 'string' ? payload.harness : typeof payload.script === 'string' ? payload.script : typeof payload.installer === 'string' ? payload.installer : job.node_spec.kind,
+                workspace_id: typeof payload.workspace_id === 'string' ? payload.workspace_id : undefined,
+                spawned_at: new Date().toISOString(), pgid: ids.pgid, sid: ids.sid,
+              });
+            },
             applyConfig: opts.configPath ? applyPushedConfig : undefined,
           });
           let worker: Record<string, string> | undefined;
@@ -234,7 +283,7 @@ export async function runNode(opts: {
             probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
           }
           const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
-          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
+          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features, process_metrics: { mode: reapMode, ...latestProcessMetrics } };
           capabilities_version += 1;
           let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
           // gh-288 compat: servers predating the harness `smoke` field
@@ -286,6 +335,19 @@ export async function runNode(opts: {
             result: `config applied ${applied.config_hash} (previous ${applied.previous_hash ?? "none"}); backup ${applied.backup_path ?? "none"}; re-attested v${attestation.version ?? "?"} status ${attestation.status}${warnings ? `; ${warnings} warning(s)` : ""}${restart_required.length ? `; restart required for ${restart_required.join(",")}` : ""}`,
             metadata: { config_applied: true, config_hash: applied.config_hash, ...base, backup_path: applied.backup_path, restart_required, attestation },
           };
+        };
+        const reap = async () => {
+          while (!sessionAbort.signal.aborted) {
+            await sleep(reconcileMs, sessionAbort.signal).catch(() => undefined);
+            if (sessionAbort.signal.aborted) return;
+            try {
+              const entries = await reconciler.pass(activeJobs);
+              latestProcessMetrics = reconcileMetrics(entries);
+              tel.event('process.metrics', { node_id: cred.node_id, pass: 'periodic', mode: reapMode, ...latestProcessMetrics });
+            } catch (error) {
+              tel.event('reconcile.pass_error', { node_id: cred.node_id, pass: 'periodic', error: error instanceof Error ? error.message : String(error) });
+            }
+          }
         };
         const caps = async () => {
           while (!sessionAbort.signal.aborted) {
@@ -374,7 +436,11 @@ export async function runNode(opts: {
                   execSpan.end(finished.status === 'done' ? 'ok' : 'error', undefined, { outcome: finished.status });
                 } catch (error) { execSpan.end("error", error); finished = { status: 'failed', result: 'executor failed/outcome_unknown' }; }
                 finally { clearInterval(timer); clearInterval(expiryTimer); sessionAbort.signal.removeEventListener('abort', stopChild); }
-                journal.write({ ...record, phase: 'finished', outcome: finished });
+                // gh-299: harvest provider session/conversation ids into the
+                // journal so reconciliation can name what a leaked process was.
+                const sessionMatch = (finished.result ?? '').match(/omnigent session[:\s]+(\S+)/i)
+                  ?? (finished.result ?? '').match(/"session_id"\s*:\s*"([\w-]{8,})"/);
+                journal.write({ ...record, phase: 'finished', outcome: finished, ...(sessionMatch ? { session: sessionMatch[1] } : {}) });
               }
               finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };
               const receipt = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/finish`, {
@@ -390,7 +456,7 @@ export async function runNode(opts: {
             }
           }
         };
-        const loops = [beat, caps, ...Array.from({ length: maxConcurrency }, (_v, i) => () => work(i))]
+        const loops = [beat, caps, reap, ...Array.from({ length: maxConcurrency }, (_v, i) => () => work(i))]
           .map(async (loop, li) => { try { await loop(); } catch (error) { tel.event("loop.exit", { loop: li, error: error instanceof Error ? error.message : String(error) }); sessionAbort.abort(); throw error; } });
         const settled = await Promise.allSettled(loops);
         const failure = settled.find(r => r.status === 'rejected');
