@@ -16,6 +16,9 @@ Which `ac_id`s this pull request proves:
 - [ ] `npm test`
 - [ ] `npm run depcruise` (if imports or layering changed)
 - [ ] `npm run test:contract` (if the MCP surface, store, or CLI changed)
+- [ ] Boundary review sign-off, if the diff touches a pro-feature area
+      (HA/failover, license enforcement, SSO/RBAC, org analytics, tenancy —
+      see `AGENTS.md` "Boundary review" / ADR-0015)
 
 Docs-only pull requests still say how the text was checked (links, paths,
 commands).

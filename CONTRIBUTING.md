@@ -27,8 +27,14 @@ License 2.0 (`LICENSE`).
 4. Run the checks below before you open a pull request. Fill in
    `.github/PULL_REQUEST_TEMPLATE.md` and link the issue.
 5. CI (`.github/workflows/ci.yml`) runs `npm ci`, build, dependency-cruiser,
-   unit tests, the HTTP contract test, and `npm audit --audit-level=high`.
-   A red check is not ready to merge.
+   the OSS boundary gate, unit tests, the HTTP contract test, and
+   `npm audit --audit-level=high`. A red check is not ready to merge.
+6. Boundary review: this repo must not contain working Pro implementation
+   code (HA/failover, license enforcement, SSO/RBAC, org analytics,
+   tenancy, compliance reporting) — not even in an open PR or branch.
+   Interfaces and stubs are fine. Any PR touching those areas requires an
+   explicit boundary-review sign-off; see `AGENTS.md` "Boundary review" and
+   the ADR-0015 amendment (`docs/adr/0015-pro-oss-build-split.md`).
 
 ## Agents
 
