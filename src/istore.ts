@@ -4,6 +4,7 @@
 import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 import type { SprintMetricsOptions, SprintMetricsResult } from "./sprint-metrics.js";
+import type { SprintRollupOptions, SprintRollupResult } from "./sprint-rollup.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -221,6 +222,9 @@ export interface IStore {
   sprintMembership(sprintId: string, asOf?: string): Awaitable<string[]>;
   /** gh-314 metrics engine: per-actor per-day time series + sprint totals. */
   sprintMetrics(sprintId: string, opts?: SprintMetricsOptions): Awaitable<SprintMetricsResult | { error: string }>;
+  /** gh-312/307 rollup: burndown (membership × status per day) + sprint health
+   *  (blocked, stale claims, scope creep, evidence coverage). Fully derived. */
+  sprintRollup(sprintId: string, opts?: SprintRollupOptions): Awaitable<SprintRollupResult | { error: string }>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
   fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
   /** gh-64: atomically claim one cadence slot for a scheduled activity.

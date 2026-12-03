@@ -21,6 +21,7 @@ import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, CreateTaskArgs, CreateSprintArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import { computeSprintMetrics, type SprintMetricsOptions, type SprintMetricsResult } from "./sprint-metrics.js";
+import { computeSprintRollup, type SprintRollupOptions, type SprintRollupResult } from "./sprint-rollup.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -2518,6 +2519,25 @@ export class SqliteStore implements IStore {
       sprint, membership, tasks, events, evidence, jobs,
       estimate_weights: cfg.estimate_weights, identities: cfg.identities,
       group_by: opts.group_by, as_of: opts.as_of,
+    });
+  }
+
+  sprintRollup(sprintId: string, opts: SprintRollupOptions = {}): SprintRollupResult | { error: string } {
+    const sprint = this.db.prepare("SELECT * FROM sprints WHERE id=?").get(sprintId) as any;
+    if (!sprint) return { error: `sprint ${sprintId} not found` };
+    const membership = this.db.prepare(
+      "SELECT task_id, added_at, added_by, removed_at, removed_by FROM sprint_tasks WHERE sprint_id=?"
+    ).all(sprintId) as any[];
+    const ids = [...new Set(membership.map((m: any) => m.task_id as string))];
+    const q = (sql: (ph: string) => string) => this.inChunks(ids, (chunk, ph) => this.db.prepare(sql(ph)).all(...chunk) as any[]);
+    return computeSprintRollup({
+      sprint, membership,
+      tasks: q(ph => `SELECT id, title, status, estimate, ac_ids FROM tasks WHERE id IN (${ph})`),
+      events: q(ph => `SELECT entity_id, action, actor, data, created_at FROM events WHERE entity_type='task' AND entity_id IN (${ph})`),
+      evidence: q(ph => `SELECT task_id, kind, exit_code, ac_ids, created_at FROM evidence WHERE task_id IN (${ph})`),
+      claims: q(ph => `SELECT task_id, agent_id, lease_expires FROM claims WHERE task_id IN (${ph})`),
+      artifacts: q(ph => `SELECT id, task_id, kind, title, created_at FROM artifacts WHERE task_id IN (${ph})`),
+      as_of: opts.as_of, stale_hours: opts.stale_hours,
     });
   }
 

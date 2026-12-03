@@ -22,6 +22,7 @@ import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, CreateSprintArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import { computeSprintMetrics, type SprintMetricsOptions, type SprintMetricsResult } from "./sprint-metrics.js";
+import { computeSprintRollup, type SprintRollupOptions, type SprintRollupResult } from "./sprint-rollup.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -2366,6 +2367,23 @@ export class PgStore implements IStore {
       estimate_weights: cfg.estimate_weights, identities: cfg.identities,
       group_by: opts.group_by, as_of: opts.as_of,
     });
+  }
+
+  async sprintRollup(sprintId: string, opts: SprintRollupOptions = {}): Promise<SprintRollupResult | { error: string }> {
+    const [sprint] = await this.sql<any[]>`SELECT * FROM sprints WHERE id=${sprintId}`;
+    if (!sprint) return { error: `sprint ${sprintId} not found` };
+    const membership = await this.sql<any[]>`
+      SELECT task_id, added_at, added_by, removed_at, removed_by FROM sprint_tasks WHERE sprint_id=${sprintId}`;
+    const ids = [...new Set(membership.map(m => m.task_id as string))];
+    const data = ids.length ? {
+      tasks: await this.sql<any[]>`SELECT id, title, status, estimate, ac_ids FROM tasks WHERE id IN ${this.sql(ids)}`,
+      events: await this.sql<any[]>`SELECT entity_id, action, actor, data, created_at FROM events
+        WHERE entity_type='task' AND entity_id IN ${this.sql(ids)}`,
+      evidence: await this.sql<any[]>`SELECT task_id, kind, exit_code, ac_ids, created_at FROM evidence WHERE task_id IN ${this.sql(ids)}`,
+      claims: await this.sql<any[]>`SELECT task_id, agent_id, lease_expires FROM claims WHERE task_id IN ${this.sql(ids)}`,
+      artifacts: await this.sql<any[]>`SELECT id, task_id, kind, title, created_at FROM artifacts WHERE task_id IN ${this.sql(ids)}`,
+    } : { tasks: [], events: [], evidence: [], claims: [], artifacts: [] };
+    return computeSprintRollup({ sprint, membership, ...data, as_of: opts.as_of, stale_hours: opts.stale_hours });
   }
 
   async close() {

@@ -36,7 +36,7 @@ export interface ServeDeps {
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
-  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout)(\/|$)/.test(p);
+  return p === "/" || p === "/sprint.json" || /^\/(board|task|inbox|tasks|messages|chat|login|logout|sprint)(\/|$)/.test(p);
 };
 
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
@@ -358,6 +358,12 @@ Rules of engagement:
     as_of: z.string().optional().describe("ISO8601 cutoff; default now — bounds open sprints"),
   }, async (a) => text(await store.sprintMetrics(a.sprint_id, { group_by: a.group_by, as_of: a.as_of })));
 
+  server.tool("sprint_rollup", "Sprint burndown + health reconstructed from membership intervals and the task audit log: per-day scope/done/remaining, blocked and stale items, scope creep, evidence coverage. Fully derived — the dashboard /sprint view renders exactly this.", {
+    sprint_id: z.string(),
+    as_of: z.string().optional().describe("ISO8601 cutoff; default now"),
+    stale_hours: z.number().positive().optional().describe("idle hours before a non-done item is flagged stale (default 48)"),
+  }, async (a) => text(await store.sprintRollup(a.sprint_id, { as_of: a.as_of, stale_hours: a.stale_hours })));
+
   return { server, store };
 }
 
@@ -550,6 +556,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       }
       if (result.error) {
         res.writeHead(result.status ?? 400, { "content-type": "application/json" }).end(JSON.stringify({ error: result.error }));
+        return;
+      }
+      if (result.json !== undefined) {
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(result.json));
         return;
       }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-underwright-dashboard": "interactive" }).end(result.html);
