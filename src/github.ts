@@ -1,4 +1,3 @@
-import { execSync } from "node:child_process";
 import type { CreateTaskArgs, IStore, TaskStatus } from "./istore.js";
 import {
   getAutoMergePolicy,
@@ -11,16 +10,10 @@ import {
 // GitHub adapter v1: issue & PR sync + review gates via the `gh` CLI.
 // Requires `gh` to be installed and authenticated — no token plumbing here.
 
-export type GhRunner = (cmd: string, input?: string) => any;
-
-const defaultGhRunner: GhRunner = (args: string, input?: string) => {
-  const opts = { encoding: "utf8" as const, maxBuffer: 64 * 1024 * 1024 };
-  if (input !== undefined) {
-    return execSync(`gh ${args}`, { ...opts, input });
-  }
-  const out = execSync(`gh ${args}`, opts);
-  return args.includes("--json") ? JSON.parse(out) : out;
-};
+export type { GhRunner } from "./gh-runner.js";
+export { defaultGhRunner } from "./gh-runner.js";
+import type { GhRunner } from "./gh-runner.js";
+import { defaultGhRunner } from "./gh-runner.js";
 
 export type Issue = {
   number: number;

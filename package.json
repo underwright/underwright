@@ -28,7 +28,8 @@
     "dist/",
     "README.md",
     "LICENSE",
-    "scripts/install-agents.sh"
+    "scripts/install-agents.sh",
+    "scripts/uw-watch-github-mirror.mjs"
   ],
   "repository": {
     "type": "git",
@@ -73,19 +74,5 @@
   },
   "engines": {
     "node": ">=18"
-  },
-  "exports": {
-    ".": {
-      "types": "./dist/server.d.ts",
-      "import": "./dist/server.js"
-    },
-    "./istore": {
-      "types": "./dist/istore.d.ts",
-      "import": "./dist/istore.js"
-    },
-    "./schema": {
-      "types": "./dist/schema.d.ts",
-      "import": "./dist/schema.js"
-    }
   }
 }

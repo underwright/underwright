@@ -26,7 +26,9 @@ import {
   linkPR,
   postEvidenceComment,
   listOpenIssues,
+  defaultGhRunner,
 } from "./github.js";
+import { mirrorGithubStatus, postGithubDigest } from "./github-status.js";
 import { intakeDigest } from "./intake.js";
 
 const [cmd, ...args] = process.argv.slice(2);
@@ -379,8 +381,9 @@ switch (cmd) {
   case "github": {
     const sub = args[0];
     const repo = args[args.indexOf("--repo") + 1];
-    if (!repo) {
-      console.error("usage: underwright github sync|sync-prs|gate|post-evidence|link-pr --repo owner/name [--task ID] [--pr NUM]");
+    const valid = ["sync", "sync-prs", "gate", "check-gate", "post-evidence", "link-pr", "status", "digest"];
+    if (!repo || !valid.includes(sub ?? "")) {
+      console.error("usage: underwright github sync|sync-prs|gate|post-evidence|link-pr|status|digest --repo owner/name [--task ID] [--pr NUM] [--due]");
       process.exit(1);
     }
     const store = await openStore(dbPath);
@@ -417,6 +420,14 @@ switch (cmd) {
       const task = args[args.indexOf("--task") + 1];
       const pr = args[args.indexOf("--pr") + 1];
       console.log(JSON.stringify(await linkPR(store, task, pr, repo)));
+    } else if (sub === "status") {
+      const result = await mirrorGithubStatus(store, repo, { runner: defaultGhRunner });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.ok) process.exitCode = 1;
+    } else if (sub === "digest") {
+      const result = await postGithubDigest(store, repo, { runner: defaultGhRunner, dueOnly: args.includes("--due") });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.ok) process.exitCode = 1;
     }
     await store.close();
     break;
@@ -445,6 +456,8 @@ Usage:
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
   underwright digest --intake    Intake lanes: unsynced issues (--repo O/N), untriaged and
                                  fossilized tasks (--stale-hours N, default 24) [--text].
+  underwright github status      Mirror new board lifecycle events to linked GitHub issues.
+  underwright github digest      Post the cadence-due board digest [--due].
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.
