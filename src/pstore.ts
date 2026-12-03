@@ -704,28 +704,95 @@ export class PgStore implements IStore {
       }
     }
 
+    const lastPollWrite = this.lastPollWrite.get(principal.node_id) ?? 0;
+    let pollTimestampSkipped = false;
+    if (Date.now() - lastPollWrite >= 1000) {
+      const refreshed: any = await this.nodeQuery(
+        `WITH locked_node AS (
+           SELECT id FROM nodes WHERE id=? FOR NO KEY UPDATE SKIP LOCKED
+         )
+         UPDATE nodes n SET last_seen_at=now(), last_poll_at=now()
+         FROM locked_node l WHERE n.id=l.id`,
+        [principal.node_id],
+      );
+      if (Number(refreshed?.count ?? 0) > 0) this.lastPollWrite.set(principal.node_id, Date.now());
+      else pollTimestampSkipped = true;
+    }
+
     let lockedFreeCapacity = false;
     let lockedNode: any;
     const leaseResult: any = await this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
-      const lastPollWrite = this.lastPollWrite.get(principal.node_id) ?? 0;
-      if (Date.now() - lastPollWrite >= 1000) {
-        this.lastPollWrite.set(principal.node_id, Date.now());
-        await s.nodeQuery("UPDATE nodes SET last_seen_at=now(), last_poll_at=now() WHERE id=?", [principal.node_id]);
+      const nodeFields = "SELECT name, policy_json, capabilities_json, capabilities_observed_at, state, session_epoch, session_expires_at FROM nodes WHERE id=?";
+      const validNode = (node: any) => {
+        if (!node || (node.state !== "approved" && node.state !== "draining")) return false;
+        const sessionExpires = node.session_expires_at ? Date.parse(String(node.session_expires_at)) : NaN;
+        return node.session_epoch === sessionId && Number.isFinite(sessionExpires) && sessionExpires > Date.now();
+      };
+
+      // gh-417: empty polls are the common case. Probe without the node row
+      // lock first; take the gh-251 authoritative lock only when this poll may
+      // actually redeliver, lease, or form work. The locked recheck below is
+      // still the only path that mutates/leases a job.
+      let node = (await s.nodeQuery(nodeFields, [principal.node_id]))[0];
+      let nodeLocked = false;
+      if (!validNode(node)) {
+        const sameSessionExpired = node && (node.state === "approved" || node.state === "draining") && node.session_epoch === sessionId;
+        if (!sameSessionExpired) return nodeError();
+        // A heartbeat may be extending this sliding session concurrently. Do
+        // not turn a stale unlocked expiry read into a session-ending 401;
+        // confirm expiry against the authoritative locked row first.
+        node = (await s.nodeQuery(nodeFields + " FOR UPDATE", [principal.node_id]))[0];
+        if (!validNode(node)) return nodeError();
+        nodeLocked = true;
       }
-      // gh-251: lock the node row unconditionally before counting running jobs.
-      // The lock now covers only the short authoritative recheck + lease; the
-      // expensive pull-through match already happened outside the transaction.
-      const node = (await s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state, session_epoch, session_expires_at FROM nodes WHERE id=? FOR UPDATE", [principal.node_id]))[0];
-      if (!node || (node.state !== "approved" && node.state !== "draining")) return nodeError();
-      const sessionExpires = node.session_expires_at ? Date.parse(String(node.session_expires_at)) : NaN;
-      if (node.session_epoch !== sessionId || !Number.isFinite(sessionExpires) || sessionExpires <= Date.now()) return nodeError();
-      // gh-91: capacity is the node's attested max_concurrency, not 1.
-      const running = (await s.nodeQuery(
+      let running: any[] = [];
+      let maxConcurrency = maxConcurrencyOf(node);
+      if (!nodeLocked) {
+        // Probe running capacity and queued availability in one statement so a
+        // concurrent lease cannot move a job between two separate probe reads.
+        const probeRows = (await s.nodeQuery(
+          `WITH active AS (
+             SELECT id, session_id, status FROM jobs WHERE type='node' AND target_node_id=?
+               AND status='running' AND lease_expires>now()
+           ), next_queued AS (
+             SELECT id, session_id, status FROM jobs WHERE type='node' AND target_node_id=?
+               AND status='queued' ORDER BY created_at,id LIMIT 1
+           )
+           SELECT id, session_id, status FROM active
+           UNION ALL SELECT id, session_id, status FROM next_queued`,
+          [principal.node_id, principal.node_id],
+        )) as any[];
+        running = probeRows.filter((j: any) => j.status === "running");
+        const probeHeld = running.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
+        const probeQueued = !probeHeld && running.length < maxConcurrency
+          ? probeRows.find((j: any) => j.status === "queued")
+          : undefined;
+        if (!probeHeld && !probeQueued && !(running.length < maxConcurrency && dispatchMeta?.selection)) {
+          lockedFreeCapacity = running.length < maxConcurrency;
+          lockedNode = node;
+          if (dispatchMeta) {
+            telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(dispatchMeta) });
+            return { empty: true, status_code: 204, match: dispatchMeta };
+          }
+          return { empty: true, status_code: 204 };
+        }
+
+        // gh-251: capacity mutation is serialized by the node row lock. Re-read
+        // node/session/capacity and candidate rows after taking it; the unlocked
+        // probe above only decides whether this transaction has potential work.
+        node = (await s.nodeQuery(nodeFields + " FOR UPDATE", [principal.node_id]))[0];
+        if (!validNode(node)) return nodeError();
+      }
+      if (pollTimestampSkipped) {
+        await s.nodeQuery("UPDATE nodes SET last_seen_at=now(), last_poll_at=now() WHERE id=?", [principal.node_id]);
+        this.lastPollWrite.set(principal.node_id, Date.now());
+      }
+      running = (await s.nodeQuery(
         "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='running' AND lease_expires>now() FOR UPDATE",
         [principal.node_id],
       )) as any[];
-      const maxConcurrency = maxConcurrencyOf(node);
+      maxConcurrency = maxConcurrencyOf(node);
       const held = running.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
       // gh-250: re-deliver the held job before leasing new work (see SqliteStore).
       if (held) return publicNodeJob(held);

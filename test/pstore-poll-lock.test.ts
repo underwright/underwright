@@ -42,6 +42,19 @@ describe("PgStore node poll lock ordering", () => {
     const store = new (PgStore as any)(sql);
     store.authenticateNode = async () => ({ node_id: "n1" });
     store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+    const realMatch = store.matchForNode.bind(store);
+    store.matchForNode = async (...args: unknown[]) => {
+      const meta = await realMatch(...args as [string, unknown]);
+      return {
+        ...meta,
+        selection: {
+          id: "job-order",
+          task: { id: "t-order", type: "feature", estimate: "M" },
+          match: { agent_id: "claude@n1", harness: "claude", tier: "standard", workspace: "underwright" },
+          spec: { version: 1, kind: "launch-agent", workspace_id: "underwright", payload: { workspace_id: "underwright", harness: "claude", prompt: "x" } },
+        },
+      };
+    };
 
     const result = await store.leaseNodeJob("token", "session");
     expect(result.status_code).toBe(204);
@@ -113,15 +126,22 @@ describe("PgStore node poll lock ordering", () => {
 
 
   it("rejects a poll whose session was replaced before the node lock", async () => {
-    const node = {
+    const base = {
       name: "n1", state: "approved", policy_json: JSON.stringify({ allowed_task_types: ["launch-agent"], workspace_ids: ["underwright"] }),
       capabilities_json: JSON.stringify({ max_concurrency: 1, supported_operation_kinds: ["launch-agent"], harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] }),
       capabilities_observed_at: new Date().toISOString(),
-      session_epoch: "replacement-session", session_expires_at: new Date(Date.now() + 60000).toISOString(),
+      session_expires_at: new Date(Date.now() + 60000).toISOString(),
     };
+    const probeNode = { ...base, session_epoch: "original-session" };
+    const lockedNode = { ...base, session_epoch: "replacement-session" };
+    const calls: string[] = [];
     const sql: any = () => Promise.resolve([]);
     sql.unsafe = (query: string) => {
-      if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([node]);
+      calls.push(query);
+      if (query.includes("FROM nodes WHERE id=$1 FOR UPDATE")) return Promise.resolve([lockedNode]);
+      if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([probeNode]);
+      if (query.includes("WITH active AS")) return Promise.resolve([{ id: "job-session-race", session_id: null, status: "queued" }]);
+      if (query.includes("status='queued'")) return Promise.resolve([{ id: "job-session-race", node_spec: {}, status: "queued" }]);
       if (query.includes("COUNT(*) c FROM tasks")) return Promise.resolve([{ c: 0 }]);
       return Promise.resolve([]);
     };
@@ -130,9 +150,11 @@ describe("PgStore node poll lock ordering", () => {
     const store = new (PgStore as any)(sql);
     store.authenticateNode = async () => ({ node_id: "n1" });
     store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+    store.lastDispatchPreflight.set("n1", Date.now());
 
     const result = await store.leaseNodeJob("token", "original-session");
     expect(result.status_code).toBe(401);
+    expect(calls.some(q => q.includes("UPDATE jobs SET status='running'"))).toBe(false);
   });
 
   it("honors recent harness failure cooldowns during locked revalidation", async () => {
@@ -332,7 +354,7 @@ describe("PgStore node poll lock ordering", () => {
     sql.unsafe = (query: string) => {
       if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([node]);
       if (query.includes("status='running'") && txDepth === 0) preflightCapacityReads++;
-      if (query.includes("status='running'")) return Promise.resolve([{ id: "running-job", session_id: "other" }]);
+      if (query.includes("status='running'")) return Promise.resolve([{ id: "running-job", session_id: "other", status: "running" }]);
       return Promise.resolve([]);
     };
     sql.begin = async (work: any) => {
@@ -344,10 +366,13 @@ describe("PgStore node poll lock ordering", () => {
     const store = new (PgStore as any)(sql);
     store.authenticateNode = async () => ({ node_id: "n1" });
     store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+    let matches = 0;
+    store.matchForNode = async () => { matches++; return { formed: false, eligible: 0, considered: 0, skipped: {} }; };
 
     await store.leaseNodeJob("token", "session");
     await store.leaseNodeJob("token", "session");
     expect(preflightCapacityReads).toBe(1);
+    expect(matches).toBe(0);
   });
 
 
@@ -407,6 +432,190 @@ describe("PgStore node poll lock ordering", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+
+  it("does not take the node row lock for an empty poll", async () => {
+    const calls: string[] = [];
+    const node = {
+      name: "n1", state: "approved", policy_json: JSON.stringify({ allowed_task_types: ["launch-agent"], workspace_ids: ["underwright"] }),
+      capabilities_json: JSON.stringify({ max_concurrency: 1, supported_operation_kinds: ["launch-agent"], harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] }),
+      capabilities_observed_at: new Date().toISOString(),
+      session_epoch: "session", session_expires_at: new Date(Date.now() + 60000).toISOString(),
+    };
+    const sql: any = () => Promise.resolve([]);
+    sql.unsafe = (query: string) => {
+      calls.push(query);
+      if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([node]);
+      return Promise.resolve([]);
+    };
+    sql.begin = async (work: any) => work(sql);
+    sql.json = (value: unknown) => value;
+    const store = new (PgStore as any)(sql);
+    store.authenticateNode = async () => ({ node_id: "n1" });
+    store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+
+    const result = await store.leaseNodeJob("token", "session");
+    expect(result.status_code).toBe(204);
+    expect(calls.some(q => q.includes("FROM nodes WHERE id=$1 FOR UPDATE"))).toBe(false);
+    const probe = calls.find(q => q.includes("WITH active AS"));
+    expect(probe).toBeDefined();
+    expect(probe).not.toContain("SELECT *");
+  });
+
+
+  it("takes the authoritative lock when queued work becomes running between split probe reads", async () => {
+    const calls: string[] = [];
+    const node = {
+      name: "n1", state: "approved", policy_json: JSON.stringify({ allowed_task_types: ["launch-agent"] }),
+      capabilities_json: JSON.stringify({ max_concurrency: 1, supported_operation_kinds: ["launch-agent"], harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] }),
+      capabilities_observed_at: new Date().toISOString(),
+      session_epoch: "session", session_expires_at: new Date(Date.now() + 60000).toISOString(),
+    };
+    const job = { id: "job-race", session_id: "session", status: "queued" };
+    let concurrentLease = false;
+    const sql: any = () => Promise.resolve([]);
+    sql.unsafe = (query: string) => {
+      calls.push(query);
+      if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([node]);
+      if (query.includes("status='running'") && query.includes("status='queued'")) return Promise.resolve([job]);
+      if (query.includes("status='running'")) {
+        if (!concurrentLease) {
+          concurrentLease = true;
+          return Promise.resolve([]);
+        }
+        return Promise.resolve([{ ...job, status: "running" }]);
+      }
+      if (query.includes("status='queued'")) return Promise.resolve(concurrentLease ? [] : [job]);
+      return Promise.resolve([]);
+    };
+    sql.begin = async (work: any) => work(sql);
+    sql.json = (value: unknown) => value;
+    const store = new (PgStore as any)(sql);
+    store.authenticateNode = async () => ({ node_id: "n1" });
+    store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+    store.lastDispatchPreflight.set("n1", Date.now());
+
+    await store.leaseNodeJob("token", "session");
+    expect(calls.some(q => q.includes("FROM nodes WHERE id=$1 FOR UPDATE"))).toBe(true);
+  });
+
+  it("does not wait behind a locked node row only to refresh poll timestamps", async () => {
+    const node = {
+      name: "n1", state: "approved", policy_json: JSON.stringify({ allowed_task_types: ["launch-agent"] }),
+      capabilities_json: JSON.stringify({ max_concurrency: 1, supported_operation_kinds: ["launch-agent"], harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] }),
+      capabilities_observed_at: new Date().toISOString(),
+      session_epoch: "session", session_expires_at: new Date(Date.now() + 60000).toISOString(),
+    };
+    const sql: any = () => Promise.resolve([]);
+    sql.unsafe = (query: string) => {
+      if (query.includes("UPDATE nodes") && query.includes("last_poll_at") && !query.includes("SKIP LOCKED")) {
+        return new Promise<any[]>(() => undefined);
+      }
+      if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([node]);
+      return Promise.resolve([]);
+    };
+    sql.begin = async (work: any) => work(sql);
+    sql.json = (value: unknown) => value;
+    const store = new (PgStore as any)(sql);
+    store.authenticateNode = async () => ({ node_id: "n1" });
+    store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+
+    const blocked = Symbol("blocked");
+    const outcome = await Promise.race([
+      store.leaseNodeJob("token", "session"),
+      new Promise(resolve => setTimeout(() => resolve(blocked), 30)),
+    ]);
+    expect(outcome).not.toBe(blocked);
+    expect((outcome as any).status_code).toBe(204);
+  });
+
+
+  it("does not throttle future timestamp refreshes after a skipped locked-row write", async () => {
+    const node = {
+      name: "n1", state: "approved", policy_json: JSON.stringify({ allowed_task_types: ["launch-agent"] }),
+      capabilities_json: JSON.stringify({ max_concurrency: 1, supported_operation_kinds: ["launch-agent"], harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] }),
+      capabilities_observed_at: new Date().toISOString(),
+      session_epoch: "session", session_expires_at: new Date(Date.now() + 60000).toISOString(),
+    };
+    let refreshAttempts = 0;
+    const sql: any = () => Promise.resolve([]);
+    sql.unsafe = (query: string) => {
+      if (query.includes("WITH locked_node")) {
+        refreshAttempts++;
+        return Promise.resolve({ count: 0 });
+      }
+      if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([node]);
+      return Promise.resolve([]);
+    };
+    sql.begin = async (work: any) => work(sql);
+    sql.json = (value: unknown) => value;
+    const store = new (PgStore as any)(sql);
+    store.authenticateNode = async () => ({ node_id: "n1" });
+    store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+    store.lastDispatchPreflight.set("n1", Date.now());
+
+    await store.leaseNodeJob("token", "session");
+    await store.leaseNodeJob("token", "session");
+    expect(refreshAttempts).toBe(2);
+  });
+
+  it("repairs a skipped timestamp refresh while holding the authoritative node lock", async () => {
+    const calls: string[] = [];
+    const node = {
+      name: "n1", state: "approved", policy_json: JSON.stringify({ allowed_task_types: ["launch-agent"] }),
+      capabilities_json: JSON.stringify({ max_concurrency: 1, supported_operation_kinds: ["launch-agent"], harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] }),
+      capabilities_observed_at: new Date().toISOString(),
+      session_epoch: "session", session_expires_at: new Date(Date.now() + 60000).toISOString(),
+    };
+    const sql: any = () => Promise.resolve([]);
+    sql.unsafe = (query: string) => {
+      calls.push(query);
+      if (query.includes("WITH locked_node")) return Promise.resolve({ count: 0 });
+      if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([node]);
+      if (query.includes("WITH active AS")) return Promise.resolve([{ id: "job-queued", session_id: null, status: "queued" }]);
+      if (query.includes("status='queued'")) return Promise.resolve([{ id: "job-queued", node_spec: {}, status: "queued" }]);
+      return Promise.resolve([]);
+    };
+    sql.begin = async (work: any) => work(sql);
+    sql.json = (value: unknown) => value;
+    const store = new (PgStore as any)(sql);
+    store.authenticateNode = async () => ({ node_id: "n1" });
+    store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+    store.lastDispatchPreflight.set("n1", Date.now());
+
+    await store.leaseNodeJob("token", "session");
+    expect(calls.some(q => q.startsWith("UPDATE nodes SET last_seen_at=now(), last_poll_at=now() WHERE id=$1"))).toBe(true);
+  });
+
+
+  it("confirms an apparently expired session against the locked row before rejecting", async () => {
+    const base = {
+      name: "n1", state: "approved", policy_json: JSON.stringify({ allowed_task_types: ["launch-agent"] }),
+      capabilities_json: JSON.stringify({ max_concurrency: 1, supported_operation_kinds: ["launch-agent"], harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] }),
+      capabilities_observed_at: new Date().toISOString(),
+      session_epoch: "session",
+    };
+    const probeNode = { ...base, session_expires_at: new Date(Date.now() - 1000).toISOString() };
+    const lockedNode = { ...base, session_expires_at: new Date(Date.now() + 60000).toISOString() };
+    const calls: string[] = [];
+    const sql: any = () => Promise.resolve([]);
+    sql.unsafe = (query: string) => {
+      calls.push(query);
+      if (query.includes("FROM nodes WHERE id=$1 FOR UPDATE")) return Promise.resolve([lockedNode]);
+      if (query.includes("FROM nodes WHERE id=$1")) return Promise.resolve([probeNode]);
+      return Promise.resolve([]);
+    };
+    sql.begin = async (work: any) => work(sql);
+    sql.json = (value: unknown) => value;
+    const store = new (PgStore as any)(sql);
+    store.authenticateNode = async () => ({ node_id: "n1" });
+    store.sweepExpiredNodeJobs = async () => ({ expired: [], retried: [], graced: [] });
+    store.lastDispatchPreflight.set("n1", Date.now());
+
+    const result = await store.leaseNodeJob("token", "session");
+    expect(result.status_code).toBe(204);
+    expect(calls.some(q => q.includes("FROM nodes WHERE id=$1 FOR UPDATE"))).toBe(true);
   });
 
 });
