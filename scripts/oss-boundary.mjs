@@ -46,10 +46,12 @@ export const SIGNALS = [
   ["tenancy", new RegExp(`(?:\\b|_)tenan(?:t|ts|cy)(?![a-z0-9])|Tenan(?:t|ts|cy)|TENAN(?:T|TS|CY)|multi[\\s_-]?tenant`)],
 ];
 
-// Directories scanned in tree mode; the gate's own test file is exempt — its
-// red/green fixtures deliberately contain pro signatures.
+// Directories scanned in tree mode. Exempt: the gate's own test file (its
+// red/green fixtures deliberately contain pro signatures) and init.ts, whose
+// AGENTS_MD scaffold template embeds the boundary policy text naming every
+// pro area — the signal hits there are the rulebook, not an implementation.
 const SCAN_DIRS = ["src", "test"];
-const SELF_EXEMPT = new Set(["test/oss-boundary.test.ts"]);
+const SELF_EXEMPT = new Set(["test/oss-boundary.test.ts", "src/init.ts"]);
 
 // Callee roots that count as "delegate to an injected callback".
 const DELEGATE_ROOTS = new Set([
