@@ -49,6 +49,24 @@ throwaway node, fires max_concurrency+1 concurrent polls (exactly
 max_concurrency leases; the poll at capacity returns 204), then revokes the
 node. Run it with `UW_BASE_URL` and `UNDERWRIGHT_TOKEN` set.
 
+## Poll-loop error resilience (gh-379)
+
+The poll loop treats HTTP error responses (`status >= 400`, other than the
+re-auth pair 401/409) as errors, not empty polls: it logs
+`node.poll outcome=error status=<n>` to the daemon telemetry file and backs off
+exponentially with jitter (1 s doubling, `retry-after` honoured) before
+re-polling. A healthy response — job or held-empty 204 — resets the backoff,
+and a 204 re-polls immediately with no added delay. Before this, a store-stall
+500 or load-shedding 429 (whose body is empty) was misclassified as an empty
+poll and the loop hot-spun at ~10 polls/s/slot — 442k polls/day storms hitting
+the control plane hardest exactly when it was already failing.
+
+Validate a deployed daemon with:
+
+```
+node scripts/validate-gh-379.mjs
+```
+
 ## Operator runbook
 
 ### Before enrolling: check what already exists

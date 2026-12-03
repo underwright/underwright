@@ -51,7 +51,15 @@ async function nodeCall(cred: NodeCredential, path: string, body: unknown, metho
     signal: controller.signal,
   });
   if (res.status === 204) return { empty: true, status: 204 };
-  const result = await res.json() as any;
+  // gh-379: read retry-after before touching the body — the server's 429/503
+  // responses often have an empty body, and res.json() throwing meant the
+  // header (and the status itself) was lost to the caller.
+  const retryAfterHeader = Number(res.headers.get("retry-after") ?? 0);
+  const text = await res.text();
+  if (!text.trim()) return { status: res.status, retry_after: retryAfterHeader };
+  let result: any;
+  try { result = JSON.parse(text); }
+  catch { return { status: res.status, retry_after: retryAfterHeader, error: `unparseable response body (HTTP ${res.status})` }; }
   return { ...result, status: res.status, retry_after: Number(res.headers.get("retry-after") ?? result.retry_after ?? 0) };
   } finally { clearTimeout(timeout); signal?.removeEventListener('abort', onAbort); }
 }
@@ -291,12 +299,28 @@ export async function runNode(opts: {
         const work = async (slot: number) => {
           // Stagger slot starts so a fleet restart doesn't stampede the poll endpoint.
           if (slot) await sleep((slot * 250) + Math.floor(Math.random() * 250), sessionAbort.signal).catch(() => undefined);
+          // gh-379: consecutive HTTP-error polls back off exponentially
+          // (1s doubling, jittered, retry-after honoured). Reset on any
+          // healthy response — a held 204 empty re-polls with no added delay.
+          let pollFailures = 0;
           while (!sessionAbort.signal.aborted) {
             let job: any;
             let held = false;
             try {
               job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
               if ([401, 409].includes(job.status)) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
+              // Error responses (500 store stalls, 429 load-shedding, 400,
+              // 503) have no job id — treating them as empty polls hot-spun
+              // the fleet at ~10 polls/s/slot exactly when the plane was
+              // already failing (442k polls/day storms).
+              if ((job.status ?? 0) >= 400) {
+                pollFailures += 1;
+                const waitMs = nodeAuthBackoffMs(pollFailures, Number(job.retry_after) || 0);
+                tel.event("node.poll", { slot, outcome: "error", status: job.status, failures: pollFailures, wait_ms: waitMs });
+                await sleep(waitMs, sessionAbort.signal).catch(() => undefined);
+                continue;
+              }
+              pollFailures = 0;
               if (job.empty || job.status === 204 || !job.id) {
                 tel.event("node.poll", { slot, outcome: "empty", ...(job.match ?? {}) });
                 continue;
