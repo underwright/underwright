@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { initTelemetry, telemetry } from "../src/telemetry.js";
 import { automationEventsFromOtlpTraces, appendAutomationEvents, writeAutomationState, startOtlpCollector } from "../src/otel-collector.js";
 import { evaluateAutomation, runAutomationMonitor, type HealthProbe } from "../src/automation-monitor.js";
+import { startLeaseSweeper } from "../src/sweeper.js";
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -80,6 +81,21 @@ describe("automation OTLP collector", () => {
     const state = await (await fetch(`http://127.0.0.1:${collector.port}/state`)).json() as any;
     expect(state.events.some((e: any) => e.component === "watch" && e.status === "ok")).toBe(true);
     expect(state.metrics.some((m: any) => m.component === "node-heartbeat" && m.name === "node.active_jobs" && m.node_id === "n1")).toBe(true);
+  });
+
+  it("captures dispatcher sweeper ticks as automation telemetry", async () => {
+    const dir = tmpdir_();
+    const collector = await startOtlpCollector({ host: "127.0.0.1", port: 0, stateFile: join(dir, "state.json") });
+    cleanup.push(() => collector.close());
+    initTelemetry({ backend: "otlp", endpoint: `http://127.0.0.1:${collector.port}`, resource: { service: "test" } });
+    let sweeps = 0;
+    const stop = startLeaseSweeper({ sweepExpiredClaims: async () => { sweeps++; } }, 60_000, () => {});
+    await stop();
+    await telemetry().flush?.();
+    const state = await (await fetch(`http://127.0.0.1:${collector.port}/state`)).json() as any;
+    expect(sweeps).toBe(1);
+    expect(state.events.some((e: any) => e.component === "dispatcher" && e.name === "dispatcher.tick" && e.status === "ok")).toBe(true);
+    expect(state.metrics.some((m: any) => m.component === "dispatcher" && m.name === "automation.duration_ms" && m.status === "ok")).toBe(true);
   });
 });
 

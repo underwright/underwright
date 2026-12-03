@@ -3,7 +3,7 @@
 This is the small, boring first iteration of "watch the watchers". It has three pieces:
 
 1. **Producers** emit OTLP/HTTP JSON spans/events:
-   - the control plane (`github_sync`, `dispatch.match`) when `UNDERWRIGHT_TELEMETRY=otlp`;
+   - the control plane (`github_sync`, `dispatch.match`, `dispatcher.tick`) when `UNDERWRIGHT_TELEMETRY=otlp`;
    - node daemons (`node.heartbeat`, job execution, poll/session events) when the same environment is set;
    - cron/watch scripts through `underwright emit-automation-event`.
 2. **`underwright otel-collector`** is a single-process OTLP receiver. It accepts `/v1/traces` and `/v1/metrics`, reduces automation spans and metrics to a local JSON state file, and exposes `/state` plus `/health`.
