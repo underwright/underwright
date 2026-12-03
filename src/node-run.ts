@@ -1,8 +1,8 @@
 /** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
 import { BUILD_INFO } from "./build-info.js";
-import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult } from './node-executors.js';
+import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult, type UpdatePlan } from './node-executors.js';
 import { applyNodeConfig } from './node-config.js';
-import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE } from './node-protocol.js';
+import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE, NODE_FEATURE_UPDATE } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
@@ -13,6 +13,9 @@ import { initTelemetry } from "./telemetry.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
+/** gh-279: the node-daemon seam underwright-pro builds on — re-exported so
+ *  the injected updater is typed entirely from the public "./node" surface. */
+export type { ConfigurePlan, ExecutorConfig, NodeResult, UpdatePlan } from './node-executors.js';
 
 function acquireDaemonLock(dir: string) {
   secureDirectory(dir);
@@ -110,12 +113,18 @@ export async function runNode(opts: {
   configPath?: string;
   /** PATH used to validate/attest pushed configs (tests). */
   pathEnv?: string;
+  /** gh-279: injected self-updater — the underwright-pro seam (OSS ships no
+   *  updater). When set the daemon attests the "update" feature and applies
+   *  update jobs. A result carrying metadata.update_applied === true ends the
+   *  daemon: the receipt is uploaded first, then runNode resolves "restart"
+   *  so the caller can exit for a supervised restart onto the new dist. */
+  applyUpdate?: (plan: UpdatePlan) => Promise<NodeResult>;
   renewMs?: number;
   probe?: NodeProbe;
   heartbeatMs?: number;
   capabilitiesMs?: number;
   sleep?: typeof sleepSignal;
-} = {}) {
+} = {}): Promise<"restart" | undefined> {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
   const release = acquireDaemonLock(dir);
@@ -183,6 +192,9 @@ export async function runNode(opts: {
         }
         sessionFailures = 0;
         session_id = session.session_id;
+        // gh-279: set when an update job applied — the work loop ends the
+        // session after uploading the receipt and runNode resolves "restart".
+        let restartAfterUpdate = false;
         const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
           if (!config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
@@ -190,6 +202,7 @@ export async function runNode(opts: {
             timeoutMs: effectiveTimeoutMs(config.timeoutMs, job.node_spec.timeout_seconds),
             onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
             applyConfig: opts.configPath ? applyPushedConfig : undefined,
+            applyUpdate: opts.applyUpdate,
           });
           let worker: Record<string, string> | undefined;
           if (job.node_spec.kind === 'launch-agent') {
@@ -225,7 +238,7 @@ export async function runNode(opts: {
             probed.supported_operation_kinds = configSupportedKinds(config);
             probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
           }
-          const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
+          const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : []), ...(opts.applyUpdate ? [NODE_FEATURE_UPDATE] : [])];
           const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
           capabilities_version += 1;
           let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
@@ -358,6 +371,11 @@ export async function runNode(opts: {
                 result_metadata: boundMetadata(finished.metadata),
               });
               if (receipt.error) { if ([401, 409].includes(receipt.status)) sessionAbort.abort(); else throw new Error('finish failed'); }
+              // gh-279: the applied update already swapped the dist and its
+              // receipt is safely on the control plane — exit so the
+              // supervisor restarts the daemon on the new build. The next
+              // attestation's daemon_version/build_time closes the loop.
+              else if (finished?.metadata?.update_applied === true) { restartAfterUpdate = true; sessionAbort.abort(); return; }
             } catch (error) {
               if (sessionAbort.signal.aborted) return;
               await backoff(error, sessionAbort.signal);
@@ -372,6 +390,7 @@ export async function runNode(opts: {
         const failure = settled.find(r => r.status === 'rejected');
         // A rejection with neither abort fired is a real fault — propagate it.
         if (failure?.status === 'rejected' && !signal.aborted && !sessionAbort.signal.aborted) throw failure.reason;
+        if (restartAfterUpdate) return 'restart';
         if (!signal.aborted) {
           console.error("[underwright-node] session ended; re-authenticating");
           await sleep(1000, signal).catch(() => undefined);

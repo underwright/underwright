@@ -55,6 +55,14 @@ doc is this ADR plus [COMMERCIAL.md](../../COMMERCIAL.md). If pro work
 genuinely needs a new hook, the change lands OSS-side first as a public
 export, with an amendment note here — never as a deep-import workaround.
 
+**Amendment 2026-12-02 (gh-279):** added `./node` to the declared surface —
+`node-run.js` exposes `runNode` and the `ExecutorConfig.applyUpdate` /
+`UpdatePlan` types. It is the injection seam for pro's remote node-update
+feature: OSS ships the `update` job kind, policy gate, and receipt/restart
+mechanics as an interface whose stub fails cleanly when no updater is
+injected; the updater itself (install, pin/rollback, fleet rollout) is pro
+code, per the stubs-only rule.
+
 **Build/CI and version skew.** Pro build = `npm ci` on the pinned OSS
 package + pro modules (`tsc`). The pro repo pins an exact `underwright`
 version and bumps it at least weekly; its CI builds against both the
