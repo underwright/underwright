@@ -87,7 +87,7 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       if (!token) { reply(401, { error: 'unauthorized' }); return; }
       if (action === 'renew') {
         const a = nodeRenewSchema.parse(body);
-        result = await store.renewNodeJob(token, a.session_id, jobId, a.lease_token, a.result);
+        result = await store.renewNodeJob(token, a.session_id, jobId, a.lease_token, a.result, a.metrics);
       } else if (action === 'worker') {
         const a = nodeRenewSchema.parse(body);
         result = await store.issueNodeWorker(token, a.session_id, jobId, a.lease_token);

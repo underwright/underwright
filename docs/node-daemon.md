@@ -151,3 +151,34 @@ user unit once the manual run is healthy (`underwright service install`).
 Node row shows `approved`, a live `session_expires_at`, fresh
 `capabilities_observed_at`, `current_slots` vs `max_concurrency`, and the
 expected harness list with `auth_status`/`quota` per seat.
+
+## Job heartbeat metrics (gh-120)
+
+The lease-renew channel (`POST /nodes/v1/jobs/{id}/renew`, every ~10s per
+running job) carries a rolling metrics snapshot — overwrite-in-place on
+`jobs.metrics_json`, never per-beat rows:
+
+- `omni_session` — stamped the moment the marker appears in output, so the
+  transcript linkage and session id survive node death mid-job;
+- `usage` — cumulative input/output/cache tokens, cost_usd, models. Codex
+  `token_count` JSONL streams mid-run; claude's envelope lands on the final
+  beats. Nothing is fabricated for plain-text harnesses;
+- `last_output_at` + `output_bytes` + `phase` (spawning/running/finishing) —
+  the stall-detection pair: working-quiet vs stuck-at-startup;
+- `warnings` — `429_observed` / `quota_near` / `auth_error_seen` output shapes.
+
+The node-level heartbeat carries `health` (daemon_version, uptime_seconds,
+loop_errors, current_slots, max_concurrency) — fleet health without waiting
+for capabilities attestation.
+
+Consumers read leniently (gh-117): old nodes beat without metrics, nothing
+breaks. The schema is strict the other way — unknown keys and oversized
+snapshots are rejected, keeping the channel metadata-only (ADR-0011): no
+output text, diffs, or transcript fragments.
+
+**Board surface**: `get_task` returns `running_jobs` with the last beat per
+running node job (phase, usage, `output_age_seconds` computed server-side).
+**Stall detection**: the lease sweep flags running jobs whose output is stale
+past `NODE_JOB_STALL_MS` (15m) with a `stall_detected` audit event (deduped
+hourly); requeue/kill stays with lease expiry policy. Validation:
+`node scripts/validate-gh-120.mjs`.

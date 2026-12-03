@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext, NODE_JOB_STALL_MS} from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
@@ -18,7 +18,7 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
-import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
+import { extractUsage, parseResultJson, sumUsage, withUsage, parseJobMetrics} from "./usage.js";
 import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
@@ -628,6 +628,34 @@ export class SqliteStore implements IStore {
     return leaseExpires;
   }
 
+  /** gh-120: flag running node jobs whose heartbeat metrics show stale output
+   *  past NODE_JOB_STALL_MS — working-quiet vs stuck is now distinguishable.
+   *  Logs only; requeue/kill stays a policy decision (lease expiry still owns
+   *  that). Deduped to one stall event per job per hour. */
+  sweepStalledNodeJobs() {
+    const rows = this.nodeQuery(
+      "SELECT id, task_id, metrics_json FROM jobs WHERE type='node' AND status='running' AND metrics_json IS NOT NULL",
+    ) as any[];
+    const stalled: string[] = [];
+    for (const job of rows) {
+      const beat = parseJobMetrics(job.metrics_json);
+      if (!beat || beat.output_age_seconds === null) continue;
+      if (beat.output_age_seconds * 1000 < NODE_JOB_STALL_MS) continue;
+      const phase = typeof beat.metrics.phase === "string" ? beat.metrics.phase : "unknown";
+      const recent = this.nodeQuery(
+        "SELECT COUNT(*) AS n FROM events WHERE entity_type='job' AND entity_id=? AND action='stall_detected' AND created_at > datetime('now','-1 hour')",
+        [job.id],
+      )[0] as any;
+      if (recent?.n) continue;
+      this.log("job", job.id, "stall_detected", "lease-sweeper", {
+        phase, output_age_seconds: beat.output_age_seconds, task_id: job.task_id ?? null,
+        warnings: beat.metrics.warnings ?? null,
+      });
+      stalled.push(job.id);
+    }
+    return { stalled };
+  }
+
   sweepExpiredNodeJobs() {
     const now = new Date().toISOString();
     return this.nodeTransaction(s => {
@@ -897,7 +925,7 @@ export class SqliteStore implements IStore {
     }
   }
 
-  renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string) {
+  renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string, metrics?: unknown) {
     const principal = this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
@@ -908,6 +936,9 @@ export class SqliteStore implements IStore {
        AND session_id=? AND lease_token=? AND lease_expires>? RETURNING id`,
       [lease_expires, result === undefined ? null : boundNodeResult(result), jobId, principal.node_id, principal.node_id, sessionId, leaseToken, now],
     );
+    // gh-120: rolling metrics snapshot — overwrite in place, never per-beat rows.
+    if (metrics !== undefined)
+      this.nodeQuery("UPDATE jobs SET metrics_json=? WHERE id=? AND type='node' AND target_node_id=?", [JSON.stringify(metrics), jobId, principal.node_id]);
     if (updated.length) {
       this.log("job", jobId, "renewed", principal.node_id);
       return { id: jobId, lease_expires };
@@ -1006,7 +1037,7 @@ export class SqliteStore implements IStore {
     return res;
   }
 
-  nodeHeartbeat(token: string, sessionId: string, body: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string } = {}) {
+  nodeHeartbeat(token: string, sessionId: string, body: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string; health?: Record<string, unknown> } = {}) {
     const principal = this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
@@ -1021,6 +1052,9 @@ export class SqliteStore implements IStore {
       const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : []);
       this.nodeQuery("UPDATE nodes SET active_job_ids=? WHERE id=?", [JSON.stringify(claimed.slice(0, 32)), principal.node_id]);
     }
+    // gh-120: node health snapshot on the heartbeat — overwrite in place.
+    if ((body as any).health && typeof (body as any).health === "object")
+      this.nodeQuery("UPDATE nodes SET health_json=? WHERE id=?", [JSON.stringify((body as any).health), principal.node_id]);
     // Liveness doubles as attestation freshness: nodes re-PUT capabilities
     // only when the inventory changes, so a quiet node's observed_at ages past
     // NODE_STALE_MS and every launch-agent probe is denied while heartbeats
@@ -1209,6 +1243,19 @@ export class SqliteStore implements IStore {
       );
       if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
       this.db.exec("PRAGMA user_version = 13;");
+    }
+    if (v < 14) {
+      // v14 (gh-120): rolling in-flight metrics on node jobs + node health on
+      // the heartbeat. Both overwrite-in-place snapshots, never per-beat rows.
+      const jobCols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('jobs')").all().map((r: any) => r.name)
+      );
+      if (!jobCols.has("metrics_json")) this.db.exec("ALTER TABLE jobs ADD COLUMN metrics_json TEXT;");
+      const nodeCols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('nodes')").all().map((r: any) => r.name)
+      );
+      if (!nodeCols.has("health_json")) this.db.exec("ALTER TABLE nodes ADD COLUMN health_json TEXT;");
+      this.db.exec("PRAGMA user_version = 14;");
     }
   }
 
@@ -1399,7 +1446,17 @@ export class SqliteStore implements IStore {
       ledger: this.listLedger(id),
       reviews: this.reviewIds(id),
       usage: this.taskUsage(id),
+      running_jobs: this.runningJobBeats(id),
     };
+  }
+
+  /** gh-120: last beat for running node jobs — phase, usage, output age. */
+  private runningJobBeats(id: string) {
+    const rows = this.db.prepare("SELECT id, lease_expires, metrics_json FROM jobs WHERE task_id=? AND type='node' AND status='running'").all(id) as any[];
+    return rows.map(r => ({
+      id: r.id, lease_expires: r.lease_expires ?? null,
+      beat: parseJobMetrics(r.metrics_json),
+    }));
   }
 
   taskUsage(id: string) {

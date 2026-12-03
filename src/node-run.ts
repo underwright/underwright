@@ -4,6 +4,7 @@ import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan,
 import { applyNodeConfig } from './node-config.js';
 import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
+import { JobMetricsTracker } from './node-job-metrics.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { join } from "node:path";
@@ -157,11 +158,15 @@ export async function runNode(opts: {
     console.error(`[underwright-node] config.concurrency=${opts.config.concurrency} clamped to ${maxConcurrency}`);
   }
   const activeJobs = new Set<string>();
+  const trackers = new Map<string, JobMetricsTracker>();
   const backoff = async (error: any, sig: AbortSignal) => {
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
     await sleep(wait * 1000, sig);
   };
   let sessionFailures = 0;
+  // gh-120: node health counters for the heartbeat payload.
+  const daemonStartedAt = Date.now();
+  let loopErrors = 0;
   const credentialFingerprint = nodeCredentialFingerprint(cred.token);
   try {
     // gh-110: re-session loop. A 401/409 means the server-side session died —
@@ -196,6 +201,7 @@ export async function runNode(opts: {
           const registry = createExecutorRegistry(session.policy, {
             ...config,
             timeoutMs: effectiveTimeoutMs(config.timeoutMs, job.node_spec.timeout_seconds),
+            onOutput: chunk => trackers.get(job.id)?.observe(chunk),
             onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
             applyConfig: opts.configPath ? applyPushedConfig : undefined,
           });
@@ -214,7 +220,8 @@ export async function runNode(opts: {
             try {
               const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
-              const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
+              const health = { daemon_version: BUILD_INFO.version, uptime_seconds: Math.round((Date.now() - daemonStartedAt) / 1000), loop_errors: loopErrors, current_slots: activeJobs.size, max_concurrency: maxConcurrency };
+              const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase, health }, "POST", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
@@ -329,6 +336,7 @@ export async function runNode(opts: {
               if (activeJobs.has(job.id)) continue; // duplicate delivery; another slot holds it
               activeJobs.add(job.id);
               held = true;
+              trackers.set(job.id, new JobMetricsTracker());
               let record = journal.read(job.id, job.attempt_id);
               let finished = record?.outcome;
               if (!record) {
@@ -351,7 +359,7 @@ export async function runNode(opts: {
                   if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort();
                   if (renewing || childAbort.signal.aborted) return;
                   renewing = true;
-                  void nodeCall(cred, `/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
+                  void nodeCall(cred, `/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token, metrics: trackers.get(job.id)?.snapshot() }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
                     .then(r => {
                       // Definitive auth/ownership rejection (401/403/409) kills
                       // the child — the lease is gone or ours no longer. Anything
@@ -373,7 +381,7 @@ export async function runNode(opts: {
                   finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000), ...(finished.metadata ? { metadata: finished.metadata } : {}) };
                   execSpan.end(finished.status === 'done' ? 'ok' : 'error', undefined, { outcome: finished.status });
                 } catch (error) { execSpan.end("error", error); finished = { status: 'failed', result: 'executor failed/outcome_unknown' }; }
-                finally { clearInterval(timer); clearInterval(expiryTimer); sessionAbort.signal.removeEventListener('abort', stopChild); }
+                finally { clearInterval(timer); clearInterval(expiryTimer); sessionAbort.signal.removeEventListener('abort', stopChild); trackers.get(job.id)?.finishing(); }
                 journal.write({ ...record, phase: 'finished', outcome: finished });
               }
               finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };
@@ -386,12 +394,12 @@ export async function runNode(opts: {
               if (sessionAbort.signal.aborted) return;
               await backoff(error, sessionAbort.signal);
             } finally {
-              if (held) activeJobs.delete(job?.id);
+              if (held) { activeJobs.delete(job?.id); trackers.delete(job?.id); }
             }
           }
         };
         const loops = [beat, caps, ...Array.from({ length: maxConcurrency }, (_v, i) => () => work(i))]
-          .map(async (loop, li) => { try { await loop(); } catch (error) { tel.event("loop.exit", { loop: li, error: error instanceof Error ? error.message : String(error) }); sessionAbort.abort(); throw error; } });
+          .map(async (loop, li) => { try { await loop(); } catch (error) { loopErrors += 1; tel.event("loop.exit", { loop: li, error: error instanceof Error ? error.message : String(error) }); sessionAbort.abort(); throw error; } });
         const settled = await Promise.allSettled(loops);
         const failure = settled.find(r => r.status === 'rejected');
         // A rejection with neither abort fired is a real fault — propagate it.
