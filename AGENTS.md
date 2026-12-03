@@ -89,6 +89,34 @@ Work happens on branches, never as dirty files on `main`:
    `feat/*`/`worktree-*` branch, note it in a handoff artifact so the
    hygiene sweep can classify it.
 
+## Boundary review
+
+This repo is Apache-2.0 OSS; `underwright-pro` is private (ADR-0015, amended
+gh-277). Working Pro implementation code never belongs here — not on `main`,
+not in branches, not in open PRs. Public branches and PRs are published
+artifacts, so "in transit" does not count: PR #222 carried a full fenced HA
+implementation and was closed unmerged under gh-277.
+
+Pro-feature areas: HA/failover leader election, license/entitlement
+enforcement, SSO/RBAC, org/fleet analytics, multi-tenancy, compliance/audit
+reporting.
+
+1. **Allowed form.** OSS may carry seams — interfaces, types, and stubs
+   whose bodies throw not-implemented or delegate to injected callbacks.
+   Anything more is an implementation and belongs in `underwright-pro`.
+2. **CI gate.** `node scripts/oss-boundary.mjs` runs in `ci.yml` and in
+   `test/oss-boundary.test.ts`; it rejects flagged files containing working
+   logic. Green does not clear a suspicious diff — the scanner is a
+   heuristic.
+3. **Required sign-off.** Any PR that adds modules or logic in a
+   pro-feature area needs an explicit boundary-review approval naming the
+   area it cleared (a `review` artifact on the task, or a reviewer comment
+   citing this section). Reviewers: when in doubt, the code goes to
+   `underwright-pro`.
+4. **In-transit findings.** Pro code found on an OSS branch or PR: the PR
+   is closed unmerged, the branch deleted, the implementation confirmed in
+   `underwright-pro`, and the action recorded with `post_artifact`.
+
 ## Stack
 
 - TypeScript, Node 18+, ESM (`Node16` modules — import with `.js` extensions)
