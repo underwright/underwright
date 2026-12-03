@@ -3,6 +3,7 @@ import { homedir, platform, arch } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { nodeCredentialSchema, nodeHash, nodeSecret, type NodeCredential } from './node-protocol.js';
+import { OriginPool, parseOrigins } from './node-origins.js';
 
 export const nodeStateDirectory = () => join(homedir(), '.local', 'state', 'underwright', 'node');
 export function secureDirectory(dir: string) {
@@ -43,16 +44,54 @@ export async function nodeRequest(url: string, path: string, body: unknown, toke
   if (!res.ok || result.error) throw new Error(`node request denied (${res.status}); check approval/expiry; revoke and reenroll after a lost exchange`);
   return result;
 }
-export async function enrollNode(url: string, name: string, insecure = false, dir?: string, display: (s: string) => void = console.log) {
-  url = nodeOrigin(url, insecure);
-  // Never print/persist the device proof; losing an exchange requires revoke + reenroll.
+/**
+ * gh-271: the ordered control-plane origins a credential may talk to. An
+ * explicit override (CLI --url or UNDERWRIGHT_NODE_URLS) wins over the
+ * persisted list; a pre-gh-271 credential with only `url` yields [url], so
+ * existing enrolled nodes need no migration. Every origin is re-checked with
+ * the credential's own transport policy: an HTTPS-enrolled node cannot be
+ * pointed at plain HTTP by an override.
+ */
+export function nodeOrigins(cred: Pick<NodeCredential, 'url' | 'urls' | 'insecure_transport'>, override?: string | readonly string[]) {
+  const hasOverride = typeof override === 'string' ? override.trim() !== '' : Boolean(override?.length);
+  const source = hasOverride ? override : (cred.urls?.length ? cred.urls : [cred.url]);
+  return parseOrigins(source, (v) => nodeOrigin(v, cred.insecure_transport));
+}
+/** Credential with its origin list persisted; `url` stays the primary for older daemons. */
+function withOrigins(cred: NodeCredential, origins: string[]): NodeCredential {
+  const { urls: _urls, ...rest } = cred;
+  return origins.length > 1 ? { ...rest, url: origins[0], urls: origins } : { ...rest, url: origins[0] };
+}
+/** Replace the persisted origin list of an enrolled node (no re-enrollment; same token). */
+export function setNodeOrigins(value: string | readonly string[], dir?: string) {
+  const cred = readNodeCredential(dir);
+  const origins = nodeOrigins(cred, value);
+  saveNodeCredential(withOrigins(cred, origins), dir);
+  return origins;
+}
+export async function enrollNode(url: string | readonly string[], name: string, insecure = false, dir?: string, display: (s: string) => void = console.log) {
+  const origins = parseOrigins(url, (v) => nodeOrigin(v, insecure));
+  const pool = new OriginPool(origins);
+  // Enrollment state lives in the shared store, so any origin can start it;
+  // try them in order and stick to the one that answered for the exchange.
   const secret = nodeSecret();
-  const e = await nodeRequest(url, '/nodes/v1/enrollments', { version: 1, name, platform: platform(), arch: arch(), device_secret_hash: nodeHash(secret), insecure_transport: insecure });
+  const body = { version: 1, name, platform: platform(), arch: arch(), device_secret_hash: nodeHash(secret), insecure_transport: insecure };
+  let e: any;
+  for (let i = 0; ; i++) {
+    const origin = pool.current();
+    try { e = await nodeRequest(origin, '/nodes/v1/enrollments', body); break; }
+    catch (error) {
+      if (i + 1 >= origins.length || !(error instanceof TypeError || (error as any)?.name === 'TimeoutError')) throw error;
+      pool.fail(origin);
+    }
+  }
+  const origin = pool.current();
+  // Never print/persist the device proof; losing an exchange requires revoke + reenroll.
   display(`Enrollment ${e.id}\nCompare code ${e.code} on the administrator board, then approve_node_enrollment. Expires ${e.expires_at}.`);
   while (Date.now() < Date.parse(e.expires_at)) {
-    const result = await nodeRequest(url, `/nodes/v1/enrollments/${e.id}/exchange`, { device_secret: secret });
+    const result = await nodeRequest(origin, `/nodes/v1/enrollments/${e.id}/exchange`, { device_secret: secret });
     if (result.token) {
-      saveNodeCredential({ version: 1, url, node_id: result.node_id, token: result.token, expires_at: result.expires_at, insecure_transport: insecure }, dir);
+      saveNodeCredential(withOrigins({ version: 1, url: origins[0], node_id: result.node_id, token: result.token, expires_at: result.expires_at, insecure_transport: insecure }, origins), dir);
       display(`Enrolled ${result.node_id}; credential expires ${result.expires_at}`); return;
     }
     await delay(Math.max(1, Math.min(30, result.retry_after ?? 3)) * 1000);

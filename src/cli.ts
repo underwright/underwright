@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { enrollNode, nodeStatus } from "./node-client.js";
+import { enrollNode, nodeOrigins, nodeStatus, readNodeCredential, setNodeOrigins } from "./node-client.js";
 import { attestHarnesses, DEFAULT_NODE_CONFIG_PATH, initConfig, validateConfig, which } from "./node-config.js";
 import type { ExecutorConfig } from "./node-executors.js";
 import {
@@ -28,6 +28,9 @@ import {
 
 const [cmd, ...args] = process.argv.slice(2);
 const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
+
+/** Every value of a repeatable `--name value` flag, in order. */
+const flags = (name: string) => args.flatMap((a, i) => (a === `--${name}` && args[i + 1] !== undefined ? [args[i + 1]] : []));
 
 /** Value of `--name value`, or undefined when the flag is absent. */
 const flag = (name: string) => {
@@ -81,8 +84,21 @@ switch (cmd) {
     try {
       const nodeDir = flag("dir") ?? process.env.UNDERWRIGHT_NODE_DIR;
       if (args[0] === "enroll") {
-        await enrollNode(flag("url") ?? "", flag("name") ?? hostname(), args.includes("--allow-insecure"), nodeDir);
+        // gh-271: --url is repeatable and/or comma-separated: an ordered failover list.
+        const urls = flags("url");
+        await enrollNode(urls.length ? urls : (process.env.UNDERWRIGHT_NODE_URLS ?? ""), flag("name") ?? hostname(), args.includes("--allow-insecure"), nodeDir);
       } else if (args[0] === "status") console.log(JSON.stringify(nodeStatus(nodeDir), null, 2));
+      else if (args[0] === "origins") {
+        // gh-271: show or replace the persisted origin list without re-enrolling.
+        if (args[1] === "set") {
+          const urls = flags("url").length ? flags("url") : (args[2] && !args[2].startsWith("--") ? args[2] : "");
+          console.log(JSON.stringify({ origins: setNodeOrigins(urls, nodeDir) }, null, 2));
+        } else if (args[1] === undefined || args[1].startsWith("--")) {
+          const cred = readNodeCredential(nodeDir);
+          const override = process.env.UNDERWRIGHT_NODE_URLS;
+          console.log(JSON.stringify({ persisted: nodeOrigins(cred), effective: nodeOrigins(cred, override), override: Boolean(override?.trim()) }, null, 2));
+        } else throw new Error("usage: underwright node origins [set ORIGIN[,ORIGIN...] | set --url ORIGIN ...] [--dir STATE_DIR]");
+      }
       else if (args[0] === "run") {
         const shutdown = new AbortController();
         process.once("SIGINT", () => shutdown.abort());
@@ -95,7 +111,8 @@ switch (cmd) {
           console.error(`[node config ${issue.level}] ${issue.section}${issue.id ? ':' + issue.id : ''} ${issue.message}`);
         }
         if (!report.ok) throw new Error(`node config invalid: ${report.issues.filter(i => i.level === 'error').length} error(s) — fix ${configPath} or run 'underwright node config validate --config ${configPath}'`);
-        await runNode({ signal: shutdown.signal, config, dir: nodeDir });
+        const runUrls = flags("url");
+        await runNode({ signal: shutdown.signal, config, dir: nodeDir, origins: runUrls.length ? runUrls : process.env.UNDERWRIGHT_NODE_URLS });
       } else if (args[0] === "config") {
         const sub = args[1];
         const configPath = resolve(flag("config") ?? DEFAULT_NODE_CONFIG_PATH);
@@ -186,7 +203,7 @@ switch (cmd) {
           save(config);
           console.log(`${id} auth_status = ${status}${quota ? ` quota = ${quota}` : ""}${resetsAt ? ` resets_at = ${resetsAt}` : ""}`);
         } else throw new Error("usage: underwright node config validate|init|set|add|remove|attest|set-auth [--config FILE]");
-      } else throw new Error("usage: underwright node enroll --url ORIGIN --name NAME [--allow-insecure] [--dir STATE_DIR] | node status [--dir] | node run --config FILE [--dir] | node config <cmd>");
+      } else throw new Error("usage: underwright node enroll --url ORIGIN[,ORIGIN...] --name NAME [--allow-insecure] [--dir STATE_DIR] | node status [--dir] | node origins [set ORIGIN,...] [--dir] | node run --config FILE [--url ORIGIN,...] [--dir] | node config <cmd>");
     } catch (error) { console.error(error instanceof Error ? error.message : "node command failed"); process.exitCode = 1; }
     break;
   }
@@ -387,7 +404,9 @@ Usage:
   underwright serve              MCP server over stdio (local agent config).
   underwright serve --http H:P   MCP over HTTP at host:port (/mcp, POST /github/webhook, GET /board) — shared across machines.
   underwright run                Execute queued jobs locally (including agent jobs).
-  underwright node enroll        Enroll this machine with a scoped credential; --url ORIGIN --name NAME [--dir STATE_DIR].
+  underwright node enroll        Enroll this machine with a scoped credential; --url ORIGIN[,ORIGIN...] --name NAME [--dir STATE_DIR].
+                                 Several origins (repeat --url or comma-separate) form an ordered failover list.
+  underwright node origins       Show the persisted/effective origin list; 'origins set A,B' replaces it (same credential).
   underwright node status        Show local credential identity/expiry without secrets. --dir selects the state dir.
   underwright node run           Outbound daemon: session, poll, heartbeat and capability inventory. --dir selects the state dir.
                                    (UNDERWRIGHT_NODE_DIR also selects the state dir — one daemon per board per host.)
@@ -405,6 +424,7 @@ Usage:
 
 Env:
   UNDERWRIGHT_DB      Path to workspace DB (default: ./underwright.db)
+  UNDERWRIGHT_NODE_URLS  Ordered node control-plane origins (comma-separated); overrides the enrolled list for node run.
   UNDERWRIGHT_GITHUB_WEBHOOK_SECRET
                       HMAC secret for POST /github/webhook.
                       GITHUB_WEBHOOK_SECRET is the fallback. See docs/webhook.md.`);

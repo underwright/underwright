@@ -5,7 +5,8 @@ import { AttemptJournal, processStart } from './node-journal.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { join } from "node:path";
-import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
+import { nodeOrigins, nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
+import { FAILOVER_STATUSES, OriginPool, isOriginFailure } from "./node-origins.js";
 import { sleepSignal, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
@@ -29,22 +30,41 @@ function acquireDaemonLock(dir: string) {
   return () => { try { unlinkSync(path); } catch { /* shutdown */ } };
 }
 
-async function nodeCall(cred: NodeCredential, path: string, body: unknown, method = "POST", signal?: AbortSignal) {
+/**
+ * One request to the pool's current origin. gh-271: an unreachable origin
+ * (refused/reset/timeout) or a 502/503/504 answer rotates the pool to the next
+ * origin and carries `retry_ms` so the caller's backoff waits the pool's
+ * jittered delay. A thrown error is always retryable — never fatal to the daemon.
+ */
+async function nodeCall(pool: OriginPool, cred: NodeCredential, path: string, body: unknown, method = "POST", signal?: AbortSignal) {
+  const origin = pool.current();
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) controller.abort();
   const timeout = setTimeout(() => controller.abort(), 35000);
   try {
-  const res = await fetch(cred.url + path, {
-    method, redirect: "error",
-    headers: { "content-type": "application/json", authorization: "Bearer " + cred.token },
-    body: JSON.stringify(body),
-    signal: controller.signal,
-  });
-  if (res.status === 204) return { empty: true, status: 204 };
-  const result = await res.json() as any;
-  return { ...result, status: res.status, retry_after: Number(res.headers.get("retry-after") ?? result.retry_after ?? 0) };
+    let res: Response;
+    try {
+      res = await fetch(origin + path, {
+        method, redirect: "error",
+        headers: { "content-type": "application/json", authorization: "Bearer " + cred.token },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (error) {
+      if (!isOriginFailure(error, signal)) throw error;
+      throw Object.assign(new Error(`control plane ${origin} unreachable`), { origin_failure: true, origin, retry_ms: pool.fail(origin), cause: error });
+    }
+    if (FAILOVER_STATUSES.has(res.status)) {
+      await res.body?.cancel().catch(() => undefined);
+      return { error: `control plane ${origin} not ready`, status: res.status, origin_failure: true, retry_ms: pool.fail(origin) };
+    }
+    pool.ok(origin);
+    if (res.status === 204) return { empty: true, status: 204 };
+    let result: any;
+    try { result = await res.json(); } catch { result = { error: `non-JSON response from ${origin}` }; }
+    return { ...result, status: res.status, retry_after: Number(res.headers.get("retry-after") ?? result.retry_after ?? 0) };
   } finally { clearTimeout(timeout); signal?.removeEventListener('abort', onAbort); }
 }
 
@@ -83,9 +103,19 @@ export async function runNode(opts: {
   heartbeatMs?: number;
   capabilitiesMs?: number;
   sleep?: typeof sleepSignal;
+  /** gh-271: origin list override (CLI --url / UNDERWRIGHT_NODE_URLS); defaults to the credential's list. */
+  origins?: string | readonly string[];
+  random?: () => number;
 } = {}) {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
+  const pool = new OriginPool(nodeOrigins(cred, opts.origins), {
+    random: opts.random,
+    onRotate: ({ from, to, failures, allDown, delayMs }) => {
+      if (pool.origins.length > 1) console.error(`[underwright-node] control plane ${from} unavailable; rotating to ${to}`);
+      if (allDown) console.error(`[underwright-node] all ${pool.origins.length} control-plane origin(s) unavailable (${failures} consecutive failures); retrying in ${Math.round(delayMs / 100) / 10}s — staying up`);
+    },
+  });
   const release = acquireDaemonLock(dir);
   const sleep = opts.sleep ?? sleepSignal;
   let journal: AttemptJournal;
@@ -115,6 +145,7 @@ export async function runNode(opts: {
   }
   const activeJobs = new Set<string>();
   const backoff = async (error: any, sig: AbortSignal) => {
+    if (Number.isFinite(error?.retry_ms) && error.retry_ms > 0) { await sleep(error.retry_ms, sig); return; }
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
     await sleep(wait * 1000, sig);
   };
@@ -128,9 +159,18 @@ export async function runNode(opts: {
       const linkAbort = () => sessionAbort.abort();
       signal.addEventListener("abort", linkAbort);
       try {
-        const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
+        // gh-271: an unreachable control plane must not escape runNode — that
+        // exit is what crash-looped every daemon when the leader died.
+        let session: any;
+        try { session = await nodeCall(pool, cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal); }
+        catch (error) {
+          if (signal.aborted) break;
+          tel.event("session.unreachable", { origin: (error as any)?.origin, failures: pool.failureCount });
+          await backoff(error, sessionAbort.signal).catch(() => undefined);
+          continue;
+        }
         if (session.error || !session.session_id) {
-          console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying`);
+          if (!session.origin_failure) console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying`);
           await backoff(session, sessionAbort.signal).catch(() => undefined);
           continue;
         }
@@ -144,11 +184,11 @@ export async function runNode(opts: {
           });
           let worker: Record<string, string> | undefined;
           if (job.node_spec.kind === 'launch-agent') {
-            const issued = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/worker`, { session_id, lease_token: job.lease_token });
+            const issued = await nodeCall(pool, cred, `/nodes/v1/jobs/${job.id}/worker`, { session_id, lease_token: job.lease_token });
             if (issued.error || !issued.token) return { status: 'failed' as const, result: 'worker credential denied' };
             // gh-191: a failovered launch returns its seat env (CODEX_HOME +
             // tried list) — merge it in so the child rotates accounts.
-            worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: cred.url + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
+            worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: pool.current() + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
           }
           return registry.execute({ id: job.id, type: job.node_spec.kind, params: job.node_spec.payload, worker }, childSignal);
         });
@@ -157,7 +197,7 @@ export async function runNode(opts: {
             try {
               const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
-              const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
+              const result = await nodeCall(pool, cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
@@ -177,7 +217,7 @@ export async function runNode(opts: {
               }
               const inventory = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
               capabilities_version += 1;
-              const result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
+              const result = await nodeCall(pool, cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
               // Surface silent attestation failures — a schema/policy rejection
               // otherwise retries invisibly forever while heartbeats keep the
@@ -195,7 +235,7 @@ export async function runNode(opts: {
             let job: any;
             let held = false;
             try {
-              job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
+              job = await nodeCall(pool, cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
               if ([401, 409].includes(job.status)) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
               if (job.empty || job.status === 204 || !job.id) {
                 tel.event("node.poll", { slot, outcome: "empty", ...(job.match ?? {}) });
@@ -227,7 +267,7 @@ export async function runNode(opts: {
                   if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort();
                   if (renewing || childAbort.signal.aborted) return;
                   renewing = true;
-                  void nodeCall(cred, `/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
+                  void nodeCall(pool, cred, `/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
                     .then(r => {
                       // Definitive auth/ownership rejection (401/403/409) kills
                       // the child — the lease is gone or ours no longer. Anything
@@ -251,7 +291,7 @@ export async function runNode(opts: {
                 journal.write({ ...record, phase: 'finished', outcome: finished });
               }
               finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };
-              const receipt = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/finish`, {
+              const receipt = await nodeCall(pool, cred, `/nodes/v1/jobs/${job.id}/finish`, {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
                 result_metadata: finished.metadata,
               });

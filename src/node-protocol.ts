@@ -18,8 +18,8 @@ export type NodeEnrollmentInput = z.input<typeof nodeEnrollmentSchema>;
 export type NodeError = { error: string; status_code: number };
 export interface NodePrincipal { node_id: string; token_id: string; expires_at: string; session_id: string | null; policy: NodePolicy }
 export interface NodeEnrollment { id: string; code: string; expires_at: string; retry_after: number }
-export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
-export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean() }).strict();
+export interface NodeCredential { version: 1; url: string; /** gh-271: ordered failover origins; urls[0] === url when present. */ urls?: string[]; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
+export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), urls: z.array(z.string().url()).min(1).max(8).optional(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean() }).strict();
 export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 export const NODE_RESULT_LIMIT = 64000;
 export const NODE_POLL_MAX_WAIT = 25;
