@@ -1,7 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
-import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
+import type { OutboxDeliveryState, OutboxLease, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -164,7 +164,10 @@ export interface IStore {
   /** Highest visible outbox id (0 when empty). */
   outboxHead(): Awaitable<number>;
   getOutboxDelivery(subscriber: string): Awaitable<OutboxDeliveryState | null>;
-  saveOutboxDelivery(state: OutboxDeliveryState): Awaitable<void>;
+  /** gh-352: conditional write; false when the lease was lost or the cursor would regress. */
+  saveOutboxDelivery(state: OutboxDeliveryState, lease?: OutboxLease): Awaitable<boolean>;
+  acquireOutboxLease(init: OutboxDeliveryState, lease: OutboxLease): Awaitable<OutboxDeliveryState | null>;
+  releaseOutboxLease(subscriber: string, owner: string): Awaitable<void>;
   postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }): Awaitable<any>;
   recordProgress(a: { task_id: string; agent_id: string; status: string; summary: string; details?: string; operation_id?: string; job_id?: string; attempt_id?: string }): Awaitable<any>;
   listLedger(taskId: string, limit?: number): Awaitable<any[]>;

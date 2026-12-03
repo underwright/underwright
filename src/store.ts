@@ -1,7 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
-import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
+import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
@@ -1208,6 +1208,16 @@ export class SqliteStore implements IStore {
       if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
       this.db.exec("PRAGMA user_version = 13;");
     }
+    if (v < 14) {
+      // v14 (gh-352): per-subscriber webhook delivery lease. Existing rows get
+      // NULL lease columns, i.e. unleased and free for the next pass.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('outbox_deliveries')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("lease_owner")) this.db.exec("ALTER TABLE outbox_deliveries ADD COLUMN lease_owner TEXT;");
+      if (!cols.has("lease_until")) this.db.exec("ALTER TABLE outbox_deliveries ADD COLUMN lease_until TEXT;");
+      this.db.exec("PRAGMA user_version = 14;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1252,12 +1262,42 @@ export class SqliteStore implements IStore {
     return r ? { ...r, cursor: Number(r.cursor) } : null;
   }
 
-  saveOutboxDelivery(st: OutboxDeliveryState): void {
-    this.db.prepare(`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
+  /** gh-352: unleased saves are conditional too — never regress the cursor,
+   *  never overwrite a row another replica holds a live lease on. With a
+   *  lease, the write lands only while `lease.owner` still holds it; it also
+   *  renews the lease to `lease.until`. Returns whether the row was written. */
+  saveOutboxDelivery(st: OutboxDeliveryState, lease?: OutboxLease): boolean {
+    const vals = [st.cursor, st.attempts, st.next_attempt_at, st.last_status, st.last_error, st.delivered, st.dead_lettered, new Date().toISOString()];
+    if (lease) {
+      return this.db.prepare(`UPDATE outbox_deliveries SET cursor=?, attempts=?, next_attempt_at=?, last_status=?, last_error=?,
+        delivered=?, dead_lettered=?, updated_at=?, lease_until=?
+        WHERE subscriber=? AND lease_owner=? AND lease_until > ? AND cursor <= ?`)
+        .run(...vals, lease.until, st.subscriber, lease.owner, lease.now, st.cursor).changes > 0;
+    }
+    return this.db.prepare(`INSERT INTO outbox_deliveries (cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at, subscriber)
       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(subscriber) DO UPDATE SET cursor=excluded.cursor, attempts=excluded.attempts,
       next_attempt_at=excluded.next_attempt_at, last_status=excluded.last_status, last_error=excluded.last_error,
-      delivered=excluded.delivered, dead_lettered=excluded.dead_lettered, updated_at=excluded.updated_at`)
-      .run(st.subscriber, st.cursor, st.attempts, st.next_attempt_at, st.last_status, st.last_error, st.delivered, st.dead_lettered, new Date().toISOString());
+      delivered=excluded.delivered, dead_lettered=excluded.dead_lettered, updated_at=excluded.updated_at
+      WHERE outbox_deliveries.cursor <= excluded.cursor
+        AND (outbox_deliveries.lease_owner IS NULL OR outbox_deliveries.lease_until <= excluded.updated_at)`)
+      .run(...vals, st.subscriber).changes > 0;
+  }
+
+  /** gh-352: take (or re-take) the subscriber's delivery lease, creating the
+   *  row from `init` when absent. Succeeds when the row is unleased, already
+   *  ours, or its lease expired at `lease.now`; returns the current state, or
+   *  null when another owner holds a live lease. */
+  acquireOutboxLease(init: OutboxDeliveryState, lease: OutboxLease): OutboxDeliveryState | null {
+    const won = this.db.prepare(`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at, lease_owner, lease_until)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(subscriber) DO UPDATE SET lease_owner=excluded.lease_owner, lease_until=excluded.lease_until
+      WHERE outbox_deliveries.lease_owner IS NULL OR outbox_deliveries.lease_owner = excluded.lease_owner OR outbox_deliveries.lease_until <= ?`)
+      .run(init.subscriber, init.cursor, init.attempts, init.next_attempt_at, init.last_status, init.last_error, init.delivered, init.dead_lettered,
+        new Date().toISOString(), lease.owner, lease.until, lease.now).changes > 0;
+    return won ? this.getOutboxDelivery(init.subscriber) : null;
+  }
+
+  releaseOutboxLease(subscriber: string, owner: string): void {
+    this.db.prepare("UPDATE outbox_deliveries SET lease_owner=NULL, lease_until=NULL WHERE subscriber=? AND lease_owner=?").run(subscriber, owner);
   }
 
   private index(entityType: string, entityId: string, title: string, content: string) {
