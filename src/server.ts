@@ -30,6 +30,8 @@ export interface ServeDeps {
     issues?: SyncIssues;
     prs?: (store: IStore, repo: string) => Promise<unknown>;
   };
+  /** gh-311: best-effort post-commit evidence mirror; never blocks ledger writes. */
+  evidenceMirror?: (store: IStore, taskId: string) => Promise<unknown>;
   /** gh-64: named hooks for policy `schedule` actions (e.g. a `groom` override). */
   scheduleHooks?: Record<string, ScheduleHook>;
 }
@@ -46,7 +48,16 @@ const text = (data: unknown) => ({
   content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
 });
 
+function attachEvidenceMirror(store: IStore, deps: ServeDeps) {
+  if (!deps.evidenceMirror) return store;
+  const anyStore = store as any;
+  if (typeof anyStore.evidenceMirror === "undefined") return store;
+  anyStore.evidenceMirror = (taskId: string) => deps.evidenceMirror!(store, taskId);
+  return store;
+}
+
 export function createServer(store: IStore, adminConfigured = Boolean(process.env.UNDERWRIGHT_TOKEN), deps: ServeDeps = {}) {
+  attachEvidenceMirror(store, deps);
   const server = new McpServer(
     { name: "underwright", version: BUILD_INFO.version },
     { instructions: `Underwright is the shared control plane for agentic development on this workspace.
@@ -383,7 +394,7 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
 export async function serveHttp(dbPath: string, host: string, port: number, token?: string, deps: ServeDeps = {}) {
-  const store = await openStore(dbPath);
+  const store = attachEvidenceMirror(await openStore(dbPath), deps);
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });

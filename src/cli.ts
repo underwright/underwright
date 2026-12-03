@@ -25,6 +25,8 @@ import {
   checkPRGate,
   linkPR,
   postEvidenceComment,
+  mirrorEvidenceComment,
+  mirrorEvidenceForTask,
   listOpenIssues,
 } from "./github.js";
 import { intakeDigest } from "./intake.js";
@@ -69,12 +71,14 @@ switch (cmd) {
   }
 
   case "serve": {
+    const evidenceMirror = async (store: any, taskId: string) => mirrorEvidenceForTask(store, taskId);
+    const deps = { githubSync: { issues: syncIssues, prs: syncPRs }, evidenceMirror };
     const httpIdx = args.indexOf("--http");
     if (httpIdx !== -1) {
       const [host, port] = (args[httpIdx + 1] ?? "127.0.0.1:8741").split(":");
-      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs } });
+      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, deps);
     } else {
-      await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs } });
+      await serve(dbPath, deps);
     }
     break;
   }

@@ -32,6 +32,8 @@ export class SqliteStore implements IStore {
   private lastPollWrite = new Map<string, number>();
   private lastJobSweep = 0;
   private stmtCache = new Map<string, Database.Statement>();
+  /** gh-311: best-effort post-commit evidence mirror hook; never blocks ledger writes. */
+  public evidenceMirror?: (taskId: string) => void | Promise<void>;
 
   private nodeTransaction(work: (s: SqliteStore) => any): any {
     // gh-253: synchronous sqlite work blocks the HTTP loop — time the big
@@ -1760,7 +1762,13 @@ export class SqliteStore implements IStore {
     task_id: string; agent_id: string; kind: string; command?: string;
     exit_code?: number; output?: string; ac_ids?: string[];
   }) {
-    return this.db.transaction(() => this.reportEvidenceAtomic(args)).immediate();
+    const res = this.db.transaction(() => this.reportEvidenceAtomic(args)).immediate() as any;
+    if (!res?.error && this.evidenceMirror) {
+      void Promise.resolve(this.evidenceMirror(args.task_id)).catch((e) => {
+        console.error(`[underwright] evidence mirror failed for ${args.task_id}:`, e?.message ?? e);
+      });
+    }
+    return res;
   }
 
   private reportEvidenceAtomic(args: {

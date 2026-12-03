@@ -472,23 +472,149 @@ export async function checkPRGate(
   };
 }
 
+export const EVIDENCE_MIRROR_MARKER_PREFIX = "uw-evidence-mirror:";
+
+export function evidenceMirrorMarker(taskId: string): string {
+  return `<!-- ${EVIDENCE_MIRROR_MARKER_PREFIX}${taskId} -->`;
+}
+
+function formatAcIds(acIds: unknown): string[] {
+  if (Array.isArray(acIds)) return acIds.map(String);
+  if (typeof acIds === "string") {
+    try {
+      const parsed = JSON.parse(acIds);
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function truncateBody(body: string, limit = 65536): string {
+  if (body.length <= limit) return body;
+  const suffix = "\n\n...(truncated to GitHub comment size limit)";
+  return body.slice(0, Math.max(0, limit - suffix.length)) + suffix;
+}
+
+function renderEvidenceOutput(output: unknown): string[] {
+  const text = String(output ?? "");
+  if (!text) return [];
+  const fence = "```";
+  if (text.length <= 1200 && !text.includes("```")) {
+    return [fence, text, fence];
+  }
+  const max = 20000;
+  const clipped = text.length > max ? text.slice(0, max) + "\n...(output truncated)" : text;
+  return ["<details><summary>output</summary>", "", fence, clipped, fence, "", "</details>"];
+}
+
 /** Render a task's evidence pack as markdown (for PR/issue comments or review gates). */
 export async function evidencePack(store: IStore, taskId: string) {
   const task = await store.getTask(taskId);
   if (!task) return null;
-  const rows = await store.getEvidence(taskId);
+  return evidenceMirrorBodyFromTask(task, await store.getEvidence(taskId), { includeMarker: false });
+}
+
+export function evidenceMirrorBodyFromTask(task: any, rows: any[], opts: { includeMarker?: boolean } = {}): string {
+  const includeMarker = opts.includeMarker !== false;
   const lines = [
+    ...(includeMarker ? [evidenceMirrorMarker(task.id)] : []),
     `### Evidence pack — ${task.id}`,
     `**${task.title}**`,
     "",
-    ...rows.map(
-      (e) =>
-        `- **${e.kind}** by ${e.agent_id} — \`${e.command}\` → exit ${e.exit_code}` +
-        (e.ac_ids !== "[]" ? ` (proves: ${e.ac_ids})` : "") +
-        (e.output ? `\n  \`\`\`\n  ${String(e.output).slice(0, 500)}\n  \`\`\`` : "")
-    ),
   ];
-  return lines.join("\n");
+  if (!rows.length) {
+    lines.push("_No evidence reported._");
+    return truncateBody(lines.join("\n"));
+  }
+  for (const e of rows) {
+    const acIds = formatAcIds(e.ac_ids);
+    const cmd = e.command ? `\`${String(e.command)}\`` : "`(none)`";
+    const exit = e.exit_code === null || e.exit_code === undefined ? "null" : String(e.exit_code);
+    lines.push(`- **${e.kind}** by ${e.agent_id}`);
+    lines.push(`  - command: ${cmd}`);
+    lines.push(`  - exit_code: ${exit}`);
+    lines.push(`  - ac_ids: ${acIds.length ? acIds.map((id) => `\`${id}\``).join(", ") : "(none)"}`);
+    const outputLines = renderEvidenceOutput(e.output);
+    if (outputLines.length) {
+      lines.push("  - output:");
+      for (const ol of outputLines) lines.push(`    ${ol}`);
+    }
+  }
+  return truncateBody(lines.join("\n"));
+}
+
+export async function evidenceMirrorBody(store: IStore, taskId: string): Promise<string | null> {
+  const task = await store.getTask(taskId);
+  if (!task) return null;
+  return evidenceMirrorBodyFromTask(task, await store.getEvidence(taskId));
+}
+
+function repoFromSpecRef(specRef: string | null | undefined): string | null {
+  const m = String(specRef ?? "").match(/github\.com\/([^/]+\/[^/]+)\//);
+  return m ? m[1] : null;
+}
+
+function issueNumberFromSpecRef(specRef: string | null | undefined): string | null {
+  const m = String(specRef ?? "").match(/\/(?:issues|pull)\/(\d+)/);
+  return m ? m[1] : null;
+}
+
+async function listIssueComments(runner: GhRunner, repo: string, number: string): Promise<any[]> {
+  const raw = await runner(`api repos/${repo}/issues/${number}/comments --paginate`);
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+export async function mirrorEvidenceComment(
+  store: IStore,
+  repo: string,
+  taskId: string,
+  options: { actor?: string; runner?: GhRunner } = {}
+) {
+  const runner = options.runner ?? defaultGhRunner;
+  const task = await store.getTask(taskId);
+  if (!task?.spec_ref) return { error: `task ${taskId} has no spec_ref` };
+  const number = issueNumberFromSpecRef(task.spec_ref);
+  if (!number) return { error: `spec_ref ${task.spec_ref} is not an issue/PR URL` };
+  const body = (await evidenceMirrorBody(store, taskId)) ?? "";
+  const marker = evidenceMirrorMarker(taskId);
+
+  try {
+    const comments = await listIssueComments(runner, repo, number);
+    const existing = comments.find((c) => typeof c?.body === "string" && c.body.includes(marker));
+    if (existing?.id) {
+      await runner(`api repos/${repo}/issues/comments/${existing.id} -X PATCH --input -`, JSON.stringify({ body }));
+      return { posted: `issue#${number}`, updated: true, comment_id: existing.id };
+    }
+    await runner(`api repos/${repo}/issues/${number}/comments --input -`, JSON.stringify({ body }));
+    return { posted: `issue#${number}`, created: true };
+  } catch (e: any) {
+    return { error: String(e?.message ?? e) };
+  }
+}
+
+/** Best-effort mirror after evidence report. Resolves repo from spec_ref; no-op for non-gh tasks. */
+export async function mirrorEvidenceForTask(
+  store: IStore,
+  taskId: string,
+  options: { runner?: GhRunner } = {}
+) {
+  const task = await store.getTask(taskId);
+  if (!task?.spec_ref) return { skipped: "no-spec-ref" };
+  if (!String(task.id).startsWith("gh-")) return { skipped: "not-gh-task" };
+  const repo = repoFromSpecRef(task.spec_ref);
+  if (!repo) return { skipped: "no-repo" };
+  return mirrorEvidenceComment(store, repo, taskId, options);
 }
 
 /** Post a task's evidence pack as a comment on its linked issue/PR. */
@@ -506,10 +632,21 @@ export async function postEvidenceComment(
   const m = String(task.spec_ref).match(/\/(?:issues|pull)\/(\d+)/);
   if (!m) return { error: `spec_ref ${task.spec_ref} is not an issue/PR URL` };
   const number = m[1];
-  const body = (await evidencePack(store, taskId)) ?? "";
+  const body = (await evidenceMirrorBody(store, taskId)) ?? "";
   const target = task.spec_ref.includes("/pull/") ? "pr" : "issue";
+  const marker = evidenceMirrorMarker(taskId);
 
-  await runner(`${target} comment ${number} --repo ${repo} --body-file -`, body);
+  try {
+    const comments = await listIssueComments(runner, repo, number);
+    const existing = comments.find((c) => typeof c?.body === "string" && c.body.includes(marker));
+    if (existing?.id) {
+      await runner(`api repos/${repo}/issues/comments/${existing.id} -X PATCH --input -`, JSON.stringify({ body }));
+    } else {
+      await runner(`${target} comment ${number} --repo ${repo} --body-file -`, body);
+    }
+  } catch (e: any) {
+    return { error: String(e?.message ?? e) };
+  }
 
   if (task.ac_ids && (task.ac_ids as string[]).includes("evidence-comment")) {
     await store.reportEvidence({
