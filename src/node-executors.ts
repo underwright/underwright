@@ -12,6 +12,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
+import { compactUsage, extractHarnessOutput, extractOmnigentSessionRef, fetchOmnigentUsage, findOmnigentSessionByWorkspace, loadOmnigentServer, loadOmnigentToken, omnigentServerFromArgs } from './usage-capture.js';
 
 export type { ExecutorHooks, HookSpec } from './node-hooks.js';
 
@@ -251,7 +252,13 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
       const tail = sep ? [sep, p.prompt] : [p.prompt];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
-      const args = [...modelArgs, ...(h.args ?? []), ...tail];
+      const baseArgs = [...modelArgs, ...(h.args ?? [])];
+      // Native Claude can expose final usage only in JSON mode. Inject the flag
+      // at the executor boundary so older operator configs gain capture too.
+      const nativeClaude = p.harness === 'claude' || h.executable.split('/').pop() === 'claude';
+      const hasOutputFormat = baseArgs.some(a => a === '--output-format' || a.startsWith('--output-format='));
+      const captureArgs = nativeClaude && !hasOutputFormat ? ['--output-format', 'json'] : [];
+      const args = [...modelArgs, ...captureArgs, ...(h.args ?? []), ...tail];
       return { executable: h.executable, args, cwd: prep.cwd, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
     }
     case 'provision': {
@@ -284,7 +291,14 @@ export const redact = (text: string) =>
 export function runPlan(plan: Plan, cfg: ExecutorConfig, signal?: AbortSignal, onOutput?: (s: string) => void): Promise<NodeResult> {
   const max = Math.max(1, Math.min(64000, cfg.maxOutput ?? 64000));
   let out = '';
+  // Usage envelopes must be parsed before display truncation. Keep a separate
+  // bounded capture buffer: large enough for Claude's single JSON result, but
+  // never unbounded transcript memory. This buffer is memory-only and is not
+  // uploaded to the control plane.
+  let captureOut = '';
+  const captureMax = 256_000;
   const append = (s: string) => {
+    captureOut = (captureOut + s).slice(0, captureMax);
     // Scrub complete scoped secrets before trimming. The extra tail retains any
     // split credential until its next chunk, even with a tiny output budget.
     out = (out + s).replace(/uw_(?:node|worker)_[a-f0-9]{64}/g, '[redacted]').slice(-Math.max(256, max));
@@ -319,9 +333,37 @@ export function runPlan(plan: Plan, cfg: ExecutorConfig, signal?: AbortSignal, o
     const meta = (extra: Record<string, unknown>) => ({ ...extra, timeout_ms: timeoutMs, elapsed_ms: Date.now() - t0 });
     child.once('error', e => { append(`\n${e.message}\n`); end({ status: 'failed', result: out, metadata: meta({ outcome_reason: 'spawn_error' }) }); });
     child.once('close', (code, sig) => {
-      const ok = code === 0 && !stopped;
-      const outcome_reason = stopReason ?? (ok ? undefined : 'exit_nonzero');
-      end({ status: ok ? 'done' : 'failed', result: out, ...(outcome_reason ? { metadata: meta({ outcome_reason, exit_code: code, ...(sig ? { signal: sig } : {}) }) } : {}) });
+      void (async () => {
+        const ok = code === 0 && !stopped;
+        const outcome_reason = stopReason ?? (ok ? undefined : 'exit_nonzero');
+        const extracted = plan.launch ? extractHarnessOutput(captureOut, plan.launch.harness) : undefined;
+        const capture: Record<string, unknown> = {};
+        if (extracted?.usage) capture.usage = compactUsage(extracted.usage);
+        const executable = plan.executable.split('/').pop() ?? '';
+        if (!capture.usage && ['omni', 'omnigent'].includes(executable) && plan.args.slice(0, 3).includes('run')) {
+          let ref = extractOmnigentSessionRef(captureOut, plan.args);
+          const argServer = omnigentServerFromArgs(plan.args);
+          const server = ref?.server ?? argServer ?? loadOmnigentServer();
+          if (!ref && server && plan.cwd) {
+            const token = process.env.OMNIGENT_REMOTE_AUTH_TOKEN ?? loadOmnigentToken(server);
+            const found = await findOmnigentSessionByWorkspace(server, plan.cwd, { token, sinceEpochSeconds: t0 / 1000 });
+            if (found.ref) ref = found.ref;
+            else if (found.error) capture.usage_capture_error = found.error.slice(0, 160);
+          }
+          if (ref) {
+            capture.omnigent_session_id = ref.sessionId;
+            const token = process.env.OMNIGENT_REMOTE_AUTH_TOKEN ?? (ref.server ? loadOmnigentToken(ref.server) : undefined);
+            const harvested = await fetchOmnigentUsage(ref, { token });
+            if (harvested.usage) { capture.usage = compactUsage(harvested.usage); delete capture.usage_capture_error; }
+            else if (harvested.error) capture.usage_capture_error = harvested.error.slice(0, 160);
+          }
+        }
+        const finalResult = extracted?.resultText ?? out;
+        const outcomeMeta = outcome_reason ? { outcome_reason, exit_code: code, ...(sig ? { signal: sig } : {}) } : {};
+        const hasMeta = Object.keys(capture).length > 0 || Object.keys(outcomeMeta).length > 0;
+        end({ status: ok ? 'done' : 'failed', result: finalResult, ...(hasMeta ? { metadata: meta({ ...capture, ...outcomeMeta }) } : {}) });
+      })().catch(error => end({ status: 'failed', result: `${out}
+usage capture failed: ${error instanceof Error ? error.message : String(error)}`, metadata: meta({ outcome_reason: 'usage_capture_error' }) }));
     });
   });
 }

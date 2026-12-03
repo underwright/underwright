@@ -87,3 +87,20 @@ it('reserves task/agent launches despite client dedupe changes and denies stale/
   f.store.putNodeCapabilities(f.node.token, f.session.session_id, 2, { harnesses: [{ id: 'fixture', installed: true, auth_status: 'missing' }] });
   expect(f.store.submitNodeTask(next).error).toContain('fresh ready');
 });
+
+it('finishNodeJob preserves executor usage detail and task_usage rolls it up', async () => {
+  const f = await fixture();
+  const usage = {
+    backend: 'claude', model: 'claude-test', input_tokens: 21, output_tokens: 8,
+    cache_read_input_tokens: 6, cache_creation_input_tokens: 2, cost_usd: 0.04,
+    by_model: { 'claude-test': { input_tokens: 21, output_tokens: 8, cache_read_input_tokens: 6 } },
+  };
+  const finished = await f.store.finishNodeJob(f.node.token, f.session.session_id, f.job.id, f.job.lease_token, 'done', 'ok', { usage });
+  expect(finished.error).toBeUndefined();
+  const row = (f.store as any).nodeQuery('SELECT result_metadata FROM jobs WHERE id=?', [f.job.id])[0];
+  expect(JSON.parse(row.result_metadata).usage).toMatchObject({ input_tokens: 21, cache_read_input_tokens: 6, cost_usd: 0.04 });
+  expect(f.store.taskUsage('mine')).toMatchObject({
+    jobs_with_usage: 1, input_tokens: 21, output_tokens: 8,
+    cache_read_input_tokens: 6, cache_creation_input_tokens: 2, cost_usd: 0.04,
+  });
+});
