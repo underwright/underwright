@@ -72,6 +72,41 @@ survives subnet changes, WSL2 NAT quirks, and network moves; a LAN IP that
 worked at setup can silently stop routing later. For always-on, install the
 user unit once the manual run is healthy (`underwright service install`).
 
+### Control-plane failover (gh-271)
+
+A node may know an **ordered list** of control-plane origins that share one
+store (e.g. two `serve` processes on the same Postgres). The node token is
+stored centrally, so it works against any of them — failover is endpoint
+routing, not re-enrollment.
+
+```
+underwright node enroll --url http://cp-a:8741 --url http://cp-b:8741 --allow-insecure   # or --url a,b
+underwright node origins                                   # persisted vs effective list
+underwright node origins set http://cp-a:8741,http://cp-b:8741   # existing node: no re-enroll
+UNDERWRIGHT_NODE_URLS=http://cp-b:8741 underwright node run --config ...   # one-off override
+```
+
+Precedence: `node run --url` > `UNDERWRIGHT_NODE_URLS` > credential `urls` >
+credential `url`. A credential with only `url` (every pre-gh-271 node) works
+unchanged. The list is capped at 8 and every entry must satisfy the node's
+transport policy (an HTTPS-enrolled node cannot be pointed at HTTP).
+
+On connection refused/reset/timeout or `502/503/504` the daemon rotates to the
+next origin after a short jitter; once every origin has failed it backs off
+exponentially with jitter (≤30s) and **keeps running** — it logs
+`all N control-plane origin(s) unavailable ... staying up` instead of exiting,
+so systemd no longer crash-loops when the leader dies. Sessions, job leases
+and attempts live in the shared store, so an in-flight job finishes through
+the surviving origin. `401/409` are not failover statuses: a revoked or
+invalid token is rejected by every origin.
+
+Boundary (ADR-0015 / #277): OSS carries only this seam — the ordered list and
+rotate-on-unreachable/503. Leader lookup, redirects and HA election belong to
+underwright-pro.
+
+Post-deploy validation: `npm run build && node scripts/validate-gh-271.mjs`
+(set `UW_VALIDATE_ORIGINS=https://a,https://b` to also probe deployed origins).
+
 ### Recovery
 
 | Symptom | Cause | Action |
@@ -81,6 +116,7 @@ user unit once the manual run is healthy (`underwright service install`).
 | `state: revoked` on the board | Credential invalidated | Revocation is terminal — re-enroll from scratch |
 | Inactive/dead systemd unit | Restart limit hit or stopped | `systemctl --user reset-failed underwright-node && systemctl --user restart underwright-node` |
 | `fetch failed` on enroll | Wrong/unreachable URL | Use the tailnet IP of the board host |
+| `all N control-plane origin(s) unavailable ... staying up` | Every origin down | Nothing on the node — restore a control plane; add a second origin with `node origins set` |
 
 ### Verify on the board
 
