@@ -645,6 +645,39 @@ export class PgStore implements IStore {
     if (Date.now() - lastSweep >= 1000) { this.lastJobSweep = Date.now(); await this.sweepExpiredNodeJobs(); }
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
+
+    const maxConcurrencyOf = (node: any) => {
+      let maxConcurrency = 1;
+      try {
+        const capsJson = typeof node.capabilities_json === "string" ? JSON.parse(node.capabilities_json) : (node.capabilities_json ?? {});
+        const advertised = Number(capsJson.max_concurrency);
+        if (Number.isFinite(advertised)) maxConcurrency = Math.max(1, Math.min(8, Math.floor(advertised)));
+      } catch { /* default 1 */ }
+      return maxConcurrency;
+    };
+
+    // gh-417: pull-through matching is read-heavy on network Postgres. Run it
+    // outside the lease transaction/node row lock so it cannot block heartbeats
+    // or capability writes; the transaction below rechecks everything before leasing.
+    let dispatchMeta: (DispatchMeta & { formed: boolean }) | undefined;
+    const preNode = (await this.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=?", [principal.node_id]))[0];
+    const throttleMs = Number(process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS ?? NODE_DISPATCH_THROTTLE_MS);
+    const lastMatch = this.lastDispatchAttempt.get(principal.node_id) ?? 0;
+    if (preNode && (preNode.state === "approved" || preNode.state === "draining") && Date.now() - lastMatch >= throttleMs) {
+      const preRunning = (await this.nodeQuery(
+        "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='running' AND lease_expires>now()",
+        [principal.node_id],
+      )) as any[];
+      const preHeld = preRunning.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
+      const preQueued = preRunning.length < maxConcurrencyOf(preNode)
+        ? (await this.nodeQuery("SELECT id FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1", [principal.node_id]))[0]
+        : undefined;
+      if (!preHeld && !preQueued && preRunning.length < maxConcurrencyOf(preNode)) {
+        this.lastDispatchAttempt.set(principal.node_id, Date.now());
+        dispatchMeta = await this.dispatchToNode(principal.node_id, preNode);
+      }
+    }
+
     return this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
       const lastPollWrite = this.lastPollWrite.get(principal.node_id) ?? 0;
@@ -653,12 +686,8 @@ export class PgStore implements IStore {
         await s.nodeQuery("UPDATE nodes SET last_seen_at=now(), last_poll_at=now() WHERE id=?", [principal.node_id]);
       }
       // gh-251: lock the node row unconditionally before counting running jobs.
-      // Locking only the running-job rows does not stop a concurrent poll from
-      // leasing a new row — two slots under READ COMMITTED both count
-      // running<max and SKIP LOCKED hands each a different queued row. The
-      // node row lock serializes the whole capacity check + lease (and the
-      // pull-through dispatchToNode below) per node; the throttled
-      // last_poll_at write above no longer provides that serialization.
+      // The lock now covers only the short authoritative recheck + lease; the
+      // expensive pull-through match already happened outside the transaction.
       const node = (await s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=? FOR UPDATE", [principal.node_id]))[0];
       if (!node || (node.state !== "approved" && node.state !== "draining")) return nodeError();
       // gh-91: capacity is the node's attested max_concurrency, not 1.
@@ -666,33 +695,20 @@ export class PgStore implements IStore {
         "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='running' AND lease_expires>now() FOR UPDATE",
         [principal.node_id],
       )) as any[];
-      let maxConcurrency = 1;
-      try {
-        const capsJson = typeof node.capabilities_json === "string" ? JSON.parse(node.capabilities_json) : (node.capabilities_json ?? {});
-        const advertised = Number(capsJson.max_concurrency);
-        if (Number.isFinite(advertised)) maxConcurrency = Math.max(1, Math.min(8, Math.floor(advertised)));
-      } catch { /* default 1 */ }
+      const maxConcurrency = maxConcurrencyOf(node);
       const held = running.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
       // gh-250: re-deliver the held job before leasing new work (see SqliteStore).
       if (held) return publicNodeJob(held);
       const queuedSql =
         "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED";
-      let queued = running.length < maxConcurrency ? (await s.nodeQuery(queuedSql, [principal.node_id]))[0] : undefined;
-      // Throttle pull-through matching (same reason as SqliteStore): the ~50ms
-      // poll retry loop must not run full dispatchToNode every iteration.
-      const throttleMs = Number(process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS ?? NODE_DISPATCH_THROTTLE_MS);
-      const lastMatch = this.lastDispatchAttempt.get(principal.node_id) ?? 0;
-      if (!queued && running.length < maxConcurrency && Date.now() - lastMatch >= throttleMs) {
-        // gh-126 pull-through dispatch: match eligible tasks to this node.
-        this.lastDispatchAttempt.set(principal.node_id, Date.now());
-        const meta = await s.dispatchToNode(principal.node_id, node);
-        if (meta.formed) queued = (await s.nodeQuery(queuedSql, [principal.node_id]))[0];
-        if (!queued) {
-          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(meta) });
-          return { empty: true, status_code: 204, match: meta };
+      const queued = running.length < maxConcurrency ? (await s.nodeQuery(queuedSql, [principal.node_id]))[0] : undefined;
+      if (!queued) {
+        if (dispatchMeta) {
+          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(dispatchMeta) });
+          return { empty: true, status_code: 204, match: dispatchMeta };
         }
+        return { empty: true, status_code: 204 };
       }
-      if (!queued) return { empty: true, status_code: 204 };
       let spec: any = queued.node_spec;
       if (typeof spec === "string") { try { spec = JSON.parse(spec); } catch { spec = {}; } }
       const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json) : node.policy_json;
