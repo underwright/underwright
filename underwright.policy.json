@@ -294,7 +294,7 @@
     "workspaces": {
       "underwright/underwright": "underwright",
       "alandennis1024/kraftina": "kraftina",
-      "covasant/Aura": "auraa_0"
+      "covasant/Aura": "aura4"
     },
     "harness_order": [
       "kimi",
