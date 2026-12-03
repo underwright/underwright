@@ -28,6 +28,7 @@ import {
   listOpenIssues,
 } from "./github.js";
 import { intakeDigest } from "./intake.js";
+import { renderQualitySection } from "./quality.js";
 
 const [cmd, ...args] = process.argv.slice(2);
 const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
@@ -376,6 +377,17 @@ switch (cmd) {
     break;
   }
 
+  case "quality": {
+    // underwright quality [--sprint NAME] [--text]
+    const store = await openStore(dbPath);
+    const report = await store.qualityReport();
+    console.log(args.includes("--text")
+      ? renderQualitySection(report, { sprint: flag("sprint") })
+      : JSON.stringify(report, null, 2));
+    await store.close();
+    break;
+  }
+
   case "github": {
     const sub = args[0];
     const repo = args[args.indexOf("--repo") + 1];
@@ -448,6 +460,8 @@ Usage:
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.
+  underwright quality            Quality-over-time metrics (defect injection, reopen rate, escapes)
+                                 [--sprint NAME] [--text for the sprint-deck section].
 
 Env:
   UNDERWRIGHT_DB      Path to workspace DB (default: ./underwright.db)

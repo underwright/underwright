@@ -251,6 +251,12 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
   if (closed && existing.status !== "done") {
     await store.setTaskStatus(existing.id, "done", actor);
   } else if (action === "reopened" && existing.status === "done") {
+    // gh-316: a reopened issue is a quality debit on the shipped item before
+    // it is anything else — record the mark + ledger event, then reopen work.
+    await store.recordReopen({
+      task_id: existing.id, actor, source: "github-webhook",
+      detail: `issue #${number} reopened`,
+    });
     await store.setTaskStatus(existing.id, "open", actor);
   }
   return [{ action: "synced", task_id: existing.id }];
