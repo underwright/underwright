@@ -36,7 +36,7 @@ export interface ServeDeps {
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
-  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout)(\/|$)/.test(p);
+  return p === "/" || p === "/sprint.json" || /^\/(board|task|inbox|tasks|messages|chat|login|logout|sprint)(\/|$)/.test(p);
 };
 
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
@@ -325,6 +325,45 @@ Rules of engagement:
     limit: z.number().int().optional(),
   }, async ({ limit }) => text(await store.auditLog(limit)));
 
+  server.tool("create_sprint", "Create a sprint (planned). Membership is interval-based: tasks added while the sprint runs stay attributed only inside their membership window.", {
+    name: z.string().min(1), goal: z.string().optional(),
+    starts_at: z.string().optional().describe("ISO8601; set at activation if omitted"),
+    ends_at: z.string().optional().describe("ISO8601; set at close if omitted"),
+    created_by: z.string().optional(),
+  }, async (a) => text(await store.createSprint(a)));
+
+  server.tool("list_sprints", "List sprints, optionally filtered by status.", {
+    status: z.enum(["planned", "active", "closed"]).optional(),
+  }, async ({ status }) => text(await store.listSprints(status)));
+
+  server.tool("activate_sprint", "Activate a sprint — stamps starts_at if unset and emits sprint_activated.", {
+    sprint_id: z.string(), actor: z.string(),
+  }, async ({ sprint_id, actor }) => text(await store.activateSprint(sprint_id, actor)));
+
+  server.tool("close_sprint", "Close a sprint — stamps ends_at if unset and emits sprint_closed.", {
+    sprint_id: z.string(), actor: z.string(),
+  }, async ({ sprint_id, actor }) => text(await store.closeSprint(sprint_id, actor)));
+
+  server.tool("sprint_add_task", "Add a task to a sprint — opens a membership interval. Re-adding after removal creates a new interval, preserving history.", {
+    sprint_id: z.string(), task_id: z.string(), actor: z.string(),
+  }, async ({ sprint_id, task_id, actor }) => text(await store.sprintAddTask(sprint_id, task_id, actor)));
+
+  server.tool("sprint_remove_task", "Remove a task from a sprint — closes its current membership interval (work done while a member stays attributed).", {
+    sprint_id: z.string(), task_id: z.string(), actor: z.string(),
+  }, async ({ sprint_id, task_id, actor }) => text(await store.sprintRemoveTask(sprint_id, task_id, actor)));
+
+  server.tool("sprint_metrics", "Per-actor per-day time series + sprint totals derived from the audit log: issues opened/closed/carried, estimate units, PRs, validations, deploys, claims, time-in-status. Fully computed — no stored metric tables.", {
+    sprint_id: z.string(),
+    group_by: z.enum(["actor", "day", "actor_day"]).optional().describe("default actor_day"),
+    as_of: z.string().optional().describe("ISO8601 cutoff; default now — bounds open sprints"),
+  }, async (a) => text(await store.sprintMetrics(a.sprint_id, { group_by: a.group_by, as_of: a.as_of })));
+
+  server.tool("sprint_rollup", "Sprint burndown + health reconstructed from membership intervals and the task audit log: per-day scope/done/remaining, blocked and stale items, scope creep, evidence coverage. Fully derived — the dashboard /sprint view renders exactly this.", {
+    sprint_id: z.string(),
+    as_of: z.string().optional().describe("ISO8601 cutoff; default now"),
+    stale_hours: z.number().positive().optional().describe("idle hours before a non-done item is flagged stale (default 48)"),
+  }, async (a) => text(await store.sprintRollup(a.sprint_id, { as_of: a.as_of, stale_hours: a.stale_hours })));
+
   return { server, store };
 }
 
@@ -517,6 +556,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       }
       if (result.error) {
         res.writeHead(result.status ?? 400, { "content-type": "application/json" }).end(JSON.stringify({ error: result.error }));
+        return;
+      }
+      if (result.json !== undefined) {
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(result.json));
         return;
       }
       res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-underwright-dashboard": "interactive" }).end(result.html);

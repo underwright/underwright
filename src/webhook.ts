@@ -233,7 +233,7 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
   const spec = issueUrl(payload, issue);
   const patch: {
     title: string; description: string; spec_ref?: string;
-    estimate?: "S" | "M" | "L"; priority?: number; type?: string; cluster?: string;
+    estimate?: "S" | "M" | "L" | `${number}`; priority?: number; type?: string; cluster?: string;
   } = {
     title: issueTitle(number, issue.title),
     description: typeof issue.body === "string" ? issue.body : "",

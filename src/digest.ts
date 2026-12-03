@@ -1,22 +1,11 @@
 import { getHumanNotifyPolicy, loadPolicy, type HumanNotifyEventKind, type Policy } from "./policy.js";
+import { normalizeTimestamp } from "./time.js";
 import type { DigestArgs, DigestResult } from "./istore.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /** Normalize a SQLite `YYYY-MM-DD HH:MM:SS`, ISO8601 string, or Date into an ISO8601 UTC string. */
-export function normalizeTimestamp(raw: unknown): string | null {
-  if (raw instanceof Date) {
-    return Number.isFinite(raw.getTime()) ? raw.toISOString() : null;
-  }
-  if (typeof raw !== "string") return null;
-  const s = raw.trim();
-  if (!s) return null;
-  const isoCandidate = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(s)
-    ? `${s.replace(" ", "T")}Z`
-    : s;
-  const ms = Date.parse(isoCandidate);
-  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
-}
+export { normalizeTimestamp };
 
 /** Resolve an optional `since` parameter (ISO/SQLite timestamp or relative shorthand like `24h`, `30m`, `7d`). */
 export function resolveSinceTimestamp(since?: string, nowMs = Date.now()): string {

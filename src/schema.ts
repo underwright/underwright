@@ -371,6 +371,74 @@ CREATE TABLE IF NOT EXISTS schedule_firings (
 );
 `;
 
+/** gh-303/314: sprints — intervalos de membresía (added_at→removed_at) para
+ *  atribuir trabajo al sprint correcto aunque el ítem se mueva entre sprints.
+ *  Re-agregar tras remover crea fila nueva (PK incluye added_at): la historia
+ *  de membresía es reconstruible a cualquier timestamp. Portable DDL. */
+export const SPRINTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS sprints (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  goal        TEXT NOT NULL DEFAULT '',
+  starts_at   TEXT,
+  ends_at     TEXT,
+  status      TEXT NOT NULL DEFAULT 'planned'
+              CHECK (status IN ('planned','active','closed')),
+  created_by  TEXT NOT NULL,
+  created_at  TEXT,
+  updated_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS sprint_tasks (
+  sprint_id  TEXT NOT NULL REFERENCES sprints(id),
+  task_id    TEXT NOT NULL REFERENCES tasks(id),
+  added_at   TEXT NOT NULL,
+  added_by   TEXT NOT NULL,
+  removed_at TEXT,
+  removed_by TEXT,
+  PRIMARY KEY (sprint_id, task_id, added_at)
+);
+CREATE INDEX IF NOT EXISTS sprint_tasks_task ON sprint_tasks(task_id);
+`;
+
+/** Postgres parity for SPRINTS_SCHEMA (TIMESTAMPTZ) + indexes the metrics
+ *  engine relies on. All statements are idempotent/additive. */
+export const PG_SPRINTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS sprints (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  goal        TEXT NOT NULL DEFAULT '',
+  starts_at   TIMESTAMPTZ,
+  ends_at     TIMESTAMPTZ,
+  status      TEXT NOT NULL DEFAULT 'planned'
+              CHECK (status IN ('planned','active','closed')),
+  created_by  TEXT NOT NULL,
+  created_at  TIMESTAMPTZ DEFAULT now(),
+  updated_at  TIMESTAMPTZ DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS sprint_tasks (
+  sprint_id  TEXT NOT NULL REFERENCES sprints(id),
+  task_id    TEXT NOT NULL REFERENCES tasks(id),
+  added_at   TIMESTAMPTZ NOT NULL,
+  added_by   TEXT NOT NULL,
+  removed_at TIMESTAMPTZ,
+  removed_by TEXT,
+  PRIMARY KEY (sprint_id, task_id, added_at)
+);
+CREATE INDEX IF NOT EXISTS sprint_tasks_task ON sprint_tasks(task_id);
+CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action);
+CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
+CREATE INDEX IF NOT EXISTS evidence_task ON evidence(task_id);
+CREATE INDEX IF NOT EXISTS jobs_task ON jobs(task_id);
+`;
+
+/** Read-path indexes the metrics engine uses on SQLite (events already has
+ *  events_entity_action via JOBS_INDEXES). Additive on existing databases. */
+export const SPRINTS_INDEXES_SQLITE = `
+CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
+CREATE INDEX IF NOT EXISTS evidence_task ON evidence(task_id);
+CREATE INDEX IF NOT EXISTS jobs_task ON jobs(task_id);
+`;
+
 /** gh-326: durable event outbox. One row per canonical lifecycle transition,
  *  written by Store.log() inside the same transaction as the state change.
  *  `id` is the monotonic cursor consumers tail with GET /events?after=<id>;

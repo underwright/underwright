@@ -2,6 +2,8 @@
 // Auto-refreshes with a meta refresh so it works in any browser without assets.
 // Responsive: on phones/tablets tables collapse into labelled cards (MOBILE_CSS).
 import { createHash, timingSafeEqual } from "node:crypto";
+import type { SprintRollupResult } from "./sprint-rollup.js";
+import { pickSprint } from "./sprint-rollup.js";
 
 const escapeHtml = (value: unknown): string =>
   String(value ?? "").replace(/[&<>"']/g, (ch) => (
@@ -413,6 +415,124 @@ export function renderTaskPage(task: any, opts: { token?: string } = {}): string
 <table><tbody>${artifacts || '<tr><td class="empty">none</td></tr>'}</tbody></table>`);
 }
 
+// ---------- Sprint view (gh-312) ----------
+// A read-only projection of sprint_rollup(). The renderer does NO aggregation:
+// every number it prints is a field of the rollup result and carries
+// data-src="<json path>" so it can be traced back to (and tested against) the
+// query. Chart geometry (pixel scaling) is presentation, not aggregation.
+
+const SPRINT_CSS = `
+.sprint-banner{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.kpi{flex:1 1 120px;padding:10px 12px;background:#151922;border:1px solid #232a36;border-top:3px solid #334155}
+.kpi b{display:block;font-size:22px;color:#e2e8f0}.kpi span{font-size:11px;letter-spacing:.06em;text-transform:uppercase;color:#8b95a5}
+.kpi-warn{border-top-color:#f6c27a}.kpi-bad{border-top-color:#f87171}
+.badge{display:inline-block;margin-left:4px;padding:0 6px;border-radius:999px;font-size:11px;letter-spacing:.04em;text-transform:uppercase;border:1px solid #334155}
+tr.sprint-blocked{background:#3a1d1d}tr.sprint-blocked td{color:#fca5a5}
+.badge-blocked{border-color:#dc2626;color:#fca5a5}
+tr.sprint-stale{background:#2e2a14}tr.sprint-stale td{color:#fde68a}
+.badge-stale{border-color:#ca8a04;color:#fde68a;border-style:dashed}
+.badge-creep{border-color:#7c3aed;color:#c4b5fd}
+tr.sprint-removed td{color:#566070;text-decoration:line-through}
+tr.sprint-done td{color:#86efac}
+.burndown{background:#151922;border:1px solid #232a36;max-width:760px}
+.burndown text{fill:#8b95a5;font-size:10px}
+.legend span{margin-right:12px;font-size:11px}`;
+
+const src = (path: string, value: unknown) => `<span data-src="${escapeHtml(path)}">${escapeHtml(value ?? "—")}</span>`;
+
+/** Inline SVG burndown: remaining (solid), scope (thin), ideal (dashed). */
+export function renderBurndownSvg(points: SprintRollupResult["burndown"]): string {
+  if (!points.length) return `<p class="empty">no burndown yet — sprint has no start or no members</p>`;
+  const W = 720, H = 220, L = 36, R = 12, T = 12, B = 28;
+  const top = Math.max(1, ...points.map(p => Math.max(p.scope, p.ideal ?? 0)));
+  const x = (i: number) => L + (points.length === 1 ? 0 : (i * (W - L - R)) / (points.length - 1));
+  const y = (v: number) => T + (H - T - B) * (1 - v / top);
+  const line = (vals: (number | null)[]) => vals.flatMap((v, i) => v === null ? [] : [`${x(i).toFixed(1)},${y(v).toFixed(1)}`]).join(" ");
+  const dots = points.map((p, i) =>
+    `<circle class="bd-remaining" cx="${x(i).toFixed(1)}" cy="${y(p.remaining).toFixed(1)}" r="3" fill="#7dd3fc" data-day="${escapeHtml(p.day)}" data-src="burndown[${i}].remaining" data-value="${p.remaining}"><title>${escapeHtml(p.day)}: ${p.remaining} remaining / ${p.scope} scope (+${p.added} −${p.removed}, ${p.completed} done)</title></circle>`).join("");
+  const labels = points.map((p, i) => (i === 0 || i === points.length - 1 || points.length <= 14)
+    ? `<text x="${x(i).toFixed(1)}" y="${H - 8}" text-anchor="middle">${escapeHtml(p.day.slice(5))}</text>` : "").join("");
+  const ideal = points.some(p => p.ideal !== null)
+    ? `<polyline class="bd-ideal" fill="none" stroke="#4b5563" stroke-dasharray="4 4" points="${line(points.map(p => p.ideal))}"/>` : "";
+  return `<svg class="burndown" viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="Sprint burndown">
+<line x1="${L}" y1="${y(0)}" x2="${W - R}" y2="${y(0)}" stroke="#334155"/>
+<text x="4" y="${y(top) + 4}">${top}</text><text x="4" y="${y(0) + 4}">0</text>
+${ideal}
+<polyline class="bd-scope" fill="none" stroke="#a78bfa" stroke-width="1" points="${line(points.map(p => p.scope))}"/>
+<polyline class="bd-remaining" fill="none" stroke="#7dd3fc" stroke-width="2" points="${line(points.map(p => p.remaining))}"/>
+${dots}${labels}</svg>
+<div class="legend"><span style="color:#7dd3fc">━ remaining</span><span style="color:#a78bfa">─ scope</span><span style="color:#6b7280">┅ ideal</span></div>`;
+}
+
+export function renderSprintPage(rollup: SprintRollupResult | null, sprints: any[], opts: { token?: string } = {}): string {
+  const t = opts.token;
+  const nav = `<nav><a href="/board${tok(t)}">← board</a> · <a href="/chat${tok(t)}">chat</a> · <a href="/inbox/human${tok(t)}">inbox</a></nav>`;
+  const others = sprints.length
+    ? `<h2>Sprints</h2><table><thead><tr><th>Sprint</th><th>Status</th><th>Starts</th><th>Ends</th></tr></thead><tbody>${sprints.map((sp: any) =>
+      `<tr><td data-label="Sprint"><a href="/sprint/${encodeURIComponent(sp.id)}${tok(t)}">${escapeHtml(sp.name)}</a> <code>${escapeHtml(sp.id)}</code></td><td data-label="Status">${escapeHtml(sp.status)}</td><td data-label="Starts">${escapeHtml(sp.starts_at ?? "—")}</td><td data-label="Ends">${escapeHtml(sp.ends_at ?? "—")}</td></tr>`).join("")}</tbody></table>`
+    : "";
+  if (!rollup) {
+    return shell("Sprint", `${nav}<h1>Sprint</h1><p class="empty">No sprints yet — create one with the <code>create_sprint</code> MCP tool.</p>${others}`, { head: `<style>${SPRINT_CSS}</style>` });
+  }
+  const r = rollup, s = r.summary;
+  const notice = r.sprint.status === "active" ? ""
+    : `<p class="meta">No active sprint — showing ${r.sprint.status === "planned" ? "the planned sprint" : "the last closed sprint"}.</p>`;
+  const kpi = (label: string, path: string, value: unknown, cls = "") =>
+    `<div class="kpi${cls ? ` ${cls}` : ""}"><b data-src="${escapeHtml(path)}">${escapeHtml(value ?? "—")}</b><span>${escapeHtml(label)}</span></div>`;
+  const banner = `<div class="sprint-banner">
+${kpi("complete %", "summary.completion_pct", s.completion_pct)}
+${kpi("done", "summary.done", s.done)}
+${kpi("remaining", "summary.remaining", s.remaining)}
+${kpi("scope", "summary.scope", s.scope)}
+${kpi("days remaining", "summary.days_remaining", s.days_remaining)}
+${kpi("blocked", "summary.blocked", s.blocked, s.blocked ? "kpi-bad" : "")}
+${kpi("stale", "summary.stale", s.stale, s.stale ? "kpi-warn" : "")}
+${kpi("added after start", "scope_creep.added_after_activation", r.scope_creep.added_after_activation, r.scope_creep.added_after_activation ? "kpi-warn" : "")}
+${kpi("evidence coverage %", "summary.evidence_pct", s.evidence_pct)}
+</div>`;
+  const rows = r.items.map((it, i) => {
+    const p = (f: string) => `items[${i}].${f}`;
+    const cls = !it.member ? "sprint-removed" : it.blocked ? "sprint-blocked" : it.stale ? "sprint-stale" : it.status === "done" ? "sprint-done" : "";
+    const badges = [
+      it.blocked ? `<span class="badge badge-blocked">blocked</span>` : "",
+      it.stale ? `<span class="badge badge-stale">${it.claim_stale ? "stale claim" : "stale"}</span>` : "",
+      it.added_after_activation ? `<span class="badge badge-creep">added mid-sprint</span>` : "",
+      !it.member ? `<span class="badge">removed</span>` : "",
+    ].join("");
+    const claim = it.claim_holder
+      ? `${escapeHtml(it.claim_holder)}${it.claim_lease_expires ? ` <span class="meta">lease ${escapeHtml(it.claim_lease_expires)}</span>` : ""}`
+      : `<span class="empty">unclaimed</span>`;
+    return `<tr class="${cls}" data-task="${escapeHtml(it.task_id)}"><td data-label="Task"><a href="/task/${encodeURIComponent(it.task_id)}${tok(t)}"><code>${escapeHtml(it.task_id)}</code></a> ${escapeHtml(it.title)}${badges}</td>`
+      + `<td data-label="Status">${escapeHtml(it.status)}</td><td data-label="Claim">${claim}</td>`
+      + `<td data-label="Idle (h)">${src(p("idle_hours"), it.idle_hours)}</td>`
+      + `<td data-label="Evidence">${src(p("ac_covered"), it.ac_covered)}/${src(p("ac_total"), it.ac_total)} AC · ${src(p("evidence_pct"), it.evidence_pct)}%</td>`
+      + `<td data-label="Added">${escapeHtml(it.added_at)}${it.removed_at ? ` → ${escapeHtml(it.removed_at)}` : ""}</td></tr>`;
+  }).join("\n");
+  const links = r.artifacts.length
+    ? `<ul>${r.artifacts.map(a => `<li><a href="/task/${encodeURIComponent(a.task_id)}${tok(t)}">${escapeHtml(a.title || a.kind)}</a> <span class="meta">${escapeHtml(a.kind)} · ${escapeHtml(a.task_id)} · ${escapeHtml(a.created_at)}</span></li>`).join("")}</ul>`
+    : `<p class="empty">no planning / closeout artifacts on member tasks</p>`;
+  const jsonHref = `/sprint/${encodeURIComponent(r.sprint.id)}.json${qs({ as_of: undefined }, t)}`;
+  return shell(`Sprint ${r.sprint.name}`, `${nav}
+<h1>${escapeHtml(r.sprint.name)} <span class="badge">${escapeHtml(r.sprint.status)}</span></h1>
+<p class="meta"><code>${escapeHtml(r.sprint.id)}</code> · ${escapeHtml(r.sprint.starts_at ?? "not started")} → ${escapeHtml(r.sprint.ends_at ?? "open-ended")} · day ${src("summary.days_elapsed", r.summary.days_elapsed)} of ${src("summary.days_total", r.summary.days_total)}</p>
+<p>${escapeHtml(r.sprint.goal || "")}</p>
+${notice}
+${banner}
+<h2>Burndown</h2>
+${renderBurndownSvg(r.burndown)}
+<h2>Scope changes</h2>
+<p>${src("scope_creep.added_after_activation", r.scope_creep.added_after_activation)} added after activation${r.scope_creep.task_ids.length ? ` (${r.scope_creep.task_ids.map(id => `<code>${escapeHtml(id)}</code>`).join(", ")})` : ""} · ${src("scope_creep.removed", r.scope_creep.removed)} removed</p>
+<h2>Items <span class="meta">${src("items.length", r.items.length)}</span></h2>
+<table><thead><tr><th>Task</th><th>Status</th><th>Claim</th><th>Idle (h)</th><th>Evidence</th><th>Membership</th></tr></thead><tbody>
+${rows || '<tr><td class="empty" colspan="6">no members</td></tr>'}
+</tbody></table>
+<h2>Planning / closeout</h2>
+${links}
+${others}
+<p class="meta">Every number above is a field of <code>sprint_rollup(${escapeHtml(r.sprint.id)}, as_of=${escapeHtml(r.as_of)})</code> — <a href="${jsonHref}">raw JSON</a>. Stale = no activity for ${src("stale_hours", r.stale_hours)}h or an expired claim lease.</p>`,
+    { head: `<style>${SPRINT_CSS}</style>` });
+}
+
 export function renderInboxPage(agentId: string, messages: any[], opts: { token?: string } = {}): string {
   const t = opts.token;
   const rows = messages.map((m: any) =>
@@ -543,7 +663,7 @@ export function sessionCookie(token: string, secure: boolean): string {
   return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE}${secure ? "; Secure" : ""}`;
 }
 
-export interface DashboardResult { html?: string; redirect?: string; error?: string; status?: number }
+export interface DashboardResult { html?: string; json?: unknown; redirect?: string; error?: string; status?: number }
 
 const validAgent = (s: string | undefined): s is string => Boolean(s) && s!.length <= MAX_AGENT_ID;
 const safeDecode = (s: string): string | undefined => { try { return decodeURIComponent(s); } catch { return undefined; } };
@@ -603,7 +723,7 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
       tasks: { query: parseTaskQuery(url), token },
     })
       .replace("<main>", `<main>
-<nav><a href="/chat${tok(token)}">chat</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
+<nav><a href="/sprint${tok(token)}">sprint</a> · <a href="/chat${tok(token)}">chat</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
       .replace("</main>", `
 <h2>Create task</h2>
 <form class="stack" method="post" action="/tasks${tok(token)}">
@@ -640,6 +760,18 @@ ${MOBILE_CSS}</style>`);
       return { html: renderChatLog(me, peer, messages, { token }) };
     }
     return { html: renderChatPage(me, peer, { token, taskId: url.searchParams.get("task") ?? undefined }) };
+  }
+  const sm = path.match(/^\/sprint(?:\/([^/]+?))?(\.json)?\/?$/);
+  if (sm) {
+    const sprints: any[] = await store.listSprints();
+    const id = sm[1] ? safeDecode(sm[1]) : pickSprint(sprints)?.id;
+    if (!id) return sm[2] ? { error: "no sprints", status: 404 } : { html: renderSprintPage(null, sprints, { token }) };
+    const asOf = url.searchParams.get("as_of") ?? undefined;
+    const staleHours = Number(url.searchParams.get("stale_hours")) || undefined;
+    const rollup = await store.sprintRollup(id, { as_of: asOf, stale_hours: staleHours });
+    if (!rollup || "error" in rollup) return { error: rollup?.error ?? "sprint not found", status: 404 };
+    if (sm[2]) return { json: rollup };
+    return { html: renderSprintPage(rollup, sprints, { token }) };
   }
   const tm = path.match(/^\/task\/([^/]+)$/);
   if (tm) {

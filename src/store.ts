@@ -1,11 +1,11 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, SPRINTS_SCHEMA, SPRINTS_INDEXES_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getMetricsPolicy, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -19,7 +19,9 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, CreateTaskArgs, CreateSprintArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import { computeSprintMetrics, type SprintMetricsOptions, type SprintMetricsResult } from "./sprint-metrics.js";
+import { computeSprintRollup, type SprintRollupOptions, type SprintRollupResult } from "./sprint-rollup.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -1060,8 +1062,10 @@ export class SqliteStore implements IStore {
     this.db.exec(NODES_SCHEMA);   // before migrate: v10 alters nodes
     this.db.exec(SCHEDULE_FIRINGS_SCHEMA);
     this.db.exec(OUTBOX_SCHEMA_SQLITE);
+    this.db.exec(SPRINTS_SCHEMA);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
+    this.db.exec(SPRINTS_INDEXES_SQLITE);
   }
 
   /** Schema versioning via PRAGMA user_version. */
@@ -2390,6 +2394,151 @@ export class SqliteStore implements IStore {
       last_action: last?.action ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // ---- gh-303/314: sprints + metrics -------------------------------------
+  // Mutations audit-log sprint_* actions on entity 'sprint'; membership is an
+  // interval (added_at→removed_at), never a flag.
+
+  createSprint(a: CreateSprintArgs) {
+    if (!a.name?.trim()) return { error: "name is required" };
+    const id = a.id ?? `sp-${randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO sprints (id,name,goal,starts_at,ends_at,status,created_by,created_at,updated_at)
+      VALUES (?,?,?,?,?,'planned',?,?,?)`)
+      .run(id, a.name.trim(), a.goal ?? "", a.starts_at ?? null, a.ends_at ?? null,
+        a.created_by ?? "human", now, now);
+    this.log("sprint", id, "sprint_created", a.created_by ?? "human", { name: a.name.trim() });
+    return this.getSprint(id);
+  }
+
+  listSprints(status?: string) {
+    return status
+      ? this.db.prepare("SELECT * FROM sprints WHERE status=? ORDER BY created_at DESC").all(status)
+      : this.db.prepare("SELECT * FROM sprints ORDER BY created_at DESC").all();
+  }
+
+  getSprint(id: string) {
+    const s = this.db.prepare("SELECT * FROM sprints WHERE id=?").get(id) as any;
+    if (!s) return null;
+    const members = this.db.prepare(
+      "SELECT task_id, added_at, added_by, removed_at, removed_by FROM sprint_tasks WHERE sprint_id=? ORDER BY added_at"
+    ).all(id);
+    return { ...s, members };
+  }
+
+  activateSprint(id: string, actor: string) {
+    const s = this.db.prepare("SELECT status FROM sprints WHERE id=?").get(id) as any;
+    if (!s) return { error: `sprint ${id} not found` };
+    if (s.status === "active") return { id, status: "active" };
+    if (s.status === "closed") return { error: `sprint ${id} is closed` };
+    const now = new Date().toISOString();
+    this.db.prepare("UPDATE sprints SET status='active', starts_at=COALESCE(starts_at,?), updated_at=? WHERE id=?")
+      .run(now, now, id);
+    this.log("sprint", id, "sprint_activated", actor);
+    return this.getSprint(id);
+  }
+
+  closeSprint(id: string, actor: string) {
+    const s = this.db.prepare("SELECT status FROM sprints WHERE id=?").get(id) as any;
+    if (!s) return { error: `sprint ${id} not found` };
+    if (s.status === "closed") return { id, status: "closed" };
+    const now = new Date().toISOString();
+    this.db.prepare("UPDATE sprints SET status='closed', ends_at=COALESCE(ends_at,?), updated_at=? WHERE id=?")
+      .run(now, now, id);
+    this.log("sprint", id, "sprint_closed", actor);
+    return this.getSprint(id);
+  }
+
+  sprintAddTask(sprintId: string, taskId: string, actor: string, at?: string) {
+    if (!this.db.prepare("SELECT 1 FROM sprints WHERE id=?").get(sprintId)) return { error: `sprint ${sprintId} not found` };
+    if (!this.db.prepare("SELECT 1 FROM tasks WHERE id=?").get(taskId)) return { error: `task ${taskId} not found` };
+    if (this.db.prepare("SELECT 1 FROM sprint_tasks WHERE sprint_id=? AND task_id=? AND removed_at IS NULL")
+      .get(sprintId, taskId)) {
+      return { error: `task ${taskId} is already in sprint ${sprintId}` };
+    }
+    const when = at ?? new Date().toISOString();
+    this.db.prepare("INSERT INTO sprint_tasks (sprint_id, task_id, added_at, added_by) VALUES (?,?,?,?)")
+      .run(sprintId, taskId, when, actor);
+    this.log("sprint", sprintId, "sprint_task_added", actor, { task_id: taskId, added_at: when });
+    return { sprint_id: sprintId, task_id: taskId, added_at: when };
+  }
+
+  sprintRemoveTask(sprintId: string, taskId: string, actor: string, at?: string) {
+    const when = at ?? new Date().toISOString();
+    const r = this.db.prepare(
+      "UPDATE sprint_tasks SET removed_at=?, removed_by=? WHERE sprint_id=? AND task_id=? AND removed_at IS NULL"
+    ).run(when, actor, sprintId, taskId);
+    if (!r.changes) return { error: `task ${taskId} has no open membership in sprint ${sprintId}` };
+    this.log("sprint", sprintId, "sprint_task_removed", actor, { task_id: taskId, removed_at: when });
+    return { sprint_id: sprintId, task_id: taskId, removed_at: when };
+  }
+
+  sprintMembership(sprintId: string, asOf?: string): string[] {
+    const t = Date.parse(normalizeTimestamp(asOf) ?? new Date().toISOString());
+    const rows = this.db.prepare(
+      "SELECT task_id, added_at, removed_at FROM sprint_tasks WHERE sprint_id=?"
+    ).all(sprintId) as { task_id: string; added_at: string; removed_at: string | null }[];
+    return rows.filter(r => {
+      const a = Date.parse(normalizeTimestamp(r.added_at) ?? "");
+      const rm = r.removed_at ? Date.parse(normalizeTimestamp(r.removed_at) ?? "") : Infinity;
+      return a <= t && t < rm;
+    }).map(r => r.task_id);
+  }
+
+  /** IN-list chunking keeps big memberships under the SQLite variable cap. */
+  private inChunks<T>(ids: string[], fn: (chunk: string[], placeholders: string) => T[]): T[] {
+    const out: T[] = [];
+    for (let i = 0; i < ids.length; i += 400) {
+      const chunk = ids.slice(i, i + 400);
+      out.push(...fn(chunk, chunk.map(() => "?").join(",")));
+    }
+    return out;
+  }
+
+  sprintMetrics(sprintId: string, opts: SprintMetricsOptions = {}): SprintMetricsResult | { error: string } {
+    const sprint = this.db.prepare("SELECT * FROM sprints WHERE id=?").get(sprintId) as any;
+    if (!sprint) return { error: `sprint ${sprintId} not found` };
+    const membership = this.db.prepare(
+      "SELECT task_id, added_at, added_by, removed_at, removed_by FROM sprint_tasks WHERE sprint_id=?"
+    ).all(sprintId) as any[];
+    const memberIds = [...new Set(membership.map((m: any) => m.task_id as string))];
+    const tasks = this.inChunks(memberIds, (chunk, ph) => this.db.prepare(
+      `SELECT id, estimate, spec_ref, created_by FROM tasks WHERE id IN (${ph})`).all(...chunk) as any[]);
+    const events = this.inChunks(memberIds, (chunk, ph) => this.db.prepare(
+      `SELECT entity_type, entity_id, action, actor, data, created_at FROM events
+       WHERE entity_type='task' AND entity_id IN (${ph})`).all(...chunk) as any[]);
+    const evidence = this.inChunks(memberIds, (chunk, ph) => this.db.prepare(
+      `SELECT task_id, agent_id, kind, exit_code, created_at FROM evidence WHERE task_id IN (${ph})`)
+      .all(...chunk) as any[]);
+    const jobs = this.inChunks(memberIds, (chunk, ph) => this.db.prepare(
+      `SELECT task_id, agent_id, type, status, finished_at FROM jobs
+       WHERE task_id IN (${ph}) AND status IN ('done','failed')`).all(...chunk) as any[]);
+    const cfg = getMetricsPolicy(loadPolicy());
+    return computeSprintMetrics({
+      sprint, membership, tasks, events, evidence, jobs,
+      estimate_weights: cfg.estimate_weights, identities: cfg.identities,
+      group_by: opts.group_by, as_of: opts.as_of,
+    });
+  }
+
+  sprintRollup(sprintId: string, opts: SprintRollupOptions = {}): SprintRollupResult | { error: string } {
+    const sprint = this.db.prepare("SELECT * FROM sprints WHERE id=?").get(sprintId) as any;
+    if (!sprint) return { error: `sprint ${sprintId} not found` };
+    const membership = this.db.prepare(
+      "SELECT task_id, added_at, added_by, removed_at, removed_by FROM sprint_tasks WHERE sprint_id=?"
+    ).all(sprintId) as any[];
+    const ids = [...new Set(membership.map((m: any) => m.task_id as string))];
+    const q = (sql: (ph: string) => string) => this.inChunks(ids, (chunk, ph) => this.db.prepare(sql(ph)).all(...chunk) as any[]);
+    return computeSprintRollup({
+      sprint, membership,
+      tasks: q(ph => `SELECT id, title, status, estimate, ac_ids FROM tasks WHERE id IN (${ph})`),
+      events: q(ph => `SELECT entity_id, action, actor, data, created_at FROM events WHERE entity_type='task' AND entity_id IN (${ph})`),
+      evidence: q(ph => `SELECT task_id, kind, exit_code, ac_ids, created_at FROM evidence WHERE task_id IN (${ph})`),
+      claims: q(ph => `SELECT task_id, agent_id, lease_expires FROM claims WHERE task_id IN (${ph})`),
+      artifacts: q(ph => `SELECT id, task_id, kind, title, created_at FROM artifacts WHERE task_id IN (${ph})`),
+      as_of: opts.as_of, stale_hours: opts.stale_hours,
+    });
   }
 
   close() {
