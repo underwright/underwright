@@ -16,6 +16,7 @@ of "looks done to me."
 - [Node daemon](node-daemon.md)
 - [Node executors](node-executors.md)
 - [Multi-harness](multi-harness.md)
+- [Database support matrix](database-support.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [GitHub webhook](webhook.md)
 - [Glossary](glossary.md)
@@ -25,7 +26,10 @@ of "looks done to me."
 ## Get started
 
 ```bash
-npm install -g underwright
+git clone https://github.com/underwright/underwright.git
+cd underwright
+npm ci && npm pack
+npm i -g underwright-0.1.2.tgz   # tarball install while npm publish is blocked (#212)
 underwright init
 ```
 

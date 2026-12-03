@@ -24,6 +24,9 @@ control plane:
   told who's holding it and until when. Stale claims are reclaimable.
 - **Helper index** — agents publish reusable utilities/patterns; `search_context`
   is the required pre-flight check before writing new shared code
+- **Code index** — a tree-sitter symbol index (`index_code`) backs
+  `search_symbols`, `find_references`, and a deliberately conservative
+  `blast_radius` for change-impact checks
 - **Artifact communication** — specs, designs, handoffs posted to tasks. Agents
   coordinate through durable artifacts, not chat
 - **Evidence gate** — a task cannot be marked done until every declared
@@ -34,11 +37,19 @@ control plane:
 
 ## Quick start
 
-Install globally or run directly with `npx`:
+npm publish is currently blocked
+([#212](https://github.com/underwright/underwright/issues/212)), so install
+from a source tarball until the release workflow is fixed:
 
 ```bash
-npm i -g underwright
+git clone https://github.com/underwright/underwright.git
+cd underwright
+npm ci && npm pack            # prepack builds dist/ and stamps the build
+npm i -g underwright-0.1.2.tgz
 ```
+
+`npm i -g underwright` and `npx -y underwright` will work once the package is
+published.
 
 Point any MCP-capable agent at the server:
 
@@ -46,8 +57,8 @@ Point any MCP-capable agent at the server:
 {
   "mcpServers": {
     "underwright": {
-      "command": "npx",
-      "args": ["-y", "underwright", "serve"],
+      "command": "underwright",
+      "args": ["serve"],
       "env": { "UNDERWRIGHT_DB": "/path/to/workspace/underwright.db" }
     }
   }
@@ -93,11 +104,17 @@ underwright github sync --repo o/n   # sync GitHub issues ⇄ tasks
 For shared HTTP use, set `UNDERWRIGHT_TOKEN` — `/mcp` then requires
 `Authorization: Bearer <token>` (`/health` stays open).
 
-Every `serve --http` instance also serves a read-only HTML board at `/board`
-(or `/`): tasks, claims, leases, active resource locks, open jobs, and recent
-events, auto-refreshing every few seconds. It is observability only — all
-mutations stay on `/mcp`. With `UNDERWRIGHT_TOKEN` set, pass the token via
-`Authorization: Bearer` or `?token=`.
+Every `serve --http` instance also serves an interactive HTML board at `/board`
+(or `/`): tasks, claims and leases, blocked escalations, active resource locks,
+enrolled nodes, provider/quota state, open jobs, and recent events —
+auto-refreshing (default 15s, `?refresh=<seconds>` to change). It is a small
+ops console, not just observability: the board page creates tasks, task pages
+claim/release and post artifacts or evidence, and `/chat` + `/inbox/<agent>`
+expose the agent mailbox. Mutations ride the same `Store` methods and audit
+log as `/mcp`. With `UNDERWRIGHT_TOKEN` set, pass it via `Authorization:
+Bearer`, `?token=`, or the `/login` session cookie; when the host platform
+authenticates the user (Databricks Apps), that principal is the actor and
+form-supplied identities cannot override it.
 
 `serve --http` also exposes `POST /github/webhook`. Set
 `UNDERWRIGHT_GITHUB_WEBHOOK_SECRET` and point a repository webhook at that
@@ -186,12 +203,100 @@ docker run -v $(pwd)/.uw:/data -p 8741:8741 \
   -e UNDERWRIGHT_TOKEN=$TOKEN ghcr.io/underwright/underwright
 ```
 
-Releases are published to npm with provenance on `v*` tags (`.github/workflows/release.yml`):
+Releases are published to npm with provenance on `v*` tags (`.github/workflows/release.yml`;
+publishing is currently blocked by
+[#212](https://github.com/underwright/underwright/issues/212) — install from a
+tarball per the Quick start until it lands):
 
 ```bash
 npm version patch   # or minor / major — runs tests, rebuilds dist/, tags vX.Y.Z
 git push origin main --follow-tags
 ```
+
+## Node daemon fleet
+
+Beyond the `uw-runner` job runner, hosts can run a **node daemon**
+(`underwright node run`) that turns a machine into a managed executor:
+
+- **Enrollment** — `underwright node enroll --url <control-plane> --name <n>`
+  prints a code on the device; an administrator approves it with an explicit
+  policy (`allowed_task_types`, `workspace_ids`, `repository_ids`). The issued
+  node credential is scoped to the `/nodes/v1` surface only — it is rejected
+  on `/mcp` and the dashboard — expires after 30 days, and lives outside the
+  repo at `~/.local/state/underwright/node/credential.json`. Revocation
+  invalidates every credential and session at once.
+- **Sessions and heartbeat** — the daemon holds a one-hour session, renews
+  it in place when it expires, and heartbeats every ~15s with its session id,
+  capabilities version, and active job ids.
+- **Capabilities inventory** — each tick the daemon attests its platform,
+  harness seats (`installed` / `auth_status` / `quota` / last smoke result),
+  `daemon_version` + `build_time`, `max_concurrency`, and live
+  `current_slots`. The board's Nodes and Providers panels render it; dispatch
+  only routes to what the node has proven.
+- **Concurrent execution (gh-91)** — `concurrency` in the node config sets
+  worker slots (clamped to 8); each slot polls with its own lease and journal,
+  and a crashed job takes down only its own slot.
+- **Executor config** — a local `node-executors.json` allowlists workspaces,
+  repositories, harnesses, installers, scripts, per-job `timeoutMs`, and
+  `pre_exec`/`post_exec` hooks. Administrators can push a config remotely
+  (`configure-node`) only when the node policy opts in.
+
+Agent launches get a task-scoped worker token and `/worker/mcp` URL — the
+worker surface exposes only that task's tools, rechecked against the durable
+lease on every call. Setup, smoke attestation, hooks, and the operator
+runbook: [docs/node-daemon.md](docs/node-daemon.md) and
+[docs/node-executors.md](docs/node-executors.md).
+
+## Dispatch and routing
+
+When a node polls with a free slot and no queued job, the control plane can
+**form a job at poll time** (pull-through dispatch): eligible board tasks are
+matched against that node's live capabilities, attested harnesses, policy
+workspaces, and per-harness quota. Configure it under `dispatch` in
+`underwright.policy.json`.
+
+- **Scoring** — eligible tasks rank by `-priority·priority_weight +
+  direct_dependents + transitive_dependents·w + age_per_day·days +
+  review_boost`, so unblocking work and aging tasks dispatch first.
+- **Review-first ordering** — `review` tasks outrank new work by default
+  (`review_first: true`), and `review_wip_limit` adds backpressure: above
+  that many `in_review` tasks only reviews dispatch, so implementers wait
+  for validators instead of piling up unverified work.
+- **Model routing** — `model_routing` rules map task type/estimate/ac-count/
+  paths to a model tier (`S`/docs → light, architecture or core paths →
+  heavy), and the resolved model/flag ships on launches to daemons attesting
+  `launch-model-flag`.
+- **Quota and fallback** — harnesses attested `exhausted` or `rate_limited`
+  are skipped until their reset; `free_fallback` harnesses are promoted first
+  so free capacity drains before other paid providers.
+- **Dependency edges** — `blocked_by` relations (documented above) keep a
+  task undispatchable until every blocker completes.
+
+Separately, the `dispatcher` policy assigns tasks to registered agents by
+mailbox (`your next task: <id>`), capped by `max_tasks_per_agent`; an
+`idle_minutes` sweep reassigns assignments that sit unclaimed.
+
+## Usage and quota telemetry
+
+Finished agent jobs carry harness-reported usage — token counts, cost,
+backend, model — normalized into `result_metadata.usage` regardless of the
+harness's output shape. `task_usage` rolls it up per task, and `get_task`
+returns the same totals, so cost per delivered task is queryable. Dispatch
+additionally gates on attested per-harness quota state (above).
+
+*Not yet shipped:* per-window usage sampling on the node heartbeat
+(`usage_samples` history) and pace-aware ordering that prefers the harness
+furthest behind its burn curve — implemented on PR
+[#177](https://github.com/underwright/underwright/pull/177), open at the time
+of writing.
+
+## Build identity
+
+Builds stamp an immutable `build_time` into `dist/build-info.json`
+(`scripts/stamp-build.mjs`, run by `npm run build`). `underwright version`
+(or `--version`, `--version --json`) reports `0.1.2 (built <timestamp>)` —
+the same `version`/`build_time` pair every node daemon attests in its
+capabilities inventory, so the board shows which build each host runs.
 
 ## Tool surface
 
@@ -199,16 +304,25 @@ git push origin main --follow-tags
 |---|---|
 | `board` | Task board: statuses, claim holders, job counts |
 | `digest` | Summarize board delta since a timestamp (`--since`, optional `to_agent` mailbox delivery) |
-| `create_task` / `list_tasks` / `get_task` | Task lifecycle |
+| `intake_digest` | Intake lanes: untriaged + fossilized tasks (and unsynced issues via CLI) |
+| `create_task` / `update_task` / `list_tasks` / `get_task` | Task lifecycle and triage (type, estimate, ac_ids) |
 | `list_templates` | Builtin + policy-defined task templates (AC scaffold, DoR checklist) |
 | `claim_task` / `release_task` / `renew_lease` | Atomic claims with expiring leases |
+| `claim_resources` / `release_resources` / `check_locks` | File/folder/entity locks against duplicate work |
+| `send_message` / `inbox` / `watch_task` | Agent mailbox and task-change subscriptions |
 | `post_artifact` | Specs, designs, handoffs, reviews, and blocked escalations — durable, searchable |
+| `record_progress` | Progress-ledger entries at each task transition |
 | `import_speckit` | Import Spec Kit `constitution.md`/`spec.md`/`plan.md`/`tasks.md` as spec artifacts and link `ac_ids` |
 | `search_context` | FTS over helpers + artifacts — call before writing shared code |
 | `register_helper` | Publish a reusable util/pattern/config |
+| `index_code` / `search_symbols` / `find_references` / `blast_radius` | Tree-sitter code index: symbol lookup, references, conservative blast radius |
 | `report_evidence` | Attach test/CI/review proof citing acceptance criteria |
 | `complete_task` | Refuses unless every AC has cited evidence |
-| `submit_job` / `job_status` | Async job queue — wait on processes, not inference |
+| `submit_job` / `next_job` / `renew_job` / `finish_job` / `job_status` | Async job queue with leased, heartbeated execution — wait on processes, not inference |
+| `task_usage` | Summed token/cost usage across a task's finished jobs |
+| `list_nodes` / `list_node_enrollments` / `approve_node_enrollment` / `reject_node_enrollment` / `revoke_node` / `set_node_policy` | Node fleet administration (administrator only) |
+| `submit_node_task` | Queue a node-targeted job; routed to the best eligible node when untargeted |
+| `github_sync` / `github_sync_prs` | Issue/PR sync over HTTP for stores a CLI can't reach |
 | `audit_log` | Who did what, when |
 
 ## Task templates
@@ -248,14 +362,37 @@ checklist for the triager to complete before the task is claimable.
   worker's claims; completion is enforced structurally.
 - **Artifacts, not chat.** Coordination state lives in the store, where every
   agent — and every human reviewer — can inspect it.
-- **Local-first.** One SQLite file per workspace; no service required.
-  A hosted, multi-repo control plane is the roadmap, not the prerequisite.
+- **Local-first.** One SQLite file per workspace is the default; no service
+  required. `DATABASE_URL` switches the same `IStore` surface to PostgreSQL
+  (see [Storage](#storage)). A hosted, multi-repo control plane is the
+  roadmap, not the prerequisite.
+
+## Storage
+
+`openStore()` picks the backend from the environment: `DATABASE_URL` set →
+`PgStore` (PostgreSQL, [`postgres`](https://github.com/porsager/postgres)
+driver); otherwise `SqliteStore` at `UNDERWRIGHT_DB` (default
+`./underwright.db`, better-sqlite3). Both backends implement the same
+`IStore` contract; all mutations go through store methods that write the
+audit log. `scripts/sqlite-to-pg.mjs` is an idempotent one-shot migration
+from SQLite to Postgres (`--dry-run`, `--events-since`).
+
+| Engine | Status | Reality |
+|---|---|---|
+| SQLite (better-sqlite3) | **Supported — default** | Every test and the contract suite exercise it; single-writer, single-host |
+| PostgreSQL via `PgStore` | **Shipped; production use** | Used against Databricks Lakebase in production, incl. the `UW_PG_TOKEN_CMD` credential bridge that mints OAuth tokens per connection (merged in #259). The PG contract tests run when `UNDERWRIGHT_TEST_DATABASE_URL` points at a dedicated test database; a standing CI matrix is tracked in gh-28 |
+| Other engines / `Dialect` seam | **In progress — not shipped** | Multi-database portability behind a `Dialect` interface is ADR-0014 / gh-200 (+ gh-206); the ADR and full matrix live on the `uw/gh-200` branch until it merges |
+
+The full engine-by-engine matrix, with "supported" vs "expected" labels and
+known SQL divergences, is in [docs/database-support.md](docs/database-support.md).
 
 ## Status
 
-Early development. Roadmap: git-platform adapters (GitHub/GitLab/ADO),
-Spec Kit–compatible spec pipeline, code indexing for the helper index,
-hosted multi-repo coordination.
+Early development (`v0.1.2`). Shipped: the GitHub adapter (issue/PR sync,
+webhook, evidence gating), Spec Kit import, the tree-sitter code index, the
+node daemon fleet, and the PostgreSQL backend. Roadmap: multi-repo board
+federation (gh-22), the ADR-0014 dialect seam and wider engine matrix
+(gh-200/206), GitLab/ADO trackers, hosted multi-repo coordination.
 
 ## Validation
 
