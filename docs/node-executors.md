@@ -87,6 +87,34 @@ and shutdown abort the group with TERM followed by KILL. Server leases mark
 unacknowledged work `lease_lost/outcome_unknown`; this is not exactly-once
 execution of arbitrary external side effects.
 
+## Usage capture (gh-404)
+
+Agent launches attach compact usage metadata before `finishNodeJob`; the board's
+existing `result_metadata.usage` normalization and `task_usage` rollup consume it.
+The executor parses usage before display-output truncation, but the capture buffer
+is bounded and memory-only. Transcripts, raw harness envelopes, and Omnigent
+session items are never uploaded to the control plane.
+
+Supported capture paths:
+
+| launch path | support | notes |
+|---|---|---|
+| native `claude` | yes | the executor injects `--output-format json` when absent, extracts the final envelope, preserves the human `result` text as the job result, and stores token/cache/cost fields under `result_metadata.usage` |
+| Omnigent-backed `omni run` / `omnigent run` | yes, when the server reports usage | the executor extracts a session locator when printed; otherwise it correlates the unique per-job launch worktree against the server session list locally. It then reads only `GET /v1/sessions/{id}` with `include_usage=true&include_items=false&include_liveness=false&refresh_state=false` and stores `omnigent_session_id` plus compact usage |
+| native `codex` | gap | JSONL event shape still needs verification; use the Omnigent-backed path for reliable Codex cost attribution today |
+| Devin, Cursor, Kimi, Grok, Copilot, Pi, OpenCode, command-code, and other raw CLIs | gap / harness-dependent | no generic parser is claimed; unsupported harnesses must omit usage rather than fabricate zero tokens or zero cost |
+
+Omnigent reads use the same credential source as the CLI when available:
+`OMNIGENT_REMOTE_AUTH_TOKEN` first, then a unexpired entry in
+`~/.omnigent/auth_tokens.json` for the session URL's origin. If the server or
+credential cannot be resolved, the job still finishes and the compact metadata
+may contain `usage_capture_error`; this never changes the harness outcome.
+
+Follow-up gaps: verify Codex native JSONL usage events, document per-harness
+native structured-output surfaces as they are added, and keep pricing/model
+policy outside the executor. Cost is recorded only when the provider or
+Omnigent reports it.
+
 ## Execution hooks (`pre_exec` / `post_exec`, gh-327)
 
 The local config can name hooks that run around a job. Hooks exist only in

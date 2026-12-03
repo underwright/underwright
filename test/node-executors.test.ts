@@ -209,6 +209,115 @@ describe('gh-247 devin prompt separator', () => {
   });
 });
 
+
+describe('gh-404 usage capture', () => {
+  it('injects JSON output for native claude and returns human result plus usage metadata', async () => {
+    const { cfg, policy } = setup();
+    const script = join(tmp(), 'claude');
+    writeFileSync(script, '#!/bin/sh\nprintf %s \'{"result":"human answer","total_cost_usd":0.01,"model":"claude-test","usage":{"input_tokens":11,"output_tokens":7,"cache_read_input_tokens":5}}\'\n');
+    chmodSync(script, 0o755);
+    cfg.harnesses = { claude: { executable: script, args: ['-p', '--dangerously-skip-permissions'] } };
+    const r = await createExecutorRegistry(policy, cfg).execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'claude', prompt: 'PROMPT' }));
+    expect(r.status).toBe('done');
+    expect(r.result).toContain('human answer');
+    expect(r.result).not.toContain('total_cost_usd');
+    expect(r.metadata?.usage).toMatchObject({ input_tokens: 11, output_tokens: 7, cache_read_input_tokens: 5, cost_usd: 0.01, model: 'claude-test' });
+  });
+
+  it('parses the Claude envelope even when display output is truncated small', async () => {
+    const { cfg, policy } = setup({ maxOutput: 32 });
+    const script = join(tmp(), 'claude');
+    const envelope = JSON.stringify({ result: 'x'.repeat(500), total_cost_usd: 0.02, usage: { input_tokens: 20, output_tokens: 8 } });
+    writeFileSync(script, `#!/bin/sh
+printf %s '${envelope}'
+`);
+    chmodSync(script, 0o755);
+    cfg.harnesses = { claude: { executable: script, args: ['-p'] } };
+    const r = await createExecutorRegistry(policy, cfg).execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'claude', prompt: 'PROMPT' }));
+    expect(r.status).toBe('done');
+    expect(r.result.length).toBeLessThanOrEqual(32);
+    expect(r.metadata?.usage).toMatchObject({ input_tokens: 20, output_tokens: 8, cost_usd: 0.02 });
+  });
+
+  it('harvests Omnigent session usage through the usage-only session API', async () => {
+    const { createServer } = await import('node:http');
+    const server = createServer((req, res) => {
+      expect(req.url).toContain('/v1/sessions/conv_test123?');
+      expect(req.url).toContain('include_items=false');
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ total_cost_usd: 0.33, usage_by_model: { 'model-x': { input_tokens: 30, output_tokens: 9, total_cost_usd: 0.33 } } }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as any).port;
+    try {
+      const { cfg, policy } = setup();
+      const script = join(tmp(), 'omni');
+      writeFileSync(script, `#!/bin/sh
+echo 'Omnigent session: http://127.0.0.1:${port}/c/conv_test123'
+`);
+      chmodSync(script, 0o755);
+      cfg.harnesses = { codex: { executable: script, args: ['run', '--harness', 'codex', '-p'] } };
+      const r = await createExecutorRegistry(policy, cfg).execute(
+        task('launch-agent', { workspace_id: 'w1', harness: 'codex', prompt: 'PROMPT', model: 'gpt-test', model_flag: '--model' }));
+      expect(r.status).toBe('done');
+      expect(r.metadata?.omnigent_session_id).toBe('conv_test123');
+      expect(r.metadata?.usage).toMatchObject({ backend: 'omnigent', input_tokens: 30, output_tokens: 9, cost_usd: 0.33 });
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('correlates an Omnigent job by unique launch workspace when output has no session id', async () => {
+    const sid = '4e7471e928794072b184592a334264dc';
+    let expectedCwd = '';
+    const { createServer } = await import('node:http');
+    const server = createServer((req, res) => {
+      res.setHeader('content-type', 'application/json');
+      if (req.url?.startsWith('/v1/sessions?')) return res.end(JSON.stringify({ object: 'list', data: [
+        { id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', workspace: '/other', created_at: 1 },
+        { id: sid, workspace: expectedCwd, created_at: Math.floor(Date.now() / 1000) },
+      ] }));
+      if (req.url?.startsWith(`/v1/sessions/${sid}?`)) return res.end(JSON.stringify({ total_cost_usd: 0.11, usage_by_model: { codex: { input_tokens: 7, output_tokens: 3, total_tokens: 10, total_cost_usd: 0.11 } } }));
+      res.statusCode = 404; res.end('{}');
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const port = (server.address() as any).port;
+    try {
+      const { cfg, policy } = setup();
+      const script = join(tmp(), 'omni');
+      writeFileSync(script, '#!/bin/sh\nexit 0\n');
+      chmodSync(script, 0o755);
+      cfg.harnesses = { codex: { executable: script, args: ['run', '--server', `http://127.0.0.1:${port}`, '--harness', 'codex', '-p'] } };
+      const t = task('launch-agent', { workspace_id: 'w1', harness: 'codex', prompt: 'PROMPT' });
+      const { planTask } = await import('../src/node-executors.js');
+      expectedCwd = planTask(t, policy, cfg).cwd ?? '';
+      const r = await createExecutorRegistry(policy, cfg).execute(t);
+      expect(r.status).toBe('done');
+      expect(r.metadata?.omnigent_session_id).toBe(sid);
+      expect(r.metadata?.usage).toMatchObject({ backend: 'omnigent', input_tokens: 7, output_tokens: 3, cost_usd: 0.11 });
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it('adds --output-format json to a native claude invocation only once', async () => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = { claude: { executable: '/bin/echo', args: ['-p'] } };
+    const { planTask } = await import('../src/node-executors.js');
+    const plan = planTask(task('launch-agent', { workspace_id: 'w1', harness: 'claude', prompt: 'PROMPT' }), policy, cfg);
+    expect(plan.args.slice(0, 4)).toEqual(['--output-format', 'json', '-p', 'PROMPT']);
+    cfg.harnesses.claude.args = ['--output-format=json', '-p'];
+    const equalsForm = planTask(task('launch-agent', { workspace_id: 'w1', harness: 'claude', prompt: 'PROMPT' }), policy, cfg);
+    expect(equalsForm.args.filter(a => a === '--output-format' || a.startsWith('--output-format='))).toHaveLength(1);
+    cfg.harnesses.claude.args = ['--output-format', 'json', '-p'];
+    const splitForm = planTask(task('launch-agent', { workspace_id: 'w1', harness: 'claude', prompt: 'PROMPT' }), policy, cfg);
+    expect(splitForm.args.filter(a => a === '--output-format' || a.startsWith('--output-format='))).toHaveLength(1);
+  });
+});
+
+
 describe('prepareLaunchDir', () => {
   it('creates a git worktree on a task branch and writes worker MCP config', async () => {
     const { execFileSync } = await import('node:child_process');
