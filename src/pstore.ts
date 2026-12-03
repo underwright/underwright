@@ -5,6 +5,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
+import { postgresDialect as d } from "./dialects/postgres.js";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   title       TEXT NOT NULL,
   description TEXT NOT NULL DEFAULT '',
   spec_ref    TEXT,
-  ac_ids      JSONB NOT NULL DEFAULT '[]',
+  ac_ids      ${d.ddl("jsonb")} NOT NULL DEFAULT '[]',
   type        TEXT NOT NULL DEFAULT 'feature',
   severity    TEXT NOT NULL DEFAULT 'normal',
   estimate    TEXT NOT NULL DEFAULT '',
@@ -65,18 +66,18 @@ CREATE TABLE IF NOT EXISTS tasks (
   status      TEXT NOT NULL DEFAULT 'open'
               CHECK (status IN ('open','claimed','in_review','done','blocked')),
   priority    INT NOT NULL DEFAULT 2,
-  ownership   JSONB NOT NULL DEFAULT '{}',
+  ownership   ${d.ddl("jsonb")} NOT NULL DEFAULT '{}',
   created_by  TEXT NOT NULL DEFAULT 'human',
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at  ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")},
+  updated_at  ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")}
 );
 ${TASK_DEPENDENCIES_SCHEMA}
 CREATE TABLE IF NOT EXISTS claims (
   task_id       TEXT PRIMARY KEY REFERENCES tasks(id),
   agent_id      TEXT NOT NULL,
-  lease_expires TIMESTAMPTZ NOT NULL,
-  scope         JSONB NOT NULL DEFAULT '{}',
-  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+  lease_expires ${d.ddl("timestamptz")} NOT NULL,
+  scope         ${d.ddl("jsonb")} NOT NULL DEFAULT '{}',
+  created_at    ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")}
 );
 CREATE TABLE IF NOT EXISTS artifacts (
   id         TEXT PRIMARY KEY,
@@ -85,7 +86,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   kind       TEXT NOT NULL CHECK (kind IN (${ARTIFACT_KIND_SQL})),
   title      TEXT NOT NULL DEFAULT '',
   content    TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")}
 );
 CREATE TABLE IF NOT EXISTS evidence (
   id         TEXT PRIMARY KEY,
@@ -95,8 +96,8 @@ CREATE TABLE IF NOT EXISTS evidence (
   command    TEXT NOT NULL DEFAULT '',
   exit_code  INT,
   output     TEXT NOT NULL DEFAULT '',
-  ac_ids     JSONB NOT NULL DEFAULT '[]',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  ac_ids     ${d.ddl("jsonb")} NOT NULL DEFAULT '[]',
+  created_at ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")}
 );
 CREATE TABLE IF NOT EXISTS helpers (
   id         TEXT PRIMARY KEY,
@@ -105,7 +106,7 @@ CREATE TABLE IF NOT EXISTS helpers (
   symbol     TEXT NOT NULL DEFAULT '',
   kind       TEXT NOT NULL CHECK (kind IN ('util','pattern','config','fixture')),
   summary    TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")},
   UNIQUE (path, symbol)
 );
 CREATE TABLE IF NOT EXISTS jobs (
@@ -116,40 +117,40 @@ CREATE TABLE IF NOT EXISTS jobs (
   status      TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued','running','done','failed')),
   command     TEXT NOT NULL,
   result      TEXT NOT NULL DEFAULT '',
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  started_at  TIMESTAMPTZ,
-  finished_at TIMESTAMPTZ
+  created_at  ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")},
+  started_at  ${d.ddl("timestamptz")},
+  finished_at ${d.ddl("timestamptz")}
 );
 CREATE TABLE IF NOT EXISTS messages (
-  id         BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id         ${d.ddl("generated_identity_bigint")} PRIMARY KEY,
   to_agent   TEXT NOT NULL,
   from_agent TEXT NOT NULL,
   task_id    TEXT,
   body       TEXT NOT NULL,
-  read       BOOLEAN NOT NULL DEFAULT false,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  read       ${d.ddl("boolean")} NOT NULL DEFAULT ${d.boolLit(false)},
+  created_at ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")}
 );
 CREATE TABLE IF NOT EXISTS watches (
   agent_id   TEXT NOT NULL,
   task_id    TEXT NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_at ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")},
   PRIMARY KEY (agent_id, task_id)
 );
 CREATE TABLE IF NOT EXISTS locks (
   resource      TEXT PRIMARY KEY,
   agent_id      TEXT NOT NULL,
   task_id       TEXT,
-  lease_expires TIMESTAMPTZ NOT NULL,
-  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+  lease_expires ${d.ddl("timestamptz")} NOT NULL,
+  created_at    ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")}
 );
 CREATE TABLE IF NOT EXISTS events (
-  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  id          ${d.ddl("generated_identity_bigint")} PRIMARY KEY,
   entity_type TEXT NOT NULL,
   entity_id   TEXT NOT NULL,
   action      TEXT NOT NULL,
   actor       TEXT NOT NULL,
-  data        JSONB NOT NULL DEFAULT '{}',
-  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  data        ${d.ddl("jsonb")} NOT NULL DEFAULT '{}',
+  created_at  ${d.ddl("timestamptz")} NOT NULL ${d.ddl("now_default")}
 );
 CREATE INDEX IF NOT EXISTS helpers_search ON helpers USING gin(to_tsvector('english', path || ' ' || symbol || ' ' || summary));
 CREATE INDEX IF NOT EXISTS artifacts_search ON artifacts USING gin(to_tsvector('english', title || ' ' || content));
@@ -187,7 +188,7 @@ export class PgStore implements IStore {
     const cutoff = new Date(Date.now() - 60000).toISOString();
     await this.nodeQuery('DELETE FROM node_rate_limits WHERE window_start < ?', [cutoff]);
     const rows = await this.nodeQuery(`INSERT INTO node_rate_limits(bucket,window_start,attempts) VALUES (?,?,1)
-      ON CONFLICT(bucket) DO UPDATE SET attempts=node_rate_limits.attempts+1 RETURNING attempts`, [bucket, now]);
+      ${d.upsert(["bucket"], {attempts:"node_rate_limits.attempts+1"})} ${d.returning(["attempts"])}`, [bucket, now]);
     return rows[0].attempts <= limit;
   }
 
@@ -238,7 +239,7 @@ export class PgStore implements IStore {
 
   async rejectNodeEnrollment(id: string, actor: string): Promise<any> {
     return this.nodeTransaction(async s => {
-      const rows = await s.nodeQuery(`UPDATE node_enrollments SET status='rejected' WHERE id=? AND status='pending' RETURNING id`, [id]);
+      const rows = await s.nodeQuery(`UPDATE node_enrollments SET status='rejected' WHERE id=? AND status='pending' ${d.returning(['id'])}`, [id]);
       await s.nodeAudit(rows.length ? id : 'enrollment', rows.length ? 'enrollment_rejected' : 'rejection_denied', actor);
       return rows.length ? { id, status: 'rejected' } : nodeError('enrollment unavailable', 409);
     });
@@ -293,7 +294,7 @@ export class PgStore implements IStore {
 
   async revokeNode(id: string, actor: string): Promise<any> {
     return this.nodeTransaction(async s => {
-      const rows = await s.nodeQuery("UPDATE nodes SET state='revoked',session_epoch=NULL,session_expires_at=NULL WHERE id=? RETURNING id", [id]);
+      const rows = await s.nodeQuery("UPDATE nodes SET state='revoked',session_epoch=NULL,session_expires_at=NULL WHERE id=? " + d.returning(["id"]), [id]);
       if (!rows.length) return nodeError('node unavailable', 404);
       await s.nodeQuery('UPDATE node_tokens SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL', [new Date().toISOString(), id]);
       await s.nodeAudit(id, 'revoked', actor);
@@ -322,7 +323,7 @@ export class PgStore implements IStore {
     const retryAfter = nodeAuthRetryAfterSeconds(failures);
     const next = new Date(nowMs + retryAfter * 1000).toISOString();
     await this.nodeQuery(`INSERT INTO node_auth_failures(fingerprint,failures,first_seen_at,last_seen_at,next_retry_at) VALUES (?,?,?,?,?)
-      ON CONFLICT(fingerprint) DO UPDATE SET failures=excluded.failures,last_seen_at=excluded.last_seen_at,next_retry_at=excluded.next_retry_at`,
+      ${d.upsert(["fingerprint"], {failures:"excluded.failures", last_seen_at:"excluded.last_seen_at", next_retry_at:"excluded.next_retry_at"})}`,
       [fingerprint, failures, now, now, next]);
     return { failures, retry_after: retryAfter, suppressed: false };
   }
@@ -593,7 +594,7 @@ export class PgStore implements IStore {
   private async graceExtendNodeJob(s: PgStore, job: any, actor: string): Promise<string | undefined> {
     const leaseExpires = new Date(Date.now() + NODE_LEASE_SECONDS * 1000);
     const updated = await s.nodeQuery(
-      "UPDATE jobs SET lease_expires=? WHERE id=? AND status='running' RETURNING id",
+      "UPDATE jobs SET lease_expires=? WHERE id=? AND status='running' " + d.returning(["id"]),
       [leaseExpires, job.id],
     );
     if (!updated.length) return undefined;
@@ -606,7 +607,7 @@ export class PgStore implements IStore {
       const s = new PgStore(sql as unknown as postgres.Sql);
       await sql.unsafe('LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE');
       const expired = await s.nodeQuery(
-        "SELECT * FROM jobs WHERE type='node' AND status='running' AND lease_expires<=now()", []) as any[];
+        "SELECT * FROM jobs WHERE type='node' AND status='running' AND lease_expires<=" + d.now(), []) as any[];
       // Opt-in requeue for retryable kinds; outcome_unknown stays deliberate by default.
       const retry = getDispatcherPolicy().node_retry;
       const retried: string[] = [];
@@ -631,7 +632,7 @@ export class PgStore implements IStore {
         }
         const reason = successor ? "lease_lost/requeued" : "lease_lost/outcome_unknown";
         await s.nodeQuery(
-          `UPDATE jobs SET status='failed', finished_at=now(), outcome_reason=?, lease_expires=NULL WHERE id=?`,
+          `UPDATE jobs SET status='failed', finished_at=${d.now()}, outcome_reason=?, lease_expires=NULL WHERE id=?`,
           [reason, job.id],
         );
         await s.log("job", job.id, "failed", "lease-sweeper", { reason, ...(successor ? { successor } : {}) });
@@ -650,20 +651,20 @@ export class PgStore implements IStore {
       const lastPollWrite = this.lastPollWrite.get(principal.node_id) ?? 0;
       if (Date.now() - lastPollWrite >= 1000) {
         this.lastPollWrite.set(principal.node_id, Date.now());
-        await s.nodeQuery("UPDATE nodes SET last_seen_at=now(), last_poll_at=now() WHERE id=?", [principal.node_id]);
+        await s.nodeQuery(`UPDATE nodes SET last_seen_at=${d.now()}, last_poll_at=${d.now()} WHERE id=?`, [principal.node_id]);
       }
       // gh-251: lock the node row unconditionally before counting running jobs.
       // Locking only the running-job rows does not stop a concurrent poll from
       // leasing a new row — two slots under READ COMMITTED both count
-      // running<max and SKIP LOCKED hands each a different queued row. The
+      // running<max and row-lock skip-locked hands each a different queued row. The
       // node row lock serializes the whole capacity check + lease (and the
       // pull-through dispatchToNode below) per node; the throttled
       // last_poll_at write above no longer provides that serialization.
-      const node = (await s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=? FOR UPDATE", [principal.node_id]))[0];
+      const node = (await s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=? ${d.lockRows()}", [principal.node_id]))[0];
       if (!node || (node.state !== "approved" && node.state !== "draining")) return nodeError();
       // gh-91: capacity is the node's attested max_concurrency, not 1.
       const running = (await s.nodeQuery(
-        "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='running' AND lease_expires>now() FOR UPDATE",
+        `SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='running' AND lease_expires>${d.now()} ${d.lockRows()}`,
         [principal.node_id],
       )) as any[];
       let maxConcurrency = 1;
@@ -676,7 +677,7 @@ export class PgStore implements IStore {
       // gh-250: re-deliver the held job before leasing new work (see SqliteStore).
       if (held) return publicNodeJob(held);
       const queuedSql =
-        "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED";
+        "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' ORDER BY created_at,id LIMIT 1 ${d.lockRows({skipLocked:true})}";
       let queued = running.length < maxConcurrency ? (await s.nodeQuery(queuedSql, [principal.node_id]))[0] : undefined;
       // Throttle pull-through matching (same reason as SqliteStore): the ~50ms
       // poll retry loop must not run full dispatchToNode every iteration.
@@ -699,7 +700,7 @@ export class PgStore implements IStore {
       const capabilities = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
       if (!s.nodePolicyAllows(policy, spec, capabilities, node.capabilities_observed_at)) {
         await s.nodeQuery(
-          "UPDATE jobs SET status='failed', finished_at=now(), outcome_reason='policy_denied', lease_expires=NULL WHERE id=? AND status='queued'",
+          `UPDATE jobs SET status='failed', finished_at=${d.now()}, outcome_reason='policy_denied', lease_expires=NULL WHERE id=? AND status='queued'`,
           [queued.id],
         );
         await s.log("job", queued.id, "failed", principal.node_id, { reason: "policy_denied" });
@@ -709,9 +710,9 @@ export class PgStore implements IStore {
       const lease_token = randomUUID();
       const lease_expires = nodeExpiry(NODE_LEASE_SECONDS);
       const updated = await s.nodeQuery(
-        `UPDATE jobs SET status='running', started_at=now(), finished_at=NULL, result='',
+        `UPDATE jobs SET status='running', started_at=${d.now()}, finished_at=NULL, result='',
          runner_id=?, lease_token=?, lease_expires=?, attempt_id=?, session_id=?
-         WHERE id=? AND status='queued' RETURNING *`,
+         WHERE id=? AND status='queued' ${d.returning(["*"])}`,
         [principal.node_id, lease_token, lease_expires, attempt_id, sessionId, queued.id],
       );
       if (!updated[0]) return { empty: true, status_code: 204 };
@@ -769,7 +770,7 @@ export class PgStore implements IStore {
     const now = new Date().toISOString();
     const avoid = new Set(
       ((await this.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
+        `SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > ${d.interval('15','minutes')}`,
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
@@ -784,7 +785,7 @@ export class PgStore implements IStore {
       const depSatisfied = task.type === "review" ? "('done','in_review')" : "('done')";
       if ((await this.nodeQuery(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [task.id]))[0]) { skip("blocked_deps"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND status IN ('queued','running') LIMIT 1", [task.id]))[0]) { skip("live_job"); continue; }
-      if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND finished_at > now() - interval '5 minutes' LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
+      if ((await this.nodeQuery(`SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND finished_at > ${d.interval('5','minutes')} LIMIT 1`, [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness (see store.ts).
       const matchDispatch = claim
@@ -806,7 +807,7 @@ export class PgStore implements IStore {
       const resumeRow = (await this.nodeQuery(
         `SELECT content FROM artifacts
          WHERE task_id=? AND kind='note' AND agent_id='underwright' AND title LIKE ?
-           AND created_at >= COALESCE((SELECT MAX(finished_at) FROM jobs WHERE task_id=? AND status IN ('done','failed')), '1970-01-01T00:00:00Z'::timestamptz)
+           AND created_at >= COALESCE((SELECT MAX(finished_at) FROM jobs WHERE task_id=? AND status IN ('done','failed')), CAST('1970-01-01T00:00:00Z' AS timestamptz))
          ORDER BY created_at DESC, id DESC LIMIT 1`,
         [task.id, `${BLOCKER_RESOLVED_TITLE_PREFIX}%`, task.id],
       ))[0] as { content?: string } | undefined;
@@ -860,7 +861,7 @@ export class PgStore implements IStore {
     const updated = await this.nodeQuery(
       `UPDATE jobs SET lease_expires=?, result=COALESCE(?,result)
        WHERE id=? AND type='node' AND status='running' AND target_node_id=? AND runner_id=?
-       AND session_id=? AND lease_token=? AND lease_expires>now() RETURNING id`,
+       AND session_id=? AND lease_token=? AND lease_expires>${d.now()} ${d.returning(["id"])}`,
       [lease_expires.toISOString(), result === undefined ? null : boundNodeResult(result), jobId, principal.node_id, principal.node_id, sessionId, leaseToken],
     );
     if (updated.length) {
@@ -889,7 +890,7 @@ export class PgStore implements IStore {
     let taskForReview: string | null = null;
     const res = await this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
-      const job = (await s.nodeQuery("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=? FOR UPDATE", [jobId, principal.node_id]))[0];
+      const job = (await s.nodeQuery("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=? ${d.lockRows()}", [jobId, principal.node_id]))[0];
       if (!job) return nodeError("job lease not owned or expired", 409);
       if (job.lease_token !== leaseToken || job.session_id !== sessionId) return nodeError("job lease not owned or expired", 409);
       const digest = nodeReceiptDigest(job.attempt_id ?? "", status, bounded);
@@ -907,8 +908,8 @@ export class PgStore implements IStore {
       const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const updated = await s.nodeQuery(
-        `UPDATE jobs SET status=?, result=?, finished_at=now(), lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
-         WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>now() RETURNING id`,
+        `UPDATE jobs SET status=?, result=?, finished_at=${d.now()}, lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
+         WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>${d.now()} ${d.returning(['id'])}`,
         [status, bounded, digest, status, metadata, nodeOutcomeReason(status, metaObj), jobId, leaseToken, sessionId],
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
@@ -935,7 +936,7 @@ export class PgStore implements IStore {
         const undelivered = (await s.nodeQuery(`SELECT ${undeliveredSql("pg")} AS u FROM tasks t WHERE t.id=?`, [job.task_id]))[0]?.u;
         const next = undelivered ? "blocked" : "in_review";
         const moved = await s.nodeQuery(
-          `UPDATE tasks SET status='${next}', updated_at=now() WHERE id=? AND status='open' RETURNING id`,
+          `UPDATE tasks SET status='${next}', updated_at=${d.now()} WHERE id=? AND status='open' ${d.returning(['id'])}`,
           [job.task_id],
         );
         if (moved.length) {
@@ -1102,9 +1103,7 @@ export class PgStore implements IStore {
   async saveOutboxDelivery(st: OutboxDeliveryState): Promise<void> {
     await this.sql`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
       VALUES (${st.subscriber},${st.cursor},${st.attempts},${st.next_attempt_at},${st.last_status},${st.last_error},${st.delivered},${st.dead_lettered},${new Date().toISOString()})
-      ON CONFLICT(subscriber) DO UPDATE SET cursor=EXCLUDED.cursor, attempts=EXCLUDED.attempts, next_attempt_at=EXCLUDED.next_attempt_at,
-      last_status=EXCLUDED.last_status, last_error=EXCLUDED.last_error, delivered=EXCLUDED.delivered,
-      dead_lettered=EXCLUDED.dead_lettered, updated_at=EXCLUDED.updated_at`;
+      ${this.sql.unsafe(d.upsert(["subscriber"], {cursor:"EXCLUDED.cursor", attempts:"EXCLUDED.attempts", next_attempt_at:"EXCLUDED.next_attempt_at", last_status:"EXCLUDED.last_status", last_error:"EXCLUDED.last_error", delivered:"EXCLUDED.delivered", dead_lettered:"EXCLUDED.dead_lettered", updated_at:"EXCLUDED.updated_at"}))}`;
   }
 
   private async dependencyTransaction(work: (store: PgStore) => Promise<any>): Promise<any> {
@@ -1165,7 +1164,7 @@ export class PgStore implements IStore {
       if (remaining.includes(blockerId)) continue;
       let reopened = false;
       if (t.status === "blocked" && remaining.length === 0 && reopenBlocked) {
-        await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${t.id} AND status='blocked'`;
+        await this.sql`UPDATE tasks SET status='open', updated_at=${this.sql.unsafe(d.now())} WHERE id=${t.id} AND status='blocked'`;
         reopened = true;
       }
       const unblocked = (t.status === "open" || reopened) && remaining.length === 0;
@@ -1263,7 +1262,7 @@ export class PgStore implements IStore {
     if (status === "in_review" && (await this.sql.unsafe(`SELECT ${undeliveredSql("pg")} AS u FROM tasks t WHERE t.id=$1`, [id]))[0]?.u) {
       return { error: UNDELIVERED_IN_REVIEW_ERROR(id) };
     }
-    await this.sql`UPDATE tasks SET status=${status}, updated_at=now() WHERE id=${id}`;
+    await this.sql`UPDATE tasks SET status=${status}, updated_at=${this.sql.unsafe(d.now())} WHERE id=${id}`;
     await this.log("task", id, `status:${status}`, actor);
     await this.notifyWatchers(id, `task ${id} → ${status}`);
     if ((status === "done" || status === "in_review") && raw.status !== status) {
@@ -1293,7 +1292,7 @@ export class PgStore implements IStore {
       await this.replaceDependencies(id, patch.blocked_by);
     }
     if (!sets.length && patch.blocked_by === undefined) return { id, unchanged: true };
-    await this.sql.unsafe(`UPDATE tasks SET ${[...sets, "updated_at=now()"].join(",")} WHERE id=$1`, [id, ...vals]);
+    await this.sql.unsafe(`UPDATE tasks SET ${[...sets, "updated_at=" + d.now()].join(",")} WHERE id=$1`, [id, ...vals]);
     await this.log("task", id, "updated", actor, patch);
     if (patch.blocked_by !== undefined && hadUnfinished && raw.status !== "done") {
       const updatedType = patch.type ?? t.type;
@@ -1301,7 +1300,7 @@ export class PgStore implements IStore {
       if (remaining.length === 0) {
         let reopened = false;
         if (raw.status === "blocked" && shouldReopenOnDepSatisfied(loadPolicy())) {
-          await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${id} AND status='blocked'`;
+          await this.sql`UPDATE tasks SET status='open', updated_at=${this.sql.unsafe(d.now())} WHERE id=${id} AND status='blocked'`;
           reopened = true;
         }
         if (raw.status === "open" || reopened) {
@@ -1329,7 +1328,7 @@ export class PgStore implements IStore {
   async linkTask(id: string, spec_ref: string) {
     const t = await this.getTask(id);
     if (!t) return { error: `task ${id} not found` };
-    await this.sql`UPDATE tasks SET spec_ref=${spec_ref}, updated_at=now() WHERE id=${id}`;
+    await this.sql`UPDATE tasks SET spec_ref=${spec_ref}, updated_at=${this.sql.unsafe(d.now())} WHERE id=${id}`;
     await this.log("task", id, "linked", "sync", { spec_ref });
     return { id, spec_ref };
   }
@@ -1341,9 +1340,9 @@ export class PgStore implements IStore {
 
   private async reconcileInReviewAtomic(actor: string) {
     const rows = await this.sql.unsafe(
-      `UPDATE tasks AS t SET status='blocked', updated_at=now()
+      `UPDATE tasks AS t SET status='blocked', updated_at=${this.sql.unsafe(d.now())}
        WHERE t.status='in_review' AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.task_id=t.id) AND ${undeliveredSql("pg")}
-       RETURNING id`,
+       ${d.returning(["id"])}`,
     );
     const ids = rows.map((r: any) => r.id as string);
     for (const id of ids) {
@@ -1393,8 +1392,8 @@ export class PgStore implements IStore {
     const expires = new Date(Date.now() + ttlSeconds * 1000);
     await this.sql`
       INSERT INTO claims (task_id, agent_id, lease_expires, scope) VALUES (${taskId},${agentId},${expires},${this.sql.json(scope)})
-      ON CONFLICT(task_id) DO UPDATE SET agent_id=EXCLUDED.agent_id, lease_expires=EXCLUDED.lease_expires, scope=EXCLUDED.scope`;
-    await this.sql`UPDATE tasks SET status='claimed', updated_at=now() WHERE id=${taskId}`;
+      ${this.sql.unsafe(d.upsert(["task_id"], {agent_id:"EXCLUDED.agent_id", lease_expires:"EXCLUDED.lease_expires", scope:"EXCLUDED.scope"}))}`;
+    await this.sql`UPDATE tasks SET status='claimed', updated_at=${this.sql.unsafe(d.now())} WHERE id=${taskId}`;
     await this.log("task", taskId, "claimed", agentId, { ttlSeconds, scope });
 
     // Auto-lock the task's declared ownership paths — dedupe below task level.
@@ -1412,7 +1411,7 @@ export class PgStore implements IStore {
     const expires = new Date(Date.now() + ttlSeconds * 1000);
     for (const r of resources) {
       await this.sql`INSERT INTO locks (resource, agent_id, task_id, lease_expires) VALUES (${r},${agentId},${taskId ?? null},${expires})
-        ON CONFLICT(resource) DO UPDATE SET agent_id=EXCLUDED.agent_id, task_id=EXCLUDED.task_id, lease_expires=EXCLUDED.lease_expires`;
+        ${this.sql.unsafe(d.upsert(["resource"], {agent_id:"EXCLUDED.agent_id", task_id:"EXCLUDED.task_id", lease_expires:"EXCLUDED.lease_expires"}))}`;
     }
     await this.log("locks", resources.join(","), "claimed", agentId, { task_id: taskId, ttlSeconds });
     return { claimed: resources, lease_expires: expires.toISOString() };
@@ -1428,7 +1427,7 @@ export class PgStore implements IStore {
 
   async checkLocks(resources: string[]) {
     if (!resources.length) return [];
-    return this.sql`SELECT * FROM locks WHERE resource = ANY(${resources}) AND lease_expires > now()`;
+    return this.sql`SELECT * FROM locks WHERE resource = ANY(${resources}) AND lease_expires > ${this.sql.unsafe(d.now())}`;
   }
 
   async releaseTask(taskId: string, agentId: string, scoped = false) {
@@ -1443,7 +1442,7 @@ export class PgStore implements IStore {
     if (!claim) return { error: `task ${taskId} is not claimed` };
     if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
     await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
-    await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${taskId}`;
+    await this.sql`UPDATE tasks SET status='open', updated_at=${this.sql.unsafe(d.now())} WHERE id=${taskId}`;
     await this.log("task", taskId, "released", agentId);
     const dispatched = scoped ? undefined : await this.dispatchNext(agentId, taskId, "release");
     return { released: taskId, ...(dispatched ? { dispatched } : {}) };
@@ -1461,12 +1460,12 @@ export class PgStore implements IStore {
     const { reclaimed, notifications } = await this.sql.begin(async sql => {
       // DELETE locks the expired rows: a concurrent renewal/reclaim is checked
       // before deletion, and another sweeper cannot publish the same expiry.
-      const expired = await sql`DELETE FROM claims WHERE lease_expires <= now() RETURNING *`;
+      const expired = await sql`DELETE FROM claims WHERE lease_expires <= ${sql.unsafe(d.now())} ${sql.unsafe(d.returning(["*"]))}`;
       const notes: { task_id: string; title: string; agent_id: string; reopened: boolean; lease_expires: string | Date }[] = [];
       for (const claim of expired) {
         const reopened = await sql`
-          UPDATE tasks SET status='open', updated_at=now()
-          WHERE id=${claim.task_id} AND status='claimed' RETURNING id`;
+          UPDATE tasks SET status='open', updated_at=${sql.unsafe(d.now())}
+          WHERE id=${claim.task_id} AND status='claimed' ${sql.unsafe(d.returning(["id"]))}`;
         const [taskRow] = await sql<{ title: string }[]>`SELECT title FROM tasks WHERE id=${claim.task_id}`;
         await new PgStore(sql as unknown as postgres.Sql).log("task", claim.task_id, "lease_expired", "lease-sweeper",
           { agent_id: claim.agent_id, lease_expires: claim.lease_expires, reopened: reopened.length > 0 });
@@ -1535,7 +1534,7 @@ export class PgStore implements IStore {
       const [claim] = await sql<any[]>`SELECT agent_id FROM claims WHERE task_id = ${a.task_id}`;
       if (claim && claim.agent_id !== a.agent_id) throw new Error(`task ${a.task_id} is claimed by ${claim.agent_id}`);
       const [row] = await sql<any[]>`INSERT INTO task_ledger (operation_id, task_id, agent_id, job_id, attempt_id, status, summary, details, created_at)
-        VALUES (${op},${a.task_id},${a.agent_id},${a.job_id ?? null},${a.attempt_id ?? null},${a.status},${a.summary},${a.details ?? ""},${new Date().toISOString()}) RETURNING *`;
+        VALUES (${op},${a.task_id},${a.agent_id},${a.job_id ?? null},${a.attempt_id ?? null},${a.status},${a.summary},${a.details ?? ""},${new Date().toISOString()}) ${sql.unsafe(d.returning(["*"]))}`;
       await sql`INSERT INTO events (entity_type, entity_id, action, actor, data) VALUES ('task',${a.task_id},'ledger',${a.agent_id},${sql.json({ operation_id: op, status: a.status, job_id: a.job_id ?? null })})`;
       return row;
     }).catch((e: Error) => ({ error: e.message }));
@@ -1620,7 +1619,7 @@ export class PgStore implements IStore {
       return { error: `definition of done not met (${task.type}): ${dod.missing.join("; ")}` };
     }
 
-    await this.sql`UPDATE tasks SET status='done', updated_at=now() WHERE id=${taskId}`;
+    await this.sql`UPDATE tasks SET status='done', updated_at=${this.sql.unsafe(d.now())} WHERE id=${taskId}`;
     await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
     await this.log("task", taskId, "completed", agentId, { dod: dod.missing });
     await this.notifyWatchers(taskId, `task ${taskId} → done`);
@@ -1739,8 +1738,8 @@ export class PgStore implements IStore {
   private async agentWorkload(agentId: string) {
     const [row] = await this.sql<[{ n: number }]>`
       SELECT (
-        (SELECT COUNT(*)::int FROM claims WHERE agent_id = ${agentId}) +
-        (SELECT COUNT(DISTINCT entity_id)::int FROM events
+        (SELECT CAST(COUNT(*) AS int) FROM claims WHERE agent_id = ${agentId}) +
+        (SELECT CAST(COUNT(DISTINCT entity_id) AS int) FROM events
           WHERE entity_type = 'task' AND action = 'completed' AND actor = ${agentId})
       ) AS n`;
     return Number(row?.n ?? 0);
@@ -1768,15 +1767,15 @@ export class PgStore implements IStore {
       SELECT m.id, m.to_agent, m.task_id, m.body FROM messages m
       WHERE m.from_agent = ${DISPATCHER_AGENT}
         AND m.body LIKE 'your next task: %'
-        AND m.created_at <= now() - make_interval(mins => ${idleMinutes}::int)
+        AND m.created_at <= ${this.sql.unsafe(d.now() + " - " + d.intervalMinutes(d.cast(String(idleMinutes),"int")))}
         AND NOT EXISTS (
           SELECT 1 FROM events e
           WHERE e.entity_type = 'message'
-            AND e.entity_id = m.id::text
+            AND e.entity_id = ${this.sql.unsafe(d.cast("m.id","text"))}
             AND e.action IN ('dispatch_idle', 'reassigned')
         )
       ORDER BY m.id
-      FOR UPDATE OF m SKIP LOCKED`;
+      ${this.sql.unsafe(d.lockRows({skipLocked:true, of:["m"]}))}`;
     return rows.flatMap((row) => {
       const taskId = (row.task_id as string | null) || taskIdFromNextTaskMessage(row.body);
       if (!taskId) return [];
@@ -1800,8 +1799,7 @@ export class PgStore implements IStore {
   private async markQuotaExhausted(key: string, resetsAt: string, jobId: string, kind: string) {
     await this.nodeQuery(
       `INSERT INTO provider_quota(provider,state,resets_at,observed_at,source_job_id,reason) VALUES (?,?,?,?,?,?)
-       ON CONFLICT(provider) DO UPDATE SET state=excluded.state, resets_at=excluded.resets_at,
-         observed_at=excluded.observed_at, source_job_id=excluded.source_job_id, reason=excluded.reason`,
+       ${d.upsert(["provider"], {state:"excluded.state", resets_at:"excluded.resets_at", observed_at:"excluded.observed_at", source_job_id:"excluded.source_job_id", reason:"excluded.reason"})}`,
       [key, "exhausted", resetsAt, new Date().toISOString(), jobId, kind],
     );
   }
@@ -1882,8 +1880,7 @@ export class PgStore implements IStore {
     const lastError = (result ?? "").split("\n").map(l => l.trim()).filter(Boolean).pop()?.slice(0, 200) ?? "";
     await this.nodeQuery(
       `INSERT INTO harness_health(node_id,harness,state,strikes,retry_at,last_error,source_job_id,updated_at) VALUES (?,?,?,?,?,?,?,?)
-       ON CONFLICT(node_id,harness) DO UPDATE SET state='broken', strikes=excluded.strikes, retry_at=excluded.retry_at,
-         last_error=excluded.last_error, source_job_id=excluded.source_job_id, updated_at=excluded.updated_at`,
+       ${d.upsert(['node_id','harness'], {state:"'broken'", strikes:'excluded.strikes', retry_at:'excluded.retry_at', last_error:'excluded.last_error', source_job_id:'excluded.source_job_id', updated_at:'excluded.updated_at'})}`,
       [nodeId, provider, "broken", strikes, retryAt, lastError, jobId, new Date().toISOString()],
     );
     await this.log("harness", provider, "broken", "health-monitor", { node_id: nodeId, strikes, retry_at: retryAt, kind, job_id: jobId });
@@ -1953,7 +1950,7 @@ export class PgStore implements IStore {
   private async recentActorIds(minutes = 60): Promise<Set<string>> {
     const rows = await this.sql<{ actor: string }[]>`
       SELECT DISTINCT actor FROM events
-      WHERE created_at::timestamptz > now() - (${minutes} || ' minutes')::interval
+      WHERE ${this.sql.unsafe(d.cast("created_at","timestamptz"))} > ${this.sql.unsafe(d.now() + " - " + d.intervalMinutes(String(minutes)))}
         AND action IN ('claimed','released','completed','progress','evidence','artifact')`;
     return new Set(rows.map(r => r.actor).filter(a => a && !isSystemActor(a)));
   }
@@ -2027,7 +2024,7 @@ export class PgStore implements IStore {
   async registerHelper(a: { agent_id: string; path: string; symbol?: string; kind: string; summary: string }) {
     const id = `hlp-${randomUUID().slice(0, 8)}`;
     await this.sql`INSERT INTO helpers (id, agent_id, path, symbol, kind, summary) VALUES (${id},${a.agent_id},${a.path},${a.symbol ?? ""},${a.kind},${a.summary})
-      ON CONFLICT(path, symbol) DO UPDATE SET summary=EXCLUDED.summary, agent_id=EXCLUDED.agent_id`;
+      ${this.sql.unsafe(d.upsert(["path","symbol"], {summary:"EXCLUDED.summary", agent_id:"EXCLUDED.agent_id"}))}`;
     await this.log("helper", id, "registered", a.agent_id, a);
     return { id };
   }
@@ -2082,12 +2079,12 @@ export class PgStore implements IStore {
   private async nextJobAtomic(agentId: string, host?: string, ttlSeconds = 60) {
     const expires = new Date(Date.now() + Math.max(1, ttlSeconds) * 1000);
     const [job] = await this.sql<any[]>`
-      UPDATE jobs SET status='running', started_at=now(), finished_at=NULL, result='',
+      UPDATE jobs SET status='running', started_at=${this.sql.unsafe(d.now())}, finished_at=NULL, result='',
       runner_id=${agentId}, lease_token=${randomUUID()}, lease_expires=${expires}
-      WHERE id = (SELECT id FROM jobs WHERE (status='queued' OR (status='running' AND lease_expires<=now()))
+      WHERE id = (SELECT id FROM jobs WHERE (status='queued' OR (status='running' AND lease_expires<=${this.sql.unsafe(d.now())}))
       AND type<>'node' AND target_node_id IS NULL
       AND (host IS NULL OR host=${host ?? null}) AND (target_agent_id IS NULL OR target_agent_id=${agentId})
-      ORDER BY created_at,id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING *`;
+      ORDER BY created_at,id LIMIT 1 ${this.sql.unsafe(d.lockRows({skipLocked:true}))}) ${this.sql.unsafe(d.returning(["*"]))}`;
     if (!job) return null;
     await this.log("job", job.id, "started", agentId, { host, lease_expires: expires });
     return job;
@@ -2097,7 +2094,7 @@ export class PgStore implements IStore {
     const expires = new Date(Date.now() + Math.max(1, ttlSeconds) * 1000);
     const [job] = await this.sql`UPDATE jobs SET lease_expires=${expires}, result=COALESCE(${result?.slice(-64000) ?? null},result)
       WHERE id=${jobId} AND status='running' AND runner_id=${agentId} AND lease_token=${token}
-      AND lease_expires>now() RETURNING id`;
+      AND lease_expires>${this.sql.unsafe(d.now())} ${this.sql.unsafe(d.returning(["id"]))}`;
     if (!job) return { error: "job lease not owned or expired" };
     await this.log("job", jobId, "renewed", agentId);
     return { id: jobId, lease_expires: expires.toISOString() };
@@ -2109,8 +2106,8 @@ export class PgStore implements IStore {
 
   private async finishJobAtomic(jobId: string, status: "done" | "failed", result: string, agentId: string, token: string) {
     const [job] = await this.sql`UPDATE jobs SET status=${status}, result=${result.slice(-64000)},
-      finished_at=now(), lease_expires=NULL WHERE id=${jobId} AND status='running'
-      AND runner_id=${agentId} AND lease_token=${token} AND lease_expires>now() RETURNING *`;
+      finished_at=${this.sql.unsafe(d.now())}, lease_expires=NULL WHERE id=${jobId} AND status='running'
+      AND runner_id=${agentId} AND lease_token=${token} AND lease_expires>${this.sql.unsafe(d.now())} ${this.sql.unsafe(d.returning(["*"]))}`;
     if (!job) return { error: "job lease not owned or expired" };
     await this.log("job", jobId, status, agentId, { result: result.slice(0, 500) });
     await this.observeProviderOutcome(jobId, job.agent_id ?? agentId, status, result.slice(-64000));
@@ -2126,16 +2123,16 @@ export class PgStore implements IStore {
   async board() {
     const tasks = await this.sql`
       SELECT t.id, t.title, t.status, t.priority, c.agent_id AS claimed_by, c.lease_expires,
-             (SELECT COUNT(*)::int FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts,
+             (SELECT CAST(COUNT(*) AS int) FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts,
              CASE WHEN t.status='in_review' AND ${this.sql.unsafe(undeliveredSql("pg"))} THEN 1 ELSE 0 END AS undelivered
       FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at`;
-    const job_counts = await this.sql`SELECT status, COUNT(*)::int AS n FROM jobs GROUP BY status`;
-    const [{ n }] = await this.sql<[{ n: number }]>`SELECT COUNT(*)::int AS n FROM helpers`;
-    const unread = await this.sql`SELECT to_agent, COUNT(*)::int AS n FROM messages WHERE read=false GROUP BY to_agent`;
+    const job_counts = await this.sql`SELECT status, CAST(COUNT(*) AS int) AS n FROM jobs GROUP BY status`;
+    const [{ n }] = await this.sql<[{ n: number }]>`SELECT CAST(COUNT(*) AS int) AS n FROM helpers`;
+    const unread = await this.sql`SELECT to_agent, CAST(COUNT(*) AS int) AS n FROM messages WHERE read=${this.sql.unsafe(d.boolLit(false))} GROUP BY to_agent`;
     const activity = await this.sql`SELECT actor, MAX(created_at) AS last_at FROM events GROUP BY actor ORDER BY last_at DESC LIMIT 50`;
     const nodes = await this.listNodes();
-    const failures = await this.sql`SELECT agent_id, right(result,-800) AS result, finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at::timestamptz > now() - interval '6 hours'`;
-    const counts = await this.sql`SELECT agent_id, status, COUNT(*)::int AS n FROM jobs WHERE type='node' AND created_at::timestamptz > now() - interval '6 hours' GROUP BY agent_id, status`;
+    const failures = await this.sql`SELECT agent_id, right(result,-800) AS result, finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND ${this.sql.unsafe(d.cast("finished_at","timestamptz"))} > ${this.sql.unsafe(d.interval("6","hours"))}`;
+    const counts = await this.sql`SELECT agent_id, status, ${this.sql.unsafe(d.cast("COUNT(*)","int"))} AS n FROM jobs WHERE type='node' AND ${this.sql.unsafe(d.cast("created_at","timestamptz"))} > ${this.sql.unsafe(d.interval("6","hours"))} GROUP BY agent_id, status`;
     return {
       tasks: await Promise.all(tasks.map(async t => ({ ...t, ...await this.dependencies(t.id, t.status, t.type) }))),
       job_counts,
@@ -2167,7 +2164,7 @@ export class PgStore implements IStore {
     return await this.sql`
       SELECT t.id, t.title, t.status, t.estimate, t.ac_ids, t.spec_ref, t.updated_at,
              c.agent_id AS claimed_by, c.lease_expires,
-             (SELECT COUNT(*)::int FROM evidence e WHERE e.task_id = t.id) AS evidence_count
+             (SELECT CAST(COUNT(*) AS int) FROM evidence e WHERE e.task_id = t.id) AS evidence_count
       FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at` as unknown as IntakeTaskRow[];
   }
 
@@ -2186,7 +2183,7 @@ export class PgStore implements IStore {
   }
 
   async watchTask(agentId: string, taskId: string) {
-    await this.sql`INSERT INTO watches (agent_id, task_id) VALUES (${agentId},${taskId}) ON CONFLICT DO NOTHING`;
+    await this.sql`INSERT INTO watches (agent_id, task_id) VALUES (${agentId},${taskId}) ${this.sql.unsafe(d.upsert(["agent_id","task_id"], {}))}`;
     await this.log("watch", taskId, "watching", agentId);
     return { watching: taskId };
   }
@@ -2200,7 +2197,7 @@ export class PgStore implements IStore {
 
   /** Everything the read-only web dashboard needs in one round trip. */
   async dashboard(eventsLimit = 25) {
-    const locks = await this.sql`SELECT * FROM locks WHERE lease_expires > now() ORDER BY resource`;
+    const locks = await this.sql`SELECT * FROM locks WHERE lease_expires > ${this.sql.unsafe(d.now())} ORDER BY resource`;
     const jobs = await this.sql`SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC`;
     return { ...await this.board(), locks, jobs, events: await this.auditLog(eventsLimit) };
   }
@@ -2212,7 +2209,7 @@ export class PgStore implements IStore {
   async claimScheduleSlot(name: string, slot: string, actor: string, data: unknown = {}): Promise<boolean> {
     return this.sql.begin(async sql => {
       const rows = await sql`INSERT INTO schedule_firings (name, slot, fired_at) VALUES (${name}, ${slot}, ${new Date().toISOString()})
-        ON CONFLICT (name, slot) DO NOTHING RETURNING name`;
+        ${sql.unsafe(d.upsert(["name","slot"], {}))} ${sql.unsafe(d.returning(["name"]))}`;
       if (!rows.length) return false;
       const payload = { slot, ...(data && typeof data === "object" ? data : { data }) };
       await sql`INSERT INTO events (entity_type, entity_id, action, actor, data) VALUES ('schedule', ${name}, 'fired', ${actor}, ${sql.json(payload as any)})`;
@@ -2232,8 +2229,8 @@ export class PgStore implements IStore {
   }
 
   async fleetActivity(sinceIso: string): Promise<FleetActivity> {
-    const counts = await this.sql`SELECT action, COUNT(*)::int AS n FROM events
-      WHERE entity_type='job' AND action IN ('done','failed') AND created_at >= ${sinceIso}::timestamptz GROUP BY action`;
+    const counts = await this.sql`SELECT action, CAST(COUNT(*) AS int) AS n FROM events
+      WHERE entity_type='job' AND action IN ('done','failed') AND created_at >= CAST(${sinceIso} AS timestamptz) GROUP BY action`;
     const [last] = await this.sql`SELECT action, created_at FROM events
       WHERE entity_type=${STARVATION_ENTITY} AND entity_id=${STARVATION_ENTITY_ID} AND action IN ('starvation_alert','starvation_recovered')
       ORDER BY id DESC LIMIT 1`;
