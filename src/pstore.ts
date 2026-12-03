@@ -1,11 +1,11 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, PG_SPRINTS_SCHEMA } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getMetricsPolicy, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
@@ -20,7 +20,8 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, CreateSprintArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import { computeSprintMetrics, type SprintMetricsOptions, type SprintMetricsResult } from "./sprint-metrics.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -1030,6 +1031,7 @@ export class PgStore implements IStore {
     await sql.unsafe(LEDGER_SCHEMA);
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql.unsafe(OUTBOX_SCHEMA_PG);
+    await sql.unsafe(PG_SPRINTS_SCHEMA);
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
@@ -2243,6 +2245,127 @@ export class PgStore implements IStore {
       last_action: (last?.action as FleetActivity["last_action"]) ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // ---- gh-303/314: sprints + metrics -------------------------------------
+  // Interval membership (added_at→removed_at); sprint_* audit actions land in
+  // the same transaction as the mutation via a tx-bound store.
+
+  async createSprint(a: CreateSprintArgs) {
+    if (!a.name?.trim()) return { error: "name is required" };
+    const id = a.id ?? `sp-${randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+    return this.sql.begin(async sql => {
+      const s = new PgStore(sql as unknown as postgres.Sql);
+      await sql`INSERT INTO sprints (id,name,goal,starts_at,ends_at,status,created_by,created_at,updated_at)
+        VALUES (${id},${a.name.trim()},${a.goal ?? ""},${a.starts_at ?? null},${a.ends_at ?? null},
+                'planned',${a.created_by ?? "human"},${now},${now})`;
+      await s.log("sprint", id, "sprint_created", a.created_by ?? "human", { name: a.name.trim() });
+      return s.getSprint(id);
+    });
+  }
+
+  async listSprints(status?: string) {
+    return status
+      ? await this.sql`SELECT * FROM sprints WHERE status=${status} ORDER BY created_at DESC`
+      : await this.sql`SELECT * FROM sprints ORDER BY created_at DESC`;
+  }
+
+  async getSprint(id: string) {
+    const [s] = await this.sql<any[]>`SELECT * FROM sprints WHERE id=${id}`;
+    if (!s) return null;
+    const members = await this.sql`
+      SELECT task_id, added_at, added_by, removed_at, removed_by FROM sprint_tasks WHERE sprint_id=${id} ORDER BY added_at`;
+    return { ...s, members };
+  }
+
+  async activateSprint(id: string, actor: string) {
+    return this.sql.begin(async sql => {
+      const s = new PgStore(sql as unknown as postgres.Sql);
+      const [row] = await sql`SELECT status FROM sprints WHERE id=${id}`;
+      if (!row) return { error: `sprint ${id} not found` };
+      if (row.status === "active") return { id, status: "active" };
+      if (row.status === "closed") return { error: `sprint ${id} is closed` };
+      const now = new Date().toISOString();
+      await sql`UPDATE sprints SET status='active', starts_at=COALESCE(starts_at,${now}), updated_at=${now} WHERE id=${id}`;
+      await s.log("sprint", id, "sprint_activated", actor);
+      return s.getSprint(id);
+    });
+  }
+
+  async closeSprint(id: string, actor: string) {
+    return this.sql.begin(async sql => {
+      const s = new PgStore(sql as unknown as postgres.Sql);
+      const [row] = await sql`SELECT status FROM sprints WHERE id=${id}`;
+      if (!row) return { error: `sprint ${id} not found` };
+      if (row.status === "closed") return { id, status: "closed" };
+      const now = new Date().toISOString();
+      await sql`UPDATE sprints SET status='closed', ends_at=COALESCE(ends_at,${now}), updated_at=${now} WHERE id=${id}`;
+      await s.log("sprint", id, "sprint_closed", actor);
+      return s.getSprint(id);
+    });
+  }
+
+  async sprintAddTask(sprintId: string, taskId: string, actor: string, at?: string) {
+    return this.sql.begin(async sql => {
+      const s = new PgStore(sql as unknown as postgres.Sql);
+      const [sp] = await sql`SELECT 1 FROM sprints WHERE id=${sprintId}`;
+      if (!sp) return { error: `sprint ${sprintId} not found` };
+      const [t] = await sql`SELECT 1 FROM tasks WHERE id=${taskId}`;
+      if (!t) return { error: `task ${taskId} not found` };
+      const [open] = await sql`SELECT 1 FROM sprint_tasks WHERE sprint_id=${sprintId} AND task_id=${taskId} AND removed_at IS NULL`;
+      if (open) return { error: `task ${taskId} is already in sprint ${sprintId}` };
+      const when = at ?? new Date().toISOString();
+      await sql`INSERT INTO sprint_tasks (sprint_id, task_id, added_at, added_by) VALUES (${sprintId},${taskId},${when},${actor})`;
+      await s.log("sprint", sprintId, "sprint_task_added", actor, { task_id: taskId, added_at: when });
+      return { sprint_id: sprintId, task_id: taskId, added_at: when };
+    });
+  }
+
+  async sprintRemoveTask(sprintId: string, taskId: string, actor: string, at?: string) {
+    return this.sql.begin(async sql => {
+      const s = new PgStore(sql as unknown as postgres.Sql);
+      const when = at ?? new Date().toISOString();
+      const rows = await sql`UPDATE sprint_tasks SET removed_at=${when}, removed_by=${actor}
+        WHERE sprint_id=${sprintId} AND task_id=${taskId} AND removed_at IS NULL RETURNING task_id`;
+      if (!rows.length) return { error: `task ${taskId} has no open membership in sprint ${sprintId}` };
+      await s.log("sprint", sprintId, "sprint_task_removed", actor, { task_id: taskId, removed_at: when });
+      return { sprint_id: sprintId, task_id: taskId, removed_at: when };
+    });
+  }
+
+  async sprintMembership(sprintId: string, asOf?: string): Promise<string[]> {
+    const t = Date.parse(normalizeTimestamp(asOf) ?? new Date().toISOString());
+    const rows = await this.sql<{ task_id: string; added_at: unknown; removed_at: unknown }[]>`
+      SELECT task_id, added_at, removed_at FROM sprint_tasks WHERE sprint_id=${sprintId}`;
+    return rows.filter(r => {
+      const a = Date.parse(normalizeTimestamp(r.added_at) ?? "");
+      const rm = r.removed_at ? Date.parse(normalizeTimestamp(r.removed_at) ?? "") : Infinity;
+      return a <= t && t < rm;
+    }).map(r => r.task_id);
+  }
+
+  async sprintMetrics(sprintId: string, opts: SprintMetricsOptions = {}): Promise<SprintMetricsResult | { error: string }> {
+    const [sprint] = await this.sql<any[]>`SELECT * FROM sprints WHERE id=${sprintId}`;
+    if (!sprint) return { error: `sprint ${sprintId} not found` };
+    const membership = await this.sql<any[]>`
+      SELECT task_id, added_at, added_by, removed_at, removed_by FROM sprint_tasks WHERE sprint_id=${sprintId}`;
+    const memberIds = [...new Set(membership.map(m => m.task_id as string))];
+    const empty = { tasks: [] as any[], events: [] as any[], evidence: [] as any[], jobs: [] as any[] };
+    const data = memberIds.length ? {
+      tasks: await this.sql<any[]>`SELECT id, estimate, spec_ref, created_by FROM tasks WHERE id IN ${this.sql(memberIds)}`,
+      events: await this.sql<any[]>`SELECT entity_type, entity_id, action, actor, data, created_at FROM events
+        WHERE entity_type='task' AND entity_id IN ${this.sql(memberIds)}`,
+      evidence: await this.sql<any[]>`SELECT task_id, agent_id, kind, exit_code, created_at FROM evidence WHERE task_id IN ${this.sql(memberIds)}`,
+      jobs: await this.sql<any[]>`SELECT task_id, agent_id, type, status, finished_at FROM jobs
+        WHERE task_id IN ${this.sql(memberIds)} AND status IN ('done','failed')`,
+    } : empty;
+    const cfg = getMetricsPolicy(loadPolicy());
+    return computeSprintMetrics({
+      sprint, membership, ...data,
+      estimate_weights: cfg.estimate_weights, identities: cfg.identities,
+      group_by: opts.group_by, as_of: opts.as_of,
+    });
   }
 
   async close() {

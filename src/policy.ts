@@ -93,11 +93,16 @@ export function getGithubLabelRule(repo: string | null, policy: Policy = loadPol
 }
 
 export interface LabelTaskFields {
-  estimate?: "S" | "M" | "L";
+  /** T-shirt (S|M|L) or numeric points string synced from a `points:N` label (gh-314). */
+  estimate?: "S" | "M" | "L" | `${number}`;
   priority?: number;
   type?: string;
   cluster?: string;
 }
+
+/** GitHub labels like `points: 3` / `points-5` carry an exact numeric weight;
+ *  it wins over the ordinal t-shirt mapping because it is more precise. */
+const POINTS_LABEL = /^points\s*[:_-]?\s*(\d+(?:\.\d+)?)$/i;
 
 /** Map issue labels to task fields. A field absent from the result means the
  *  labels carry no opinion — callers must not clear existing values for it. */
@@ -110,6 +115,10 @@ export function labelsToTaskFields(
     .filter((n: string) => n.length > 0);
   const out: LabelTaskFields = {};
   const clusterPrefix = rule.cluster_prefix.toLowerCase();
+  for (const name of names) {
+    const points = POINTS_LABEL.exec(name);
+    if (points) { out.estimate = points[1] as `${number}`; break; }
+  }
   for (const name of names) {
     const key = name.toLowerCase();
     if (out.estimate === undefined && rule.estimate[key] !== undefined) {
@@ -356,6 +365,64 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** gh-314: sprint metrics engine config — estimate weights + identity map. */
+  metrics?: MetricsRule;
+}
+
+/** gh-314 sprint metrics policy (block `metrics` in underwright.policy.json).
+ *
+ *  estimate_weights — t-shirt size → numeric units used by estimate_units
+ *    (default S=1, M=3, L=8 agent-session units, per #314). An estimate that
+ *    is itself numeric ("3", synced from a `points:N` GitHub label) always
+ *    wins over this table; an empty estimate resolves to "unestimated":
+ *    the item counts toward issues_closed but contributes zero units and is
+ *    listed explicitly in `unestimated_task_ids`.
+ *  identities — EXPLICIT agent_id → GitHub username map. The same human may
+ *    appear as several agent identities plus a GH assignee; rollup by person
+ *    only uses this table, never guessing. Absent mapping → person = agent_id. */
+export interface MetricsRule {
+  estimate_weights?: Record<string, number>;
+  identities?: Record<string, string>;
+}
+
+export interface MetricsPolicy {
+  estimate_weights: Record<string, number>;
+  identities: Record<string, string>;
+}
+
+export const DEFAULT_ESTIMATE_WEIGHTS: Record<string, number> = { S: 1, M: 3, L: 8 };
+
+export function getMetricsPolicy(policy: Policy = loadPolicy()): MetricsPolicy {
+  const raw = policy.metrics;
+  const weights: Record<string, number> = { ...DEFAULT_ESTIMATE_WEIGHTS };
+  const identities: Record<string, string> = {};
+  if (raw && typeof raw === "object") {
+    if (raw.estimate_weights && typeof raw.estimate_weights === "object") {
+      for (const [k, v] of Object.entries(raw.estimate_weights)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0) weights[k.toUpperCase()] = n;
+      }
+    }
+    if (raw.identities && typeof raw.identities === "object") {
+      for (const [agent, gh] of Object.entries(raw.identities)) {
+        if (typeof gh === "string" && gh.trim()) identities[agent] = gh.trim();
+      }
+    }
+  }
+  return { estimate_weights: weights, identities };
+}
+
+/** Numeric weight of a task estimate: numeric strings (incl. `points:N`
+ *  remnants) win, then the configured t-shirt table; empty/unknown → null
+ *  (explicitly unestimated). Exported for tests and the metrics engine. */
+export function estimateWeight(estimate: unknown, weights: Record<string, number> = DEFAULT_ESTIMATE_WEIGHTS): number | null {
+  const raw = String(estimate ?? "").trim();
+  if (!raw) return null;
+  const points = POINTS_LABEL.exec(raw);
+  if (points) return Number(points[1]);
+  const n = Number(raw);
+  if (Number.isFinite(n)) return n;
+  return weights[raw.toUpperCase()] ?? null;
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly

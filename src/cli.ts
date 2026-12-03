@@ -376,6 +376,21 @@ switch (cmd) {
     break;
   }
 
+  case "sprint-metrics": {
+    // underwright sprint-metrics --sprint ID [--group-by actor|day|actor_day] [--as-of ISO]
+    const sprintId = flag("sprint");
+    if (!sprintId) {
+      console.error("usage: underwright sprint-metrics --sprint ID [--group-by actor|day|actor_day] [--as-of ISO]");
+      process.exit(1);
+    }
+    const store = await openStore(dbPath);
+    const result = await store.sprintMetrics(sprintId, { group_by: flag("group-by"), as_of: flag("as-of") });
+    console.log(JSON.stringify(result, null, 2));
+    await store.close();
+    if ((result as any)?.error) process.exitCode = 1;
+    break;
+  }
+
   case "github": {
     const sub = args[0];
     const repo = args[args.indexOf("--repo") + 1];
@@ -448,6 +463,8 @@ Usage:
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.
+  underwright sprint-metrics     Per-actor per-day time series + sprint totals (derived from the audit log):
+                                 --sprint ID [--group-by actor|day|actor_day] [--as-of ISO].
 
 Env:
   UNDERWRIGHT_DB      Path to workspace DB (default: ./underwright.db)
