@@ -1121,15 +1121,43 @@ export class PgStore implements IStore {
     });
   }
 
-  private async dependencies(id: string, status: TaskStatus, dependentType?: string) {
-    const blockers = await this.sql`SELECT t.id, t.status FROM task_dependencies d
-      JOIN tasks t ON t.id=d.blocker_id WHERE d.task_id=${id} ORDER BY t.id`;
-    const blocks = await this.sql`SELECT task_id FROM task_dependencies WHERE blocker_id=${id} ORDER BY task_id`;
+  private dependencyProjection(status: TaskStatus, dependentType: string | undefined, blockers: Array<{ id: string; status: string }>, blocks: Array<{ task_id: string }>) {
     // A review task's subject parked at in_review IS delivered work — the
     // review exists to close it, so that blocker is satisfied there.
     const unfinished_blockers = blockers.filter(t => t.status !== "done" && !(dependentType === "review" && t.status === "in_review")).map(t => t.id as string);
     return { blocked_by: blockers.map(t => t.id as string), blocks: blocks.map(t => t.task_id as string),
       unfinished_blockers, status: status === "open" && unfinished_blockers.length ? "blocked" : status };
+  }
+
+  private async dependencies(id: string, status: TaskStatus, dependentType?: string) {
+    const blockers = await this.sql`SELECT t.id, t.status FROM task_dependencies d
+      JOIN tasks t ON t.id=d.blocker_id WHERE d.task_id=${id} ORDER BY t.id`;
+    const blocks = await this.sql`SELECT task_id FROM task_dependencies WHERE blocker_id=${id} ORDER BY task_id`;
+    return this.dependencyProjection(status, dependentType, blockers as any, blocks as any);
+  }
+
+  /** Batch form used by board(): two dependency round trips total rather than
+   *  two per task — important when network Postgres latency is tens of ms. */
+  private async dependenciesMany(tasks: Array<{ id: string; status: TaskStatus; type?: string }>) {
+    const ids = tasks.map(t => t.id);
+    if (!ids.length) return new Map<string, ReturnType<PgStore["dependencyProjection"]>>();
+    const blockerRows = await this.sql`SELECT d.task_id, t.id, t.status FROM task_dependencies d
+      JOIN tasks t ON t.id=d.blocker_id WHERE d.task_id IN ${this.sql(ids)} ORDER BY d.task_id, t.id`;
+    const blockRows = await this.sql`SELECT blocker_id, task_id FROM task_dependencies
+      WHERE blocker_id IN ${this.sql(ids)} ORDER BY blocker_id, task_id`;
+    const blockersByTask = new Map<string, Array<{ id: string; status: string }>>();
+    const blocksByBlocker = new Map<string, Array<{ task_id: string }>>();
+    for (const row of blockerRows as any[]) {
+      const list = blockersByTask.get(row.task_id) ?? [];
+      list.push({ id: row.id, status: row.status });
+      blockersByTask.set(row.task_id, list);
+    }
+    for (const row of blockRows as any[]) {
+      const list = blocksByBlocker.get(row.blocker_id) ?? [];
+      list.push({ task_id: row.task_id });
+      blocksByBlocker.set(row.blocker_id, list);
+    }
+    return new Map(tasks.map(t => [t.id, this.dependencyProjection(t.status, t.type, blockersByTask.get(t.id) ?? [], blocksByBlocker.get(t.id) ?? [])]));
   }
 
   private async validateDependencies(id: string, blockers: string[]) {
@@ -2142,8 +2170,9 @@ export class PgStore implements IStore {
     const nodes = await this.listNodes();
     const failures = await this.sql`SELECT agent_id, right(result,-800) AS result, finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at::timestamptz > now() - interval '6 hours'`;
     const counts = await this.sql`SELECT agent_id, status, COUNT(*)::int AS n FROM jobs WHERE type='node' AND created_at::timestamptz > now() - interval '6 hours' GROUP BY agent_id, status`;
+    const dependencyInfo = await this.dependenciesMany(tasks as any);
     return {
-      tasks: await Promise.all(tasks.map(async t => ({ ...t, ...await this.dependencies(t.id, t.status, t.type) }))),
+      tasks: (tasks as any[]).map(t => ({ ...t, ...dependencyInfo.get(t.id) })),
       job_counts,
       helpers_registered: n,
       nodes,
