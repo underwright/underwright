@@ -666,6 +666,27 @@ export class SqliteStore implements IStore {
     });
   }
 
+  sweepClosedTaskJobs() {
+    const now = new Date().toISOString();
+    return this.nodeTransaction(s => {
+      const stale = s.nodeQuery(
+        `SELECT j.id,j.task_id FROM jobs j JOIN tasks t ON t.id=j.task_id
+         WHERE j.status='queued' AND t.status IN ('done','cancelled') LIMIT 100`, []) as any[];
+      const reaped: string[] = [];
+      for (const job of stale) {
+        const updated = s.nodeQuery(
+          `UPDATE jobs SET status='failed', finished_at=?, result=?, outcome_reason='task_closed', lease_expires=NULL
+           WHERE id=? AND status='queued' RETURNING id`,
+          [now, `reaped: parent task ${job.task_id} is closed`, job.id],
+        ) as any[];
+        if (!updated.length) continue;
+        reaped.push(job.id);
+        s.log("job", job.id, "failed", "job-sweeper", { reason: "task_closed", task_id: job.task_id });
+      }
+      return { reaped };
+    });
+  }
+
   private leaseNodeJob(token: string, sessionId: string, exclude: string[] = []) {
     // The dedicated sweeper ticks every 60s — this per-poll sweep is bonus
     // cleanup. Cap it: the expired-lease scan ran every poll retry (~28/s
