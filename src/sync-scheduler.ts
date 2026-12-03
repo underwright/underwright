@@ -60,17 +60,20 @@ export function startGithubSyncScheduler(
       try {
         for (const repo of repos) {
           const started = Date.now();
+          const span = telemetry().span("github_sync", { repo, "automation.component": "github-sync" });
           try {
             const result = await syncIssues(store, repo, GITHUB_SYNC_ACTOR);
             const duration_ms = Date.now() - started;
             const imported = typeof result?.imported === "number" ? result.imported : 0;
             await record(repo, "sync_completed", { repo, imported, duration_ms, result });
-            telemetry().event("github_sync", { repo, status: "ok", imported, duration_ms });
+            span.end("ok", undefined, { repo, status: "ok", imported, duration_ms });
+            telemetry().metric("automation.duration_ms", duration_ms, { "automation.component": "github-sync", repo, status: "ok" });
           } catch (error) {
             const duration_ms = Date.now() - started;
             const detail = errorMessage(error);
             await record(repo, "sync_failed", { repo, error: detail, duration_ms });
-            telemetry().event("github_sync", { repo, status: "error", error: detail, duration_ms });
+            span.end("error", error, { repo, status: "error", error: detail, error_class: error instanceof Error ? error.constructor.name : "Error", duration_ms });
+            telemetry().metric("automation.duration_ms", duration_ms, { "automation.component": "github-sync", repo, status: "error" });
             onError(error);
           }
         }

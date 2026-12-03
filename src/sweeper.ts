@@ -1,6 +1,7 @@
 import type { IStore } from "./istore.js";
 import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
 import { loadPolicy } from "./policy.js";
+import { telemetry } from "./telemetry.js";
 
 /** gh-326: push outbox events to policy webhook subscribers on their own
  *  timer, so a slow subscriber never delays lease/dispatch sweeps. Started
@@ -86,28 +87,36 @@ export function startLeaseSweeper(
     if (stopped || running) return;
     running = true;
     pending = (async () => {
+      const started = Date.now();
+      const span = telemetry().span("dispatcher.tick", { "automation.component": "dispatcher" });
+      let failures = 0;
+      const noteError = (error: unknown) => { failures++; onError(error); };
       try {
         try {
           await store.sweepExpiredClaims();
         } catch (error) {
-          onError(error);
+          noteError(error);
         }
         try {
           await store.sweepIdleDispatches?.();
         } catch (error) {
-          onError(error);
+          noteError(error);
         }
         try {
           await store.sweepExpiredNodeJobs?.();
         } catch (error) {
-          onError(error);
+          noteError(error);
         }
         try {
-          await sweepInReview(store, onError);
+          await sweepInReview(store, noteError);
         } catch (error) {
-          onError(error);
+          noteError(error);
         }
       } finally {
+        const duration_ms = Date.now() - started;
+        const status = failures ? "error" : "ok";
+        span.end(status, undefined, { duration_ms, failures });
+        telemetry().metric("automation.duration_ms", duration_ms, { "automation.component": "dispatcher", status });
         running = false;
       }
     })();

@@ -207,8 +207,23 @@ export async function runNode(opts: {
               const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
               const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
+              const failed = Boolean(result.error) || (result.status ?? 200) >= 400;
+              tel.event("node.heartbeat", {
+                node_id: cred.node_id,
+                phase,
+                active_jobs: active_job_ids.length,
+                status: failed ? "error" : "ok",
+                status_code: result.status ?? 200,
+                heartbeat_interval_ms: heartbeatMs,
+                ...(result.error ? { error: String(result.error).slice(0, 300) } : {}),
+              });
+              tel.metric("node.active_jobs", active_job_ids.length, { "automation.component": "node-heartbeat", node_id: cred.node_id, status: failed ? "error" : "ok" });
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
-            } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
+            } catch (error) {
+              if (sessionAbort.signal.aborted) return;
+              tel.event("node.heartbeat", { node_id: cred.node_id, status: "error", error: error instanceof Error ? error.message : String(error), heartbeat_interval_ms: heartbeatMs });
+              await backoff(error, sessionAbort.signal);
+            }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
           }
         };

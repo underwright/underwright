@@ -10,3 +10,4 @@
 - [Glossary](glossary.md)
 - [Engineering standards](engineering-standards.md)
 - [Architecture decisions](adr/README.md)
+- [Automation alerting](automation-alerting.md)
