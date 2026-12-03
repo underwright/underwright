@@ -40,8 +40,10 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
   };
   if (!adminConfigured) { reply(503, { error: 'Configure UNDERWRIGHT_TOKEN before enrolling nodes or approving enrollment' }); return; }
   const allowPut = req.url === '/nodes/v1/capabilities' && req.method === 'PUT';
-  if (!allowPut && req.method !== 'POST') { reply(405, { error: 'POST required' }); return; }
-  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) { reply(415, { error: 'JSON required' }); return; }
+  // gh-299: the read-only job-status probe is the one GET on this surface.
+  const allowGet = /^\/nodes\/v1\/jobs\/job-[a-f0-9]{8}\/status$/.test(req.url ?? '') && req.method === 'GET';
+  if (!allowPut && !allowGet && req.method !== 'POST') { reply(405, { error: 'POST required' }); return; }
+  if (!allowGet && !/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) { reply(415, { error: 'JSON required' }); return; }
   const jobRoute = /^\/nodes\/v1\/jobs\//.test(req.url ?? '');
   const limit = jobRoute ? 400000 : 8192;
   const timeout = setTimeout(() => { reply(408, { error: 'request timeout' }); req.destroy(); }, 10000);
@@ -57,7 +59,8 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       chunks.push(buf);
     }
     clearTimeout(timeout);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const rawBody = Buffer.concat(chunks).toString('utf8');
+    const body = rawBody ? JSON.parse(rawBody) : {};
     let result: any;
     if (req.url === '/nodes/v1/enrollments') {
       result = await store.createNodeEnrollment(nodeEnrollmentSchema.parse(body));
@@ -80,6 +83,11 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       const a = nodePollSchema.parse(body);
       const token = nodeBearer(req);
       result = token ? await store.pollNodeJob(token, a.session_id, a.wait_seconds, abort.signal, a.held_job_ids) : { error: 'unauthorized', status_code: 401 };
+    } else if (/^\/nodes\/v1\/jobs\/job-[a-f0-9]{8}\/status$/.test(req.url ?? '') && req.method === 'GET') {
+      // gh-299: read-only job state for the owning node's reconciliation loop.
+      const jobId = req.url!.split('/')[4];
+      const token = nodeBearer(req);
+      result = token ? await store.nodeJobStatus(token, jobId) : { error: 'unauthorized', status_code: 401 };
     } else if (/^\/nodes\/v1\/jobs\/job-[a-f0-9]{8}\/(renew|finish|worker)$/.test(req.url ?? '')) {
       const jobId = req.url!.split('/')[4];
       const action = req.url!.split('/')[5];
