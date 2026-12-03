@@ -45,6 +45,21 @@ function sweepContract(open: () => Promise<IStore>) {
     expect(await store.claimTask(task.id, "new-holder")).not.toHaveProperty("error");
   });
 
+  it("gh-405: reaps queued jobs whose parent task is done, without touching open-task work", async () => {
+    const closed = await store.createTask({ title: "closed parent" });
+    const open = await store.createTask({ title: "open parent" });
+    const closedJob = await store.submitJob({ agent_id: "test", task_id: closed.id, type: "build", command: "echo stale" });
+    const openJob = await store.submitJob({ agent_id: "test", task_id: open.id, type: "build", command: "echo live" });
+    await store.setTaskStatus(closed.id, "done", "test");
+
+    expect(await store.sweepClosedTaskJobs()).toEqual({ reaped: [closedJob.id] });
+    expect(await store.getJob(closedJob.id)).toMatchObject({ status: "failed", outcome_reason: "task_closed" });
+    expect(await store.getJob(openJob.id)).toMatchObject({ status: "queued", outcome_reason: null });
+    expect(await store.sweepClosedTaskJobs()).toEqual({ reaped: [] });
+    const events = (await store.auditLog(100)).filter(e => e.entity_id === closedJob.id && e.action === "failed" && e.actor === "job-sweeper");
+    expect(events).toHaveLength(1);
+  });
+
   it("leaves active and renewed claims intact", async () => {
     const active = await store.createTask({ title: "active" });
     const renewed = await store.createTask({ title: "renewed" });
@@ -162,6 +177,17 @@ describe("background lease sweeper", () => {
     const stop = startLeaseSweeper({ sweepExpiredClaims, sweepIdleDispatches, sweepExpiredNodeJobs }, 60_000);
     await vi.advanceTimersByTimeAsync(0);
     expect(sweepExpiredNodeJobs).toHaveBeenCalledTimes(1);
+    await stop();
+  });
+
+  it("sweeps queued jobs for closed tasks after expired node jobs", async () => {
+    vi.useFakeTimers();
+    const sweepExpiredClaims = vi.fn().mockResolvedValue({ reclaimed: [] });
+    const sweepExpiredNodeJobs = vi.fn().mockResolvedValue({ expired: [] });
+    const sweepClosedTaskJobs = vi.fn().mockResolvedValue({ reaped: ["job-stale"] });
+    const stop = startLeaseSweeper({ sweepExpiredClaims, sweepExpiredNodeJobs, sweepClosedTaskJobs }, 60_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sweepClosedTaskJobs).toHaveBeenCalledTimes(1);
     await stop();
   });
 
