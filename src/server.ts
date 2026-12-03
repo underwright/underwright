@@ -384,7 +384,7 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
 export async function serveHttp(dbPath: string, host: string, port: number, token?: string, deps: ServeDeps = {}) {
   const store = await openStore(dbPath);
-  // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
+  // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|otlp|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
   const stopSweeper = startLeaseSweeper(store);

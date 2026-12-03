@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -74,6 +74,15 @@ it("heartbeats independently while a job is running and redacts inventory secret
   const finished = await blocked;
   expect(finished.result).toContain("harmless");
   expect(heartbeats).toBeGreaterThanOrEqual(2);
+  const telemetryEvents = () => existsSync(join(dir, "telemetry.jsonl"))
+    ? readFileSync(join(dir, "telemetry.jsonl"), "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line))
+    : [];
+  await vi.waitFor(() => {
+    expect(telemetryEvents()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "event", name: "node.heartbeat", node_id: node.node_id, status: "ok" }),
+      expect.objectContaining({ kind: "metric", name: "node.active_jobs", node_id: node.node_id }),
+    ]));
+  }, { timeout: 5_000 });
   await vi.waitFor(() => expect(store.listNodes()[0].capabilities_freshness).toBe("fresh"));
   expect(store.listNodes()[0]).toMatchObject({ daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time });
   expect(await (await fetch(`${url}/health`)).json()).toEqual({ ok: true, ...BUILD_INFO });
