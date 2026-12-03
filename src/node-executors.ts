@@ -36,7 +36,7 @@ export interface ExecutorConfig {
   // launch-agent targets. `promptSep` is inserted between the config args and
   // the appended prompt so the prompt can never be parsed as a positional
   // (gh-247: devin's `-p/--print [<PROMPT>]` conflicts with its `[PATH]...`).
-  harnesses?: Record<string, { executable: string; args?: string[]; promptSep?: string }>;
+  harnesses?: Record<string, { executable: string; args?: string[]; promptSep?: string; modelArgsAfter?: number }>;
   installers?: Record<string, { executable: string; args?: string[] }>;  // install-harness targets
   scripts?: Record<string, { executable: string; args?: string[] }>;     // run-script targets
   envAllow?: string[];                                      // extra env names to pass through
@@ -59,7 +59,14 @@ export interface ExecutorConfig {
 
 /** Wire schema for a node-executors.json document (gh-151). Strict: a push
  *  with an unknown top-level key is refused rather than half-understood. */
-const entry = z.object({ executable: z.string().min(1).max(4096), args: z.array(z.string().max(4096)).max(64).optional() }).strict();
+const entry = z.object({
+  executable: z.string().min(1).max(4096),
+  args: z.array(z.string().max(4096)).max(64).optional(),
+}).strict();
+const harnessEntry = entry.extend({
+  promptSep: z.string().min(1).max(64).optional(),
+  modelArgsAfter: z.number().int().min(0).max(64).optional(),
+}).strict();
 const table = <T extends z.ZodTypeAny>(v: T) => z.record(z.string().min(1).max(128), v)
   .refine(r => Object.keys(r).length <= 64, { message: 'at most 64 entries' });
 export const executorConfigSchema = z.object({
@@ -67,7 +74,7 @@ export const executorConfigSchema = z.object({
   workspaces: table(z.string().min(1).max(1024).refine(isAbsolute, { message: 'workspace root must be an absolute path' }))
     .refine(r => Object.keys(r).length > 0, { message: 'at least one workspace is required' }),
   repositories: table(z.string().min(1).max(2048)).optional(),
-  harnesses: table(entry).optional(),
+  harnesses: table(harnessEntry).optional(),
   installers: table(entry).optional(),
   scripts: table(entry).optional(),
   envAllow: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/).max(128)).max(64).optional(),
@@ -236,9 +243,11 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
     case 'launch-agent': {
       const h = approved(cfg.harnesses, p.harness, 'harness');
       // gh-126: dispatch may pin a concrete model; the flag is shipped in the
-      // payload (model_routing.flags). It goes BEFORE the config args — between
-      // them and the prompt it would split pairs like `--single <prompt>` whose
-      // value must stay adjacent to its flag.
+      // payload (model_routing.flags). By default it goes BEFORE the config
+      // args — between them and the prompt it would split pairs like
+      // `--single <prompt>` whose value must stay adjacent to its flag. A
+      // harness-local modelArgsAfter can reserve leading subcommand argv
+      // slots (gh-360: Muse's `exec`).
       const modelArgs = p.model && p.model_flag ? [p.model_flag, p.model] : [];
       // gh-247: devin's `-p/--print [<PROMPT>]` takes an OPTIONAL value, so any
       // config flag after it (e.g. `--permission-mode auto`) leaves the trailing
@@ -251,7 +260,20 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
       const tail = sep ? [sep, p.prompt] : [p.prompt];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
-      const args = [...modelArgs, ...(h.args ?? []), ...tail];
+      const configArgs = h.args ?? [];
+      // Some CLIs put their mode as a leading subcommand (`muse exec`). Model
+      // flags belong to that subcommand, so a harness entry can reserve leading
+      // argv slots before the model flag insertion point. Default remains the
+      // historical safest shape: model flag before every config arg.
+      const modelInsertAt = Number.isInteger(h.modelArgsAfter)
+        ? Math.min(Math.max(0, h.modelArgsAfter as number), configArgs.length)
+        : 0;
+      const args = [
+        ...configArgs.slice(0, modelInsertAt),
+        ...modelArgs,
+        ...configArgs.slice(modelInsertAt),
+        ...tail,
+      ];
       return { executable: h.executable, args, cwd: prep.cwd, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
     }
     case 'provision': {
@@ -263,7 +285,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
     case 'install-harness': {
       const i = approved(cfg.installers, p.harness, 'installer');
       if (i.executable === 'packaged-install-agents') {
-        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
+        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'muse'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
         return { executable: 'bash', args: [fileURLToPath(new URL('../scripts/install-agents.sh', import.meta.url)), 'install', '--agents', p.harness, '--yes', '--no-open'] };
       }
       return { executable: i.executable, args: [...(i.args ?? [])] };

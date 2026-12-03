@@ -20,6 +20,7 @@ const HARNESS_BINARIES: Record<string, string[]> = {
   copilot: ["copilot"],
   opencode: ["opencode"],
   pi: ["pi"],
+  muse: ["muse"],
 };
 
 /** Args that put each native CLI in unattended single-prompt mode (prompt is
@@ -33,6 +34,13 @@ const HARNESS_BINARIES: Record<string, string[]> = {
  *  - grok: `--single` runs tools without confirmation; no extra flag.
  *  - devin: operator choice — its permission model is account-side policy,
  *    so we ship the single-prompt form only and the smoke job proves it.
+ *  - muse: `exec --disable-approval` keeps the OS sandbox while avoiding a
+ *    headless approval wait. `--trust-workspace` is needed for project
+ *    AGENTS.md/rules in every fresh job worktree; full sandboxed network
+ *    (`enabled` in Muse 1.4.x) is needed for git/package/CI operations.
+ *    `--contributor-mode off` is explicit because Muse subscriptions may
+ *    otherwise allow prompts/code to train Meta models. Muse's `--yolo` is
+ *    deliberately not the default because it disables the sandbox too.
  *  Omni-routed harnesses inherit omnigent's own unattended policy. */
 export const NATIVE_ARGS: Record<string, string[]> = {
   claude: ["-p", "--dangerously-skip-permissions"],
@@ -40,10 +48,11 @@ export const NATIVE_ARGS: Record<string, string[]> = {
   cursor: ["-p", "--force"],
   copilot: ["-p", "--allow-all-tools"],
   devin: ["-p"],
+  muse: ["exec", "--contributor-mode", "off", "--disable-approval", "--trust-workspace", "--sandbox-network", "enabled"],
 };
 
 /** Per native harness: does this argv let the CLI use tools unattended? */
-const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string }> = {
+const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string; privacyOk?: (args: string[]) => boolean; privacyHint?: string }> = {
   claude: {
     ok: (a) => a.includes("--dangerously-skip-permissions") || a.includes("--permission-mode=bypassPermissions")
       || a.some((x, i) => x === "--permission-mode" && a[i + 1] === "bypassPermissions"),
@@ -51,6 +60,13 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
   },
   cursor: { ok: (a) => a.some((x) => x === "--force" || x === "-f" || x === "--yolo"), hint: "--force" },
   copilot: { ok: (a) => a.some((x) => x === "--allow-all-tools" || x === "--allow-all" || x === "--yolo"), hint: "--allow-all-tools" },
+  muse: {
+    ok: (a) => a.includes("--disable-approval") || a.includes("--yolo") || a.includes("--approval-mode=never")
+      || a.some((x, i) => x === "--approval-mode" && a[i + 1] === "never"),
+    hint: "--disable-approval",
+    privacyOk: (a) => a.includes("--contributor-mode=off") || a.some((x, i) => x === "--contributor-mode" && a[i + 1] === "off"),
+    privacyHint: "--contributor-mode off",
+  },
 };
 
 /** True when the harness entry invokes the vendor CLI directly (not via omni). */
@@ -60,14 +76,27 @@ const isNative = (id: string, executable: string) => (HARNESS_BINARIES[id] ?? []
 export function unattendedIssue(id: string, h: { executable?: string; args?: string[] } | undefined): string | null {
   const rule = UNATTENDED[id];
   if (!rule || !h?.executable || !isNative(id, h.executable)) return null;
-  return rule.ok(h.args ?? []) ? null
-    : `harness "${id}" args lack ${rule.hint} — non-interactive jobs will have every tool call refused (recommended: ${JSON.stringify(NATIVE_ARGS[id])})`;
+  const args = h.args ?? [];
+  if (!rule.ok(args)) {
+    return `harness "${id}" args lack ${rule.hint} — non-interactive jobs will have every tool call refused (recommended: ${JSON.stringify(NATIVE_ARGS[id])})`;
+  }
+  if (rule.privacyOk && !rule.privacyOk(args)) {
+    return `harness "${id}" args lack ${rule.privacyHint} — fleet jobs must pin standard data handling rather than inherit machine-local Contributor mode (recommended: ${JSON.stringify(NATIVE_ARGS[id])})`;
+  }
+  return null;
 }
 
 /** Separator placed between a harness's config args and the appended prompt so
  *  the prompt binds to the prompt positional, never a PATH one (gh-247). */
 const PROMPT_SEP: Record<string, string> = {
   devin: "--",
+};
+
+/** Leading config argv slots reserved before model-flag insertion. Muse's
+ *  headless mode is a subcommand: `muse exec --model X ...`, not
+ *  `muse --model X exec ...`. */
+const MODEL_ARGS_AFTER: Record<string, number> = {
+  muse: 1,
 };
 
 /** Harness id → omnigent's harness name (verified against omnigent 0.22.0's
@@ -212,8 +241,8 @@ export function validateConfig(config: unknown, pathEnv?: string): ConfigReport 
 }
 
 /** Probe PATH for known harness CLIs and omni; return a harnesses section. */
-export function probeHarnesses(pathEnv = process.env.PATH ?? ""): Record<string, { executable: string; args: string[]; promptSep?: string }> {
-  const found: Record<string, { executable: string; args: string[]; promptSep?: string }> = {};
+export function probeHarnesses(pathEnv = process.env.PATH ?? ""): Record<string, { executable: string; args: string[]; promptSep?: string; modelArgsAfter?: number }> {
+  const found: Record<string, { executable: string; args: string[]; promptSep?: string; modelArgsAfter?: number }> = {};
   const omni = which("omni", pathEnv);
   for (const [id, bins] of Object.entries(HARNESS_BINARIES)) {
     for (const bin of bins) {
@@ -223,7 +252,12 @@ export function probeHarnesses(pathEnv = process.env.PATH ?? ""): Record<string,
       if (omni && OMNI_HARNESSES[id] && !NATIVE_ARGS[id]) {
         found[id] = { executable: omni, args: ["run", "--harness", OMNI_HARNESSES[id], "-p"] };
       } else {
-        found[id] = { executable: exe, args: NATIVE_ARGS[id] ?? [], ...(PROMPT_SEP[id] ? { promptSep: PROMPT_SEP[id] } : {}) };
+        found[id] = {
+          executable: exe,
+          args: NATIVE_ARGS[id] ?? [],
+          ...(PROMPT_SEP[id] ? { promptSep: PROMPT_SEP[id] } : {}),
+          ...(MODEL_ARGS_AFTER[id] !== undefined ? { modelArgsAfter: MODEL_ARGS_AFTER[id] } : {}),
+        };
       }
       break;
     }

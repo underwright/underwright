@@ -11,13 +11,24 @@ user-owned local configuration. It names the only commands the node may execute:
 {
   "workspaces": {"project": "/home/user/code/project"},
   "repositories": {"project-origin": "https://example.org/team/project.git"},
-  "harnesses": {"codex": {"executable": "codex", "args": ["exec"]}},
+  "harnesses": {
+    "codex": {"executable": "codex", "args": ["exec"]},
+    "muse": {"executable": "muse", "args": ["exec", "--contributor-mode", "off", "--disable-approval"], "modelArgsAfter": 1}
+  },
   "installers": {"codex": {"executable": "packaged-install-agents"}},
   "scripts": {"check": {"executable": "npm", "args": ["test"]}},
   "concurrency": 4,
   "timeoutMs": 14400000
 }
 ```
+
+Harness entries may also carry two launch-shaping fields. `promptSep` (for
+example `--`) is inserted between configured args and the appended prompt for
+CLIs whose trailing positional would otherwise parse the prompt as a path.
+`modelArgsAfter` reserves that many leading configured args before dispatch's
+model flag is inserted; Muse needs `1` because its model flag belongs after
+the `exec` subcommand (`muse exec --model ...`), not before it. Both fields
+are local operator configuration and survive the strict configure-node schema.
 
 `timeoutMs` (gh-332) is the operator **ceiling** on any single job's runtime,
 not the per-job budget. Each job's budget is

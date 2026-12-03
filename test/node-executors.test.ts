@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createExecutorRegistry, effectiveTimeoutMs, containedPath, redact, sanitizedEnv, type NodeTask, type NodeTransport } from '../src/node-executors.js';
+import { createExecutorRegistry, effectiveTimeoutMs, containedPath, redact, sanitizedEnv, planTask, type NodeTask, type NodeTransport } from '../src/node-executors.js';
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: true })));
@@ -36,6 +36,13 @@ describe('node executors', () => {
     expect((await reg().execute(task('install-harness', { harness: 'h' }))).result).toContain('installed');
     const bad = await reg().execute(task('install-harness', { harness: 'evil' }));
     expect(bad.status).toBe('failed'); expect(bad.result).toMatch(/not approved/);
+  });
+  it('packaged install-harness supports muse', () => {
+    const plan = planTask(task('install-harness', { harness: 'muse' }),
+      { allowed_task_types: ['install-harness'], workspace_ids: [], repository_ids: [] },
+      { workspaces: {}, installers: { muse: { executable: 'packaged-install-agents' } } });
+    expect(plan.executable).toBe('bash');
+    expect(plan.args.join(' ')).toContain('install --agents muse');
   });
   it('run-script uses sanitized env and contained cwd', async () => {
     const { reg, ws } = setup();
@@ -207,6 +214,20 @@ describe('gh-247 devin prompt separator', () => {
       { odd: { executable: '/bin/echo', args: [], promptSep: '::' } }, 'odd');
     expect(argv.join(' ')).toBe(':: PROMPT-XYZ');
   });
+
+  it('inserts model args after the Muse exec subcommand', async () => {
+    const argv = await echoArgv(
+      {
+        muse: {
+          executable: '/bin/echo',
+          args: ['exec', '--contributor-mode', 'off', '--disable-approval', '--trust-workspace', '--sandbox-network', 'enabled'],
+          modelArgsAfter: 1,
+        },
+      },
+      'muse', { model: 'muse-spark-1.2', model_flag: '--model' });
+    expect(argv.join(' ')).toBe(
+      'exec --model muse-spark-1.2 --contributor-mode off --disable-approval --trust-workspace --sandbox-network enabled PROMPT-XYZ');
+  });
 });
 
 describe('prepareLaunchDir', () => {
@@ -223,7 +244,11 @@ describe('prepareLaunchDir', () => {
     expect(r.cwd).toContain('.uw');
     expect(existsSync(join(r.cwd, '.mcp.json'))).toBe(true);
     const mcp = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
-    expect(mcp.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(mcp.mcpServers.underwright).toMatchObject({
+      type: 'http',
+      url: 'http://x/worker/mcp',
+      headers: { Authorization: `Bearer ${t.worker!.UNDERWRIGHT_TOKEN}` },
+    });
     // worktree gitdir excludes the secret-bearing config files
     const gd = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-dir'], { encoding: 'utf8' }).trim();
     const excl = (await import('node:fs')).readFileSync(join(resolve(r.cwd, gd), 'info', 'exclude'), 'utf8');

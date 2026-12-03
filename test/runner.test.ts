@@ -281,10 +281,17 @@ describe("omnigent backend", () => {
     expect(codex.backend).toBe("raw");
   });
 
-  it("ships a policy matrix covering codex/claude-sdk on omni and cmdc pending", () => {
+  it("ships a policy matrix covering codex/claude-sdk on omni and cmdc/muse raw", () => {
     const shipped = JSON.parse(readFileSync(new URL("../underwright.policy.json", import.meta.url), "utf8"));
     const parsed = getHarnessMatrix(shipped);
-    expect(parsed.coverage).toMatchObject({ codex: true, "claude-sdk": true, cmdc: false });
+    expect(parsed.coverage).toMatchObject({ codex: true, "claude-sdk": true, cmdc: false, muse: false });
+    expect(shipped.dispatch.harness_order).toContain("muse");
+    expect(shipped.model_routing.models.muse).toMatchObject({
+      light: "muse-spark-1.2",
+      standard: "muse-spark-1.2",
+      heavy: "muse-spark-1.3",
+    });
+    expect(shipped.model_routing.flags.muse).toBe("--model");
     expect(parsed.agents["codex@laptop-2"]).toMatchObject({ harness: "codex", backend: "omnigent" });
     expect(parsed.agents["cmdc@winbox"]).toMatchObject({ harness: "cmdc" });
     expect(getHarnessBackend("grok@alandesktop", shipped).harness).toBe("grok");
