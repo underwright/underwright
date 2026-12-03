@@ -28,6 +28,9 @@ import {
   listOpenIssues,
 } from "./github.js";
 import { intakeDigest } from "./intake.js";
+import { startOtlpCollector } from "./otel-collector.js";
+import { runAutomationMonitor } from "./automation-monitor.js";
+import { initTelemetry, telemetry } from "./telemetry.js";
 
 const [cmd, ...args] = process.argv.slice(2);
 const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
@@ -76,6 +79,56 @@ switch (cmd) {
     } else {
       await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs } });
     }
+    break;
+  }
+
+  case "otel-collector": {
+    const bind = flag("http") ?? "127.0.0.1:4318";
+    const [host, port] = bind.split(":");
+    const stateFile = resolve(flag("state") ?? process.env.UNDERWRIGHT_AUTOMATION_STATE ?? "automation-telemetry-state.json");
+    const handle = await startOtlpCollector({ host, port: Number(port), stateFile, token: process.env.UNDERWRIGHT_OTLP_TOKEN });
+    console.log(JSON.stringify({ ok: true, listening: `${host}:${handle.port}`, state: stateFile }));
+    const shutdown = () => void handle.close().then(() => process.exit(0));
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+    break;
+  }
+
+  case "automation-monitor": {
+    const result = await runAutomationMonitor({
+      ...(flag("state-url") || process.env.UNDERWRIGHT_AUTOMATION_STATE_URL
+        ? { stateUrl: flag("state-url") ?? process.env.UNDERWRIGHT_AUTOMATION_STATE_URL }
+        : { stateFile: resolve(flag("state") ?? process.env.UNDERWRIGHT_AUTOMATION_STATE ?? "automation-telemetry-state.json") }),
+      monitorStateFile: resolve(flag("monitor-state") ?? process.env.UNDERWRIGHT_AUTOMATION_MONITOR_STATE ?? "automation-monitor-state.json"),
+      healthUrl: flag("health-url") ?? process.env.UNDERWRIGHT_HEALTH_URL ?? "http://127.0.0.1:8741/health",
+      collectorToken: flag("collector-token") ?? process.env.UNDERWRIGHT_OTLP_TOKEN,
+      webhookUrl: flag("webhook-url") ?? process.env.UNDERWRIGHT_ALERT_WEBHOOK_URL,
+      heartbeatUrl: flag("heartbeat-url") ?? process.env.UNDERWRIGHT_ALERT_HEARTBEAT_URL,
+    });
+    console.log(JSON.stringify(result, null, 2));
+    if (result.violations.length) process.exitCode = 2;
+    break;
+  }
+
+  case "emit-automation-event": {
+    const component = flag("component");
+    const name = flag("name") ?? (component === "watch" ? "watch.tick" : component ? `${component}.event` : "");
+    if (!component || !name) {
+      console.error("usage: underwright emit-automation-event --component watch|github-sync|dispatcher|node-heartbeat --name NAME [--status ok|error] [--error TEXT] [--endpoint URL] [--repo R] [--node-id N]");
+      process.exit(1);
+    }
+    const status = flag("status") === "error" ? "error" : "ok";
+    initTelemetry({ backend: "otlp", endpoint: flag("endpoint"), resource: { service: "underwright-automation" } });
+    telemetry().event(name, {
+      "automation.component": component,
+      status,
+      ...(flag("error") ? { error: flag("error") } : {}),
+      ...(flag("repo") ? { repo: flag("repo") } : {}),
+      ...(flag("node-id") ? { node_id: flag("node-id") } : {}),
+      emitter: "underwright-cli",
+    });
+    await telemetry().flush?.();
+    console.log(JSON.stringify({ ok: true, component, name, status }));
     break;
   }
 
@@ -431,6 +484,11 @@ Usage:
   underwright serve              MCP server over stdio (local agent config).
   underwright serve --http H:P   MCP over HTTP at host:port (/mcp, POST /github/webhook, GET /board) — shared across machines.
   underwright run                Execute queued jobs locally (including agent jobs).
+  underwright otel-collector     OTLP/HTTP JSON receiver [--http H:P] [--state FILE].
+  underwright automation-monitor Check automation telemetry + health once; posts alert webhook on violations.
+                                 [--state FILE] or [--state-url http://collector:4318/state].
+  underwright emit-automation-event
+                                 Emit one OTLP automation event (for cron/watch wrappers).
   underwright node enroll        Enroll this machine with a scoped credential; --url ORIGIN --name NAME [--dir STATE_DIR].
   underwright node status        Show local credential identity/expiry without secrets. --dir selects the state dir.
   underwright node run           Outbound daemon: session, poll, heartbeat and capability inventory. --dir selects the state dir.
