@@ -44,6 +44,9 @@ export interface SprintMetricsInput {
   identities: Record<string, string>;
   group_by?: SprintGroupBy | string;
   as_of?: string;
+  /** gh-315: a blocked episode at least this long is a "long-blocked"
+   *  incident (policy sprint_deck.long_blocked_hours, default 48). */
+  long_blocked_hours?: number;
 }
 
 export interface SprintMetricRow {
@@ -90,6 +93,65 @@ export interface SprintMetricsTotals extends SprintMetricRow {
   people: Record<string, { issues_closed: number; estimate_units: number }>;
 }
 
+/** A counted id set: `count` is always `task_ids.length`, emitted by the
+ *  engine so renderers never count anything themselves. */
+export interface TaskSet { count: number; task_ids: string[] }
+
+export interface BurndownPoint {
+  /** UTC day YYYY-MM-DD (cutoff = day-end, clamped to window end). */
+  day: string;
+  /** Committed (start-of-sprint) members still open at the cutoff. */
+  committed_remaining: number;
+  /** All members (committed + added) still open at the cutoff. */
+  remaining: number;
+  /** Members ever in scope up to the cutoff (committed + added so far). */
+  scope: number;
+  /** Mid-sprint additions so far (scope-creep overlay). */
+  added_cumulative: number;
+  /** Linear ideal line from `committed.count` to 0 across the window. */
+  ideal_remaining: number;
+}
+
+export interface DeployFailure {
+  task_id: string; agent_id: string; at: string; source: "job" | "evidence";
+  /** A later successful deploy for the same task inside the window. */
+  resolved: boolean;
+}
+
+export interface BlockedEpisode {
+  task_id: string; from: string; to: string | null; hours: number;
+  /** The task left blocked before the window end. */
+  resolved: boolean;
+}
+
+/** gh-315: deck-ready sprint summary — every number the closeout deck shows
+ *  is computed here so the template performs zero aggregation. */
+export interface SprintSummary {
+  duration_days: number | null;
+  /** Members at the sprint start — the commitment. */
+  committed: TaskSet;
+  /** Members first added after the start (scope creep). */
+  added: TaskSet;
+  /** Members removed before the window end. */
+  removed: TaskSet;
+  /** Members closed while in the sprint. */
+  closed: TaskSet;
+  committed_closed: TaskSet;
+  /** committed_closed / committed (null when nothing was committed). */
+  committed_closed_ratio: number | null;
+  /** Members open at the window end (carry-over). */
+  carried: TaskSet;
+  /** Closed members with no passing validation evidence (coverage gaps). */
+  closed_without_validation: TaskSet;
+  /** validations_passed / validations_run (null when none ran). */
+  validation_pass_rate: number | null;
+  deploy_failures: { count: number; unresolved_count: number; items: DeployFailure[] };
+  long_blocked: { threshold_hours: number; count: number; unresolved_count: number; items: BlockedEpisode[] };
+  /** unresolved deploy failures + unresolved long-blocked episodes. */
+  unresolved_incidents: number;
+  burndown: BurndownPoint[];
+}
+
 export interface SprintMetricsResult {
   sprint: { id: string; name: string; goal: string; status: string; starts_at: string | null; ends_at: string | null };
   window: { start: string | null; end: string };
@@ -97,6 +159,7 @@ export interface SprintMetricsResult {
   estimate_weights: Record<string, number>;
   rows: SprintMetricRow[];
   totals: SprintMetricsTotals;
+  summary: SprintSummary;
   generated_at: string;
 }
 
@@ -381,6 +444,125 @@ export function computeSprintMetrics(input: SprintMetricsInput): SprintMetricsRe
   }
   totals.people = people;
 
+  // --- gh-315 deck summary ------------------------------------------------
+  const set = (ids: Iterable<string>): TaskSet => {
+    const task_ids = [...new Set(ids)].sort();
+    return { count: task_ids.length, task_ids };
+  };
+  const firstFrom = (id: string) => Math.min(...(intervals.get(id) ?? []).map(i => i.from));
+  const committedIds = memberIds.filter(id => startMs === null || firstFrom(id) <= startMs);
+  const committedSet = new Set(committedIds);
+  const addedIds = memberIds.filter(id => !committedSet.has(id));
+  const removedIds = memberIds.filter(id => (intervals.get(id) ?? []).every(i => i.to < endMs));
+  const doneInSprint = (id: string) => {
+    const d = life.get(id)?.doneMs;
+    return d !== undefined && d < endMs && memberAt(id, d);
+  };
+  const closedIds = memberIds.filter(doneInSprint);
+  const committedClosedIds = closedIds.filter(id => committedSet.has(id));
+  const passingValidation = new Set(input.evidence
+    .filter(ev => VALIDATION_KINDS.has(ev.kind) && ev.exit_code === 0 && (msOf(ev.created_at) ?? Infinity) < endMs)
+    .map(ev => ev.task_id));
+
+  // Deploy failures (failed deploy jobs / non-zero deploy evidence) inside
+  // membership; resolved by a later successful deploy for the same task.
+  const deployOutcomes: { task_id: string; agent_id: string; ms: number; ok: boolean; source: "job" | "evidence" }[] = [];
+  for (const j of input.jobs) {
+    if (j.type !== "deploy" || (j.status !== "done" && j.status !== "failed")) continue;
+    const ms = msOf(j.finished_at);
+    if (ms === null || ms >= endMs || !memberAt(j.task_id, ms)) continue;
+    deployOutcomes.push({ task_id: j.task_id, agent_id: j.agent_id, ms, ok: j.status === "done", source: "job" });
+  }
+  for (const ev of input.evidence) {
+    if (ev.kind !== "deploy") continue;
+    const ms = msOf(ev.created_at);
+    if (ms === null || ms >= endMs || !memberAt(ev.task_id, ms)) continue;
+    deployOutcomes.push({ task_id: ev.task_id, agent_id: ev.agent_id, ms, ok: ev.exit_code === 0, source: "evidence" });
+  }
+  const deployFailures: DeployFailure[] = deployOutcomes.filter(d => !d.ok)
+    .sort((a, b) => a.ms - b.ms)
+    .map(d => ({
+      task_id: d.task_id, agent_id: d.agent_id, at: new Date(d.ms).toISOString(), source: d.source,
+      resolved: deployOutcomes.some(o => o.ok && o.task_id === d.task_id && o.ms > d.ms),
+    }));
+
+  // Blocked episodes: entered by `blocked` / `status:blocked` / reconcile to
+  // blocked; left by claim, completion, unblock or any other status change.
+  const thresholdHours = Number.isFinite(input.long_blocked_hours) && (input.long_blocked_hours as number) >= 0
+    ? (input.long_blocked_hours as number) : 48;
+  const blockedEpisodes: BlockedEpisode[] = [];
+  const openBlock = new Map<string, number>();
+  const entersBlocked = (e: { action: string; data: Record<string, any> }) =>
+    e.action === "blocked" || e.action === "status:blocked" || (e.action === "reconciled" && e.data.to === "blocked");
+  const leavesBlocked = (a: string) =>
+    a === "claimed" || a === "completed" || a === "unblocked" || (a.startsWith("status:") && a !== "status:blocked");
+  const closeEpisode = (taskId: string, from: number, to: number | null) => {
+    const until = Math.min(to ?? Infinity, endMs);
+    if (until <= from) return;
+    if (!memberAt(taskId, from) && !memberAtInclusive(taskId, until)) return;
+    const hours = Math.round(((until - from) / 3_600_000) * 10) / 10;
+    if (hours < thresholdHours) return;
+    const resolved = to !== null && to < endMs;
+    blockedEpisodes.push({ task_id: taskId, from: new Date(from).toISOString(),
+      to: resolved ? new Date(to as number).toISOString() : null, hours, resolved });
+  };
+  for (const e of normalized) {
+    if (e.ms >= endMs) break;
+    if (!intervals.has(e.entity_id)) continue;
+    if (entersBlocked(e)) {
+      if (!openBlock.has(e.entity_id)) openBlock.set(e.entity_id, e.ms);
+    } else if (leavesBlocked(e.action) && openBlock.has(e.entity_id)) {
+      closeEpisode(e.entity_id, openBlock.get(e.entity_id)!, e.ms);
+      openBlock.delete(e.entity_id);
+    }
+  }
+  for (const [taskId, from] of openBlock) closeEpisode(taskId, from, null);
+  blockedEpisodes.sort((a, b) => a.from.localeCompare(b.from) || a.task_id.localeCompare(b.task_id));
+
+  // Burndown: one point per UTC day of the window, scope-creep overlay.
+  const burnStart = startMs !== null ? Math.floor(startMs / DAY_MS) * DAY_MS : enumStart;
+  const burndown: BurndownPoint[] = [];
+  if (Number.isFinite(burnStart) && burnStart <= endMs) {
+    const cutoffs: number[] = [];
+    for (let d = burnStart, n = 0; d <= endMs && n < MAX_DAYS; d += DAY_MS, n++) cutoffs.push(Math.min(d + DAY_MS - 1, endMs));
+    const span = cutoffs.length > 1 ? cutoffs.length - 1 : 1;
+    const openAt = (id: string, c: number) => {
+      const d = life.get(id)?.doneMs;
+      return memberAtInclusive(id, c) && !(d !== undefined && d <= c);
+    };
+    cutoffs.forEach((c, i) => {
+      const inScope = memberIds.filter(id => firstFrom(id) <= c);
+      burndown.push({
+        day: utcDay(c),
+        committed_remaining: committedIds.filter(id => openAt(id, c)).length,
+        remaining: memberIds.filter(id => openAt(id, c)).length,
+        scope: inScope.length,
+        added_cumulative: inScope.filter(id => !committedSet.has(id)).length,
+        ideal_remaining: Math.round(committedIds.length * (1 - i / span) * 100) / 100,
+      });
+    });
+  }
+
+  const deployUnresolved = deployFailures.filter(d => !d.resolved).length;
+  const blockedUnresolved = blockedEpisodes.filter(b => !b.resolved).length;
+  const ratio = (a: number, b: number) => (b > 0 ? Math.round((a / b) * 1000) / 1000 : null);
+  const summary: SprintSummary = {
+    duration_days: startMs !== null && Number.isFinite(endMs) ? Math.round(((endMs - startMs) / DAY_MS) * 10) / 10 : null,
+    committed: set(committedIds),
+    added: set(addedIds),
+    removed: set(removedIds),
+    closed: set(closedIds),
+    committed_closed: set(committedClosedIds),
+    committed_closed_ratio: ratio(committedClosedIds.length, committedIds.length),
+    carried: set(totals.member_task_ids.filter(id => memberAtInclusive(id, endMs) && stillOpenAt(id, endMs))),
+    closed_without_validation: set(closedIds.filter(id => !passingValidation.has(id))),
+    validation_pass_rate: ratio(totals.validations_passed, totals.validations_run),
+    deploy_failures: { count: deployFailures.length, unresolved_count: deployUnresolved, items: deployFailures },
+    long_blocked: { threshold_hours: thresholdHours, count: blockedEpisodes.length, unresolved_count: blockedUnresolved, items: blockedEpisodes },
+    unresolved_incidents: deployUnresolved + blockedUnresolved,
+    burndown,
+  };
+
   return {
     sprint: {
       id: input.sprint.id,
@@ -398,6 +580,7 @@ export function computeSprintMetrics(input: SprintMetricsInput): SprintMetricsRe
     estimate_weights: input.estimate_weights,
     rows,
     totals,
+    summary,
     generated_at: generatedAt,
   };
 }

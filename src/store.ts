@@ -1,11 +1,11 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, SPRINTS_SCHEMA, SPRINTS_INDEXES_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, SPRINTS_SCHEMA, SPRINTS_INDEXES_SQLITE, SPRINT_ARTIFACTS_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getMetricsPolicy, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getMetricsPolicy, getSprintDeckPolicy, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -20,6 +20,7 @@ import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, CreateTaskArgs, CreateSprintArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import { buildCloseout, previousVerdict, resolveVerdict, validateCloseOptions, type CloseSprintOptions, type SprintArtifactMeta } from "./sprint-deck.js";
 import { computeSprintMetrics, type SprintMetricsOptions, type SprintMetricsResult } from "./sprint-metrics.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
@@ -1062,6 +1063,7 @@ export class SqliteStore implements IStore {
     this.db.exec(SCHEDULE_FIRINGS_SCHEMA);
     this.db.exec(OUTBOX_SCHEMA_SQLITE);
     this.db.exec(SPRINTS_SCHEMA);
+    this.db.exec(SPRINT_ARTIFACTS_SCHEMA_SQLITE);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
     this.db.exec(SPRINTS_INDEXES_SQLITE);
@@ -2438,15 +2440,72 @@ export class SqliteStore implements IStore {
     return this.getSprint(id);
   }
 
-  closeSprint(id: string, actor: string) {
+  closeSprint(id: string, actor: string, opts: CloseSprintOptions = {}) {
+    const bad = validateCloseOptions(opts);
+    if (bad) return { error: bad };
     const s = this.db.prepare("SELECT status FROM sprints WHERE id=?").get(id) as any;
     if (!s) return { error: `sprint ${id} not found` };
     if (s.status === "closed") return { id, status: "closed" };
     const now = new Date().toISOString();
     this.db.prepare("UPDATE sprints SET status='closed', ends_at=COALESCE(ends_at,?), updated_at=? WHERE id=?")
       .run(now, now, id);
-    this.log("sprint", id, "sprint_closed", actor);
-    return this.getSprint(id);
+    this.log("sprint", id, "sprint_closed", actor, opts.goal_verdict ? { goal_verdict: opts.goal_verdict } : {});
+    // gh-315: the closeout + deck pair is produced as part of closing.
+    const closeout = this.writeSprintCloseout(id, actor, opts);
+    return { ...this.getSprint(id), closeout };
+  }
+
+  /** gh-315: write closeout + deck version N+1 for a closed sprint (a
+   *  correction never rewrites an earlier version). */
+  regenerateSprintCloseout(id: string, actor: string, opts: CloseSprintOptions = {}) {
+    const bad = validateCloseOptions(opts);
+    if (bad) return { error: bad };
+    const s = this.db.prepare("SELECT status FROM sprints WHERE id=?").get(id) as any;
+    if (!s) return { error: `sprint ${id} not found` };
+    if (s.status !== "closed") return { error: `sprint ${id} is not closed` };
+    return this.writeSprintCloseout(id, actor, opts);
+  }
+
+  private writeSprintCloseout(id: string, actor: string, opts: CloseSprintOptions) {
+    const byActor = this.sprintMetrics(id, { group_by: "actor" });
+    if ("error" in byActor) return byActor;
+    const byActorDay = this.sprintMetrics(id, { group_by: "actor_day" });
+    if ("error" in byActorDay) return byActorDay;
+    const policy = getSprintDeckPolicy(loadPolicy());
+    return this.db.transaction(() => {
+      const now = new Date().toISOString();
+      const last = this.db.prepare(
+        "SELECT version, content FROM sprint_artifacts WHERE sprint_id=? AND kind='closeout' ORDER BY version DESC LIMIT 1"
+      ).get(id) as { version: number; content: string } | undefined;
+      const version = (last?.version ?? 0) + 1;
+      const verdict = resolveVerdict(opts, previousVerdict(last?.content), actor, now);
+      const { closeout, rows } = buildCloseout({
+        sprint_id: id, version, actor, now, verdict, by_actor: byActor, by_actor_day: byActorDay, policy,
+      });
+      const ins = this.db.prepare(`INSERT INTO sprint_artifacts
+        (sprint_id, kind, version, content_type, content, sha256, created_by, created_at) VALUES (?,?,?,?,?,?,?,?)`);
+      for (const r of rows) ins.run(id, r.kind, version, r.content_type, r.content, r.sha256, actor, now);
+      this.log("sprint", id, "sprint_closeout_generated", actor, {
+        version, rag: closeout.rag.status, goal_verdict: verdict.verdict,
+        sha256: Object.fromEntries(rows.map(r => [r.kind, r.sha256])),
+      });
+      return {
+        version, rag: closeout.rag.status, goal_verdict: verdict.verdict,
+        artifacts: rows.map(r => ({ kind: r.kind, version, content_type: r.content_type, sha256: r.sha256 })),
+      };
+    })();
+  }
+
+  listSprintArtifacts(id: string): SprintArtifactMeta[] {
+    return this.db.prepare(`SELECT sprint_id, kind, version, content_type, sha256, created_by, created_at
+      FROM sprint_artifacts WHERE sprint_id=? ORDER BY version, kind`).all(id) as SprintArtifactMeta[];
+  }
+
+  getSprintArtifact(id: string, kind: string, version?: number) {
+    const row = version === undefined
+      ? this.db.prepare(`SELECT * FROM sprint_artifacts WHERE sprint_id=? AND kind=? ORDER BY version DESC LIMIT 1`).get(id, kind)
+      : this.db.prepare(`SELECT * FROM sprint_artifacts WHERE sprint_id=? AND kind=? AND version=?`).get(id, kind, version);
+    return (row as any) ?? null;
   }
 
   sprintAddTask(sprintId: string, taskId: string, actor: string, at?: string) {
@@ -2518,6 +2577,7 @@ export class SqliteStore implements IStore {
       sprint, membership, tasks, events, evidence, jobs,
       estimate_weights: cfg.estimate_weights, identities: cfg.identities,
       group_by: opts.group_by, as_of: opts.as_of,
+      long_blocked_hours: getSprintDeckPolicy(loadPolicy()).long_blocked_hours,
     });
   }
 

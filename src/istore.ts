@@ -4,6 +4,7 @@
 import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 import type { SprintMetricsOptions, SprintMetricsResult } from "./sprint-metrics.js";
+import type { CloseSprintOptions, SprintArtifactMeta } from "./sprint-deck.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -211,7 +212,14 @@ export interface IStore {
   listSprints(status?: string): Awaitable<any[]>;
   getSprint(id: string): Awaitable<any>;
   activateSprint(id: string, actor: string): Awaitable<any>;
-  closeSprint(id: string, actor: string): Awaitable<any>;
+  /** Close a sprint; gh-315 also writes closeout + deck version 1 (with the
+   *  optional goal verdict). Closing an already-closed sprint is a no-op. */
+  closeSprint(id: string, actor: string, opts?: CloseSprintOptions): Awaitable<any>;
+  /** gh-315: new closeout + deck version for a closed sprint (corrections). */
+  regenerateSprintCloseout(id: string, actor: string, opts?: CloseSprintOptions): Awaitable<any>;
+  listSprintArtifacts(id: string): Awaitable<SprintArtifactMeta[]>;
+  /** Latest version when `version` is omitted; null when absent. */
+  getSprintArtifact(id: string, kind: string, version?: number): Awaitable<any>;
   /** Add a task to a sprint; `at` lets fixtures/tests set added_at. */
   sprintAddTask(sprintId: string, taskId: string, actor: string, at?: string): Awaitable<any>;
   /** Close the task's current membership interval at `at` (default now). */

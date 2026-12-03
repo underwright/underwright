@@ -367,6 +367,8 @@ export interface Policy {
   schedule?: unknown;
   /** gh-314: sprint metrics engine config — estimate weights + identity map. */
   metrics?: MetricsRule;
+  /** gh-315: sprint-end deck — RAG thresholds + incident rules. */
+  sprint_deck?: SprintDeckRule;
 }
 
 /** gh-314 sprint metrics policy (block `metrics` in underwright.policy.json).
@@ -410,6 +412,72 @@ export function getMetricsPolicy(policy: Policy = loadPolicy()): MetricsPolicy {
     }
   }
   return { estimate_weights: weights, identities };
+}
+
+/** gh-315 sprint deck policy (block `sprint_deck` in underwright.policy.json).
+ *
+ *  rag.green_min_closed_ratio  — committed-closed ratio needed for green (0.9)
+ *  rag.yellow_min_closed_ratio — below this is red (0.7)
+ *  rag.green_requires_complete_evidence — evidence gaps (closed items with no
+ *    passing validation) demote green → yellow (true)
+ *  rag.green_requires_no_unresolved_incidents — unresolved deploy failures or
+ *    long-blocked items demote green → yellow (true)
+ *  long_blocked_hours — blocked episode length that counts as an incident (48)
+ *
+ *  A recorded goal verdict of `missed` is always red: goal attainment is part
+ *  judgment, and the human verdict outranks the numbers. */
+export interface SprintDeckRule {
+  rag?: {
+    green_min_closed_ratio?: number;
+    yellow_min_closed_ratio?: number;
+    green_requires_complete_evidence?: boolean;
+    green_requires_no_unresolved_incidents?: boolean;
+  };
+  long_blocked_hours?: number;
+}
+
+export interface SprintDeckPolicy {
+  rag: {
+    green_min_closed_ratio: number;
+    yellow_min_closed_ratio: number;
+    green_requires_complete_evidence: boolean;
+    green_requires_no_unresolved_incidents: boolean;
+  };
+  long_blocked_hours: number;
+}
+
+export const DEFAULT_SPRINT_DECK_POLICY: SprintDeckPolicy = {
+  rag: {
+    green_min_closed_ratio: 0.9,
+    yellow_min_closed_ratio: 0.7,
+    green_requires_complete_evidence: true,
+    green_requires_no_unresolved_incidents: true,
+  },
+  long_blocked_hours: 48,
+};
+
+export function getSprintDeckPolicy(policy: Policy = loadPolicy()): SprintDeckPolicy {
+  const d = DEFAULT_SPRINT_DECK_POLICY;
+  const raw = policy.sprint_deck && typeof policy.sprint_deck === "object" ? policy.sprint_deck : {};
+  const rag = raw.rag && typeof raw.rag === "object" ? raw.rag : {};
+  const unit = (v: unknown, dflt: number) => {
+    const n = Number(v);
+    return v !== undefined && Number.isFinite(n) && n >= 0 && n <= 1 ? n : dflt;
+  };
+  const green = unit(rag.green_min_closed_ratio, d.rag.green_min_closed_ratio);
+  const yellow = Math.min(unit(rag.yellow_min_closed_ratio, d.rag.yellow_min_closed_ratio), green);
+  const hours = Number(raw.long_blocked_hours);
+  return {
+    rag: {
+      green_min_closed_ratio: green,
+      yellow_min_closed_ratio: yellow,
+      green_requires_complete_evidence: typeof rag.green_requires_complete_evidence === "boolean"
+        ? rag.green_requires_complete_evidence : d.rag.green_requires_complete_evidence,
+      green_requires_no_unresolved_incidents: typeof rag.green_requires_no_unresolved_incidents === "boolean"
+        ? rag.green_requires_no_unresolved_incidents : d.rag.green_requires_no_unresolved_incidents,
+    },
+    long_blocked_hours: raw.long_blocked_hours !== undefined && Number.isFinite(hours) && hours >= 0 ? hours : d.long_blocked_hours,
+  };
 }
 
 /** Numeric weight of a task estimate: numeric strings (incl. `points:N`

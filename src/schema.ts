@@ -404,6 +404,54 @@ CREATE INDEX IF NOT EXISTS evidence_task ON evidence(task_id);
 CREATE INDEX IF NOT EXISTS jobs_task ON jobs(task_id);
 `;
 
+/** gh-315: immutable, versioned sprint closeout artifacts. A closeout is a
+ *  pair written in one transaction: kind `closeout` (frozen metrics JSON +
+ *  verdict + RAG) and kind `deck` (HTML slides rendered from it). Rows are
+ *  insert-only — triggers reject UPDATE/DELETE; corrections are version N+1. */
+export const SPRINT_ARTIFACTS_SCHEMA_SQLITE = `
+CREATE TABLE IF NOT EXISTS sprint_artifacts (
+  sprint_id    TEXT NOT NULL REFERENCES sprints(id),
+  kind         TEXT NOT NULL CHECK (kind IN ('closeout','deck')),
+  version      INTEGER NOT NULL CHECK (version >= 1),
+  content_type TEXT NOT NULL,
+  content      TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  created_by   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  PRIMARY KEY (sprint_id, kind, version)
+);
+CREATE TRIGGER IF NOT EXISTS sprint_artifacts_no_update BEFORE UPDATE ON sprint_artifacts
+BEGIN SELECT RAISE(ABORT, 'sprint_artifacts are immutable; write a new version'); END;
+CREATE TRIGGER IF NOT EXISTS sprint_artifacts_no_delete BEFORE DELETE ON sprint_artifacts
+BEGIN SELECT RAISE(ABORT, 'sprint_artifacts are immutable; write a new version'); END;
+`;
+
+export const PG_SPRINT_ARTIFACTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS sprint_artifacts (
+  sprint_id    TEXT NOT NULL REFERENCES sprints(id),
+  kind         TEXT NOT NULL CHECK (kind IN ('closeout','deck')),
+  version      INTEGER NOT NULL CHECK (version >= 1),
+  content_type TEXT NOT NULL,
+  content      TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  created_by   TEXT NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (sprint_id, kind, version)
+);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'uw_sprint_artifacts_immutable') THEN
+    CREATE FUNCTION uw_sprint_artifacts_immutable() RETURNS trigger LANGUAGE plpgsql AS $fn$
+    BEGIN RAISE EXCEPTION 'sprint_artifacts are immutable; write a new version'; END; $fn$;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'sprint_artifacts_immutable') THEN
+    CREATE TRIGGER sprint_artifacts_immutable BEFORE UPDATE OR DELETE ON sprint_artifacts
+      FOR EACH ROW EXECUTE FUNCTION uw_sprint_artifacts_immutable();
+  END IF;
+EXCEPTION WHEN duplicate_function OR duplicate_object OR unique_violation THEN NULL;
+END $$;
+`;
+
 /** Read-path indexes the metrics engine uses on SQLite (events already has
  *  events_entity_action via JOBS_INDEXES). Additive on existing databases. */
 export const SPRINTS_INDEXES_SQLITE = `

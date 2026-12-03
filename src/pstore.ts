@@ -1,11 +1,11 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, PG_SPRINTS_SCHEMA } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, PG_SPRINTS_SCHEMA, PG_SPRINT_ARTIFACTS_SCHEMA } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getMetricsPolicy, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getMetricsPolicy, getSprintDeckPolicy, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
@@ -21,6 +21,7 @@ import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, CreateSprintArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import { buildCloseout, previousVerdict, resolveVerdict, validateCloseOptions, type CloseSprintOptions, type SprintArtifactMeta } from "./sprint-deck.js";
 import { computeSprintMetrics, type SprintMetricsOptions, type SprintMetricsResult } from "./sprint-metrics.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
@@ -1032,6 +1033,7 @@ export class PgStore implements IStore {
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql.unsafe(OUTBOX_SCHEMA_PG);
     await sql.unsafe(PG_SPRINTS_SCHEMA);
+    await sql.unsafe(PG_SPRINT_ARTIFACTS_SCHEMA);
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
@@ -2293,17 +2295,83 @@ export class PgStore implements IStore {
     });
   }
 
-  async closeSprint(id: string, actor: string) {
-    return this.sql.begin(async sql => {
+  async closeSprint(id: string, actor: string, opts: CloseSprintOptions = {}) {
+    const bad = validateCloseOptions(opts);
+    if (bad) return { error: bad };
+    const closed = await this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
       const [row] = await sql`SELECT status FROM sprints WHERE id=${id}`;
       if (!row) return { error: `sprint ${id} not found` };
-      if (row.status === "closed") return { id, status: "closed" };
+      if (row.status === "closed") return { id, status: "closed", already: true };
       const now = new Date().toISOString();
       await sql`UPDATE sprints SET status='closed', ends_at=COALESCE(ends_at,${now}), updated_at=${now} WHERE id=${id}`;
-      await s.log("sprint", id, "sprint_closed", actor);
-      return s.getSprint(id);
+      await s.log("sprint", id, "sprint_closed", actor, opts.goal_verdict ? { goal_verdict: opts.goal_verdict } : {});
+      return null;
     });
+    if (closed) {
+      if ("already" in closed) return { id, status: "closed" };
+      return closed;
+    }
+    // gh-315: the closeout + deck pair is produced as part of closing.
+    const closeout = await this.writeSprintCloseout(id, actor, opts);
+    return { ...(await this.getSprint(id)), closeout };
+  }
+
+  /** gh-315: write closeout + deck version N+1 for a closed sprint. */
+  async regenerateSprintCloseout(id: string, actor: string, opts: CloseSprintOptions = {}) {
+    const bad = validateCloseOptions(opts);
+    if (bad) return { error: bad };
+    const [row] = await this.sql`SELECT status FROM sprints WHERE id=${id}`;
+    if (!row) return { error: `sprint ${id} not found` };
+    if (row.status !== "closed") return { error: `sprint ${id} is not closed` };
+    return this.writeSprintCloseout(id, actor, opts);
+  }
+
+  private async writeSprintCloseout(id: string, actor: string, opts: CloseSprintOptions) {
+    const byActor = await this.sprintMetrics(id, { group_by: "actor" });
+    if ("error" in byActor) return byActor;
+    const byActorDay = await this.sprintMetrics(id, { group_by: "actor_day" });
+    if ("error" in byActorDay) return byActorDay;
+    const policy = getSprintDeckPolicy(loadPolicy());
+    return this.sql.begin(async sql => {
+      const s = new PgStore(sql as unknown as postgres.Sql);
+      // Serialize version allocation per sprint.
+      await sql`SELECT pg_advisory_xact_lock(315315, hashtext(${id}))`;
+      const now = new Date().toISOString();
+      const [last] = await sql<{ version: number; content: string }[]>`
+        SELECT version, content FROM sprint_artifacts WHERE sprint_id=${id} AND kind='closeout'
+        ORDER BY version DESC LIMIT 1`;
+      const version = Number(last?.version ?? 0) + 1;
+      const verdict = resolveVerdict(opts, previousVerdict(last?.content), actor, now);
+      const { closeout, rows } = buildCloseout({
+        sprint_id: id, version, actor, now, verdict, by_actor: byActor, by_actor_day: byActorDay, policy,
+      });
+      for (const r of rows) {
+        await sql`INSERT INTO sprint_artifacts (sprint_id, kind, version, content_type, content, sha256, created_by, created_at)
+          VALUES (${id}, ${r.kind}, ${version}, ${r.content_type}, ${r.content}, ${r.sha256}, ${actor}, ${now})`;
+      }
+      await s.log("sprint", id, "sprint_closeout_generated", actor, {
+        version, rag: closeout.rag.status, goal_verdict: verdict.verdict,
+        sha256: Object.fromEntries(rows.map(r => [r.kind, r.sha256])),
+      });
+      return {
+        version, rag: closeout.rag.status, goal_verdict: verdict.verdict,
+        artifacts: rows.map(r => ({ kind: r.kind, version, content_type: r.content_type, sha256: r.sha256 })),
+      };
+    });
+  }
+
+  async listSprintArtifacts(id: string): Promise<SprintArtifactMeta[]> {
+    const rows = await this.sql<any[]>`SELECT sprint_id, kind, version, content_type, sha256, created_by, created_at
+      FROM sprint_artifacts WHERE sprint_id=${id} ORDER BY version, kind`;
+    return rows.map(r => ({ ...r, version: Number(r.version), created_at: normalizeTimestamp(r.created_at) ?? String(r.created_at) }));
+  }
+
+  async getSprintArtifact(id: string, kind: string, version?: number) {
+    const [row] = version === undefined
+      ? await this.sql<any[]>`SELECT * FROM sprint_artifacts WHERE sprint_id=${id} AND kind=${kind} ORDER BY version DESC LIMIT 1`
+      : await this.sql<any[]>`SELECT * FROM sprint_artifacts WHERE sprint_id=${id} AND kind=${kind} AND version=${version}`;
+    return row ? { ...row, version: Number(row.version), created_at: normalizeTimestamp(row.created_at) ?? String(row.created_at) } : null;
   }
 
   async sprintAddTask(sprintId: string, taskId: string, actor: string, at?: string) {
@@ -2365,6 +2433,7 @@ export class PgStore implements IStore {
       sprint, membership, ...data,
       estimate_weights: cfg.estimate_weights, identities: cfg.identities,
       group_by: opts.group_by, as_of: opts.as_of,
+      long_blocked_hours: getSprintDeckPolicy(loadPolicy()).long_blocked_hours,
     });
   }
 

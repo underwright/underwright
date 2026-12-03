@@ -340,9 +340,30 @@ Rules of engagement:
     sprint_id: z.string(), actor: z.string(),
   }, async ({ sprint_id, actor }) => text(await store.activateSprint(sprint_id, actor)));
 
-  server.tool("close_sprint", "Close a sprint — stamps ends_at if unset and emits sprint_closed.", {
+  server.tool("close_sprint", "Close a sprint — stamps ends_at if unset, emits sprint_closed, and writes the immutable closeout snapshot + HTML slide deck (version 1) with RAG status. Record the goal verdict here: the deck renders it beside the computed numbers.", {
     sprint_id: z.string(), actor: z.string(),
-  }, async ({ sprint_id, actor }) => text(await store.closeSprint(sprint_id, actor)));
+    goal_verdict: z.enum(["met", "partially_met", "missed"]).optional()
+      .describe("human/closing-agent judgment of the sprint goal; `missed` forces RED"),
+    verdict_note: z.string().max(4000).optional().describe("evidence/rationale for the verdict (requires goal_verdict)"),
+  }, async ({ sprint_id, actor, goal_verdict, verdict_note }) =>
+    text(await store.closeSprint(sprint_id, actor, { goal_verdict, verdict_note })));
+
+  server.tool("regenerate_sprint_deck", "Write a NEW closeout + deck version for a closed sprint (corrections — earlier versions are immutable). Omitting goal_verdict carries the previous verdict forward.", {
+    sprint_id: z.string(), actor: z.string(),
+    goal_verdict: z.enum(["met", "partially_met", "missed"]).optional(),
+    verdict_note: z.string().max(4000).optional(),
+  }, async ({ sprint_id, actor, goal_verdict, verdict_note }) =>
+    text(await store.regenerateSprintCloseout(sprint_id, actor, { goal_verdict, verdict_note })));
+
+  server.tool("list_sprint_artifacts", "List a sprint's closeout/deck versions (metadata + sha256, no content).", {
+    sprint_id: z.string(),
+  }, async ({ sprint_id }) => text(await store.listSprintArtifacts(sprint_id)));
+
+  server.tool("get_sprint_artifact", "Fetch a sprint closeout (JSON snapshot) or deck (HTML) — latest version unless `version` is given.", {
+    sprint_id: z.string(), kind: z.enum(["closeout", "deck"]),
+    version: z.number().int().min(1).optional(),
+  }, async ({ sprint_id, kind, version }) =>
+    text(await store.getSprintArtifact(sprint_id, kind, version) ?? { error: "not found" }));
 
   server.tool("sprint_add_task", "Add a task to a sprint — opens a membership interval. Re-adding after removal creates a new interval, preserving history.", {
     sprint_id: z.string(), task_id: z.string(), actor: z.string(),

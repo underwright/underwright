@@ -391,6 +391,31 @@ switch (cmd) {
     break;
   }
 
+  case "sprint-deck": {
+    // underwright sprint-deck --sprint ID [--kind deck|closeout] [--version N] [--out FILE]
+    const sprintId = flag("sprint");
+    const kind = flag("kind") ?? "deck";
+    const version = flag("version") !== undefined ? Number(flag("version")) : undefined;
+    if (!sprintId || (kind !== "deck" && kind !== "closeout") || (version !== undefined && !(Number.isInteger(version) && version >= 1))) {
+      console.error("usage: underwright sprint-deck --sprint ID [--kind deck|closeout] [--version N] [--out FILE]");
+      process.exit(1);
+    }
+    const store = await openStore(dbPath);
+    const art = await store.getSprintArtifact(sprintId, kind, version);
+    await store.close();
+    if (!art) {
+      console.error(`[underwright] no ${kind} artifact for sprint ${sprintId}${version ? ` v${version}` : ""} — close_sprint generates one`);
+      process.exitCode = 1;
+      break;
+    }
+    const out = flag("out");
+    if (out) {
+      writeFileSync(out, art.content);
+      console.log(`[underwright] wrote ${kind} v${art.version} (sha256 ${art.sha256}) → ${out}`);
+    } else process.stdout.write(art.content);
+    break;
+  }
+
   case "github": {
     const sub = args[0];
     const repo = args[args.indexOf("--repo") + 1];
@@ -465,6 +490,8 @@ Usage:
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.
   underwright sprint-metrics     Per-actor per-day time series + sprint totals (derived from the audit log):
                                  --sprint ID [--group-by actor|day|actor_day] [--as-of ISO].
+  underwright sprint-deck        Print/write a sprint's closeout deck (HTML) or snapshot (JSON):
+                                 --sprint ID [--kind deck|closeout] [--version N] [--out FILE].
 
 Env:
   UNDERWRIGHT_DB      Path to workspace DB (default: ./underwright.db)
