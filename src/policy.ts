@@ -326,6 +326,17 @@ export interface WatchRule {
   };
 }
 
+export interface GithubStatusRule {
+  /** Master switch for the board→GitHub mirror. Explicit CLI runs default on unless false. */
+  enabled?: boolean;
+  /** Post task lifecycle comments to linked issues. */
+  status_comments?: boolean;
+  /** Minimum hours between board digest comments. */
+  digest_hours?: number;
+  /** Optional fixed issue number for digest comments; otherwise a marked digest issue is found/created. */
+  digest_issue?: number;
+}
+
 export interface Policy {
   dod: Record<string, DodRule>;
   enforcement: "observe" | "warn" | "block";
@@ -334,6 +345,8 @@ export interface Policy {
   dispatcher?: DispatcherRule;
   dispatch?: DispatchRule;
   github_sync?: GithubSyncRule;
+  /** Board→GitHub visibility mirror: status comments and digest cadence. */
+  github_status?: GithubStatusRule;
   model_routing?: ModelRoutingRule;
   watch?: WatchRule;
   human_notify?: string | HumanNotifyRule;

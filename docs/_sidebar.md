@@ -10,3 +10,4 @@
 - [Glossary](glossary.md)
 - [Engineering standards](engineering-standards.md)
 - [Architecture decisions](adr/README.md)
+- [GitHub status mirror](github-status-mirror.md)
