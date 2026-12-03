@@ -26,11 +26,14 @@ export interface ServiceOptions {
   entrypoint?: string;    // path to cli.js (runner uses the sibling uw-runner.js)
   cwd?: string;           // WorkingDirectory (default process.cwd())
   start?: boolean;        // start the unit after enabling (default true)
+  check?: boolean;        // preflight only (scope conflict checks); write and start nothing
 }
 
 export interface ServiceDeps {
   exec?: (cmd: string, args: string[]) => string;        // systemctl/loginctl calls
-  unitDir?: string;                                      // override ~/.config/systemd/user
+  unitDir?: string;                                      // override the selected scope's unit dir
+  systemUnitDir?: string;                                // override /etc/systemd/system
+  userUnitDir?: string;                                  // override ~/.config/systemd/user
   configDir?: string;                                    // override ~/.config/underwright
   platform?: string;                                     // override process.platform
   env?: NodeJS.ProcessEnv;                               // secrets source for auto env file
@@ -136,6 +139,45 @@ export function renderEnvFile(vars: Record<string, string>) {
     .join('\n') + '\n';
 }
 
+export type ServiceScope = 'system' | 'user';
+
+const DEFAULT_UNIT_DIRS: Record<ServiceScope, () => string> = {
+  system: () => '/etc/systemd/system',
+  user: () => join(homedir(), '.config', 'systemd', 'user'),
+};
+
+/** Unit directory for a scope. `unitDir` overrides only the selected scope. */
+export function unitDirFor(scope: ServiceScope, deps: ServiceDeps = {}, selected?: ServiceScope) {
+  if (selected === scope && deps.unitDir) return deps.unitDir;
+  const override = scope === 'system' ? deps.systemUnitDir : deps.userUnitDir;
+  return override ?? DEFAULT_UNIT_DIRS[scope]();
+}
+
+const scopeOf = (system?: boolean): ServiceScope => system ? 'system' : 'user';
+const otherScope = (scope: ServiceScope): ServiceScope => scope === 'system' ? 'user' : 'system';
+const scopeFlag = (scope: ServiceScope) => scope === 'system' ? '' : ' --user';
+
+/**
+ * gh-284: a host must manage a daemon from exactly one systemd scope. A second
+ * unit with the same name in the other scope races the first for the daemon
+ * lock and crash-loops (`node daemon already running`). Refuse to create one.
+ */
+export function assertNoCrossScopeUnit(opts: Pick<ServiceOptions, 'target' | 'name' | 'system'>, deps: ServiceDeps = {}) {
+  const name = validateServiceName(opts.name ?? defaultServiceName(opts.target));
+  const scope = scopeOf(opts.system);
+  const other = otherScope(scope);
+  const existing = join(unitDirFor(other, deps, scope), `${name}.service`);
+  if (existsSync(existing)) {
+    throw new Error(
+      `refusing to install ${name}.service in ${scope} scope: a ${other} unit already exists at ${existing}. ` +
+      `Two scopes would race for the same daemon (gh-284). Keep one scope: remove the ${other} unit with ` +
+      `\`underwright service uninstall ${opts.target}${opts.name ? ` --name ${name}` : ''}${other === 'system' ? ' --system' : ''}\` ` +
+      `(or \`systemctl${scopeFlag(other)} disable --now ${name}.service\` and delete the file), then retry.`,
+    );
+  }
+  return { name, scope, unitPath: join(unitDirFor(scope, deps, scope), `${name}.service`) };
+}
+
 export interface ServiceResult {
   ok: boolean;
   unitPath?: string;
@@ -164,6 +206,11 @@ export function installService(opts: ServiceOptions, deps: ServiceDeps = {}): Se
   if (os !== 'linux') {
     return { ok: false, actions, warnings: [`systemd is not available on ${os}; supervise the command with launchd or another init. Unit rendered for reference.`], unit: renderUnit(opts) };
   }
+  const preflight = assertNoCrossScopeUnit(opts, deps);
+  if (opts.check) {
+    actions.push(`preflight ok: no ${otherScope(preflight.scope)} unit conflicts with ${preflight.name}.service (${preflight.scope} scope); nothing written`);
+    return { ok: true, unitPath: preflight.unitPath, actions, warnings };
+  }
 
   // Secrets go in a 0600 EnvironmentFile, never inline in the world-readable unit.
   let envFile = opts.envFile ? resolve(opts.envFile) : undefined;
@@ -180,11 +227,10 @@ export function installService(opts: ServiceOptions, deps: ServiceDeps = {}): Se
       if (opts.system) warnings.push(`env file ${envFile} must stay readable by the service user${opts.runAs ? ` (${opts.runAs})` : ''}`);
     }
   }
-  return finalize(opts, exec, deps.unitDir, name, renderUnit({ ...opts, envFile }), envFile, actions, warnings);
+  return finalize(opts, exec, unitDirFor(scopeOf(opts.system), deps, scopeOf(opts.system)), name, renderUnit({ ...opts, envFile }), envFile, actions, warnings);
 }
 
-function finalize(opts: ServiceOptions, exec: Exec, unitDirOverride: string | undefined, name: string, unit: string, envFile: string | undefined, actions: string[], warnings: string[]): ServiceResult {
-  const unitDir = unitDirOverride ?? (opts.system ? '/etc/systemd/system' : join(homedir(), '.config', 'systemd', 'user'));
+function finalize(opts: ServiceOptions, exec: Exec, unitDir: string, name: string, unit: string, envFile: string | undefined, actions: string[], warnings: string[]): ServiceResult {
   mkdirSync(unitDir, { recursive: true });
   const unitPath = join(unitDir, `${name}.service`);
   writeFileSync(unitPath, unit);
@@ -226,28 +272,77 @@ export function uninstallService(opts: Pick<ServiceOptions, 'target' | 'name' | 
     try { run(exec, actions, 'systemctl', [...scope, step, `${name}.service`]); }
     catch { warnings.push(`systemctl ${step} failed (service may not be loaded)`); }
   }
-  const unitDir = deps.unitDir ?? (opts.system ? '/etc/systemd/system' : join(homedir(), '.config', 'systemd', 'user'));
-  const unitPath = join(unitDir, `${name}.service`);
+  const unitPath = join(unitDirFor(scopeOf(opts.system), deps, scopeOf(opts.system)), `${name}.service`);
   if (existsSync(unitPath)) { rmSync(unitPath); actions.push(`removed ${unitPath}`); }
   try { run(exec, actions, 'systemctl', [...scope, 'daemon-reload']); } catch { warnings.push('daemon-reload failed'); }
   return { ok: true, unitPath, actions, warnings };
 }
 
-export function serviceStatus(opts: Pick<ServiceOptions, 'target' | 'name' | 'system'>, deps: ServiceDeps = {}) {
+export interface ScopeStatus {
+  unitPath: string;
+  present: boolean;   // unit file exists in this scope's unit dir
+  enabled: string;    // systemctl is-enabled (or 'unknown' when the manager is unreachable)
+  active: string;     // systemctl is-active
+}
+
+export interface ServiceStatusReport {
+  name: string;
+  scope: ServiceScope;          // the scope asked about (--system or user)
+  enabled: string;              // that scope's is-enabled (kept for compatibility)
+  active: string;               // that scope's is-active
+  linger?: string;
+  scopes: Record<ServiceScope, ScopeStatus>;
+  owner: ServiceScope | 'both' | 'none';  // scope(s) whose unit is active
+  duplicate: boolean;           // unit present/enabled/active in both scopes (gh-284)
+  warnings: string[];
+}
+
+export function serviceStatus(opts: Pick<ServiceOptions, 'target' | 'name' | 'system'>, deps: ServiceDeps = {}): ServiceStatusReport {
   const exec = deps.exec ?? defaultExec;
   const name = validateServiceName(opts.name ?? defaultServiceName(opts.target));
-  const scope = opts.system ? [] : ['--user'];
-  const probe = (args: string[]) => { try { return exec('systemctl', [...scope, ...args]).trim(); } catch { return 'unknown'; } };
+  const selected = scopeOf(opts.system);
+  const probe = (scope: ServiceScope, args: string[]) => {
+    try { return exec('systemctl', [...(scope === 'user' ? ['--user'] : []), ...args]).trim() || 'unknown'; }
+    catch (e: any) {
+      // is-enabled/is-active exit non-zero for disabled/inactive but still print the state.
+      const out = String(e?.stdout ?? '').trim();
+      return out || 'unknown';
+    }
+  };
+  const scopeStatus = (scope: ServiceScope): ScopeStatus => {
+    const unitPath = join(unitDirFor(scope, deps, selected), `${name}.service`);
+    return {
+      unitPath,
+      present: existsSync(unitPath),
+      enabled: probe(scope, ['is-enabled', `${name}.service`]),
+      active: probe(scope, ['is-active', `${name}.service`]),
+    };
+  };
+  const scopes = { system: scopeStatus('system'), user: scopeStatus('user') };
   let linger: string | undefined;
-  if (!opts.system) {
+  if (selected === 'user') {
     try { linger = exec('loginctl', ['show-user', userInfo().username, '-p', 'Linger', '--value']).trim(); }
     catch { linger = 'unknown'; }
   }
+  const live = (s: ScopeStatus) => s.present || /^(enabled|enabled-runtime|linked|alias)$/.test(s.enabled) || /^(active|activating|reloading)$/.test(s.active);
+  const activeIn = (['system', 'user'] as const).filter(sc => /^(active|activating|reloading)$/.test(scopes[sc].active));
+  const owner = activeIn.length === 2 ? 'both' : activeIn.length === 1 ? activeIn[0] : 'none';
+  const duplicate = live(scopes.system) && live(scopes.user);
+  const warnings: string[] = [];
+  if (duplicate) {
+    const keep = owner === 'system' || owner === 'user' ? owner : selected;
+    const drop = otherScope(keep);
+    warnings.push(`duplicate ${name}.service in system and user scope (owner: ${owner}); the extra unit will crash-loop on the daemon lock. Keep ${keep}: systemctl${scopeFlag(drop)} disable --now ${name}.service and remove ${scopes[drop].unitPath}`);
+  }
   return {
     name,
-    scope: opts.system ? 'system' : 'user',
-    enabled: probe(['is-enabled', `${name}.service`]),
-    active: probe(['is-active', `${name}.service`]),
+    scope: selected,
+    enabled: scopes[selected].enabled,
+    active: scopes[selected].active,
     linger,
+    scopes,
+    owner,
+    duplicate,
+    warnings,
   };
 }

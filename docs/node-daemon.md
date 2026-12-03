@@ -127,6 +127,27 @@ user unit once the manual run is healthy (`underwright service install`).
 | `state: revoked` on the board | Credential invalidated | Revocation is terminal — re-enroll from scratch |
 | Inactive/dead systemd unit | Restart limit hit or stopped | `systemctl --user reset-failed underwright-node && systemctl --user restart underwright-node` |
 | `fetch failed` on enroll | Wrong/unreachable URL | Use the tailnet IP of the board host |
+| One unit crash-loops `already running` every 5 s | The same unit is installed in **both** system and user scope (gh-284) | `underwright service status node` shows `duplicate: true`; keep the owning scope, `systemctl [--user] disable --now underwright-node.service` the other and delete its unit file |
+
+### One scope per host
+
+Manage the node daemon from exactly one systemd scope: either the user unit
+(default, `~/.config/systemd/user`) or the system unit (`--system`,
+`/etc/systemd/system`). Not both. `underwright service install` refuses to
+write a unit when one with the same name exists in the other scope.
+`--check` runs only that preflight. `underwright service status node` reports
+both scopes (`scopes.system`/`scopes.user`: present/enabled/active), the
+owning scope (`owner`), and `duplicate`. It exits 1 on a duplicate.
+
+Any self-update timer must restart the owning scope. If the daemon runs as a
+user unit, the updater must not pass `--system`.
+
+Post-deploy check (prints PASS/FAIL per case, exits non-zero on failure,
+read-only):
+
+```
+UW="node $HOME/code/underwright/dist/cli.js" scripts/check-node-unit-scope.sh
+```
 
 ### Verify on the board
 
