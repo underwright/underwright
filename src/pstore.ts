@@ -1,7 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
-import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
+import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
@@ -1099,12 +1099,40 @@ export class PgStore implements IStore {
     return r ? { ...r, cursor: Number(r.cursor) } as OutboxDeliveryState : null;
   }
 
-  async saveOutboxDelivery(st: OutboxDeliveryState): Promise<void> {
-    await this.sql`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
-      VALUES (${st.subscriber},${st.cursor},${st.attempts},${st.next_attempt_at},${st.last_status},${st.last_error},${st.delivered},${st.dead_lettered},${new Date().toISOString()})
+  /** gh-352: see SqliteStore.saveOutboxDelivery — conditional on the lease
+   *  and a non-decreasing cursor; returns whether the row was written. */
+  async saveOutboxDelivery(st: OutboxDeliveryState, lease?: OutboxLease): Promise<boolean> {
+    const at = new Date().toISOString();
+    if (lease) {
+      const rows = await this.sql`UPDATE outbox_deliveries SET cursor=${st.cursor}, attempts=${st.attempts}, next_attempt_at=${st.next_attempt_at},
+        last_status=${st.last_status}, last_error=${st.last_error}, delivered=${st.delivered}, dead_lettered=${st.dead_lettered},
+        updated_at=${at}, lease_until=${lease.until}
+        WHERE subscriber=${st.subscriber} AND lease_owner=${lease.owner} AND lease_until > ${lease.now} AND cursor <= ${st.cursor}
+        RETURNING subscriber`;
+      return rows.length > 0;
+    }
+    const rows = await this.sql`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
+      VALUES (${st.subscriber},${st.cursor},${st.attempts},${st.next_attempt_at},${st.last_status},${st.last_error},${st.delivered},${st.dead_lettered},${at})
       ON CONFLICT(subscriber) DO UPDATE SET cursor=EXCLUDED.cursor, attempts=EXCLUDED.attempts, next_attempt_at=EXCLUDED.next_attempt_at,
       last_status=EXCLUDED.last_status, last_error=EXCLUDED.last_error, delivered=EXCLUDED.delivered,
-      dead_lettered=EXCLUDED.dead_lettered, updated_at=EXCLUDED.updated_at`;
+      dead_lettered=EXCLUDED.dead_lettered, updated_at=EXCLUDED.updated_at
+      WHERE outbox_deliveries.cursor <= EXCLUDED.cursor
+        AND (outbox_deliveries.lease_owner IS NULL OR outbox_deliveries.lease_until <= EXCLUDED.updated_at)
+      RETURNING subscriber`;
+    return rows.length > 0;
+  }
+
+  async acquireOutboxLease(init: OutboxDeliveryState, lease: OutboxLease): Promise<OutboxDeliveryState | null> {
+    const [r] = await this.sql<any[]>`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at, lease_owner, lease_until)
+      VALUES (${init.subscriber},${init.cursor},${init.attempts},${init.next_attempt_at},${init.last_status},${init.last_error},${init.delivered},${init.dead_lettered},${new Date().toISOString()},${lease.owner},${lease.until})
+      ON CONFLICT(subscriber) DO UPDATE SET lease_owner=EXCLUDED.lease_owner, lease_until=EXCLUDED.lease_until
+      WHERE outbox_deliveries.lease_owner IS NULL OR outbox_deliveries.lease_owner = EXCLUDED.lease_owner OR outbox_deliveries.lease_until <= ${lease.now}
+      RETURNING *`;
+    return r ? { ...r, cursor: Number(r.cursor) } as OutboxDeliveryState : null;
+  }
+
+  async releaseOutboxLease(subscriber: string, owner: string): Promise<void> {
+    await this.sql`UPDATE outbox_deliveries SET lease_owner=NULL, lease_until=NULL WHERE subscriber=${subscriber} AND lease_owner=${owner}`;
   }
 
   private async dependencyTransaction(work: (store: PgStore) => Promise<any>): Promise<any> {

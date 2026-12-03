@@ -11,6 +11,7 @@
 // cursor and bounded exponential backoff.
 
 import { createHmac, randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import type { Policy } from "./policy.js";
 
 export const OUTBOX_EVENT_TYPES = [
@@ -59,7 +60,14 @@ export interface OutboxDeliveryState {
   delivered: number;
   dead_lettered: number;
   updated_at?: string;
+  /** gh-352: replica currently holding the per-subscriber delivery lease. */
+  lease_owner?: string | null;
+  lease_until?: string | null;
 }
+
+/** gh-352: a per-subscriber delivery lease. `now`/`until` are ISO-8601 from the
+ *  caller's clock: a lease is live while `lease_until > now`. */
+export interface OutboxLease { owner: string; now: string; until: string }
 
 export const OUTBOX_PAGE_MAX = 500;
 export const OUTBOX_PAGE_DEFAULT = 100;
@@ -230,8 +238,18 @@ export interface OutboxStore {
   listOutboxEvents(q: OutboxQuery): Promise<OutboxPage> | OutboxPage;
   outboxHead(): Promise<number> | number;
   getOutboxDelivery(subscriber: string): Promise<OutboxDeliveryState | null> | OutboxDeliveryState | null;
-  saveOutboxDelivery(state: OutboxDeliveryState): Promise<void> | void;
+  /** Conditional write: with `lease`, lands only while lease.owner holds a live
+   *  lease (and renews it to lease.until); never lets the cursor decrease.
+   *  Returns false when nothing was written. */
+  saveOutboxDelivery(state: OutboxDeliveryState, lease?: OutboxLease): Promise<boolean> | boolean;
+  /** Atomically take the subscriber's lease (inserting `init` if the row is
+   *  absent). Null when another owner holds a live lease. */
+  acquireOutboxLease(init: OutboxDeliveryState, lease: OutboxLease): Promise<OutboxDeliveryState | null> | OutboxDeliveryState | null;
+  releaseOutboxLease(subscriber: string, owner: string): Promise<void> | void;
 }
+
+/** Default lease owner: one id per process, so two replicas never share one. */
+export const OUTBOX_LEASE_OWNER = `${hostname()}:${process.pid}:${randomUUID().slice(0, 8)}`;
 
 export interface DeliverOptions {
   fetchImpl?: typeof fetch;
@@ -242,9 +260,20 @@ export interface DeliverOptions {
   timeoutMs?: number;
   /** Wall-clock budget for the whole pass; remaining work waits for the next call. */
   budgetMs?: number;
+  /** gh-352: lease owner id for this replica (default: per-process id). */
+  owner?: string;
+  /** gh-352: lease TTL; renewed on every save, so it only needs to outlast one
+   *  POST. A crashed replica's subscriber is taken over once it lapses. */
+  leaseMs?: number;
 }
 
-export interface DeliveryReport { subscriber: string; delivered: number; dead_lettered: number; retry_at?: string; skipped?: boolean }
+export interface DeliveryReport {
+  subscriber: string; delivered: number; dead_lettered: number; retry_at?: string; skipped?: boolean;
+  /** Why the subscriber was skipped: in retry backoff, or leased by another replica. */
+  reason?: "backoff" | "leased";
+  /** gh-352: the lease was lost mid-pass; this replica stopped without writing state. */
+  lease_lost?: boolean;
+}
 
 function retryable(status: number): boolean {
   return status >= 500 || status === 408 || status === 429;
@@ -260,67 +289,96 @@ export async function deliverWebhooks(store: OutboxStore, subscribers: WebhookSu
   const env = opts.env ?? process.env;
   const batch = opts.batch ?? 50;
   const deadline = opts.budgetMs === undefined ? Infinity : Date.now() + opts.budgetMs;
+  const owner = opts.owner ?? OUTBOX_LEASE_OWNER;
+  const leaseMs = opts.leaseMs ?? Math.max(60_000, 3 * (opts.timeoutMs ?? 10_000));
+  const lease = (): OutboxLease => {
+    const t = now();
+    return { owner, now: t.toISOString(), until: new Date(t.getTime() + leaseMs).toISOString() };
+  };
   const reports: DeliveryReport[] = [];
   for (const sub of subscribers) {
-    let state = await store.getOutboxDelivery(sub.id);
-    if (!state) {
-      state = { subscriber: sub.id, cursor: sub.from === "beginning" ? 0 : await store.outboxHead(), attempts: 0,
-        next_attempt_at: null, last_status: null, last_error: null, delivered: 0, dead_lettered: 0 };
-      await store.saveOutboxDelivery(state);
-    }
     const report: DeliveryReport = { subscriber: sub.id, delivered: 0, dead_lettered: 0 };
     reports.push(report);
-    if (state.next_attempt_at && new Date(state.next_attempt_at) > now()) {
-      report.skipped = true; report.retry_at = state.next_attempt_at; continue;
+    const existing = await store.getOutboxDelivery(sub.id);
+    const init: OutboxDeliveryState = existing ?? { subscriber: sub.id, cursor: sub.from === "beginning" ? 0 : await store.outboxHead(), attempts: 0,
+      next_attempt_at: null, last_status: null, last_error: null, delivered: 0, dead_lettered: 0 };
+    // gh-352: one replica per subscriber at a time. Losing the race means
+    // another control plane is delivering this subscriber right now.
+    const state = await store.acquireOutboxLease(init, lease());
+    if (!state) { report.skipped = true; report.reason = "leased"; continue; }
+    try {
+      await deliverOne(store, sub, state, report, { fetchImpl, now, env, batch, deadline, timeoutMs: opts.timeoutMs ?? 10_000, lease });
+    } finally {
+      if (!report.lease_lost) await store.releaseOutboxLease(sub.id, owner);
     }
-    const secret = sub.secret_env ? env[sub.secret_env] : undefined;
-    let sent = 0; let scanned = 0;
-    outer: while (sent < batch && scanned < batch * 20 && Date.now() < deadline) {
-      const page = await store.listOutboxEvents({ after: state.cursor, limit: batch });
-      if (!page.events.length) break;
-      for (const ev of page.events) {
-        scanned++;
-        if (!matchesEventFilter(sub.events, ev.type)) { state.cursor = ev.id; continue; }
-        if (sent >= batch || Date.now() >= deadline) break outer;
-        sent++;
-        const body = JSON.stringify(ev);
-        const headers: Record<string, string> = {
-          "content-type": "application/json",
-          "user-agent": "underwright-webhook",
-          "x-underwright-event": ev.type,
-          "x-underwright-event-id": ev.event_id,
-          "x-underwright-event-seq": String(ev.id),
-          "x-underwright-delivery-attempt": String(state.attempts + 1),
-        };
-        if (secret) headers["x-underwright-signature-256"] = signWebhookBody(secret, body);
-        let status = 0; let error: string | null = null;
-        try {
-          const res = await fetchImpl(sub.url, { method: "POST", headers, body, signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000) });
-          status = res.status;
-          await res.body?.cancel().catch(() => undefined);
-          if (!res.ok) error = `HTTP ${res.status}`;
-        } catch (e: any) {
-          error = String(e?.message ?? e);
-        }
-        state.last_status = status || null;
-        state.last_error = error;
-        if (!error) {
-          state.cursor = ev.id; state.attempts = 0; state.next_attempt_at = null; state.delivered++; report.delivered++;
-        } else if ((status === 0 || retryable(status)) && state.attempts + 1 < sub.max_attempts) {
-          state.attempts++;
-          state.next_attempt_at = new Date(now().getTime() + webhookBackoffMs(state.attempts)).toISOString();
-          report.retry_at = state.next_attempt_at;
-          await store.saveOutboxDelivery(state);
-          break outer;
-        } else {
-          // Permanent refusal or retries exhausted: dead-letter and move on so
-          // one poisoned event cannot wedge the subscriber forever.
-          state.cursor = ev.id; state.attempts = 0; state.next_attempt_at = null; state.dead_lettered++; report.dead_lettered++;
-        }
-        await store.saveOutboxDelivery(state);
-      }
-    }
-    await store.saveOutboxDelivery(state);
   }
   return reports;
+}
+
+interface PassCtx {
+  fetchImpl: typeof fetch; now: () => Date; env: NodeJS.ProcessEnv; batch: number; deadline: number; timeoutMs: number;
+  lease: () => OutboxLease;
+}
+
+/** One subscriber's pass, run while holding its lease. Every save is
+ *  conditional on still holding the lease; a refused save means another
+ *  replica took over, so stop without touching its state. */
+async function deliverOne(store: OutboxStore, sub: WebhookSubscriber, state: OutboxDeliveryState, report: DeliveryReport, ctx: PassCtx): Promise<void> {
+  const { fetchImpl, now, env, batch, deadline } = ctx;
+  const save = async () => {
+    if (await store.saveOutboxDelivery(state, ctx.lease())) return true;
+    report.lease_lost = true;
+    return false;
+  };
+  if (state.next_attempt_at && new Date(state.next_attempt_at) > now()) {
+    report.skipped = true; report.reason = "backoff"; report.retry_at = state.next_attempt_at; return;
+  }
+  const secret = sub.secret_env ? env[sub.secret_env] : undefined;
+  let sent = 0; let scanned = 0;
+  outer: while (sent < batch && scanned < batch * 20 && Date.now() < deadline) {
+    const page = await store.listOutboxEvents({ after: state.cursor, limit: batch });
+    if (!page.events.length) break;
+    for (const ev of page.events) {
+      scanned++;
+      if (!matchesEventFilter(sub.events, ev.type)) { state.cursor = ev.id; continue; }
+      if (sent >= batch || Date.now() >= deadline) break outer;
+      sent++;
+      const body = JSON.stringify(ev);
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        "user-agent": "underwright-webhook",
+        "x-underwright-event": ev.type,
+        "x-underwright-event-id": ev.event_id,
+        "x-underwright-event-seq": String(ev.id),
+        "x-underwright-delivery-attempt": String(state.attempts + 1),
+      };
+      if (secret) headers["x-underwright-signature-256"] = signWebhookBody(secret, body);
+      let status = 0; let error: string | null = null;
+      try {
+        const res = await fetchImpl(sub.url, { method: "POST", headers, body, signal: AbortSignal.timeout(ctx.timeoutMs) });
+        status = res.status;
+        await res.body?.cancel().catch(() => undefined);
+        if (!res.ok) error = `HTTP ${res.status}`;
+      } catch (e: any) {
+        error = String(e?.message ?? e);
+      }
+      state.last_status = status || null;
+      state.last_error = error;
+      if (!error) {
+        state.cursor = ev.id; state.attempts = 0; state.next_attempt_at = null; state.delivered++; report.delivered++;
+      } else if ((status === 0 || retryable(status)) && state.attempts + 1 < sub.max_attempts) {
+        state.attempts++;
+        state.next_attempt_at = new Date(now().getTime() + webhookBackoffMs(state.attempts)).toISOString();
+        report.retry_at = state.next_attempt_at;
+        await save();
+        return;
+      } else {
+        // Permanent refusal or retries exhausted: dead-letter and move on so
+        // one poisoned event cannot wedge the subscriber forever.
+        state.cursor = ev.id; state.attempts = 0; state.next_attempt_at = null; state.dead_lettered++; report.dead_lettered++;
+      }
+      if (!(await save())) return;
+    }
+  }
+  await save();
 }

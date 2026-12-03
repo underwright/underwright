@@ -21,7 +21,11 @@ async function allEvents(store: IStore) {
   return (await store.listOutboxEvents({ after: 0, limit: 500 })).events;
 }
 
-type Backend = { name: string; open: () => Promise<IStore>; atomicFail: (s: IStore, title: string) => Promise<void> };
+type Backend = {
+  name: string; open: () => Promise<IStore>; atomicFail: (s: IStore, title: string) => Promise<void>;
+  /** gh-352: a second handle on the same store, standing in for another control-plane replica. */
+  peer: () => Promise<IStore>;
+};
 
 const backends: Backend[] = [{
   name: "sqlite",
@@ -30,6 +34,7 @@ const backends: Backend[] = [{
     for (const f of [db, `${db}-wal`, `${db}-shm`]) rmSync(f, { force: true });
     return new SqliteStore(db);
   },
+  peer: async () => new SqliteStore(`/tmp/uw-outbox-${process.pid}.db`),
   atomicFail: async (s, title) => {
     const db = (s as any).db;
     expect(() => db.transaction(() => { (s as SqliteStore).createTask({ title }); throw new Error("boom"); })()).toThrow("boom");
@@ -46,6 +51,7 @@ if (PG_URL) backends.push({
     await (s as any).sql`UPDATE jobs SET status='failed', result='parked by outbox test' WHERE status IN ('queued','running')`;
     return s;
   },
+  peer: async () => PgStore.connect(PG_URL),
   atomicFail: async (s, title) => {
     const sql = (s as any).sql;
     await expect(sql.begin(async (tx: any) => {
@@ -151,6 +157,120 @@ describe.each(backends)("outbox contract ($name)", (backend) => {
     expect(await store.getOutboxDelivery("sub")).toMatchObject(st);
     await store.saveOutboxDelivery({ ...st, cursor: 9, attempts: 0, next_attempt_at: null });
     expect(await store.getOutboxDelivery("sub")).toMatchObject({ cursor: 9, attempts: 0, next_attempt_at: null });
+  });
+});
+
+describe.each(backends)("gh-352 multi-replica delivery ($name)", (backend) => {
+  let store: IStore; let peer: IStore;
+  beforeEach(async () => { process.env.UNDERWRIGHT_POLICY = NO_POLICY; store = await backend.open(); peer = await backend.peer(); });
+  afterEach(async () => { await peer.close(); await store.close(); });
+  const hook = (o: Partial<WebhookSubscriber> = {}): WebhookSubscriber =>
+    ({ id: "hook", url: "http://hook.test/x", events: ["task.created"], secret_env: null, max_attempts: 3, from: "beginning", ...o });
+
+  it("multi-replica-test: two concurrent passes deliver each event exactly once with a monotonic cursor", async () => {
+    for (let i = 0; i < 12; i++) await store.createTask({ title: `replica ${i}` });
+    const expected = (await store.listOutboxEvents({ after: 0, types: ["task.created"], limit: 500 })).events.map(e => e.event_id);
+    const seen: string[] = []; const cursors: number[] = [];
+    const fetchImpl = (async (_u: string, init: any) => {
+      seen.push(init.headers["x-underwright-event-id"]);
+      cursors.push((await store.getOutboxDelivery("hook"))?.cursor ?? 0);
+      await new Promise(r => setTimeout(r, 5));
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch;
+    const skips: string[] = [];
+    for (let round = 0; round < 8 && seen.length < expected.length; round++) {
+      const reps = await Promise.all([
+        deliverWebhooks(store, [hook()], { fetchImpl, owner: "replica-a", batch: 4 }),
+        deliverWebhooks(peer, [hook()], { fetchImpl, owner: "replica-b", batch: 4 }),
+      ]);
+      for (const [r] of reps) if (r.skipped) skips.push(r.reason!);
+    }
+    expect(seen).toEqual(expected);                    // exactly once, in order
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(skips.length).toBeGreaterThan(0);           // the loser of each race backed off
+    expect(skips.every(r => r === "leased")).toBe(true);
+    for (let i = 1; i < cursors.length; i++) expect(cursors[i]).toBeGreaterThanOrEqual(cursors[i - 1]);
+    const st = await store.getOutboxDelivery("hook");
+    expect(st).toMatchObject({ delivered: expected.length, lease_owner: null, lease_until: null });
+  });
+
+  it("subscriber-lease: a live foreign lease is skipped; an expired one is taken over", async () => {
+    await store.createTask({ title: "crashed replica" });
+    const T = new Date("2031-01-01T00:00:00Z").getTime();
+    const iso = (ms: number) => new Date(T + ms).toISOString();
+    const init = { subscriber: "hook", cursor: 0, attempts: 0, next_attempt_at: null, last_status: null, last_error: null, delivered: 0, dead_lettered: 0 };
+    expect(await store.acquireOutboxLease(init, { owner: "crashed", now: iso(0), until: iso(60_000) })).not.toBeNull();
+    const calls: string[] = [];
+    const fetchImpl = (async (_u: string, i: any) => { calls.push(i.headers["x-underwright-event-id"]); return new Response(null, { status: 200 }); }) as unknown as typeof fetch;
+    let [r] = await deliverWebhooks(peer, [hook()], { fetchImpl, owner: "replica-b", now: () => new Date(T + 30_000) });
+    expect(r).toMatchObject({ skipped: true, reason: "leased", delivered: 0 });
+    expect(calls).toHaveLength(0);
+    [r] = await deliverWebhooks(peer, [hook()], { fetchImpl, owner: "replica-b", now: () => new Date(T + 61_000) });
+    expect(r).toMatchObject({ delivered: 1 });
+    expect(r.skipped).toBeUndefined();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("monotonic-cursor: a stale lease holder cannot save, and the cursor never regresses", async () => {
+    const T = new Date("2031-01-01T00:00:00Z").getTime();
+    const iso = (ms: number) => new Date(T + ms).toISOString();
+    const init = { subscriber: "hook", cursor: 5, attempts: 0, next_attempt_at: null, last_status: null, last_error: null, delivered: 0, dead_lettered: 0 };
+    const a = { owner: "replica-a", now: iso(0), until: iso(1_000) };
+    expect(await store.acquireOutboxLease(init, a)).toMatchObject({ cursor: 5, lease_owner: "replica-a" });
+    // replica-b cannot take a live lease
+    expect(await peer.acquireOutboxLease(init, { owner: "replica-b", now: iso(500), until: iso(10_000) })).toBeNull();
+    // the holder can advance but not regress
+    expect(await store.saveOutboxDelivery({ ...init, cursor: 8 }, { ...a, now: iso(100) })).toBe(true);
+    expect(await store.saveOutboxDelivery({ ...init, cursor: 6 }, { ...a, now: iso(200) })).toBe(false);
+    // lease lapses; replica-b takes over and advances
+    const b = { owner: "replica-b", now: iso(5_000), until: iso(10_000) };
+    expect(await peer.acquireOutboxLease(init, b)).toMatchObject({ cursor: 8, lease_owner: "replica-b" });
+    expect(await peer.saveOutboxDelivery({ ...init, cursor: 9 }, b)).toBe(true);
+    // the stale holder's write (even with a higher cursor) is refused
+    expect(await store.saveOutboxDelivery({ ...init, cursor: 50 }, { ...a, now: iso(5_100) })).toBe(false);
+    // an unleased writer cannot overwrite a live lease, nor (once released) regress the cursor
+    expect(await store.saveOutboxDelivery({ ...init, cursor: 50 })).toBe(false);
+    await store.releaseOutboxLease("hook", "replica-a");  // not the holder: no-op
+    expect(await store.getOutboxDelivery("hook")).toMatchObject({ cursor: 9, lease_owner: "replica-b" });
+    await peer.releaseOutboxLease("hook", "replica-b");
+    expect(await store.saveOutboxDelivery({ ...init, cursor: 3 })).toBe(false);
+    expect(await store.getOutboxDelivery("hook")).toMatchObject({ cursor: 9, lease_owner: null });
+  });
+
+  it("lease lost mid-pass: the pass stops without overwriting the new holder's state", async () => {
+    for (let i = 0; i < 3; i++) await store.createTask({ title: `steal ${i}` });
+    const T = new Date("2031-01-01T00:00:00Z").getTime();
+    let clock = T;
+    const fetchImpl = (async () => {
+      // While replica-a's POST is in flight its lease lapses and replica-b takes it.
+      clock += 120_000;
+      const init = { subscriber: "hook", cursor: 0, attempts: 0, next_attempt_at: null, last_status: null, last_error: null, delivered: 0, dead_lettered: 0 };
+      expect(await peer.acquireOutboxLease(init, { owner: "replica-b", now: new Date(clock).toISOString(), until: new Date(clock + 60_000).toISOString() })).not.toBeNull();
+      return new Response(null, { status: 200 });
+    }) as unknown as typeof fetch;
+    const [r] = await deliverWebhooks(store, [hook()], { fetchImpl, owner: "replica-a", now: () => new Date(clock), leaseMs: 60_000 });
+    expect(r).toMatchObject({ lease_lost: true, delivered: 1 });
+    expect(await store.getOutboxDelivery("hook")).toMatchObject({ cursor: 0, lease_owner: "replica-b" });
+  });
+});
+
+describe("gh-352 store-parity: SQLite migration", () => {
+  it("adds lease columns to an existing outbox_deliveries table and keeps its rows usable", async () => {
+    const db = `/tmp/uw-outbox-mig-${process.pid}.db`;
+    for (const f of [db, `${db}-wal`, `${db}-shm`]) rmSync(f, { force: true });
+    let s = new SqliteStore(db);
+    const raw = (s as any).db;
+    raw.exec("ALTER TABLE outbox_deliveries DROP COLUMN lease_owner; ALTER TABLE outbox_deliveries DROP COLUMN lease_until;");
+    raw.prepare("INSERT INTO outbox_deliveries (subscriber, cursor, updated_at) VALUES ('legacy', 4, '2030-01-01T00:00:00Z')").run();
+    raw.exec("PRAGMA user_version = 13;");
+    s.close();
+    s = new SqliteStore(db);
+    try {
+      expect(s.getOutboxDelivery("legacy")).toMatchObject({ cursor: 4, lease_owner: null, lease_until: null });
+      const init = { subscriber: "legacy", cursor: 0, attempts: 0, next_attempt_at: null, last_status: null, last_error: null, delivered: 0, dead_lettered: 0 };
+      const lease = { owner: "r", now: "2031-01-01T00:00:00.000Z", until: "2031-01-01T00:01:00.000Z" };
+      expect(s.acquireOutboxLease(init, lease)).toMatchObject({ cursor: 4, lease_owner: "r" });
+    } finally { s.close(); }
   });
 });
 

@@ -374,7 +374,10 @@ CREATE TABLE IF NOT EXISTS schedule_firings (
 /** gh-326: durable event outbox. One row per canonical lifecycle transition,
  *  written by Store.log() inside the same transaction as the state change.
  *  `id` is the monotonic cursor consumers tail with GET /events?after=<id>;
- *  `outbox_deliveries` holds each webhook subscriber's cursor + retry state. */
+ *  `outbox_deliveries` holds each webhook subscriber's cursor + retry state.
+ *  gh-352: `lease_owner`/`lease_until` are a per-subscriber delivery lease so
+ *  several control-plane replicas on one store never deliver the same
+ *  subscriber concurrently (ISO-8601 text, compared lexically). */
 export const OUTBOX_SCHEMA_SQLITE = `
 CREATE TABLE IF NOT EXISTS outbox_events (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -397,7 +400,9 @@ CREATE TABLE IF NOT EXISTS outbox_deliveries (
   last_error      TEXT,
   delivered       INTEGER NOT NULL DEFAULT 0,
   dead_lettered   INTEGER NOT NULL DEFAULT 0,
-  updated_at      TEXT NOT NULL
+  updated_at      TEXT NOT NULL,
+  lease_owner     TEXT,
+  lease_until     TEXT
 );
 `;
 
@@ -429,7 +434,10 @@ CREATE TABLE IF NOT EXISTS outbox_deliveries (
   last_error      TEXT,
   delivered       INTEGER NOT NULL DEFAULT 0,
   dead_lettered   INTEGER NOT NULL DEFAULT 0,
-  updated_at      TEXT NOT NULL
-
+  updated_at      TEXT NOT NULL,
+  lease_owner     TEXT,
+  lease_until     TEXT
 );
+ALTER TABLE outbox_deliveries ADD COLUMN IF NOT EXISTS lease_owner TEXT;
+ALTER TABLE outbox_deliveries ADD COLUMN IF NOT EXISTS lease_until TEXT;
 `;
