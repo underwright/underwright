@@ -111,6 +111,30 @@ export interface FleetActivity {
   last_at: string | null;
 }
 
+/** gh-316: whether a synced issue was last observed closed ('closed'), seen
+ *  reopened already ('reopened'), or has no recorded close ('unknown'). */
+export type IssueSyncState = "closed" | "reopened" | "unknown";
+
+export interface LinkDefectArgs {
+  /** The defect task. */
+  task_id: string;
+  /** The shipped item the defect was caused by. */
+  target_id: string;
+  /** Trust tier: 'inferred' lands as a suggestion excluded from metrics;
+   *  'human-attested' (default) and 'gh-reference' are counted. */
+  provenance?: "human-attested" | "gh-reference" | "inferred";
+  actor: string;
+  detail?: string;
+}
+
+export interface RecordReopenArgs {
+  task_id: string;
+  actor: string;
+  /** Where the reopen was observed: 'github-sync' | 'github-webhook' | manual. */
+  source?: string;
+  detail?: string;
+}
+
 export interface IStore {
   createNodeEnrollment(a: NodeEnrollmentInput): Awaitable<NodeEnrollment | NodeError>;
   listNodeEnrollments(): Awaitable<any[]>;
@@ -197,6 +221,33 @@ export interface IStore {
   auditLog(limit?: number): Awaitable<any[]>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
   fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
+  // -- gh-316: defect lineage + quality marks --
+  /** Record a quality debit on a task whose synced issue reopened: writes the
+   *  `reopened` audit/outbox event and a quality_marks row attributing the
+   *  debit to the item, its sprint, its curator, and its shipper. */
+  recordReopen(a: RecordReopenArgs): Awaitable<any>;
+  /** Create (or strengthen) a `caused_by` link from a defect to its origin.
+   *  Non-'inferred' provenance confirms the link and writes the defect mark;
+   *  'inferred' lands as a suggestion that metrics ignore until confirmed. */
+  linkDefect(a: LinkDefectArgs): Awaitable<any>;
+  /** Promote a suggested link to confirmed and write its defect mark. */
+  confirmTaskLink(taskId: string, targetId: string, actor: string): Awaitable<any>;
+  /** Dismiss a suggested link — it stays visible but never produces a mark. */
+  rejectTaskLink(taskId: string, targetId: string, actor: string): Awaitable<any>;
+  /** Human triage: flip a mark between 'quality_debit' and 'scope_expansion'
+   *  (a reopened feature for grown requirements is not a defect). */
+  reclassifyMark(markId: string, classification: "quality_debit" | "scope_expansion", actor: string): Awaitable<any>;
+  /** Links on this task in either direction (defect side and origin side). */
+  listTaskLinks(taskId?: string): Awaitable<any[]>;
+  /** Quality marks; filtered to one task when taskId is given. */
+  listQualityMarks(taskId?: string): Awaitable<any[]>;
+  /** Last issue-sync marker for reopen detection (see IssueSyncState). */
+  issueSyncState(taskId: string): Awaitable<IssueSyncState>;
+  /** Seed 'inferred' suggestions for a defect task: done tasks sharing
+   *  ownership paths or the same cluster, closed shortly before filing. */
+  suggestDefectOrigins(taskId: string, actor: string): Awaitable<any>;
+  /** Aggregated quality metrics per sprint/curator/agent for the sprint deck. */
+  qualityReport(): Awaitable<any>;
   /** gh-64: atomically claim one cadence slot for a scheduled activity.
    *  Returns true only for the single caller that inserted the receipt (and
    *  audit-logs `schedule/<name>/fired`); false when the slot already fired. */

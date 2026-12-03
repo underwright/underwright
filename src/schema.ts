@@ -41,6 +41,56 @@ CREATE TABLE IF NOT EXISTS task_dependencies (
 CREATE INDEX IF NOT EXISTS task_dependencies_blocker ON task_dependencies(blocker_id);
 `;
 
+/** gh-316: typed non-blocking relations between tasks. `caused_by` links a
+ *  defect to the shipped work that introduced it. `status` is the trust gate:
+ *  'inferred'-provenance rows land as 'suggested' and are excluded from
+ *  quality metrics until a human/agent confirms them. Portable DDL — no
+ *  engine-specific defaults; timestamps are written by the store. */
+export const TASK_LINKS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS task_links (
+  task_id      TEXT NOT NULL REFERENCES tasks(id),
+  target_id    TEXT NOT NULL REFERENCES tasks(id),
+  type         TEXT NOT NULL CHECK (type IN ('caused_by')),
+  provenance   TEXT NOT NULL CHECK (provenance IN ('human-attested','gh-reference','inferred')),
+  status       TEXT NOT NULL CHECK (status IN ('suggested','confirmed','rejected')),
+  confirmed_by TEXT,
+  confirmed_at TEXT,
+  detail       TEXT NOT NULL DEFAULT '',
+  created_by   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  PRIMARY KEY (task_id, target_id, type)
+);
+CREATE INDEX IF NOT EXISTS task_links_target ON task_links(target_id);
+`;
+
+/** gh-316: the metrics substrate. One row per quality debit against a
+ *  shipped item — a reopen of its synced issue, or a confirmed defect link
+ *  naming it as the origin. Attribution snapshots sprint (cluster), curator
+ *  (spec author) and agent (implementer) at mark time so curator-quality and
+ *  agent-quality stay separate axes. `escaped` = the signal surfaced after
+ *  the origin's last close (post-validation), `closed_at` anchors
+ *  time-to-discovery. 'scope_expansion' rows are reclassified debits —
+ *  recorded, but excluded from defect metrics. */
+export const QUALITY_MARKS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS quality_marks (
+  id             TEXT PRIMARY KEY,
+  task_id        TEXT NOT NULL REFERENCES tasks(id),
+  kind           TEXT NOT NULL CHECK (kind IN ('reopen','defect')),
+  classification TEXT NOT NULL CHECK (classification IN ('quality_debit','scope_expansion')),
+  sprint         TEXT NOT NULL DEFAULT '',
+  curator        TEXT NOT NULL DEFAULT '',
+  agent_id       TEXT NOT NULL DEFAULT '',
+  source_task_id TEXT,
+  closed_at      TEXT,
+  escaped        INTEGER NOT NULL DEFAULT 1,
+  detail         TEXT NOT NULL DEFAULT '',
+  created_by     TEXT NOT NULL,
+  created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS quality_marks_task ON quality_marks(task_id, kind);
+CREATE INDEX IF NOT EXISTS quality_marks_sprint ON quality_marks(sprint, kind);
+`;
+
 export const JOBS_SCHEMA = `
 CREATE TABLE IF NOT EXISTS jobs (
   id           TEXT PRIMARY KEY,
@@ -119,6 +169,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 ${TASK_DEPENDENCIES_SCHEMA}
+
+${TASK_LINKS_SCHEMA}
+
+${QUALITY_MARKS_SCHEMA}
 
 CREATE TABLE IF NOT EXISTS claims (
   task_id        TEXT PRIMARY KEY REFERENCES tasks(id),

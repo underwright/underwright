@@ -15,7 +15,7 @@ import type { Policy } from "./policy.js";
 
 export const OUTBOX_EVENT_TYPES = [
   "task.created", "task.claimed", "task.released", "task.in_review", "task.completed",
-  "task.blocked", "task.unblocked",
+  "task.blocked", "task.unblocked", "task.reopened",
   "job.dispatched", "job.started", "job.finished",
   "evidence.reported", "artifact.posted", "wait.resolved",
 ] as const;
@@ -77,6 +77,7 @@ const TASK_ACTIONS: Record<string, OutboxEventType> = {
   "status:blocked": "task.blocked",
   reconciled: "task.blocked",
   unblocked: "task.unblocked",
+  reopened: "task.reopened",
 };
 const JOB_ACTIONS: Record<string, OutboxEventType> = {
   submitted: "job.dispatched",

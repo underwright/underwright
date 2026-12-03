@@ -19,7 +19,8 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import { buildQualityReport, inferDefectOrigins, DEFECT_PROVENANCES, MARK_CLASSIFICATIONS, type QualityTaskRow, type QualityMarkRow, type TaskLinkRow, type QualityEventRow } from "./quality.js";
+import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow, IssueSyncState, LinkDefectArgs, RecordReopenArgs } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -583,6 +584,8 @@ export class SqliteStore implements IStore {
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'report_evidence': return s.reportEvidence({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
+        // gh-316: the worker's own task is the defect; target_id is the origin.
+        case 'link_defect': return s.linkDefectAtomic({ task_id: w.task_id, target_id: String(args.target_id ?? ""), provenance: args.provenance as LinkDefectArgs["provenance"], actor: w.agent_id, detail: typeof args.detail === "string" ? args.detail : undefined });
         case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined);
         case 'send_message': return s.sendMessage("human", w.agent_id, String(args.body ?? ""), w.task_id);
         default: return nodeError('worker tool denied', 403);
@@ -1396,6 +1399,8 @@ export class SqliteStore implements IStore {
       artifacts: this.listArtifacts(id),
       ledger: this.listLedger(id),
       reviews: this.reviewIds(id),
+      links: this.listTaskLinks(id),
+      quality_marks: this.listQualityMarks(id),
       usage: this.taskUsage(id),
     };
   }
@@ -2390,6 +2395,213 @@ export class SqliteStore implements IStore {
       last_action: last?.action ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // ---------- gh-316: defect lineage + quality marks ----------
+
+  /** Most recent 'completed'/'status:done' audit timestamp for a task —
+   *  the anchor for time-to-discovery and the escaped/caught split. */
+  private lastDoneAt(taskId: string): string | null {
+    const row = this.db.prepare(
+      "SELECT created_at FROM events WHERE entity_type='task' AND entity_id=? AND action IN ('completed','status:done') ORDER BY id DESC LIMIT 1"
+    ).get(taskId) as { created_at?: string } | undefined;
+    return normalizeTimestamp(row?.created_at) ?? null;
+  }
+
+  /** Write the defect mark against the origin task. Attribution snapshots
+   *  sprint=cluster, curator=created_by, agent=implementer at mark time —
+   *  spec quality and execution quality stay separate axes. Idempotent per
+   *  (origin, defect) pair: re-confirming a link never double-debits. */
+  private createDefectMark(targetId: string, defectId: string, actor: string, detail?: string) {
+    const existing = this.db.prepare(
+      "SELECT id FROM quality_marks WHERE kind='defect' AND task_id=? AND source_task_id=?"
+    ).get(targetId, defectId) as { id: string } | undefined;
+    if (existing) return existing;
+    const t = this.db.prepare("SELECT id, cluster, created_by FROM tasks WHERE id=?").get(targetId) as any;
+    if (!t) return null;
+    const defect = this.db.prepare("SELECT created_at FROM tasks WHERE id=?").get(defectId) as any;
+    const closedAt = this.lastDoneAt(targetId);
+    const defectAt = Date.parse(normalizeTimestamp(defect?.created_at) ?? "");
+    const closedMs = closedAt ? Date.parse(closedAt) : NaN;
+    // Escaped = surfaced post-close; a defect found while the origin was
+    // still open (or never closed) was caught in validation.
+    const escaped = Number.isFinite(closedMs) && Number.isFinite(defectAt) && defectAt > closedMs ? 1 : 0;
+    const id = `qm-${randomUUID().slice(0, 8)}`;
+    const agent = this.implementerOf(targetId) ?? "";
+    this.db.prepare(
+      `INSERT INTO quality_marks (id, task_id, kind, classification, sprint, curator, agent_id, source_task_id, closed_at, escaped, detail, created_by, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+    ).run(id, targetId, "defect", "quality_debit", t.cluster ?? "", t.created_by ?? "", agent,
+      defectId, closedAt, escaped, detail ?? "", actor, new Date().toISOString());
+    return { id, task_id: targetId, kind: "defect", classification: "quality_debit", sprint: t.cluster ?? "", curator: t.created_by ?? "", agent_id: agent, source_task_id: defectId, escaped };
+  }
+
+  recordReopen(a: RecordReopenArgs) {
+    return this.db.transaction(() => {
+      const t = this.db.prepare("SELECT id, cluster, created_by FROM tasks WHERE id=?").get(a.task_id) as any;
+      if (!t) return { error: `task ${a.task_id} not found` };
+      const id = `qm-${randomUUID().slice(0, 8)}`;
+      const closedAt = this.lastDoneAt(a.task_id);
+      const agent = this.implementerOf(a.task_id) ?? "";
+      this.db.prepare(
+        `INSERT INTO quality_marks (id, task_id, kind, classification, sprint, curator, agent_id, source_task_id, closed_at, escaped, detail, created_by, created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      ).run(id, a.task_id, "reopen", "quality_debit", t.cluster ?? "", t.created_by ?? "", agent,
+        null, closedAt, 1, a.detail ?? "", a.actor, new Date().toISOString());
+      this.log("task", a.task_id, "reopened", a.actor, {
+        source: a.source ?? "manual", mark_id: id,
+        sprint: t.cluster ?? "", curator: t.created_by ?? "", agent_id: agent,
+      });
+      this.notifyWatchers(a.task_id, `task ${a.task_id} quality debit: issue reopened (${a.source ?? "manual"})`);
+      return { id, task_id: a.task_id, kind: "reopen", classification: "quality_debit" as const, sprint: t.cluster ?? "", curator: t.created_by ?? "", agent_id: agent };
+    }).immediate();
+  }
+
+  linkDefect(a: LinkDefectArgs) {
+    return this.db.transaction(() => this.linkDefectAtomic(a)).immediate();
+  }
+
+  private linkDefectAtomic(a: LinkDefectArgs) {
+    if (!a.task_id || !a.target_id) return { error: "task_id and target_id are required" };
+    if (a.task_id === a.target_id) return { error: "a defect cannot be caused_by itself" };
+    const provenance = a.provenance ?? "human-attested";
+    if (!DEFECT_PROVENANCES.includes(provenance)) return { error: `unknown provenance: ${provenance}` };
+    if (!this.db.prepare("SELECT id FROM tasks WHERE id=?").get(a.task_id)) return { error: `task ${a.task_id} not found` };
+    if (!this.db.prepare("SELECT id FROM tasks WHERE id=?").get(a.target_id)) return { error: `task ${a.target_id} not found` };
+
+    const existing = this.db.prepare(
+      "SELECT * FROM task_links WHERE task_id=? AND target_id=? AND type='caused_by'"
+    ).get(a.task_id, a.target_id) as any;
+    if (existing) {
+      // A human/GitHub attestation upgrades an inferred suggestion.
+      if (existing.status === "suggested" && provenance !== "inferred") {
+        return this.confirmTaskLinkAtomic(a.task_id, a.target_id, a.actor, provenance);
+      }
+      return existing;
+    }
+
+    const status = provenance === "inferred" ? "suggested" : "confirmed";
+    const now = new Date().toISOString();
+    this.db.prepare(
+      `INSERT INTO task_links (task_id, target_id, type, provenance, status, confirmed_by, confirmed_at, detail, created_by, created_at)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`
+    ).run(a.task_id, a.target_id, "caused_by", provenance, status,
+      status === "confirmed" ? a.actor : null, status === "confirmed" ? now : null,
+      a.detail ?? "", a.actor, now);
+    this.log("task", a.task_id, "defect_linked", a.actor, { target_id: a.target_id, provenance, status });
+    const mark = status === "confirmed" ? this.createDefectMark(a.target_id, a.task_id, a.actor, a.detail) : null;
+    return { task_id: a.task_id, target_id: a.target_id, type: "caused_by", provenance, status, ...(mark ? { mark_id: mark.id } : {}) };
+  }
+
+  confirmTaskLink(taskId: string, targetId: string, actor: string) {
+    return this.db.transaction(() => this.confirmTaskLinkAtomic(taskId, targetId, actor)).immediate();
+  }
+
+  private confirmTaskLinkAtomic(taskId: string, targetId: string, actor: string, provenance?: string) {
+    const link = this.db.prepare(
+      "SELECT * FROM task_links WHERE task_id=? AND target_id=? AND type='caused_by'"
+    ).get(taskId, targetId) as any;
+    if (!link) return { error: `no caused_by link ${taskId} → ${targetId}` };
+    if (link.status === "confirmed") return link;
+    if (link.status === "rejected") return { error: `link ${taskId} → ${targetId} was rejected` };
+    const now = new Date().toISOString();
+    this.db.prepare(
+      "UPDATE task_links SET status='confirmed', provenance=COALESCE(?, provenance), confirmed_by=?, confirmed_at=? WHERE task_id=? AND target_id=? AND type='caused_by'"
+    ).run(provenance ?? null, actor, now, taskId, targetId);
+    this.log("task", taskId, "defect_link_confirmed", actor, { target_id: targetId });
+    const mark = this.createDefectMark(targetId, taskId, actor, link.detail);
+    return { task_id: taskId, target_id: targetId, type: "caused_by", status: "confirmed", confirmed_by: actor, confirmed_at: now, ...(mark ? { mark_id: mark.id } : {}) };
+  }
+
+  rejectTaskLink(taskId: string, targetId: string, actor: string) {
+    return this.db.transaction(() => {
+      const link = this.db.prepare(
+        "SELECT * FROM task_links WHERE task_id=? AND target_id=? AND type='caused_by'"
+      ).get(taskId, targetId) as any;
+      if (!link) return { error: `no caused_by link ${taskId} → ${targetId}` };
+      if (link.status === "rejected") return link;
+      this.db.prepare(
+        "UPDATE task_links SET status='rejected', confirmed_by=?, confirmed_at=? WHERE task_id=? AND target_id=? AND type='caused_by'"
+      ).run(actor, new Date().toISOString(), taskId, targetId);
+      // A rejected attestation was wrongly counted — pull its mark back out.
+      this.db.prepare("DELETE FROM quality_marks WHERE kind='defect' AND task_id=? AND source_task_id=?").run(targetId, taskId);
+      this.log("task", taskId, "defect_link_rejected", actor, { target_id: targetId });
+      return { task_id: taskId, target_id: targetId, type: "caused_by", status: "rejected" };
+    }).immediate();
+  }
+
+  reclassifyMark(markId: string, classification: "quality_debit" | "scope_expansion", actor: string) {
+    if (!MARK_CLASSIFICATIONS.includes(classification)) return { error: `unknown classification: ${classification}` };
+    return this.db.transaction(() => {
+      const mark = this.db.prepare("SELECT * FROM quality_marks WHERE id=?").get(markId) as any;
+      if (!mark) return { error: `quality mark ${markId} not found` };
+      if (mark.classification !== classification) {
+        this.db.prepare("UPDATE quality_marks SET classification=? WHERE id=?").run(classification, markId);
+        this.log("task", mark.task_id, "mark_reclassified", actor, { mark_id: markId, from: mark.classification, to: classification });
+      }
+      return { ...mark, classification };
+    }).immediate();
+  }
+
+  listTaskLinks(taskId?: string) {
+    return taskId
+      ? this.db.prepare("SELECT * FROM task_links WHERE task_id=? OR target_id=? ORDER BY created_at").all(taskId, taskId)
+      : this.db.prepare("SELECT * FROM task_links ORDER BY created_at").all();
+  }
+
+  listQualityMarks(taskId?: string) {
+    return taskId
+      ? this.db.prepare("SELECT * FROM quality_marks WHERE task_id=? ORDER BY created_at").all(taskId)
+      : this.db.prepare("SELECT * FROM quality_marks ORDER BY created_at").all();
+  }
+
+  issueSyncState(taskId: string): IssueSyncState {
+    const row = this.db.prepare(
+      `SELECT action FROM events WHERE entity_type='task' AND entity_id=?
+       AND (action IN ('issue_closed','reopened')
+         OR (action='status:done' AND actor IN ('github-sync','github-webhook')))
+       ORDER BY id DESC LIMIT 1`
+    ).get(taskId) as { action?: string } | undefined;
+    if (!row?.action) return "unknown";
+    return row.action === "reopened" ? "reopened" : "closed";
+  }
+
+  suggestDefectOrigins(taskId: string, actor: string) {
+    return this.db.transaction(() => {
+      const defect = this.db.prepare("SELECT id, status, cluster, ownership, created_at FROM tasks WHERE id=?").get(taskId) as any;
+      if (!defect) return { error: `task ${taskId} not found` };
+      const candidates = this.db.prepare("SELECT id, status, cluster, ownership, created_at FROM tasks WHERE status='done'").all() as any[];
+      const closedAt = new Map<string, number>();
+      for (const row of this.db.prepare(
+        "SELECT entity_id, created_at FROM events WHERE entity_type='task' AND action IN ('completed','status:done') ORDER BY id"
+      ).all() as any[]) {
+        const ms = Date.parse(normalizeTimestamp(row.created_at) ?? "");
+        if (Number.isFinite(ms)) closedAt.set(row.entity_id, ms);
+      }
+      const targets = inferDefectOrigins(defect, candidates, closedAt);
+      const suggested: string[] = [];
+      for (const targetId of targets) {
+        const r = this.linkDefectAtomic({
+          task_id: taskId, target_id: targetId, provenance: "inferred", actor,
+          detail: "inferred: shared ownership paths or cluster, closed near filing",
+        }) as any;
+        if (!r?.error && r?.status === "suggested") suggested.push(targetId);
+      }
+      return { suggested };
+    }).immediate();
+  }
+
+  qualityReport() {
+    const tasks = this.db.prepare("SELECT id, status, cluster, created_by, created_at FROM tasks").all() as QualityTaskRow[];
+    const events = this.db.prepare(
+      "SELECT entity_id, action, actor, created_at FROM events WHERE entity_type='task' AND action IN ('completed','status:done','claimed')"
+    ).all() as QualityEventRow[];
+    return buildQualityReport({
+      tasks,
+      marks: this.listQualityMarks() as QualityMarkRow[],
+      links: this.listTaskLinks() as TaskLinkRow[],
+      events,
+    });
   }
 
   close() {

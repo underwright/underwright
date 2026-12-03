@@ -20,6 +20,7 @@ import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv }
 import { initTelemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
+import { renderQualitySection } from "./quality.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
@@ -231,6 +232,37 @@ Rules of engagement:
       content: z.string(),
     })).optional().describe("inline Spec Kit markdown documents"),
   }, async (a) => text(await store.importSpecKit(a)));
+
+  server.tool("link_defect", "Attest that a defect task was caused by previously shipped work (caused_by link). Human/agent attestation is the gold standard — it confirms the link and debits the origin's quality record. Use provenance 'inferred' only for machine hints, which stay uncounted until confirmed.", {
+    task_id: z.string().describe("the defect task"),
+    target_id: z.string().describe("the originating (shipped) task that caused the defect"),
+    agent_id: z.string(),
+    provenance: z.enum(["human-attested", "gh-reference", "inferred"]).optional()
+      .describe("trust tier; default human-attested. 'inferred' lands as a suggestion excluded from metrics"),
+    detail: z.string().max(2000).optional(),
+  }, async (a) => text(await store.linkDefect({ ...a, actor: a.agent_id })));
+
+  server.tool("confirm_task_link", "Promote a suggested (inferred) caused_by link to confirmed — it then counts in defect-injection metrics.", {
+    task_id: z.string(), target_id: z.string(), agent_id: z.string(),
+  }, async (a) => text(await store.confirmTaskLink(a.task_id, a.target_id, a.agent_id)));
+
+  server.tool("reject_task_link", "Dismiss a caused_by link suggestion — stays visible but never produces a quality debit.", {
+    task_id: z.string(), target_id: z.string(), agent_id: z.string(),
+  }, async (a) => text(await store.rejectTaskLink(a.task_id, a.target_id, a.agent_id)));
+
+  server.tool("reclassify_mark", "Human triage: reclassify a quality mark — 'scope_expansion' (reopened for grown requirements, not a defect) removes it from defect metrics; 'quality_debit' restores it.", {
+    mark_id: z.string(),
+    classification: z.enum(["quality_debit", "scope_expansion"]),
+    agent_id: z.string(),
+  }, async (a) => text(await store.reclassifyMark(a.mark_id, a.classification, a.agent_id)));
+
+  server.tool("quality_report", "Quality-over-time metrics: per-sprint defect injection rate, reopen rate by sprint/curator/agent (separate axes), time-to-discovery, escape analysis, and unconfirmed inferred links (excluded). Feeds the sprint deck quality section.", {
+    sprint: z.string().optional().describe("limit the sprint-scoped rows; trend always spans all sprints"),
+    format: z.enum(["json", "markdown"]).optional().describe("markdown renders the sprint-deck quality section"),
+  }, async (a) => {
+    const report = await store.qualityReport();
+    return text(a.format === "markdown" ? renderQualitySection(report, { sprint: a.sprint }) : report);
+  });
 
   server.tool("search_context", "Search shared knowledge: helpers, specs, handoffs, prior decisions. Call before writing new shared code.", {
     query: z.string(),

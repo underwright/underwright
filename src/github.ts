@@ -1,5 +1,6 @@
 import { execSync } from "node:child_process";
 import type { CreateTaskArgs, IStore, TaskStatus } from "./istore.js";
+import { defectRefsIn } from "./quality.js";
 import {
   getAutoMergePolicy,
   getGithubLabelRule,
@@ -101,7 +102,40 @@ export async function syncIssues(
     ...(await runner(`issue list --repo ${repo} --state open --limit 2000 --json ${fields}`) as Issue[]),
     ...(await runner(`issue list --repo ${repo} --state closed --limit 1000 --json ${fields}`) as Issue[]),
   ];
-  const out = { imported: 0, updated: [] as string[], closed_tasks: [] as string[], closed_issues: [] as number[], skipped: 0 };
+  const out = { imported: 0, updated: [] as string[], closed_tasks: [] as string[], closed_issues: [] as number[], reopened_tasks: [] as string[], skipped: 0 };
+
+  /** A done task whose issue reads OPEN is a real reopen only when the issue
+   *  was previously observed closed (issue_closed / status:done-by-sync
+   *  marker). Otherwise the task won the race and the issue gets its first
+   *  close — which we record so the *next* open state is detectable. */
+  const reconcileDoneTask = async (taskId: string, issue: Issue): Promise<void> => {
+    if ((await store.issueSyncState(taskId)) === "closed") {
+      await store.recordReopen({
+        task_id: taskId, actor, source: "github-sync",
+        detail: `issue #${issue.number} reopened (${issue.url})`,
+      });
+      await store.setTaskStatus(taskId, "open", actor);
+      out.reopened_tasks.push(taskId);
+    } else {
+      await runner(`issue close ${issue.number} --repo ${repo} --comment "Completed via underwright evidence gate."`);
+      await store.log("task", taskId, "issue_closed", actor, { issue: issue.number, repo });
+      out.closed_issues.push(issue.number);
+    }
+  };
+
+  /** "introduced by #123"-style cross-references become gh-reference
+   *  (medium-confidence, counted) caused_by links when the target exists. */
+  const linkDefectRefs = async (taskId: string, body: string | null | undefined): Promise<void> => {
+    for (const ref of defectRefsIn(body)) {
+      if (ref.targetId === taskId) continue;
+      if (await store.getTask(ref.targetId)) {
+        await store.linkDefect({
+          task_id: taskId, target_id: ref.targetId, provenance: "gh-reference",
+          actor, detail: `parsed "${ref.match}" from issue body`,
+        });
+      }
+    }
+  };
 
   for (const issue of issues) {
     // Marker link: "uw:<task-id>" in the body binds the issue to an existing
@@ -115,9 +149,9 @@ export async function syncIssues(
           await store.setTaskStatus(marker, "done", actor);
           out.closed_tasks.push(marker);
         } else if (task.status === "done" && issue.state === "OPEN") {
-          await runner(`issue close ${issue.number} --repo ${repo} --comment "Completed via underwright evidence gate."`);
-          out.closed_issues.push(issue.number);
+          await reconcileDoneTask(marker, issue);
         }
+        await linkDefectRefs(marker, issue.body);
         out.skipped++;
         continue;
       }
@@ -140,6 +174,9 @@ export async function syncIssues(
         ...(mapped.cluster ? { cluster: mapped.cluster } : {}),
         created_by: actor,
       });
+      await linkDefectRefs(id, issue.body);
+      // Inference only ever lands suggestions — never auto-links, never marks.
+      if (mapped.type === "bug") await store.suggestDefectOrigins(id, actor);
       out.imported++;
       continue;
     }
@@ -158,14 +195,14 @@ export async function syncIssues(
       out.updated.push(id);
     }
 
-    // Reconcile: issue closed → task done; task done → close issue.
+    // Reconcile: issue closed → task done; task done → reopen or close issue.
     if (issue.state === "CLOSED" && task.status !== "done") {
       await store.setTaskStatus(id, "done", actor);
       out.closed_tasks.push(id);
     } else if (task.status === "done" && issue.state === "OPEN") {
-      await runner(`issue close ${issue.number} --repo ${repo} --comment "Completed via underwright evidence gate."`);
-      out.closed_issues.push(issue.number);
+      await reconcileDoneTask(id, issue);
     }
+    await linkDefectRefs(id, issue.body);
   }
   return out;
 }

@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, TASK_LINKS_SCHEMA, QUALITY_MARKS_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -20,7 +20,8 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow, IssueSyncState, LinkDefectArgs, RecordReopenArgs } from "./istore.js";
+import { buildQualityReport, inferDefectOrigins, DEFECT_PROVENANCES, MARK_CLASSIFICATIONS, type QualityTaskRow, type QualityMarkRow, type TaskLinkRow, type QualityEventRow } from "./quality.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -71,6 +72,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ${TASK_DEPENDENCIES_SCHEMA}
+${TASK_LINKS_SCHEMA}
+${QUALITY_MARKS_SCHEMA}
 CREATE TABLE IF NOT EXISTS claims (
   task_id       TEXT PRIMARY KEY REFERENCES tasks(id),
   agent_id      TEXT NOT NULL,
@@ -557,6 +560,8 @@ export class PgStore implements IStore {
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'report_evidence': return s.reportEvidence({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
+        // gh-316: the worker's own task is the defect; target_id is the origin.
+        case 'link_defect': return s.linkDefectAtomic({ task_id: w.task_id, target_id: String(args.target_id ?? ""), provenance: args.provenance as LinkDefectArgs["provenance"], actor: w.agent_id, detail: typeof args.detail === "string" ? args.detail : undefined });
         case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined);
         case 'send_message': return s.sendMessage("human", w.agent_id, String(args.body ?? ""), w.task_id);
         default: return nodeError('worker tool denied', 403);
@@ -1232,6 +1237,7 @@ export class PgStore implements IStore {
     return {
       ...t, ac_ids: jsonbArray(t.ac_ids), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
       artifacts: await this.listArtifacts(id), ledger: await this.listLedger(id), reviews: await this.reviewIds(id),
+      links: await this.listTaskLinks(id), quality_marks: await this.listQualityMarks(id),
       usage: await this.taskUsage(id),
     };
   }
@@ -2243,6 +2249,194 @@ export class PgStore implements IStore {
       last_action: (last?.action as FleetActivity["last_action"]) ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // ---------- gh-316: defect lineage + quality marks ----------
+
+  /** Most recent 'completed'/'status:done' audit timestamp for a task. */
+  private async lastDoneAt(taskId: string): Promise<string | null> {
+    const [row] = await this.sql<{ created_at: unknown }[]>`
+      SELECT created_at FROM events WHERE entity_type='task' AND entity_id=${taskId}
+      AND action IN ('completed','status:done') ORDER BY id DESC LIMIT 1`;
+    return normalizeTimestamp(row?.created_at) ?? null;
+  }
+
+  /** Write the defect mark against the origin task (see SqliteStore). */
+  private async createDefectMark(targetId: string, defectId: string, actor: string, detail?: string) {
+    const [existing] = await this.sql<{ id: string }[]>`
+      SELECT id FROM quality_marks WHERE kind='defect' AND task_id=${targetId} AND source_task_id=${defectId}`;
+    if (existing) return existing;
+    const [t] = await this.sql<any[]>`SELECT id, cluster, created_by FROM tasks WHERE id=${targetId}`;
+    if (!t) return null;
+    const [defect] = await this.sql<any[]>`SELECT created_at FROM tasks WHERE id=${defectId}`;
+    const closedAt = await this.lastDoneAt(targetId);
+    const defectAt = Date.parse(normalizeTimestamp(defect?.created_at) ?? "");
+    const closedMs = closedAt ? Date.parse(closedAt) : NaN;
+    const escaped = Number.isFinite(closedMs) && Number.isFinite(defectAt) && defectAt > closedMs ? 1 : 0;
+    const id = `qm-${randomUUID().slice(0, 8)}`;
+    const agent = (await this.implementerOf(targetId)) ?? "";
+    await this.sql`INSERT INTO quality_marks (id, task_id, kind, classification, sprint, curator, agent_id, source_task_id, closed_at, escaped, detail, created_by, created_at)
+      VALUES (${id},${targetId},'defect','quality_debit',${t.cluster ?? ""},${t.created_by ?? ""},${agent},
+        ${defectId},${closedAt},${escaped},${detail ?? ""},${actor},${new Date().toISOString()})`;
+    return { id, task_id: targetId, kind: "defect", classification: "quality_debit", sprint: t.cluster ?? "", curator: t.created_by ?? "", agent_id: agent, source_task_id: defectId, escaped };
+  }
+
+  async recordReopen(a: RecordReopenArgs) {
+    return this.atomic(async (s) => {
+      const [t] = await s.sql<any[]>`SELECT id, cluster, created_by FROM tasks WHERE id=${a.task_id}`;
+      if (!t) return { error: `task ${a.task_id} not found` };
+      const id = `qm-${randomUUID().slice(0, 8)}`;
+      const closedAt = await s.lastDoneAt(a.task_id);
+      const agent = (await s.implementerOf(a.task_id)) ?? "";
+      await s.sql`INSERT INTO quality_marks (id, task_id, kind, classification, sprint, curator, agent_id, source_task_id, closed_at, escaped, detail, created_by, created_at)
+        VALUES (${id},${a.task_id},'reopen','quality_debit',${t.cluster ?? ""},${t.created_by ?? ""},${agent},
+          ${null},${closedAt},${1},${a.detail ?? ""},${a.actor},${new Date().toISOString()})`;
+      await s.log("task", a.task_id, "reopened", a.actor, {
+        source: a.source ?? "manual", mark_id: id,
+        sprint: t.cluster ?? "", curator: t.created_by ?? "", agent_id: agent,
+      });
+      await s.notifyWatchers(a.task_id, `task ${a.task_id} quality debit: issue reopened (${a.source ?? "manual"})`);
+      return { id, task_id: a.task_id, kind: "reopen", classification: "quality_debit" as const, sprint: t.cluster ?? "", curator: t.created_by ?? "", agent_id: agent };
+    });
+  }
+
+  async linkDefect(a: LinkDefectArgs) {
+    return this.atomic(s => s.linkDefectAtomic(a));
+  }
+
+  private async linkDefectAtomic(a: LinkDefectArgs) {
+    if (!a.task_id || !a.target_id) return { error: "task_id and target_id are required" };
+    if (a.task_id === a.target_id) return { error: "a defect cannot be caused_by itself" };
+    const provenance = a.provenance ?? "human-attested";
+    if (!DEFECT_PROVENANCES.includes(provenance)) return { error: `unknown provenance: ${provenance}` };
+    const [defect] = await this.sql`SELECT id FROM tasks WHERE id=${a.task_id}`;
+    if (!defect) return { error: `task ${a.task_id} not found` };
+    const [target] = await this.sql`SELECT id FROM tasks WHERE id=${a.target_id}`;
+    if (!target) return { error: `task ${a.target_id} not found` };
+
+    const [existing] = await this.sql<any[]>`
+      SELECT * FROM task_links WHERE task_id=${a.task_id} AND target_id=${a.target_id} AND type='caused_by'`;
+    if (existing) {
+      if (existing.status === "suggested" && provenance !== "inferred") {
+        return this.confirmTaskLinkAtomic(a.task_id, a.target_id, a.actor, provenance);
+      }
+      return existing;
+    }
+
+    const status = provenance === "inferred" ? "suggested" : "confirmed";
+    const now = new Date().toISOString();
+    await this.sql`INSERT INTO task_links (task_id, target_id, type, provenance, status, confirmed_by, confirmed_at, detail, created_by, created_at)
+      VALUES (${a.task_id},${a.target_id},'caused_by',${provenance},${status},
+        ${status === "confirmed" ? a.actor : null},${status === "confirmed" ? now : null},
+        ${a.detail ?? ""},${a.actor},${now})`;
+    await this.log("task", a.task_id, "defect_linked", a.actor, { target_id: a.target_id, provenance, status });
+    const mark = status === "confirmed" ? await this.createDefectMark(a.target_id, a.task_id, a.actor, a.detail) : null;
+    return { task_id: a.task_id, target_id: a.target_id, type: "caused_by", provenance, status, ...(mark ? { mark_id: mark.id } : {}) };
+  }
+
+  async confirmTaskLink(taskId: string, targetId: string, actor: string) {
+    return this.atomic(s => s.confirmTaskLinkAtomic(taskId, targetId, actor));
+  }
+
+  private async confirmTaskLinkAtomic(taskId: string, targetId: string, actor: string, provenance?: string) {
+    const [link] = await this.sql<any[]>`
+      SELECT * FROM task_links WHERE task_id=${taskId} AND target_id=${targetId} AND type='caused_by'`;
+    if (!link) return { error: `no caused_by link ${taskId} → ${targetId}` };
+    if (link.status === "confirmed") return link;
+    if (link.status === "rejected") return { error: `link ${taskId} → ${targetId} was rejected` };
+    const now = new Date().toISOString();
+    await this.sql`UPDATE task_links SET status='confirmed', provenance=COALESCE(${provenance ?? null}, provenance),
+      confirmed_by=${actor}, confirmed_at=${now}
+      WHERE task_id=${taskId} AND target_id=${targetId} AND type='caused_by'`;
+    await this.log("task", taskId, "defect_link_confirmed", actor, { target_id: targetId });
+    const mark = await this.createDefectMark(targetId, taskId, actor, link.detail);
+    return { task_id: taskId, target_id: targetId, type: "caused_by", status: "confirmed", confirmed_by: actor, confirmed_at: now, ...(mark ? { mark_id: mark.id } : {}) };
+  }
+
+  async rejectTaskLink(taskId: string, targetId: string, actor: string) {
+    return this.atomic(async (s) => {
+      const [link] = await s.sql<any[]>`
+        SELECT * FROM task_links WHERE task_id=${taskId} AND target_id=${targetId} AND type='caused_by'`;
+      if (!link) return { error: `no caused_by link ${taskId} → ${targetId}` };
+      if (link.status === "rejected") return link;
+      await s.sql`UPDATE task_links SET status='rejected', confirmed_by=${actor}, confirmed_at=${new Date().toISOString()}
+        WHERE task_id=${taskId} AND target_id=${targetId} AND type='caused_by'`;
+      await s.sql`DELETE FROM quality_marks WHERE kind='defect' AND task_id=${targetId} AND source_task_id=${taskId}`;
+      await s.log("task", taskId, "defect_link_rejected", actor, { target_id: targetId });
+      return { task_id: taskId, target_id: targetId, type: "caused_by", status: "rejected" };
+    });
+  }
+
+  async reclassifyMark(markId: string, classification: "quality_debit" | "scope_expansion", actor: string) {
+    if (!MARK_CLASSIFICATIONS.includes(classification)) return { error: `unknown classification: ${classification}` };
+    return this.atomic(async (s) => {
+      const [mark] = await s.sql<any[]>`SELECT * FROM quality_marks WHERE id=${markId}`;
+      if (!mark) return { error: `quality mark ${markId} not found` };
+      if (mark.classification !== classification) {
+        await s.sql`UPDATE quality_marks SET classification=${classification} WHERE id=${markId}`;
+        await s.log("task", mark.task_id, "mark_reclassified", actor, { mark_id: markId, from: mark.classification, to: classification });
+      }
+      return { ...mark, classification };
+    });
+  }
+
+  async listTaskLinks(taskId?: string) {
+    return taskId
+      ? this.sql`SELECT * FROM task_links WHERE task_id=${taskId} OR target_id=${taskId} ORDER BY created_at`
+      : this.sql`SELECT * FROM task_links ORDER BY created_at`;
+  }
+
+  async listQualityMarks(taskId?: string) {
+    return taskId
+      ? this.sql`SELECT * FROM quality_marks WHERE task_id=${taskId} ORDER BY created_at`
+      : this.sql`SELECT * FROM quality_marks ORDER BY created_at`;
+  }
+
+  async issueSyncState(taskId: string): Promise<IssueSyncState> {
+    const [row] = await this.sql<{ action?: string }[]>`
+      SELECT action FROM events WHERE entity_type='task' AND entity_id=${taskId}
+      AND (action IN ('issue_closed','reopened')
+        OR (action='status:done' AND actor IN ('github-sync','github-webhook')))
+      ORDER BY id DESC LIMIT 1`;
+    if (!row?.action) return "unknown";
+    return row.action === "reopened" ? "reopened" : "closed";
+  }
+
+  async suggestDefectOrigins(taskId: string, actor: string) {
+    return this.atomic(async (s) => {
+      const [defect] = await s.sql<any[]>`SELECT id, status, cluster, ownership, created_at FROM tasks WHERE id=${taskId}`;
+      if (!defect) return { error: `task ${taskId} not found` };
+      const candidates = await s.sql<any[]>`SELECT id, status, cluster, ownership, created_at FROM tasks WHERE status='done'`;
+      const closedAt = new Map<string, number>();
+      for (const row of await s.sql<any[]>`
+        SELECT entity_id, created_at FROM events WHERE entity_type='task' AND action IN ('completed','status:done') ORDER BY id`) {
+        const ms = Date.parse(normalizeTimestamp(row.created_at) ?? "");
+        if (Number.isFinite(ms)) closedAt.set(row.entity_id, ms);
+      }
+      const targets = inferDefectOrigins(defect, candidates, closedAt);
+      const suggested: string[] = [];
+      for (const targetId of targets) {
+        const r = await s.linkDefectAtomic({
+          task_id: taskId, target_id: targetId, provenance: "inferred", actor,
+          detail: "inferred: shared ownership paths or cluster, closed near filing",
+        }) as any;
+        if (!r?.error && r?.status === "suggested") suggested.push(targetId);
+      }
+      return { suggested };
+    });
+  }
+
+  async qualityReport() {
+    const tasks = await this.sql<QualityTaskRow[]>`SELECT id, status, cluster, created_by, created_at FROM tasks`;
+    const events = await this.sql<QualityEventRow[]>`
+      SELECT entity_id, action, actor, created_at FROM events
+      WHERE entity_type='task' AND action IN ('completed','status:done','claimed')`;
+    return buildQualityReport({
+      tasks,
+      marks: await this.listQualityMarks() as unknown as QualityMarkRow[],
+      links: await this.listTaskLinks() as unknown as TaskLinkRow[],
+      events,
+    });
   }
 
   async close() {
