@@ -40,6 +40,7 @@ export const NATIVE_ARGS: Record<string, string[]> = {
   cursor: ["-p", "--force"],
   copilot: ["-p", "--allow-all-tools"],
   devin: ["-p"],
+  "command-code": ["-p", "--yolo"],
 };
 
 /** Per native harness: does this argv let the CLI use tools unattended? */
@@ -49,8 +50,9 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
       || a.some((x, i) => x === "--permission-mode" && a[i + 1] === "bypassPermissions"),
     hint: "--dangerously-skip-permissions",
   },
-  cursor: { ok: (a) => a.some((x) => x === "--force" || x === "-f" || x === "--yolo"), hint: "--force" },
+  cursor: { ok: (a) => a.some((x) => x === "--force" || x === "-f" || x === "--yolo" || x === "--trust"), hint: "--force" },
   copilot: { ok: (a) => a.some((x) => x === "--allow-all-tools" || x === "--allow-all" || x === "--yolo"), hint: "--allow-all-tools" },
+  "command-code": { ok: (a) => a.some((x) => x === "-p" && (x === "--yolo")), hint: "-p --yolo" },
 };
 
 /** True when the harness entry invokes the vendor CLI directly (not via omni). */

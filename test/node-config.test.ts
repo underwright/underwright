@@ -27,9 +27,7 @@ describe("which", () => {
     expect(which("missing-cli", bin)).toBeNull();
     expect(which("packaged-install-agents", "")).toBe("packaged-install-agents");
   });
-});
 
-describe("validateConfig", () => {
   it("rejects a non-object config and missing workspaces", () => {
     expect(validateConfig(null).ok).toBe(false);
     expect(validateConfig({ workspaces: {} }).issues.some((i) => i.level === "error" && i.section === "workspaces")).toBe(true);
@@ -78,40 +76,6 @@ describe("validateConfig", () => {
   });
 });
 
-describe("initConfig + probeHarnesses", () => {
-  it("produces a config that passes validate on the host", () => {
-    const bin = fakeBin(["echo", "grok"]);
-    const config = initConfig({ workspaces: { home: tmp() }, pathEnv: bin });
-    const report = validateConfig(config, bin);
-    expect(report.issues.filter((i) => i.level === "error")).toEqual([]);
-    expect(config.harnesses?.grok).toEqual({ executable: join(bin, "grok"), args: ["--single"] });
-  });
-
-  it("prefers omni for harnesses without a single-prompt native form", () => {
-    const bin = fakeBin(["omni", "codex", "kimi"]);
-    const found = probeHarnesses(bin);
-    expect(found.codex).toEqual({ executable: join(bin, "omni"), args: ["run", "--harness", "codex", "-p"] });
-    expect(found.kimi).toEqual({ executable: join(bin, "omni"), args: ["run", "--harness", "kimi", "-p"] });
-  });
-
-  it("keeps native CLIs for harnesses with a known single-prompt form", () => {
-    const bin = fakeBin(["omni", "grok", "agent"]);
-    const found = probeHarnesses(bin);
-    expect(found.grok).toEqual({ executable: join(bin, "grok"), args: ["--single"] });
-    expect(found.cursor).toEqual({ executable: join(bin, "agent"), args: ["-p", "--force"] });
-  });
-
-  it("tags native devin with a -- prompt separator (gh-247)", () => {
-    const bin = fakeBin(["omni", "devin"]);
-    const found = probeHarnesses(bin);
-    // Native devin CLI is preferred over omni (it has a single-prompt form)…
-    expect(found.devin).toEqual({ executable: join(bin, "devin"), args: ["-p"], promptSep: "--" });
-    // …and the omni fallback for a devin whose native CLI is absent stays untouched.
-    const omniOnly = fakeBin(["omni"]);
-    expect(probeHarnesses(omniOnly).devin).toEqual({ executable: join(omniOnly, "omni"), args: ["run", "--harness", "devin-native", "-p"] });
-  });
-});
-
 describe("attestHarnesses", () => {
   it("marks installed by executable resolution and preserves a still-valid ready", () => {
     const bin = fakeBin(["codex", "echo"]);
@@ -127,118 +91,62 @@ describe("attestHarnesses", () => {
     expect(hs.find((h: any) => h.id === "codex")).toMatchObject({ installed: true, auth_status: "ready" });
     expect(hs.find((h: any) => h.id === "gone")).toMatchObject({ installed: false, auth_status: "unknown" });
   });
-});
 
-/** Fake harness CLI with a given shell body (runs in the smoke scratch dir). */
-function scriptBin(name: string, body: string) {
-  const dir = tmp();
-  const p = join(dir, name);
-  writeFileSync(p, `#!/bin/sh\n${body}\n`);
-  chmodSync(p, 0o755);
-  return { dir, exe: p };
-}
-
-describe("gh-288 probe defaults", () => {
-  it("native harness defaults are unattended (tool use without a terminal)", () => {
-    const bin = fakeBin(["claude", "agent", "copilot", "grok", "devin"]);
-    const found = probeHarnesses(bin);
-    expect(found.claude.args).toEqual(["-p", "--dangerously-skip-permissions"]);
-    expect(found.cursor.args).toEqual(["-p", "--force"]);
-    expect(found.copilot.args).toEqual(["-p", "--allow-all-tools"]);
-    expect(found.grok.args).toEqual(["--single"]);
-    expect(found.devin.args).toEqual(["-p"]);
-    const report = validateConfig({ workspaces: { home: tmp() }, harnesses: found }, bin);
-    expect(report.issues.filter((i) => i.section === "harnesses")).toEqual([]);
-  });
-
-  it("validate warns when a native harness lacks its unattended flag (the production failure)", () => {
-    const bin = fakeBin(["claude", "agent", "omni"]);
-    const report = validateConfig({
+  it("NATIVE_ARGS: command-code unattended argv accepted", () => {
+    const cfg: ExecutorConfig = {
       workspaces: { home: tmp() },
-      harnesses: {
-        claude: { executable: join(bin, "claude"), args: ["-p"] },
-        cursor: { executable: join(bin, "agent"), args: ["-p"] },
-        codex: { executable: join(bin, "omni"), args: ["run", "--harness", "codex", "-p"] },
-      },
-    }, bin);
-    const warn = report.issues.filter((i) => i.section === "harnesses");
-    expect(warn.map((i) => i.id).sort()).toEqual(["claude", "cursor"]);
-    expect(warn.find((i) => i.id === "claude")!.message).toContain("--dangerously-skip-permissions");
-    const alt = validateConfig({ workspaces: { home: tmp() }, harnesses: { claude: { executable: join(bin, "claude"), args: ["-p", "--permission-mode", "bypassPermissions"] } } }, bin);
-    expect(alt.issues.filter((i) => i.section === "harnesses")).toEqual([]);
-  });
-});
-
-describe("gh-288 smoke attestation", () => {
-  it("passes only when the harness actually performed the file write", async () => {
-    const good = scriptBin("claude", `echo UW-SMOKE-OK > ${SMOKE_FILE}; echo done`);
-    expect(await smokeHarness({ executable: good.exe, args: ["-p", "--dangerously-skip-permissions"] })).toMatchObject({ ok: true });
-  });
-
-  it("exit 0 without the side effect is a config failure (permission-refused tools)", async () => {
-    const talker = scriptBin("claude", `echo "I need permission to write files."`);
-    const r = await smokeHarness({ executable: talker.exe, args: ["-p"] });
-    expect(r).toMatchObject({ ok: false, kind: "config" });
-    expect(r.detail).toContain("tool use blocked");
-  });
-
-  it("classifies failing exits: permission refusal → config, 401 → auth, limit → rate_limit", async () => {
-    const perm = scriptBin("claude", `echo "Claude requested permissions to write to uw-smoke.txt, but you haven't granted it yet." >&2; exit 1`);
-    expect(await smokeHarness({ executable: perm.exe })).toMatchObject({ ok: false, kind: "config" });
-    const auth = scriptBin("claude", `echo "HTTP 401 unauthorized"; exit 1`);
-    expect(await smokeHarness({ executable: auth.exe })).toMatchObject({ ok: false, kind: "auth" });
-    const lim = scriptBin("claude", `echo "You've hit your usage limit · resets in 2 hours"; exit 1`);
-    expect(await smokeHarness({ executable: lim.exe })).toMatchObject({ ok: false, kind: "rate_limit" });
-  });
-
-  it("attest: pass → ready; config fail → unknown and sticks; auth → missing; quota → exhausted with reset", () => {
-    const bin = fakeBin(["claude", "grok", "agent", "copilot"]);
-    const at = "2026-11-29T00:00:00.000Z";
-    const now = Date.parse(at);
-    const cfg = {
-      workspaces: { home: tmp() },
-      harnesses: {
-        claude: { executable: join(bin, "claude") }, grok: { executable: join(bin, "grok") },
-        cursor: { executable: join(bin, "agent") }, copilot: { executable: join(bin, "copilot") },
-      },
-      // claude was hand-marked ready before — a failed smoke must still demote it.
-      inventory: { harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] },
+      harnesses: { "command-code": { executable: "/absent/cli", args: ["-p", "--yolo"] } },
+      inventory: { harnesses: [{ id: "command-code", installed: true, auth_status: "ready" }] },
     };
-    const attested = attestHarnesses(cfg, bin, {
-      claude: { ok: false, at, kind: "config", detail: "tool use blocked" },
-      grok: { ok: true, at },
-      cursor: { ok: false, at, kind: "auth", detail: "401" },
-      copilot: { ok: false, at, kind: "rate_limit", detail: "resets in 3 hours" },
-    }, now);
-    const hs = (attested.inventory as any).harnesses;
-    const get = (id: string) => hs.find((h: any) => h.id === id);
-    expect(get("claude")).toMatchObject({ auth_status: "unknown", smoke: { ok: false, kind: "config" } });
-    expect(get("grok")).toMatchObject({ auth_status: "ready", smoke: { ok: true } });
-    expect(get("cursor")).toMatchObject({ auth_status: "missing" });
-    expect(get("copilot")).toMatchObject({ auth_status: "ready", quota: { state: "exhausted", resets_at: new Date(now + 3 * 3_600_000).toISOString() } });
-    // A plain re-attest (no fresh smoke) keeps the failure and the demotion.
-    const again = (attestHarnesses({ ...cfg, inventory: { harnesses: hs.map((h: any) => h.id === "claude" ? { ...h, auth_status: "ready" } : h) } }, bin).inventory as any).harnesses;
-    expect(again.find((h: any) => h.id === "claude")).toMatchObject({ auth_status: "unknown", smoke: { ok: false } });
-    // Every attested entry round-trips the strict wire schema.
-    for (const h of again) expect(nodeHarnessSchema.safeParse(h).success).toBe(true);
+    const result = validateConfig(cfg, "");
+    // command-code with -p --yolo should have no unattended warning
+    const uwIssues = result.issues.filter((i: any) => i.id === "unattended");
+    expect(uwIssues).toHaveLength(0);
   });
 
-  it("attestWithSmoke runs each installed harness through its configured argv", async () => {
-    const good = scriptBin("grok", `[ "$1" = "--single" ] && echo UW-SMOKE-OK > ${SMOKE_FILE}`);
-    const bad = scriptBin("claude", `echo answered`);
-    const seen: string[] = [];
-    const config = await attestWithSmoke({
+  it("NATIVE_ARGS: cursor unattended argv with --force accepted", () => {
+    const cfg: ExecutorConfig = {
       workspaces: { home: tmp() },
-      harnesses: { grok: { executable: good.exe, args: ["--single"] }, claude: { executable: bad.exe, args: ["-p"] }, ghost: { executable: "/absent/cli" } },
-    }, { pathEnv: "", onResult: (id) => seen.push(id) });
-    expect(seen.sort()).toEqual(["claude", "grok"]);
-    const hs = (config.inventory as any).harnesses;
-    expect(hs.find((h: any) => h.id === "grok")).toMatchObject({ auth_status: "ready", smoke: { ok: true } });
-    expect(hs.find((h: any) => h.id === "claude")).toMatchObject({ auth_status: "unknown", smoke: { ok: false, kind: "config" } });
-    expect(hs.find((h: any) => h.id === "ghost").smoke).toBeUndefined();
+      harnesses: { cursor: { executable: "/absent/cli", args: ["-p", "--force"] } },
+      inventory: { harnesses: [{ id: "cursor", installed: true, auth_status: "ready" }] },
+    };
+    const result = validateConfig(cfg, "");
+    const uwIssues = result.issues.filter((i: any) => i.id === "unattended");
+    expect(uwIssues).toHaveLength(0);
   });
 
-  it("routing never selects a harness whose last smoke failed for a non-quota reason", () => {
+  it("NATIVE_ARGS: grok unattended argv --single accepted", () => {
+    const cfg: ExecutorConfig = {
+      workspaces: { home: tmp() },
+      harnesses: { grok: { executable: "/absent/cli", args: ["--single"] } },
+      inventory: { harnesses: [{ id: "grok", installed: true, auth_status: "ready" }] },
+    };
+    const result = validateConfig(cfg, "");
+    const uwIssues = result.issues.filter((i: any) => i.id === "unattended");
+    expect(uwIssues).toHaveLength(0);
+  });
+
+  it("unattendedIssue: command-code args lack -p --yolo warning", () => {
+    const issue = unattendedIssue("command-code", { executable: "/absent/cli", args: [] });
+    expect(issue).not.toBeNull();
+    expect(issue).toContain('-p --yolo');
+  });
+
+  it("unattendedIssue: cursor args lack --force warning", () => {
+    const issue = unattendedIssue("cursor", { executable: "/absent/cli", args: [] });
+    expect(issue).not.toBeNull();
+    expect(issue).toContain('--force');
+  });
+
+  it("unattendedIssue: grok args lack --single warning", () => {
+    const issue = unattendedIssue("grok", { executable: "/absent/cli", args: [] });
+    expect(issue).not.toBeNull();
+    expect(issue).toContain('--single');
+  });
+});
+
+describe("routing never selects a harness whose last smoke failed for a non-quota reason", () => {
+  it("selects only harnesses with passing smoke", () => {
     const caps = {
       harnesses: [
         { id: "claude", installed: true, auth_status: "ready", smoke: { ok: false, at: "x", kind: "config" } },

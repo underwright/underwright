@@ -101,8 +101,9 @@ a hand-edited entry lacks them:
 | claude | `-p --dangerously-skip-permissions` | `-p` alone refuses every tool call (`--permission-mode bypassPermissions` also accepted) |
 | cursor (`agent`) | `-p --force` | without `--force` edits are proposed, never applied |
 | copilot | `-p --allow-all-tools` | tool calls otherwise need interactive approval |
-| grok | `--single` | single-prompt mode already runs tools unattended |
+| grok | `--single` | single-prompt mode runs tools unattended; current Grok CLI also accepts `--permission-mode bypassPermissions` or `--always-approve` as fallbacks |
 | devin | `-p` | operator choice — permissions are account-side policy; the smoke job proves it |
+| command-code | `-p --yolo` | minimal unattended argv; `-p` alone is insufficient |
 | omni-routed (codex, kimi, agy, opencode, pi …) | `run --harness <name> -p` | omnigent applies its own unattended policy |
 
 To fix a node whose jobs fail with tool-permission refusals: correct the
