@@ -5,6 +5,7 @@
 - [Node daemon](node-daemon.md)
 - [Node executors](node-executors.md)
 - [Multi-harness](multi-harness.md)
+- [Database support](database-support.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [GitHub webhook](webhook.md)
 - [Glossary](glossary.md)

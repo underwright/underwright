@@ -219,7 +219,9 @@ freshness simply stops being selected.
   map to model tiers, so routine docs tasks stop burning premium-model
   quota — and an agent that is out of its depth can signal
   `needs-stronger-model` and be re-dispatched one tier up.
-- Published on npm (`npm i -g underwright`), open source under Apache 2.0.
+- Packaged for npm and open source under Apache 2.0; installed from a source
+  tarball (`npm pack` + `npm i -g`) while the first registry publish is
+  unblocked ([#212](https://github.com/underwright/underwright/issues/212)).
 
 ## The challenges — and what they taught us
 
