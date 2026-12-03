@@ -15,7 +15,7 @@ import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, red
 
 export type { ExecutorHooks, HookSpec } from './node-hooks.js';
 
-export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node'] as const;
+export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node', 'update'] as const;
 export type NodeTaskType = (typeof NODE_TASK_TYPES)[number];
 
 export interface NodeTask { id: string; type: NodeTaskType; params: unknown; lease_expires?: string; worker?: Record<string, string> }
@@ -55,6 +55,12 @@ export interface ExecutorConfig {
   /** gh-151: daemon hook that persists + hot-reloads a validated pushed
    *  config. Absent = this runner cannot apply configure-node. */
   applyConfig?: (plan: ConfigurePlan) => Promise<NodeResult>;
+  /** gh-279: daemon hook that applies a validated self-update (the
+   *  underwright-pro seam — OSS ships no updater). Absent = this runner
+   *  cannot apply update. A result with `metadata.update_applied === true`
+   *  asks the daemon to upload the receipt then exit, so the supervisor
+   *  restarts it on the new dist and the next attestation closes the loop. */
+  applyUpdate?: (plan: UpdatePlan) => Promise<NodeResult>;
 }
 
 /** Wire schema for a node-executors.json document (gh-151). Strict: a push
@@ -87,6 +93,11 @@ export function configHash(config: unknown): string {
 
 export interface ConfigurePlan { config: ExecutorConfigDoc; hash: string }
 
+/** gh-279: a validated update request. `version` is the exact release to
+ *  install, or null — pull the latest. What "latest" resolves to and how the
+ *  dist is swapped is the injected updater's business, never OSS. */
+export interface UpdatePlan { version: string | null }
+
 /** Zod failure carrying the issue list into the failed receipt. */
 export class ConfigValidationError extends Error {
   constructor(readonly issues: { path: string; message: string }[]) { super('config validation failed'); }
@@ -101,6 +112,16 @@ export function planConfigureNode(task: NodeTask): ConfigurePlan {
   if (!parsed.success) throw new ConfigValidationError(parsed.error.issues.map(i => ({ path: i.path.join('.'), message: i.message })));
   const config = parsed.data.config;
   return { config, hash: configHash(config) };
+}
+
+/** gh-279: plan an update job — schema-validate only, nothing is fetched or
+ *  staged here. The policy gate (allow_remote_update) is enforced server-side
+ *  at submit and again at lease time. */
+export function planUpdateNode(task: NodeTask): UpdatePlan {
+  if (task.type !== 'update') throw new PolicyError('not an update task');
+  const parsed = schemas['update'].safeParse(task.params);
+  if (!parsed.success) throw new ConfigValidationError(parsed.error.issues.map(i => ({ path: i.path.join('.'), message: i.message })));
+  return { version: parsed.data.version ?? null };
 }
 
 export class PolicyError extends Error {}
@@ -130,6 +151,9 @@ const schemas = {
   'install-harness': z.object({ harness: id }).strict(),
   'run-script': z.object({ workspace_id: id, script: id, args: argv, cwd: subdir }).strict(),
   'configure-node': z.object({ config: z.lazy(() => executorConfigSchema) }).strict(),
+  // gh-279: an exact release (semver, optional prerelease) or a dist-tag
+  // ("latest", "next", …). Absent = latest. Never a URL, path, or arg.
+  'update': z.object({ version: z.string().regex(/^(?:\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?|[a-z][a-z0-9-]{0,31})$/).max(64).optional() }).strict(),
 } as const;
 
 const BASE_ENV = ['PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR'];
@@ -217,6 +241,7 @@ export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): 
 
 export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig): Plan {
   if (task.type === 'configure-node') throw new PolicyError('configure-node is applied by the daemon, not spawned');
+  if (task.type === 'update') throw new PolicyError('update is applied by the daemon, not spawned');
   if (!policy.allowed_task_types.includes(task.type)) throw new PolicyError(`task type ${task.type} not allowed for this node`);
   const schema = schemas[task.type];
   if (!schema) throw new PolicyError('unknown task type');
@@ -442,6 +467,18 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
       if (!cfg.applyConfig) return { status: 'failed', result: 'denied: this runner cannot apply configure-node', metadata: { config_applied: false } };
       return cfg.applyConfig(plan);
     }
+    if (task.type === 'update') {
+      let plan: UpdatePlan;
+      try { plan = planUpdateNode(task); }
+      catch (e) {
+        if (e instanceof ConfigValidationError) return { status: 'failed', result: `update spec rejected: ${JSON.stringify(e.issues)}`.slice(0, 8000), metadata: { update_applied: false, issues: e.issues.slice(0, 20) } };
+        return { status: 'failed', result: 'invalid task parameters' };
+      }
+      // gh-279: the updater is injected (underwright-pro). No hook = a clean
+      // failed receipt — the node keeps running its current dist.
+      if (!cfg.applyUpdate) return { status: 'failed', result: 'denied: this runner cannot apply update', metadata: { update_applied: false } };
+      return cfg.applyUpdate(plan);
+    }
     let plan: Plan;
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
@@ -496,5 +533,20 @@ export function checkConfigurePush(spec: { kind: string; payload?: Record<string
     return { config_hash: plan.hash, sections: Object.keys(plan.config).sort() };
   } catch (e) {
     return { error: 'invalid configure-node config', status_code: 400, issues: e instanceof ConfigValidationError ? e.issues.slice(0, 20) : [] };
+  }
+}
+
+/** gh-279 submit-side gate shared by both stores: update is admin-only, must
+ *  name its target (never auto-routed), and the payload must pass the wire
+ *  schema before it is queued. Returns the resolved target or an error. */
+export function checkUpdatePush(spec: { kind: string; payload?: Record<string, unknown> }, targetNodeId: string | undefined, agentId: string | undefined):
+  { error: string; status_code: number; issues?: { path: string; message: string }[] } | { target: string } {
+  if ((agentId ?? 'admin') !== 'admin') return { error: 'update requires admin scope', status_code: 403 };
+  if (!targetNodeId) return { error: 'update requires an explicit target_node_id', status_code: 400 };
+  try {
+    const plan = planUpdateNode({ id: 'submit', type: 'update', params: spec.payload });
+    return { target: plan.version ?? 'latest' };
+  } catch (e) {
+    return { error: 'invalid update spec', status_code: 400, issues: e instanceof ConfigValidationError ? e.issues.slice(0, 20) : [] };
   }
 }

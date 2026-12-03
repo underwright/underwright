@@ -18,6 +18,10 @@
     "./schema": {
       "types": "./dist/schema.d.ts",
       "import": "./dist/schema.js"
+    },
+    "./node": {
+      "types": "./dist/node-run.d.ts",
+      "import": "./dist/node-run.js"
     }
   },
   "bin": {
@@ -73,19 +77,5 @@
   },
   "engines": {
     "node": ">=18"
-  },
-  "exports": {
-    ".": {
-      "types": "./dist/server.d.ts",
-      "import": "./dist/server.js"
-    },
-    "./istore": {
-      "types": "./dist/istore.d.ts",
-      "import": "./dist/istore.js"
-    },
-    "./schema": {
-      "types": "./dist/schema.d.ts",
-      "import": "./dist/schema.js"
-    }
   }
 }

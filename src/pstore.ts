@@ -1,5 +1,5 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
-import { checkConfigurePush } from "./node-executors.js";
+import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
@@ -286,7 +286,7 @@ export class PgStore implements IStore {
       let before: any = {};
       try { before = typeof node.policy_json === 'string' ? JSON.parse(node.policy_json) : node.policy_json ?? {}; } catch { before = {}; }
       await s.nodeQuery('UPDATE nodes SET policy_json=? WHERE id=?', [JSON.stringify(parsed.data), id]);
-      await s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types });
+      await s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allow_remote_update: { from: before.allow_remote_update === true, to: parsed.data.allow_remote_update }, allowed_task_types: parsed.data.allowed_task_types });
       return { node_id: id, policy: parsed.data };
     });
   }
@@ -420,6 +420,12 @@ export class PgStore implements IStore {
         if ("error" in checked) { await s.nodeAudit(args.target_node_id ?? "node", "config_push_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
         configPush = checked;
       }
+      let updatePush: { target: string } | undefined;
+      if (spec.kind === "update") {
+        const checked = checkUpdatePush(spec, args.target_node_id, args.agent_id);
+        if ("error" in checked) { await s.nodeAudit(args.target_node_id ?? "node", "update_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
+        updatePush = checked;
+      }
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
       const node = (await s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
       if (!node) return nodeError("node unavailable", 404);
@@ -475,6 +481,9 @@ export class PgStore implements IStore {
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) await s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
+      // gh-279: every update request is audit-logged with its resolved target
+      // (exact version or 'latest'); finish records what the daemon applied.
+      if (updatePush) await s.nodeAudit(targetId, "update_submitted", args.agent_id ?? "admin", { job_id: id, target: updatePush.target });
       return { id, status: "queued", target_node_id: targetId };
     });
   }
@@ -924,6 +933,13 @@ export class PgStore implements IStore {
         await s.nodeAudit(principal.node_id, status === "done" ? "config_push_applied" : "config_push_failed", principal.node_id, {
           job_id: jobId, config_hash: m.config_hash ?? null, pushed_hash: m.pushed_hash ?? null,
           previous_hash: m.previous_hash ?? null, backup_path: m.backup_path ?? null,
+        });
+      }
+      if (finishedSpec?.kind === "update") {
+        const m = (metaObj ?? {}) as Record<string, unknown>;
+        await s.nodeAudit(principal.node_id, status === "done" ? "update_applied" : "update_failed", principal.node_id, {
+          job_id: jobId, update_applied: m.update_applied === true, target_version: m.target_version ?? null,
+          previous_version: m.previous_version ?? null, target_build_time: m.target_build_time ?? null,
         });
       }
       // A dispatch-formed job that reports done on a still-open task could not

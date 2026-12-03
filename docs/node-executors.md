@@ -269,3 +269,48 @@ receipt metadata carries `config_hash`, `pushed_hash`, `previous_hash`,
 is audit-logged on the node: `config_push_submitted` (pushed hash),
 `config_push_applied` / `config_push_failed` (applied + previous hash, backup),
 and `config_push_denied`.
+
+## Remote self-update (`update`, gh-279)
+
+An enrolled node can be told to update its own daemon from the control plane:
+pull the latest release or a targeted version (pin/rollback). OSS ships the
+**interface and stub only** — the updater itself is Pro (ADR-0015, #277); see
+the split below. Submit with an explicit target:
+
+```json
+{"version":1,"kind":"update","payload":{"version":"0.1.3"}}
+```
+
+`version` accepts an exact release (semver, optional prerelease) or a dist-tag
+(`latest`, `next`, …); omit it to pull latest. The path is gated the same
+three ways as `configure-node`:
+
+1. **Per-node opt-in.** The node policy must set `allow_remote_update: true`
+   (default `false`, admin-only `set_node_policy`, audited `policy_updated`).
+2. **Admin scope, explicit target.** `submit_node_task` with `kind:"update"`
+   and `target_node_id`; update is never auto-routed, never implied by
+   `allowed_task_types`, and the payload is schema-checked at submit
+   (`update_denied` audit on refusal).
+3. **Daemon support.** Only a daemon embedding `runNode` with an injected
+   `applyUpdate` hook attests the `update` feature token — the OSS
+   `node run` CLI never injects one, so OSS daemons never receive update
+   jobs. A job that reaches a runner without the hook gets a clean `failed`
+   receipt (`denied: this runner cannot apply update`); the node keeps
+   running its current dist.
+
+The injected updater receives `{version: string | null}` (`null` = latest) and
+returns a `NodeResult`. On failure it returns `status:"failed"` and nothing is
+applied — no bricked node. On success it reports
+`metadata: {update_applied: true, target_version, previous_version,
+target_build_time}`; the daemon uploads the finish receipt first, then exits
+(`runNode` resolves `"restart"`) so the supervisor restarts it onto the new
+dist. The next heartbeat/capabilities tick attests the new `daemon_version` +
+`build_time` — the update is verified closed-loop, not fire-and-forget. Audit:
+`update_submitted` (resolved target) and `update_applied` / `update_failed`
+(updater-reported versions and build stamp).
+
+**Pro boundary.** Fleet-wide rollout, targeting, canarying, and rollback
+policy live in `underwright-pro`, which injects `applyUpdate` through the
+public `underwright/node` entrypoint (`runNode`, `UpdatePlan`, `NodeResult`,
+`ExecutorConfig`). OSS keeps single-node manual update working exactly as
+before.
