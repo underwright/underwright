@@ -89,7 +89,13 @@ evidence; docs skip verification entirely.
 ### 4. Dispatch — who gets the work ✅
 
 `policy.dispatcher` (`enabled`, `max_tasks_per_agent`, `idle_minutes`,
-review rules) assigns tasks to agents on completion/release. Model-complexity
+review rules) assigns tasks to agents on completion/release. The optional
+`dispatcher.sprint_boost` (integer, default `0` = off) subtracts the boost
+from a candidate's effective priority when the task is a current member of
+the `status='active'` sprint (`sprint_tasks.removed_at IS NULL`, schema from
+gh-303 — a no-op until those tables exist). Boosted dispatches record
+`sprint_boost` in the `dispatched` audit event so decisions stay
+explainable. Model-complexity
 routing (`policy.model_routing`) maps task signals → light/standard/heavy
 tier → concrete model per harness, passed via `omni --model` or harness
 flags. `policy.watch` gates the budget (`max_inflight`,
@@ -271,7 +277,7 @@ evidence-gate comment), post status comments + digests
 | Triage/DoR | `dor` | required fields before claimable; groom phase exit gate |
 | Design/verify | `lifecycle` | enabled, `design_estimates`, per-type `pipelines` |
 | Completion/DoD | `dod` + `enforcement` | evidence kinds per type; warn vs refuse |
-| Dispatch | `dispatcher` | enabled, agent caps, idle timeout, review independence |
+| Dispatch | `dispatcher` | enabled, agent caps, idle timeout, review independence, `sprint_boost` (opt-in active-sprint priority boost) |
 | Model pick | `model_routing` | tier rules, tier→model per harness, flag per CLI |
 | Harness pick | `harness_matrix` | agent→backend, omnigent coverage |
 | Budget | `watch` | inflight cap, daily job cap, USD cap, codex seats, unblock rules |

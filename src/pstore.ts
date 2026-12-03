@@ -1699,13 +1699,13 @@ export class PgStore implements IStore {
         agent_id: agentId, workload, max: policy.max_tasks_per_agent, trigger,
       });
     }
-    const candidates = await this.dispatchCandidates(excludeTaskId);
-    const normals: string[] = [];
+    const candidates = await this.dispatchCandidates(excludeTaskId, policy.sprint_boost);
+    const normals: { taskId: string; sprintBoost: number }[] = [];
     let self: { task_id: string; agent_id: string } | null = null;
-    for (const taskId of candidates) {
+    for (const { taskId, sprintBoost } of candidates) {
       const meta = await this.taskRouteMeta(taskId);
       if (meta?.type !== "review") {
-        normals.push(taskId);
+        normals.push({ taskId, sprintBoost });
         continue;
       }
       const reviewer = chooseReviewer({
@@ -1722,15 +1722,19 @@ export class PgStore implements IStore {
       await this.sendMessage(reviewer, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
       await this.log("task", taskId, "dispatched", DISPATCHER_AGENT, {
         agent_id: reviewer, trigger, from_task: excludeTaskId, review: true,
+        ...(sprintBoost ? { sprint_boost: sprintBoost } : {}),
       });
       if (reviewer === agentId) self = { task_id: taskId, agent_id: agentId };
     }
     if (self || capped) return self;
-    for (const taskId of normals) {
+    for (const { taskId, sprintBoost } of normals) {
       const claimed = await this.claimTaskAtomic(taskId, agentId) as { error?: string };
       if (claimed.error) continue;
       await this.sendMessage(agentId, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
-      await this.log("task", taskId, "dispatched", DISPATCHER_AGENT, { agent_id: agentId, trigger, from_task: excludeTaskId });
+      await this.log("task", taskId, "dispatched", DISPATCHER_AGENT, {
+        agent_id: agentId, trigger, from_task: excludeTaskId,
+        ...(sprintBoost ? { sprint_boost: sprintBoost } : {}),
+      });
       return { task_id: taskId, agent_id: agentId };
     }
     return null;
@@ -1746,21 +1750,47 @@ export class PgStore implements IStore {
     return Number(row?.n ?? 0);
   }
 
-  private async dispatchCandidates(excludeTaskId: string) {
+  /** gh-303 sprint schema lands separately; until then the boost is a no-op. */
+  private async sprintSchemaPresent() {
+    const [row] = await this.sql<{ ok: boolean }[]>`
+      SELECT to_regclass('sprints') IS NOT NULL AND to_regclass('sprint_tasks') IS NOT NULL AS ok`;
+    return row?.ok === true;
+  }
+
+  private async dispatchCandidates(excludeTaskId: string, sprintBoost = 0) {
     const now = new Date();
-    const rows = await this.sql<{ id: string }[]>`
-      SELECT t.id FROM tasks t
-      WHERE t.status = 'open' AND t.id <> ${excludeTaskId}
-        AND NOT EXISTS (
-          SELECT 1 FROM task_dependencies d
-          JOIN tasks b ON b.id = d.blocker_id
-          WHERE d.task_id = t.id AND b.status <> 'done'
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM claims c WHERE c.task_id = t.id AND c.lease_expires > ${now}
-        )
-      ORDER BY t.priority ASC, t.created_at ASC, t.id ASC`;
-    return rows.map((row) => row.id);
+    const boost = sprintBoost > 0 && (await this.sprintSchemaPresent()) ? sprintBoost : 0;
+    const rows = boost
+      ? await this.sql<{ id: string; sprint_boosted: boolean }[]>`
+        SELECT t.id, EXISTS (
+          SELECT 1 FROM sprint_tasks st JOIN sprints s ON s.id = st.sprint_id
+          WHERE st.task_id = t.id AND st.removed_at IS NULL AND s.status = 'active'
+        ) AS sprint_boosted
+        FROM tasks t
+        WHERE t.status = 'open' AND t.id <> ${excludeTaskId}
+          AND NOT EXISTS (
+            SELECT 1 FROM task_dependencies d
+            JOIN tasks b ON b.id = d.blocker_id
+            WHERE d.task_id = t.id AND b.status <> 'done'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM claims c WHERE c.task_id = t.id AND c.lease_expires > ${now}
+          )
+        ORDER BY t.priority - (CASE WHEN sprint_boosted THEN ${boost} ELSE 0 END) ASC,
+          t.created_at ASC, t.id ASC`
+      : await this.sql<{ id: string; sprint_boosted?: boolean }[]>`
+        SELECT t.id FROM tasks t
+        WHERE t.status = 'open' AND t.id <> ${excludeTaskId}
+          AND NOT EXISTS (
+            SELECT 1 FROM task_dependencies d
+            JOIN tasks b ON b.id = d.blocker_id
+            WHERE d.task_id = t.id AND b.status <> 'done'
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM claims c WHERE c.task_id = t.id AND c.lease_expires > ${now}
+          )
+        ORDER BY t.priority ASC, t.created_at ASC, t.id ASC`;
+    return rows.map((row) => ({ taskId: row.id, sprintBoost: row.sprint_boosted ? boost : 0 }));
   }
 
   private async staleNextTasks(idleMinutes: number) {

@@ -147,6 +147,11 @@ export interface DispatcherRule {
   /** How long a "your next task" message may sit while that task is unclaimed. */
   idle_minutes?: number;
   review?: ReviewRoutingRule;
+  /** gh-310: priority adjustment for tasks in the currently active sprint.
+   *  0 or omitted = off; effective dispatch order uses priority − boost for
+   *  members of a sprint whose status is 'active' (sprint_tasks/sprints from
+   *  gh-303; no-op until that schema lands). */
+  sprint_boost?: number;
   /** Opt-in requeue for node jobs lost to lease expiry. Absent/empty = deliberate
    *  retry_of only (side effects stay admin-approved). */
   node_retry?: { kinds?: string[]; max_attempts?: number };
@@ -161,6 +166,9 @@ export interface DispatcherPolicy {
   enabled: boolean;
   max_tasks_per_agent: number;
   idle_minutes: number;
+  /** Integer priority adjustment applied to active-sprint members at
+   *  dispatch. 0 = identical ordering to today. */
+  sprint_boost: number;
   review: ReviewRoutingPolicy;
   /** kinds: operation kinds eligible for automatic requeue; max_attempts:
    *  total executions including the original. kinds empty = retry off. */
@@ -398,15 +406,17 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
   const raw = policy.dispatcher;
   const review = reviewRoutingFrom(raw);
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: { kinds: [], max_attempts: 0 } };
+    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, sprint_boost: 0, review, node_retry: { kinds: [], max_attempts: 0 } };
   }
   const max = Number(raw.max_tasks_per_agent);
   const idle = Number(raw.idle_minutes);
+  const boost = Number(raw.sprint_boost);
   const retry = raw.node_retry;
   return {
     enabled: raw.enabled === true,
     max_tasks_per_agent: Number.isFinite(max) && max > 0 ? Math.floor(max) : 0,
     idle_minutes: Number.isFinite(idle) && idle >= 0 ? Math.floor(idle) : 15,
+    sprint_boost: Number.isFinite(boost) ? Math.floor(boost) : 0,
     review,
     node_retry: {
       kinds: Array.isArray(retry?.kinds) ? retry.kinds.filter(k => typeof k === "string") : [],

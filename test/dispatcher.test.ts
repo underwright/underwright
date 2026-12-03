@@ -16,16 +16,28 @@ describe("dispatcher policy", () => {
   const retryOff = { kinds: [], max_attempts: 0 };
   it("stays off when the block is absent and reads on/off, cap, and idle minutes", () => {
     expect(getDispatcherPolicy({ dod: {}, enforcement: "observe" })).toEqual({
-      enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: retryOff,
+      enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, sprint_boost: 0, review, node_retry: retryOff,
     });
     expect(getDispatcherPolicy({
       dod: {}, enforcement: "warn",
       dispatcher: { enabled: true, max_tasks_per_agent: 4, idle_minutes: 0 },
-    })).toEqual({ enabled: true, max_tasks_per_agent: 4, idle_minutes: 0, review, node_retry: retryOff });
+    })).toEqual({ enabled: true, max_tasks_per_agent: 4, idle_minutes: 0, sprint_boost: 0, review, node_retry: retryOff });
     expect(getDispatcherPolicy({
       dod: {}, enforcement: "warn",
       dispatcher: { enabled: false, max_tasks_per_agent: -3, idle_minutes: -1 },
-    })).toEqual({ enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: retryOff });
+    })).toEqual({ enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, sprint_boost: 0, review, node_retry: retryOff });
+    expect(getDispatcherPolicy({
+      dod: {}, enforcement: "warn",
+      dispatcher: { enabled: true, sprint_boost: 3 },
+    }).sprint_boost).toBe(3);
+    expect(getDispatcherPolicy({
+      dod: {}, enforcement: "warn",
+      dispatcher: { enabled: true, sprint_boost: 2.9 },
+    }).sprint_boost).toBe(2);
+    expect(getDispatcherPolicy({
+      dod: {}, enforcement: "warn",
+      dispatcher: { enabled: true, sprint_boost: "x" },
+    }).sprint_boost).toBe(0);
     expect(getDispatcherPolicy({
       dod: {}, enforcement: "warn",
       dispatcher: { enabled: true, review: { require_different_harness: false, prefer_stronger: false } },
@@ -195,6 +207,80 @@ for (const backend of ["sqlite", "postgres"] as const) {
       expect(mail).toEqual([expect.objectContaining({
         from_agent: "dispatcher", task_id: high.id, body: nextTaskMessage(high.id),
       })]);
+    });
+
+    async function execRaw(ddl: string, params: unknown[] = []) {
+      if (backend === "sqlite") {
+        if (params.length) (store as any).db.prepare(ddl).run(...params);
+        else (store as any).db.exec(ddl);
+      } else await (store as any).nodeQuery(ddl, params);
+    }
+
+    const SPRINT_DDL = `
+      CREATE TABLE IF NOT EXISTS sprints (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '',
+        starts_at TEXT, ends_at TEXT,
+        status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','active','closed')),
+        created_by TEXT NOT NULL, created_at TEXT, updated_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS sprint_tasks (
+        sprint_id TEXT REFERENCES sprints(id), task_id TEXT REFERENCES tasks(id),
+        added_at TEXT NOT NULL, added_by TEXT NOT NULL,
+        removed_at TEXT, removed_by TEXT,
+        PRIMARY KEY (sprint_id, task_id, added_at)
+      );
+    `;
+
+    async function addSprint(id: string, status: string, taskIds: string[] = []) {
+      await execRaw("INSERT INTO sprints (id, name, status, created_by, created_at) VALUES (?,?,?,?,?)",
+        [id, id, status, "test", new Date().toISOString()]);
+      for (const [i, taskId] of taskIds.entries())
+        await execRaw("INSERT INTO sprint_tasks (sprint_id, task_id, added_at, added_by) VALUES (?,?,?,?)",
+          [id, taskId, `${i}`, "test"]);
+    }
+
+    it("boost 0 keeps priority order; boost > 0 prefers active-sprint tasks and audits it", async () => {
+      // gh-303 schema ships separately — boost is a no-op until it lands.
+      writePolicy({ enabled: true, max_tasks_per_agent: 0, idle_minutes: 0, sprint_boost: 2 });
+      const preSchemaDone = await ready("pre-schema-done");
+      const preSchemaNext = await ready("pre-schema-next", { priority: 3 });
+      expect((await finish(preSchemaDone.id)).dispatched).toEqual({ task_id: preSchemaNext.id, agent_id: "agent-A" });
+      await store.releaseTask(preSchemaNext.id, "agent-A");
+
+      await execRaw(SPRINT_DDL);
+      const plain = await ready("plain", { priority: 1 });
+      const inSprint = await ready("in-sprint", { priority: 4 });
+      const done0 = await ready("done0");
+
+      writePolicy({ enabled: true, max_tasks_per_agent: 0, idle_minutes: 0, sprint_boost: 0 });
+      expect((await finish(done0.id)).dispatched).toEqual({ task_id: plain.id, agent_id: "agent-A" });
+      await store.releaseTask(plain.id, "agent-A");
+
+      await addSprint("sprint-active", "active", [inSprint.id]);
+      await addSprint("sprint-closed", "closed", [plain.id]);
+      const doneB = await ready("doneB");
+      writePolicy({ enabled: true, max_tasks_per_agent: 0, idle_minutes: 0, sprint_boost: 4 });
+      const result = await finish(doneB.id);
+      expect(result.dispatched).toEqual({ task_id: inSprint.id, agent_id: "agent-A" });
+      const dispatched = (await store.auditLog(50)).find(
+        (e: any) => e.action === "dispatched" && e.entity_id === inSprint.id,
+      );
+      const data = typeof dispatched.data === "string" ? JSON.parse(dispatched.data) : dispatched.data;
+      expect(data).toMatchObject({ sprint_boost: 4 });
+    });
+
+    it("does not boost removed members or non-active sprints", async () => {
+      await execRaw(SPRINT_DDL);
+      writePolicy({ enabled: true, max_tasks_per_agent: 0, idle_minutes: 0, sprint_boost: 3 });
+      const plain = await ready("plain", { priority: 2 });
+      const removed = await ready("removed", { priority: 4 });
+      const planned = await ready("planned", { priority: 4 });
+      await addSprint("sp-a", "active", [removed.id]);
+      await addSprint("sp-p", "planned", [planned.id]);
+      await execRaw("UPDATE sprint_tasks SET removed_at=?, removed_by=? WHERE task_id=?",
+        [new Date().toISOString(), "test", removed.id]);
+      const done = await ready("done");
+      expect((await finish(done.id)).dispatched).toEqual({ task_id: plain.id, agent_id: "agent-A" });
     });
 
     it("offers a dependent as soon as the last blocker completes", async () => {

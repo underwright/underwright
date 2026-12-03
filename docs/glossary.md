@@ -156,8 +156,9 @@ inbox as part of the work-until-idle loop.
 ## Sprint
 
 An optional grouping label on tasks for batching/reporting. Sprints are
-time-boxing metadata, not a scheduling mechanism — dispatch still runs on
-priority and claims.
+time-boxing metadata — dispatch still runs on priority and claims, with one
+opt-in exception: `dispatcher.sprint_boost` gives members of the active
+sprint a configurable priority boost at assignment time (gh-310).
 
 ## Lifecycle
 

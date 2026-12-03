@@ -1908,13 +1908,13 @@ export class SqliteStore implements IStore {
         agent_id: agentId, workload, max: policy.max_tasks_per_agent, trigger,
       });
     }
-    const candidates = this.dispatchCandidates(excludeTaskId);
-    const normals: string[] = [];
+    const candidates = this.dispatchCandidates(excludeTaskId, policy.sprint_boost);
+    const normals: { taskId: string; sprintBoost: number }[] = [];
     let self: { task_id: string; agent_id: string } | null = null;
-    for (const taskId of candidates) {
+    for (const { taskId, sprintBoost } of candidates) {
       const meta = this.taskRouteMeta(taskId);
       if (meta?.type !== "review") {
-        normals.push(taskId);
+        normals.push({ taskId, sprintBoost });
         continue;
       }
       const reviewer = chooseReviewer({
@@ -1931,15 +1931,19 @@ export class SqliteStore implements IStore {
       this.sendMessage(reviewer, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
       this.log("task", taskId, "dispatched", DISPATCHER_AGENT, {
         agent_id: reviewer, trigger, from_task: excludeTaskId, review: true,
+        ...(sprintBoost ? { sprint_boost: sprintBoost } : {}),
       });
       if (reviewer === agentId) self = { task_id: taskId, agent_id: agentId };
     }
     if (self || capped) return self;
-    for (const taskId of normals) {
+    for (const { taskId, sprintBoost } of normals) {
       const claimed = this.claimTaskAtomic(taskId, agentId) as { error?: string };
       if (claimed.error) continue;
       this.sendMessage(agentId, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
-      this.log("task", taskId, "dispatched", DISPATCHER_AGENT, { agent_id: agentId, trigger, from_task: excludeTaskId });
+      this.log("task", taskId, "dispatched", DISPATCHER_AGENT, {
+        agent_id: agentId, trigger, from_task: excludeTaskId,
+        ...(sprintBoost ? { sprint_boost: sprintBoost } : {}),
+      });
       return { task_id: taskId, agent_id: agentId };
     }
     return null;
@@ -1953,10 +1957,24 @@ export class SqliteStore implements IStore {
     return Number(claims) + Number(done);
   }
 
-  private dispatchCandidates(excludeTaskId: string) {
+  /** gh-303 sprint schema lands separately; until then the boost is a no-op. */
+  private sprintSchemaPresent() {
+    const names = new Set(
+      (this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sprints','sprint_tasks')").all() as { name: string }[])
+        .map((r) => r.name)
+    );
+    return names.has("sprints") && names.has("sprint_tasks");
+  }
+
+  private dispatchCandidates(excludeTaskId: string, sprintBoost = 0) {
     const now = new Date().toISOString();
+    const boost = sprintBoost > 0 && this.sprintSchemaPresent() ? sprintBoost : 0;
+    const inSprint = `EXISTS (
+      SELECT 1 FROM sprint_tasks st JOIN sprints s ON s.id = st.sprint_id
+      WHERE st.task_id = t.id AND st.removed_at IS NULL AND s.status = 'active'
+    )`;
     const rows = this.db.prepare(`
-      SELECT t.id FROM tasks t
+      SELECT t.id${boost ? `, ${inSprint} AS sprint_boosted` : ""} FROM tasks t
       WHERE t.status = 'open' AND t.id <> ?
         AND NOT EXISTS (
           SELECT 1 FROM task_dependencies d
@@ -1966,9 +1984,10 @@ export class SqliteStore implements IStore {
         AND NOT EXISTS (
           SELECT 1 FROM claims c WHERE c.task_id = t.id AND c.lease_expires > ?
         )
-      ORDER BY t.priority ASC, t.created_at ASC, t.id ASC
-    `).all(excludeTaskId, now) as { id: string }[];
-    return rows.map((row) => row.id);
+      ORDER BY ${boost ? `t.priority - (CASE WHEN ${inSprint} THEN ? ELSE 0 END)` : "t.priority"} ASC,
+        t.created_at ASC, t.id ASC
+    `).all(...(boost ? [excludeTaskId, now, boost] : [excludeTaskId, now])) as { id: string; sprint_boosted?: number }[];
+    return rows.map((row) => ({ taskId: row.id, sprintBoost: row.sprint_boosted ? boost : 0 }));
   }
 
   private staleNextTasks(idleMinutes: number) {
