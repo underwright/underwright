@@ -155,6 +155,10 @@ Rules of engagement:
     resources: z.array(z.string()),
   }, async (a) => text(await store.checkLocks(a.resources)));
 
+  server.tool("file_overlaps", "Observed file convergence: files synced from PR file lists that are touched by more than one in-flight (claimed/in_review) task, or — with task_id — files in-flight elsewhere that converge with that task's PR files/ownership globs. Advisory signal only.", {
+    task_id: z.string().optional(),
+  }, async (a) => text(a.task_id ? await store.taskFileOverlaps(a.task_id) : await store.fileOverlaps()));
+
   server.tool("send_message", "Send a direct message to another agent (e.g. blocked-on, handoff request). Keep it structured and short.", {
     to: z.string(), from: z.string(), body: z.string(), task_id: z.string().optional(),
   }, async (a) => text(await store.sendMessage(a.to, a.from, a.body, a.task_id)));

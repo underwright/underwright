@@ -135,6 +135,31 @@ export async function syncIssues(
   return out;
 }
 
+/** Record a PR's touched-file list under its mapped task (gh-317). Runs once
+ *  per PR per repo — the ingestion marker in the audit log short-circuits
+ *  re-fetches, so closed/merged history is fetched once and open PRs are not
+ *  polled again until their file list actually matters at claim time.
+ *  Best-effort: a fetch failure is skipped, never fatal to sync. */
+async function ingestPrFiles(
+  store: IStore,
+  repo: string,
+  taskId: string,
+  prNumber: number,
+  actor: string,
+  runner: GhRunner
+): Promise<boolean> {
+  if (await store.prFilesIngested(repo, prNumber)) return false;
+  let paths: string[];
+  try {
+    const res = await runner(`pr view ${prNumber} --repo ${repo} --json files`);
+    paths = ((res?.files ?? []) as any[]).map(f => f?.path).filter(Boolean);
+  } catch {
+    return false;
+  }
+  await store.recordTaskFiles({ task_id: taskId, pr_number: prNumber, paths, repo, actor });
+  return true;
+}
+
 /** Import and map PRs to tasks; link PRs with marker or branch references;
  *  report pr-link evidence when acceptance criteria require it;
  *  evaluate auto-merge when repo is opted in via policy. */
@@ -157,6 +182,7 @@ export async function syncPRs(
     closed_tasks: [] as string[],
     merged: [] as { taskId: string; pr: number }[],
     conflicts: [] as { taskId: string; pr: number }[],
+    files_ingested: 0,
     skipped: 0,
   };
 
@@ -191,6 +217,7 @@ export async function syncPRs(
           }
         }
         out.linked.push({ taskId: marker, pr: pr.number });
+        if (await ingestPrFiles(store, repo, marker, pr.number, actor, runner)) out.files_ingested++;
 
         if ((pr.state === "MERGED" || pr.state === "CLOSED") && task.status !== "done") {
           await store.setTaskStatus(marker, "done", actor);
@@ -232,6 +259,7 @@ export async function syncPRs(
         type: "feature",
         created_by: actor,
       });
+      if (await ingestPrFiles(store, repo, id, pr.number, actor, runner)) out.files_ingested++;
       out.imported++;
       continue;
     }
@@ -239,6 +267,7 @@ export async function syncPRs(
     if (task.spec_ref !== pr.url) {
       await store.linkTask(id, pr.url);
     }
+    if (await ingestPrFiles(store, repo, id, pr.number, actor, runner)) out.files_ingested++;
     if ((pr.state === "MERGED" || pr.state === "CLOSED") && task.status !== "done") {
       await store.setTaskStatus(id, "done", actor);
       out.closed_tasks.push(id);

@@ -49,6 +49,29 @@ export interface SubmitNodeTaskArgs {
   retry_of?: string;
 }
 
+export interface RecordTaskFilesArgs {
+  task_id: string;
+  pr_number: number;
+  paths: string[];
+  /** owner/name — scopes the ingestion marker so PR numbers stay unambiguous. */
+  repo: string;
+  actor?: string;
+}
+
+/** A file observed on more than one in-flight task (gh-317). */
+export interface FileOverlap {
+  path: string;
+  task_ids: string[];
+}
+
+/** One observed file of another in-flight task that converges with a task's
+ *  own PR files (`pr_files`) or its declared ownership globs (`ownership`). */
+export interface TaskFileOverlap {
+  path: string;
+  other_task: string;
+  via: "pr_files" | "ownership";
+}
+
 export interface DigestArgs {
   since?: string;
   to_agent?: string;
@@ -123,6 +146,19 @@ export interface IStore {
   sweepExpiredClaims(): Awaitable<{ reclaimed: string[] }>;
   /** Reassign dispatcher "your next task" mail whose task is still unclaimed. */
   sweepIdleDispatches(): Awaitable<{ reassigned: string[]; logged: string[] }>;
+  /** Record the file list a PR touched under a task; idempotent and logged
+   *  so `prFilesIngested` can short-circuit re-fetches (gh-317). */
+  recordTaskFiles(a: RecordTaskFilesArgs): Awaitable<any>;
+  /** True once a PR's file list was ingested for this repo — including
+   *  empty lists, which is why the marker lives in the audit log. */
+  prFilesIngested(repo: string, prNumber: number): Awaitable<boolean>;
+  /** Distinct observed file paths recorded for a task. */
+  taskFiles(taskId: string): Awaitable<string[]>;
+  /** Files touched by more than one in-flight (claimed/in_review) task. */
+  fileOverlaps(): Awaitable<FileOverlap[]>;
+  /** Observed files of other in-flight tasks that converge with this task's
+   *  own PR files or declared ownership globs. Advisory signal only. */
+  taskFileOverlaps(taskId: string): Awaitable<TaskFileOverlap[]>;
   claimResources(resources: string[], agentId: string, taskId?: string, ttlSeconds?: number): Awaitable<any>;
   releaseResources(resources: string[], agentId: string): Awaitable<any>;
   checkLocks(resources: string[]): Awaitable<any[]>;

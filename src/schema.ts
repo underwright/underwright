@@ -174,6 +174,19 @@ CREATE TABLE IF NOT EXISTS watches (
   PRIMARY KEY (agent_id, task_id)
 );
 
+-- Observed per-PR file touches (gh-317): github sync records which files each
+-- PR touched under its mapped task. Ingestion is idempotent per
+-- (task_id, path, pr_number); the 'files_ingested' audit event on
+-- entity 'pr'/<repo>#<n> marks a PR as fetched so sync never re-fetches.
+CREATE TABLE IF NOT EXISTS task_files (
+  task_id       TEXT NOT NULL REFERENCES tasks(id),
+  path          TEXT NOT NULL,
+  pr_number     INTEGER NOT NULL,
+  first_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  PRIMARY KEY (task_id, path, pr_number)
+);
+CREATE INDEX IF NOT EXISTS task_files_path ON task_files(path);
+
 -- Code index (tree-sitter): symbol definitions + name references, per file.
 CREATE TABLE IF NOT EXISTS code_files (
   path        TEXT PRIMARY KEY,

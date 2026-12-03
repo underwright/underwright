@@ -13,7 +13,8 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult } from "./istore.js";
+import type { IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, RecordTaskFilesArgs, FileOverlap, TaskFileOverlap } from "./istore.js";
+import { matchGlob } from "./filematch.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -1253,7 +1254,28 @@ export class SqliteStore implements IStore {
       const lr = this.claimResources(paths, agentId, taskId, ttlSeconds);
       if ((lr as any).error) return { task_id: taskId, agent_id: agentId, lease_expires: expires, warning: `claimed task but resource locks conflict: ${JSON.stringify((lr as any).conflicts)}` };
     }
-    return { task_id: taskId, agent_id: agentId, lease_expires: expires };
+    return { task_id: taskId, agent_id: agentId, lease_expires: expires, ...this.overlapWarning(taskId, agentId) };
+  }
+
+  /** Advisory convergence signal (gh-317): files this task's PRs or ownership
+   *  globs share with other in-flight tasks. Warns — never blocks. */
+  private overlapWarning(taskId: string, agentId: string) {
+    const overlaps = this.taskFileOverlaps(taskId);
+    if (!overlaps.length) return {};
+    const detail = overlaps
+      .map(o => `${o.path} ↔ ${o.other_task} (${o.via === "ownership" ? "ownership glob" : "PR files"})`)
+      .join("; ");
+    const overlap_warning = `file overlap with in-flight tasks: ${detail}`;
+    const content =
+      `Claim of \`${taskId}\` by \`${agentId}\` converges on files already in-flight elsewhere:\n` +
+      overlaps.map(o => `- \`${o.path}\` — also touched by \`${o.other_task}\` (${o.via === "ownership" ? `matches ${taskId} ownership` : "observed in its PR"})`).join("\n") +
+      `\nAdvisory only — coordinate with the other task before editing shared files.`;
+    const prior = (this.listArtifacts(taskId) as any[])
+      .some(a => a.kind === "note" && a.title === "file-overlap warning" && a.content === content);
+    if (!prior) {
+      this.postArtifact({ task_id: taskId, agent_id: agentId, kind: "note", title: "file-overlap warning", content });
+    }
+    return { overlap_warning, overlaps };
   }
 
   claimResources(resources: string[], agentId: string, taskId?: string, ttlSeconds = 1800) {
@@ -1286,6 +1308,64 @@ export class SqliteStore implements IStore {
     return this.db
       .prepare(`SELECT * FROM locks WHERE resource IN (${marks}) AND lease_expires > ?`)
       .all(...resources, now);
+  }
+
+  recordTaskFiles(a: RecordTaskFilesArgs) {
+    const stmt = this.db.prepare("INSERT OR IGNORE INTO task_files (task_id, path, pr_number) VALUES (?,?,?)");
+    for (const path of new Set(a.paths)) stmt.run(a.task_id, path, a.pr_number);
+    this.log("pr", `${a.repo}#${a.pr_number}`, "files_ingested", a.actor ?? "github-pr-sync",
+      { task_id: a.task_id, file_count: a.paths.length });
+    return { task_id: a.task_id, pr_number: a.pr_number, files: a.paths.length };
+  }
+
+  prFilesIngested(repo: string, prNumber: number) {
+    return !!this.db
+      .prepare("SELECT 1 FROM events WHERE entity_type='pr' AND entity_id=? AND action='files_ingested' LIMIT 1")
+      .get(`${repo}#${prNumber}`);
+  }
+
+  taskFiles(taskId: string) {
+    return (this.db.prepare("SELECT DISTINCT path FROM task_files WHERE task_id=? ORDER BY path").all(taskId) as any[])
+      .map(r => r.path as string);
+  }
+
+  fileOverlaps(): FileOverlap[] {
+    const rows = this.db.prepare(
+      `SELECT f.path, f.task_id FROM task_files f
+       JOIN tasks t ON t.id = f.task_id
+       WHERE t.status IN ('claimed','in_review')
+       ORDER BY f.path, f.task_id`
+    ).all() as { path: string; task_id: string }[];
+    const byPath = new Map<string, Set<string>>();
+    for (const r of rows) {
+      const set = byPath.get(r.path) ?? new Set<string>();
+      set.add(r.task_id);
+      byPath.set(r.path, set);
+    }
+    return [...byPath.entries()]
+      .filter(([, ids]) => ids.size > 1)
+      .map(([path, ids]) => ({ path, task_ids: [...ids].sort() }));
+  }
+
+  taskFileOverlaps(taskId: string): TaskFileOverlap[] {
+    const mine = new Set(this.taskFiles(taskId));
+    const row = this.db.prepare("SELECT ownership FROM tasks WHERE id=?").get(taskId) as any;
+    const globs: string[] = row ? (JSON.parse(row.ownership)?.paths ?? []) : [];
+    const others = this.db.prepare(
+      `SELECT f.task_id, f.path FROM task_files f
+       JOIN tasks t ON t.id = f.task_id
+       WHERE f.task_id <> ? AND t.status IN ('claimed','in_review')`
+    ).all(taskId) as { task_id: string; path: string }[];
+    const seen = new Set<string>();
+    const out: TaskFileOverlap[] = [];
+    for (const o of others) {
+      const via = mine.has(o.path) ? "pr_files"
+        : globs.some(g => matchGlob(g, o.path)) ? "ownership" : null;
+      if (!via || seen.has(`${o.task_id}|${o.path}`)) continue;
+      seen.add(`${o.task_id}|${o.path}`);
+      out.push({ path: o.path, other_task: o.task_id, via });
+    }
+    return out;
   }
 
   sendMessage(to: string, from: string, body: string, taskId?: string) {

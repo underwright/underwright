@@ -13,7 +13,8 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult } from "./istore.js";
+import type { IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, RecordTaskFilesArgs, FileOverlap, TaskFileOverlap } from "./istore.js";
+import { matchGlob } from "./filematch.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -117,6 +118,15 @@ CREATE TABLE IF NOT EXISTS locks (
   lease_expires TIMESTAMPTZ NOT NULL,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- Observed per-PR file touches (gh-317); mirrors the SQLite task_files table.
+CREATE TABLE IF NOT EXISTS task_files (
+  task_id       TEXT NOT NULL REFERENCES tasks(id),
+  path          TEXT NOT NULL,
+  pr_number     INT NOT NULL,
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (task_id, path, pr_number)
+);
+CREATE INDEX IF NOT EXISTS task_files_path ON task_files(path);
 CREATE TABLE IF NOT EXISTS events (
   id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   entity_type TEXT NOT NULL,
@@ -1059,7 +1069,28 @@ export class PgStore implements IStore {
       const lr = await this.claimResources(paths, agentId, taskId, ttlSeconds);
       if ((lr as any).error) return { task_id: taskId, agent_id: agentId, lease_expires: expires.toISOString(), warning: `claimed task but resource locks conflict: ${JSON.stringify((lr as any).conflicts)}` };
     }
-    return { task_id: taskId, agent_id: agentId, lease_expires: expires.toISOString() };
+    return { task_id: taskId, agent_id: agentId, lease_expires: expires.toISOString(), ...await this.overlapWarning(taskId, agentId) };
+  }
+
+  /** Advisory convergence signal (gh-317): files this task's PRs or ownership
+   *  globs share with other in-flight tasks. Warns — never blocks. */
+  private async overlapWarning(taskId: string, agentId: string) {
+    const overlaps = await this.taskFileOverlaps(taskId);
+    if (!overlaps.length) return {};
+    const detail = overlaps
+      .map(o => `${o.path} ↔ ${o.other_task} (${o.via === "ownership" ? "ownership glob" : "PR files"})`)
+      .join("; ");
+    const overlap_warning = `file overlap with in-flight tasks: ${detail}`;
+    const content =
+      `Claim of \`${taskId}\` by \`${agentId}\` converges on files already in-flight elsewhere:\n` +
+      overlaps.map(o => `- \`${o.path}\` — also touched by \`${o.other_task}\` (${o.via === "ownership" ? `matches ${taskId} ownership` : "observed in its PR"})`).join("\n") +
+      `\nAdvisory only — coordinate with the other task before editing shared files.`;
+    const prior = ((await this.listArtifacts(taskId)) as any[])
+      .some(a => a.kind === "note" && a.title === "file-overlap warning" && a.content === content);
+    if (!prior) {
+      await this.postArtifact({ task_id: taskId, agent_id: agentId, kind: "note", title: "file-overlap warning", content });
+    }
+    return { overlap_warning, overlaps };
   }
 
   async claimResources(resources: string[], agentId: string, taskId?: string, ttlSeconds = 1800) {
@@ -1085,6 +1116,63 @@ export class PgStore implements IStore {
   async checkLocks(resources: string[]) {
     if (!resources.length) return [];
     return this.sql`SELECT * FROM locks WHERE resource = ANY(${resources}) AND lease_expires > now()`;
+  }
+
+  async recordTaskFiles(a: RecordTaskFilesArgs) {
+    for (const path of new Set(a.paths)) {
+      await this.sql`INSERT INTO task_files (task_id, path, pr_number) VALUES (${a.task_id},${path},${a.pr_number}) ON CONFLICT DO NOTHING`;
+    }
+    await this.log("pr", `${a.repo}#${a.pr_number}`, "files_ingested", a.actor ?? "github-pr-sync",
+      { task_id: a.task_id, file_count: a.paths.length });
+    return { task_id: a.task_id, pr_number: a.pr_number, files: a.paths.length };
+  }
+
+  async prFilesIngested(repo: string, prNumber: number) {
+    const rows = await this.sql`SELECT 1 FROM events WHERE entity_type='pr' AND entity_id=${`${repo}#${prNumber}`} AND action='files_ingested' LIMIT 1`;
+    return rows.length > 0;
+  }
+
+  async taskFiles(taskId: string) {
+    const rows = await this.sql`SELECT DISTINCT path FROM task_files WHERE task_id=${taskId} ORDER BY path`;
+    return rows.map(r => r.path as string);
+  }
+
+  async fileOverlaps(): Promise<FileOverlap[]> {
+    const rows = await this.sql<{ path: string; task_id: string }[]>`
+      SELECT f.path, f.task_id FROM task_files f
+      JOIN tasks t ON t.id = f.task_id
+      WHERE t.status IN ('claimed','in_review')
+      ORDER BY f.path, f.task_id`;
+    const byPath = new Map<string, Set<string>>();
+    for (const r of rows) {
+      const set = byPath.get(r.path) ?? new Set<string>();
+      set.add(r.task_id);
+      byPath.set(r.path, set);
+    }
+    return [...byPath.entries()]
+      .filter(([, ids]) => ids.size > 1)
+      .map(([path, ids]) => ({ path, task_ids: [...ids].sort() }));
+  }
+
+  async taskFileOverlaps(taskId: string): Promise<TaskFileOverlap[]> {
+    const mine = new Set(await this.taskFiles(taskId));
+    const [row] = await this.sql<any[]>`SELECT ownership FROM tasks WHERE id=${taskId}`;
+    const ownership = typeof row?.ownership === "string" ? JSON.parse(row.ownership) : row?.ownership;
+    const globs: string[] = ownership?.paths ?? [];
+    const others = await this.sql<{ task_id: string; path: string }[]>`
+      SELECT f.task_id, f.path FROM task_files f
+      JOIN tasks t ON t.id = f.task_id
+      WHERE f.task_id <> ${taskId} AND t.status IN ('claimed','in_review')`;
+    const seen = new Set<string>();
+    const out: TaskFileOverlap[] = [];
+    for (const o of others) {
+      const via = mine.has(o.path) ? "pr_files"
+        : globs.some(g => matchGlob(g, o.path)) ? "ownership" : null;
+      if (!via || seen.has(`${o.task_id}|${o.path}`)) continue;
+      seen.add(`${o.task_id}|${o.path}`);
+      out.push({ path: o.path, other_task: o.task_id, via });
+    }
+    return out;
   }
 
   async releaseTask(taskId: string, agentId: string, scoped = false) {
