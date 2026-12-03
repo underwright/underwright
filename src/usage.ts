@@ -16,6 +16,13 @@ export interface JobUsage {
   cost_usd?: number;
   backend?: string;
   model?: string;
+  /** gh-404: cache breakdown — cache reads price differently from fresh input,
+   *  so cost attribution needs these preserved end-to-end. */
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  /** Per-model breakdown where the harness reports one (claude modelUsage,
+   *  omnigent multi-model sessions). */
+  models?: Record<string, { input_tokens?: number; output_tokens?: number; cost_usd?: number }>;
 }
 
 const num = (v: unknown): number | undefined =>
@@ -33,6 +40,8 @@ function readDict(d: Record<string, unknown>): JobUsage | undefined {
   const cost = num(d.total_cost_usd) ?? num(d.cost_usd);
   const backend = typeof d.backend === "string" ? d.backend : undefined;
   const model = typeof d.model === "string" ? d.model : undefined;
+  const cacheRead = num(d.cache_read_input_tokens) ?? num(d.cached_input_tokens);
+  const cacheCreate = num(d.cache_creation_input_tokens) ?? num(d.cache_write_input_tokens);
   if (input === undefined && output === undefined && total === undefined && cost === undefined) return undefined;
   const u: JobUsage = {};
   if (input !== undefined) u.input_tokens = input;
@@ -41,6 +50,24 @@ function readDict(d: Record<string, unknown>): JobUsage | undefined {
   if (cost !== undefined) u.cost_usd = cost;
   if (backend) u.backend = backend;
   if (model) u.model = model;
+  if (cacheRead !== undefined) u.cache_read_input_tokens = cacheRead;
+  if (cacheCreate !== undefined) u.cache_creation_input_tokens = cacheCreate;
+  // Per-model breakdown: pass through when it is a dict of dicts with at
+  // least one token-shaped entry — capped so metadata budgets survive.
+  if (d.models && typeof d.models === "object" && !Array.isArray(d.models)) {
+    const entries = Object.entries(d.models as Record<string, unknown>).slice(0, 8);
+    const models: NonNullable<JobUsage["models"]> = {};
+    for (const [m, mu] of entries) {
+      if (!mu || typeof mu !== "object" || Array.isArray(mu)) continue;
+      const r = mu as Record<string, unknown>;
+      models[m] = {
+        ...(num(r.input_tokens) !== undefined ? { input_tokens: num(r.input_tokens) } : {}),
+        ...(num(r.output_tokens) !== undefined ? { output_tokens: num(r.output_tokens) } : {}),
+        ...(num(r.cost_usd) !== undefined ? { cost_usd: num(r.cost_usd) } : {}),
+      };
+    }
+    if (Object.keys(models).length) u.models = models;
+  }
   return u;
 }
 
@@ -98,6 +125,8 @@ export interface TaskUsage {
   total_tokens: number;
   cost_usd: number | null;
   models: string[];
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
 }
 
 /** Sum usage across a task's jobs. cost_usd is null unless at least one job was priced. */
@@ -112,6 +141,9 @@ export function sumUsage(usages: (JobUsage | undefined)[]): TaskUsage {
     out.total_tokens += u.total_tokens ?? (u.input_tokens ?? 0) + (u.output_tokens ?? 0);
     if (u.cost_usd !== undefined) out.cost_usd = (out.cost_usd ?? 0) + u.cost_usd;
     if (u.model) models.add(u.model);
+    if (u.cache_read_input_tokens !== undefined) out.cache_read_input_tokens = (out.cache_read_input_tokens ?? 0) + u.cache_read_input_tokens;
+    if (u.cache_creation_input_tokens !== undefined) out.cache_creation_input_tokens = (out.cache_creation_input_tokens ?? 0) + u.cache_creation_input_tokens;
+    if (u.models) for (const m of Object.keys(u.models)) models.add(m);
   }
   out.models = [...models].sort();
   return out;
