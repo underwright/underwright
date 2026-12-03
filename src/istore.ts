@@ -3,8 +3,20 @@
 
 import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
+import type { SprintMetricsOptions, SprintMetricsResult } from "./sprint-metrics.js";
+import type { CloseSprintOptions, SprintArtifactMeta } from "./sprint-deck.js";
 
 type Awaitable<T> = T | Promise<T>;
+
+/** gh-303/314: sprint lifecycle (interval membership — never a flag). */
+export interface CreateSprintArgs {
+  id?: string;
+  name: string;
+  goal?: string;
+  starts_at?: string;
+  ends_at?: string;
+  created_by?: string;
+}
 
 export type TaskStatus = "open" | "claimed" | "in_review" | "done" | "blocked";
 
@@ -16,7 +28,7 @@ export interface CreateTaskArgs {
   blocked_by?: string[];
   type?: TaskType;
   severity?: "low" | "normal" | "high" | "critical";
-  estimate?: "S" | "M" | "L" | "";
+  estimate?: "S" | "M" | "L" | "" | `${number}`;  // `${number}` = points synced from `points:N` labels (gh-314)
   cluster?: string;    // batching key for shared-branch clustering (gh-85); usually from a cluster:<name> label
   template?: string;   // task template id — expands AC scaffold, type, DoR checklist
   review_of?: string;  // subject task; creates a review task linked to it
@@ -195,6 +207,28 @@ export interface IStore {
   intakeTasks(): Awaitable<IntakeTaskRow[]>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
+  /** gh-303/314 sprints — mutations audit-log sprint_* actions on entity 'sprint'. */
+  createSprint(a: CreateSprintArgs): Awaitable<any>;
+  listSprints(status?: string): Awaitable<any[]>;
+  getSprint(id: string): Awaitable<any>;
+  activateSprint(id: string, actor: string): Awaitable<any>;
+  /** Close a sprint; gh-315 also writes closeout + deck version 1 (with the
+   *  optional goal verdict). Closing an already-closed sprint is a no-op. */
+  closeSprint(id: string, actor: string, opts?: CloseSprintOptions): Awaitable<any>;
+  /** gh-315: new closeout + deck version for a closed sprint (corrections). */
+  regenerateSprintCloseout(id: string, actor: string, opts?: CloseSprintOptions): Awaitable<any>;
+  listSprintArtifacts(id: string): Awaitable<SprintArtifactMeta[]>;
+  /** Latest version when `version` is omitted; null when absent. */
+  getSprintArtifact(id: string, kind: string, version?: number): Awaitable<any>;
+  /** Add a task to a sprint; `at` lets fixtures/tests set added_at. */
+  sprintAddTask(sprintId: string, taskId: string, actor: string, at?: string): Awaitable<any>;
+  /** Close the task's current membership interval at `at` (default now). */
+  sprintRemoveTask(sprintId: string, taskId: string, actor: string, at?: string): Awaitable<any>;
+  /** Member task ids whose interval contains `asOf` (default now) — the
+   *  interval-membership reconstruction required by #303/#307. */
+  sprintMembership(sprintId: string, asOf?: string): Awaitable<string[]>;
+  /** gh-314 metrics engine: per-actor per-day time series + sprint totals. */
+  sprintMetrics(sprintId: string, opts?: SprintMetricsOptions): Awaitable<SprintMetricsResult | { error: string }>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
   fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
   /** gh-64: atomically claim one cadence slot for a scheduled activity.

@@ -371,6 +371,122 @@ CREATE TABLE IF NOT EXISTS schedule_firings (
 );
 `;
 
+/** gh-303/314: sprints — intervalos de membresía (added_at→removed_at) para
+ *  atribuir trabajo al sprint correcto aunque el ítem se mueva entre sprints.
+ *  Re-agregar tras remover crea fila nueva (PK incluye added_at): la historia
+ *  de membresía es reconstruible a cualquier timestamp. Portable DDL. */
+export const SPRINTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS sprints (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  goal        TEXT NOT NULL DEFAULT '',
+  starts_at   TEXT,
+  ends_at     TEXT,
+  status      TEXT NOT NULL DEFAULT 'planned'
+              CHECK (status IN ('planned','active','closed')),
+  created_by  TEXT NOT NULL,
+  created_at  TEXT,
+  updated_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS sprint_tasks (
+  sprint_id  TEXT NOT NULL REFERENCES sprints(id),
+  task_id    TEXT NOT NULL REFERENCES tasks(id),
+  added_at   TEXT NOT NULL,
+  added_by   TEXT NOT NULL,
+  removed_at TEXT,
+  removed_by TEXT,
+  PRIMARY KEY (sprint_id, task_id, added_at)
+);
+CREATE INDEX IF NOT EXISTS sprint_tasks_task ON sprint_tasks(task_id);
+`;
+
+/** Postgres parity for SPRINTS_SCHEMA (TIMESTAMPTZ) + indexes the metrics
+ *  engine relies on. All statements are idempotent/additive. */
+export const PG_SPRINTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS sprints (
+  id          TEXT PRIMARY KEY,
+  name        TEXT NOT NULL,
+  goal        TEXT NOT NULL DEFAULT '',
+  starts_at   TIMESTAMPTZ,
+  ends_at     TIMESTAMPTZ,
+  status      TEXT NOT NULL DEFAULT 'planned'
+              CHECK (status IN ('planned','active','closed')),
+  created_by  TEXT NOT NULL,
+  created_at  TIMESTAMPTZ DEFAULT now(),
+  updated_at  TIMESTAMPTZ DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS sprint_tasks (
+  sprint_id  TEXT NOT NULL REFERENCES sprints(id),
+  task_id    TEXT NOT NULL REFERENCES tasks(id),
+  added_at   TIMESTAMPTZ NOT NULL,
+  added_by   TEXT NOT NULL,
+  removed_at TIMESTAMPTZ,
+  removed_by TEXT,
+  PRIMARY KEY (sprint_id, task_id, added_at)
+);
+CREATE INDEX IF NOT EXISTS sprint_tasks_task ON sprint_tasks(task_id);
+CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action);
+CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
+CREATE INDEX IF NOT EXISTS evidence_task ON evidence(task_id);
+CREATE INDEX IF NOT EXISTS jobs_task ON jobs(task_id);
+`;
+
+/** gh-315: immutable, versioned sprint closeout artifacts. A closeout is a
+ *  pair written in one transaction: kind `closeout` (frozen metrics JSON +
+ *  verdict + RAG) and kind `deck` (HTML slides rendered from it). Rows are
+ *  insert-only — triggers reject UPDATE/DELETE; corrections are version N+1. */
+export const SPRINT_ARTIFACTS_SCHEMA_SQLITE = `
+CREATE TABLE IF NOT EXISTS sprint_artifacts (
+  sprint_id    TEXT NOT NULL REFERENCES sprints(id),
+  kind         TEXT NOT NULL CHECK (kind IN ('closeout','deck')),
+  version      INTEGER NOT NULL CHECK (version >= 1),
+  content_type TEXT NOT NULL,
+  content      TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  created_by   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  PRIMARY KEY (sprint_id, kind, version)
+);
+CREATE TRIGGER IF NOT EXISTS sprint_artifacts_no_update BEFORE UPDATE ON sprint_artifacts
+BEGIN SELECT RAISE(ABORT, 'sprint_artifacts are immutable; write a new version'); END;
+CREATE TRIGGER IF NOT EXISTS sprint_artifacts_no_delete BEFORE DELETE ON sprint_artifacts
+BEGIN SELECT RAISE(ABORT, 'sprint_artifacts are immutable; write a new version'); END;
+`;
+
+export const PG_SPRINT_ARTIFACTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS sprint_artifacts (
+  sprint_id    TEXT NOT NULL REFERENCES sprints(id),
+  kind         TEXT NOT NULL CHECK (kind IN ('closeout','deck')),
+  version      INTEGER NOT NULL CHECK (version >= 1),
+  content_type TEXT NOT NULL,
+  content      TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  created_by   TEXT NOT NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (sprint_id, kind, version)
+);
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_proc WHERE proname = 'uw_sprint_artifacts_immutable') THEN
+    CREATE FUNCTION uw_sprint_artifacts_immutable() RETURNS trigger LANGUAGE plpgsql AS $fn$
+    BEGIN RAISE EXCEPTION 'sprint_artifacts are immutable; write a new version'; END; $fn$;
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'sprint_artifacts_immutable') THEN
+    CREATE TRIGGER sprint_artifacts_immutable BEFORE UPDATE OR DELETE ON sprint_artifacts
+      FOR EACH ROW EXECUTE FUNCTION uw_sprint_artifacts_immutable();
+  END IF;
+EXCEPTION WHEN duplicate_function OR duplicate_object OR unique_violation THEN NULL;
+END $$;
+`;
+
+/** Read-path indexes the metrics engine uses on SQLite (events already has
+ *  events_entity_action via JOBS_INDEXES). Additive on existing databases. */
+export const SPRINTS_INDEXES_SQLITE = `
+CREATE INDEX IF NOT EXISTS events_created_at ON events(created_at);
+CREATE INDEX IF NOT EXISTS evidence_task ON evidence(task_id);
+CREATE INDEX IF NOT EXISTS jobs_task ON jobs(task_id);
+`;
+
 /** gh-326: durable event outbox. One row per canonical lifecycle transition,
  *  written by Store.log() inside the same transaction as the state change.
  *  `id` is the monotonic cursor consumers tail with GET /events?after=<id>;

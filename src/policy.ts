@@ -93,11 +93,16 @@ export function getGithubLabelRule(repo: string | null, policy: Policy = loadPol
 }
 
 export interface LabelTaskFields {
-  estimate?: "S" | "M" | "L";
+  /** T-shirt (S|M|L) or numeric points string synced from a `points:N` label (gh-314). */
+  estimate?: "S" | "M" | "L" | `${number}`;
   priority?: number;
   type?: string;
   cluster?: string;
 }
+
+/** GitHub labels like `points: 3` / `points-5` carry an exact numeric weight;
+ *  it wins over the ordinal t-shirt mapping because it is more precise. */
+const POINTS_LABEL = /^points\s*[:_-]?\s*(\d+(?:\.\d+)?)$/i;
 
 /** Map issue labels to task fields. A field absent from the result means the
  *  labels carry no opinion — callers must not clear existing values for it. */
@@ -110,6 +115,10 @@ export function labelsToTaskFields(
     .filter((n: string) => n.length > 0);
   const out: LabelTaskFields = {};
   const clusterPrefix = rule.cluster_prefix.toLowerCase();
+  for (const name of names) {
+    const points = POINTS_LABEL.exec(name);
+    if (points) { out.estimate = points[1] as `${number}`; break; }
+  }
   for (const name of names) {
     const key = name.toLowerCase();
     if (out.estimate === undefined && rule.estimate[key] !== undefined) {
@@ -356,6 +365,132 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** gh-314: sprint metrics engine config — estimate weights + identity map. */
+  metrics?: MetricsRule;
+  /** gh-315: sprint-end deck — RAG thresholds + incident rules. */
+  sprint_deck?: SprintDeckRule;
+}
+
+/** gh-314 sprint metrics policy (block `metrics` in underwright.policy.json).
+ *
+ *  estimate_weights — t-shirt size → numeric units used by estimate_units
+ *    (default S=1, M=3, L=8 agent-session units, per #314). An estimate that
+ *    is itself numeric ("3", synced from a `points:N` GitHub label) always
+ *    wins over this table; an empty estimate resolves to "unestimated":
+ *    the item counts toward issues_closed but contributes zero units and is
+ *    listed explicitly in `unestimated_task_ids`.
+ *  identities — EXPLICIT agent_id → GitHub username map. The same human may
+ *    appear as several agent identities plus a GH assignee; rollup by person
+ *    only uses this table, never guessing. Absent mapping → person = agent_id. */
+export interface MetricsRule {
+  estimate_weights?: Record<string, number>;
+  identities?: Record<string, string>;
+}
+
+export interface MetricsPolicy {
+  estimate_weights: Record<string, number>;
+  identities: Record<string, string>;
+}
+
+export const DEFAULT_ESTIMATE_WEIGHTS: Record<string, number> = { S: 1, M: 3, L: 8 };
+
+export function getMetricsPolicy(policy: Policy = loadPolicy()): MetricsPolicy {
+  const raw = policy.metrics;
+  const weights: Record<string, number> = { ...DEFAULT_ESTIMATE_WEIGHTS };
+  const identities: Record<string, string> = {};
+  if (raw && typeof raw === "object") {
+    if (raw.estimate_weights && typeof raw.estimate_weights === "object") {
+      for (const [k, v] of Object.entries(raw.estimate_weights)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0) weights[k.toUpperCase()] = n;
+      }
+    }
+    if (raw.identities && typeof raw.identities === "object") {
+      for (const [agent, gh] of Object.entries(raw.identities)) {
+        if (typeof gh === "string" && gh.trim()) identities[agent] = gh.trim();
+      }
+    }
+  }
+  return { estimate_weights: weights, identities };
+}
+
+/** gh-315 sprint deck policy (block `sprint_deck` in underwright.policy.json).
+ *
+ *  rag.green_min_closed_ratio  — committed-closed ratio needed for green (0.9)
+ *  rag.yellow_min_closed_ratio — below this is red (0.7)
+ *  rag.green_requires_complete_evidence — evidence gaps (closed items with no
+ *    passing validation) demote green → yellow (true)
+ *  rag.green_requires_no_unresolved_incidents — unresolved deploy failures or
+ *    long-blocked items demote green → yellow (true)
+ *  long_blocked_hours — blocked episode length that counts as an incident (48)
+ *
+ *  A recorded goal verdict of `missed` is always red: goal attainment is part
+ *  judgment, and the human verdict outranks the numbers. */
+export interface SprintDeckRule {
+  rag?: {
+    green_min_closed_ratio?: number;
+    yellow_min_closed_ratio?: number;
+    green_requires_complete_evidence?: boolean;
+    green_requires_no_unresolved_incidents?: boolean;
+  };
+  long_blocked_hours?: number;
+}
+
+export interface SprintDeckPolicy {
+  rag: {
+    green_min_closed_ratio: number;
+    yellow_min_closed_ratio: number;
+    green_requires_complete_evidence: boolean;
+    green_requires_no_unresolved_incidents: boolean;
+  };
+  long_blocked_hours: number;
+}
+
+export const DEFAULT_SPRINT_DECK_POLICY: SprintDeckPolicy = {
+  rag: {
+    green_min_closed_ratio: 0.9,
+    yellow_min_closed_ratio: 0.7,
+    green_requires_complete_evidence: true,
+    green_requires_no_unresolved_incidents: true,
+  },
+  long_blocked_hours: 48,
+};
+
+export function getSprintDeckPolicy(policy: Policy = loadPolicy()): SprintDeckPolicy {
+  const d = DEFAULT_SPRINT_DECK_POLICY;
+  const raw = policy.sprint_deck && typeof policy.sprint_deck === "object" ? policy.sprint_deck : {};
+  const rag = raw.rag && typeof raw.rag === "object" ? raw.rag : {};
+  const unit = (v: unknown, dflt: number) => {
+    const n = Number(v);
+    return v !== undefined && Number.isFinite(n) && n >= 0 && n <= 1 ? n : dflt;
+  };
+  const green = unit(rag.green_min_closed_ratio, d.rag.green_min_closed_ratio);
+  const yellow = Math.min(unit(rag.yellow_min_closed_ratio, d.rag.yellow_min_closed_ratio), green);
+  const hours = Number(raw.long_blocked_hours);
+  return {
+    rag: {
+      green_min_closed_ratio: green,
+      yellow_min_closed_ratio: yellow,
+      green_requires_complete_evidence: typeof rag.green_requires_complete_evidence === "boolean"
+        ? rag.green_requires_complete_evidence : d.rag.green_requires_complete_evidence,
+      green_requires_no_unresolved_incidents: typeof rag.green_requires_no_unresolved_incidents === "boolean"
+        ? rag.green_requires_no_unresolved_incidents : d.rag.green_requires_no_unresolved_incidents,
+    },
+    long_blocked_hours: raw.long_blocked_hours !== undefined && Number.isFinite(hours) && hours >= 0 ? hours : d.long_blocked_hours,
+  };
+}
+
+/** Numeric weight of a task estimate: numeric strings (incl. `points:N`
+ *  remnants) win, then the configured t-shirt table; empty/unknown → null
+ *  (explicitly unestimated). Exported for tests and the metrics engine. */
+export function estimateWeight(estimate: unknown, weights: Record<string, number> = DEFAULT_ESTIMATE_WEIGHTS): number | null {
+  const raw = String(estimate ?? "").trim();
+  if (!raw) return null;
+  const points = POINTS_LABEL.exec(raw);
+  if (points) return Number(points[1]);
+  const n = Number(raw);
+  if (Number.isFinite(n)) return n;
+  return weights[raw.toUpperCase()] ?? null;
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
