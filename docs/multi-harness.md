@@ -469,6 +469,10 @@ Rules:
 
 Observed economics — update as quotas/pricing change. The dispatcher
 should prefer the cheapest harness that satisfies task complexity (#54).
+These static tiers are fallback policy. Dynamic seat availability, confidence,
+reset forecasts, and allocation leases belong to Metewright; per-task cost and
+quality rollups remain in Underwright and join back by allocation id. See
+[Metewright capacity integration](metewright-integration.md).
 
 | Tier | Harnesses | Notes |
 |---|---|---|

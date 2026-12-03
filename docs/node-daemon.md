@@ -92,6 +92,14 @@ counts — config breakage appears before any real job burns on it.
 `set-auth <h> ready` refuses to promote a harness without a passing smoke;
 `--unproven` overrides (quota-only updates on an already-ready harness pass).
 
+Quota fields in node inventory are operator attestations and execution-derived
+fallback signals, not a capacity inventory. They remain useful for degraded-mode
+routing and as passive observations, but the target integration moves active
+quota collection, provenance/freshness, prediction, and allocation leases to
+Metewright — see [Metewright capacity integration](metewright-integration.md).
+`CODEX_HOME`-style credential paths are local executor configuration, not seat
+identity to export.
+
 **Unattended args.** `config init` writes args that let each native CLI use
 tools with nobody at the terminal; `config validate` (and `node run`) warn when
 a hand-edited entry lacks them:

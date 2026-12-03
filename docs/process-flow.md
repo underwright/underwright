@@ -100,6 +100,13 @@ quota-classified failure the control plane marks the dead seat
 untried seat, and only marks the whole provider exhausted when the roster
 is spent (gh-191) — a dead seat must not read as a dead provider.
 
+This embedded quota/seat machinery is orchestration safety state, not the
+long-term capacity system of record. The target boundary is documented in
+[Metewright capacity integration](metewright-integration.md): Metewright owns
+capacity facts, prediction, freshness, and allocation leases; Underwright owns
+task state, node topology, retry/failover, and quality/cost outcome analysis.
+Until that adapter exists, the mechanisms below remain the degraded-mode path.
+
 *Customize:* `dispatcher`, `model_routing.rules/models`, `watch` budget +
 seat fields, `harness_matrix` (which agent runs which backend; omnigent
 coverage table decides `omni run` vs raw CLI).
@@ -170,8 +177,11 @@ The poll handler runs the match — there is no separate producer daemon:
 ```
 
 The **match** runs at pull time inside `leaseNodeJob` against the polling
-node's live state — attested vendors, free slot, per-harness quota, node
-policy allowlist. Eligible tasks are `open` + DoR fields (estimate, ACs) +
+node's live state — attested vendors, free slot, per-harness quota fallback,
+node policy allowlist. The target adapter adds a bounded Metewright pre-flight
+`pick`/lease before the job is formed; if Metewright is unavailable, dispatch
+uses the documented degraded mode rather than treating capacity intelligence
+as a hard dependency. Eligible tasks are `open` + DoR fields (estimate, ACs) +
 no unfinished blockers + no active claim + no live node job. The job spec
 emitted carries **task + vendor + concrete model + prompt** — tier resolved
 from `model_routing` rules (type/estimate/min-ac/review-kind → tier, then
