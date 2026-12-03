@@ -126,6 +126,7 @@ export const NODE_DISPATCH_THROTTLE_MS = 3_000;
  *  saturated the event loop (~1.7k queries + ~280 WAL commits/sec fleet-wide).
  *  500ms keeps pickup latency sub-second with 10× less churn. */
 export const NODE_POLL_RETRY_MS = 500;
+export const NODE_POLL_RETRY_MAX_MS = 4_000;
 export const nodeHeartbeatSchema = z.object({
   session_id: z.string().min(1).max(64),
   capabilities_version: z.number().int().nonnegative().optional(),
