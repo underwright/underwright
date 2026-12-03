@@ -447,7 +447,7 @@ export function renderBurndownSvg(points: SprintRollupResult["burndown"]): strin
   const top = Math.max(1, ...points.map(p => Math.max(p.scope, p.ideal ?? 0)));
   const x = (i: number) => L + (points.length === 1 ? 0 : (i * (W - L - R)) / (points.length - 1));
   const y = (v: number) => T + (H - T - B) * (1 - v / top);
-  const line = (vals: (number | null)[]) => vals.map((v, i) => v === null ? "" : `${x(i).toFixed(1)},${y(v).toFixed(1)}`).filter(Boolean).join(" ");
+  const line = (vals: (number | null)[]) => vals.flatMap((v, i) => v === null ? [] : [`${x(i).toFixed(1)},${y(v).toFixed(1)}`]).join(" ");
   const dots = points.map((p, i) =>
     `<circle class="bd-remaining" cx="${x(i).toFixed(1)}" cy="${y(p.remaining).toFixed(1)}" r="3" fill="#7dd3fc" data-day="${escapeHtml(p.day)}" data-src="burndown[${i}].remaining" data-value="${p.remaining}"><title>${escapeHtml(p.day)}: ${p.remaining} remaining / ${p.scope} scope (+${p.added} −${p.removed}, ${p.completed} done)</title></circle>`).join("");
   const labels = points.map((p, i) => (i === 0 || i === points.length - 1 || points.length <= 14)
