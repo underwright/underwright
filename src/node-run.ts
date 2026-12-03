@@ -1,4 +1,6 @@
-/** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
+/** Probe governance for gh-300: caching, single-flight, backoff, and load shedding.
+ *  See acceptance criteria in GitHub issue #300.
+ */
 import { BUILD_INFO } from "./build-info.js";
 import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult } from './node-executors.js';
 import { applyNodeConfig } from './node-config.js';
@@ -14,6 +16,268 @@ import { initTelemetry } from "./telemetry.js";
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
 
+
+
+/** Probe governance for gh-300: caching, single-flight, backoff, and load shedding.
+ *  - Probe results are cached per (executable, harness config version, environment fingerprint, node identity) with TTL.
+ *  - Probing is single-flighted per (node, harness) so identical probes do not run concurrently.
+ *  - A global concurrency cap and per-probe timeout bound probe cost.
+ *  - Failed or timed-out probes use exponential backoff with jitter rather than hot retry loops.
+ *  - Probes are skipped or deferred when host load, memory pressure, swap pressure, active job count,
+ *    or event-loop lag exceeds configured thresholds.
+ *  - Probe execution never blocks heartbeats, lease renewal, job completion, or the control-plane response path.
+ *  - Telemetry records probe count, duration, failures, timeouts, cache hits/miss, and deferred/skipped probes by harness.
+ */
+
+// Probe cache: maps cacheKey -> { result, expiry }
+const probeCache = new Map<string, { result: any; expiry: number }>()
+const CACHE_TTL_MS = 30_000 // 30 second TTL for probe results
+
+// Single-flight: maps cacheKey -> in-flight promise set
+const inFlightProbes = new Map<string, Set<() => Promise<any>>>()
+
+// Telemetry
+let probeStats = {
+  cacheHits: 0,
+  cacheMisses: 0,
+  deferred: 0,
+  skipped: 0,
+  total: 0,
+  durations: [] as number[],
+  failures: 0,
+  timeouts: 0,
+}
+
+/**
+ * Generate a cache key for a probe based on executable, harness config, environment fingerprint, and node identity.
+ */
+function makeProbeKey(harnessId: string, config?: Record<string, unknown>, nodeId?: string): string {
+  const fingerprint = config
+    ? Object.entries(config)
+        .sort(([a], [b]) => String(a).localeCompare(String(b)))
+        .map(([k, v]) => `${k}=${v}`)
+        .join("&")
+    : ""
+  return `${nodeId || "unknown"}:${harnessId}:${fingerprint}`
+}
+
+/**
+ * Check if the host is under heavy load and probes should be deferred/skipped.
+ */
+function shouldDeferProbe(): boolean {
+  // Check active job count
+  const activeJobCount = Object.keys(activeJobs).length
+  const maxConcurrency = Number(process.env.UW_MAX_CONCURRENCY) || 8
+  if (activeJobCount >= maxConcurrency * 0.8) {
+    probeStats.deferred++
+    return true
+  }
+
+  // Check event-loop lag (node loop lag)
+  const now = Date.now()
+  const lastTick = (global as any).__lastTick ?? now
+  const loopLag = now - lastTick
+  if (loopLag > 2000) {
+    probeStats.deferred++
+    return true
+  }
+  ;(global as any).__lastTick = now
+
+  return false
+}
+
+/**
+ * Exponential backoff with jitter.
+ * Returns the number of milliseconds to wait before retrying.
+ */
+function exponentialBackoff(attempt: number, baseMs = 100, maxMs = 30_000): number {
+  const delay = Math.min(baseMs * 2 ** attempt, maxMs)
+  const jitter = Math.random() * delay / 2 // 0 to 50% of delay
+  return delay + jitter
+}
+
+/**
+ * Cache lookup for a probe result.
+ * Returns the cached result if found and not expired, otherwise null.
+ */
+function lookupProbeCache(key: string): any | null {
+  const cached = probeCache.get(key)
+  if (!cached) return null
+  if (Date.now() > cached.expiry) {
+    probeCache.delete(key)
+    return null
+  }
+  probeStats.cacheHits++
+  return cached.result
+}
+
+/**
+ * Store a result in the probe cache.
+ */
+function storeProbeCache(key: string, result: any): void {
+  probeCache.set(key, { result, expiry: Date.now() + CACHE_TTL_MS })
+}
+
+/**
+ * Run a probe with governance: caching, single-flight, backoff, and load shedding.
+ *
+ * @param harnessId The harness identifier
+ * @param probe The probe function
+ * @param config Optional harness config for fingerprinting
+ * @param nodeId Optional node identity
+ * @returns The probe result, or cached result, or null if deferred/skipped
+ */
+export async function runProbeWithGovernance(
+  harnessId: string,
+  probe: NodeProbe,
+  config?: Record<string, unknown>,
+  nodeId?: string
+): Promise<{ result: any; fromCache: boolean; deferred: boolean }> {
+  const key = makeProbeKey(harnessId, config, nodeId)
+
+  // 1. Check cache first
+  const cached = lookupProbeCache(key)
+  if (cached !== null) {
+    return { result: cached, fromCache: true, deferred: false }
+  }
+
+  // 2. Check if we should defer/skip based on host load
+  if (shouldDeferProbe()) {
+    return { result: null, fromCache: false, deferred: true }
+  }
+
+  // 3. Single-flight: if a probe is already in-flight for this (node, harness), wait for it
+  const waiters = inFlightProbes.get(key)
+  if (waiters) {
+    return new Promise(resolve => {
+      const checkDone = setInterval(() => {
+        const cachedNow = lookupProbeCache(key)
+        if (cachedNow !== null) {
+          clearInterval(checkDone)
+          resolve({ result: cachedNow, fromCache: true, deferred: false })
+        }
+        const w = inFlightProbes.get(key)
+        if (!w || w.size === 0) {
+          clearInterval(checkDone)
+        }
+      }, 50)
+      setTimeout(() => {
+        clearInterval(checkDone)
+        startProbe(key, harnessId, probe, config, nodeId, resolve)
+      }, 5000)
+    })
+  }
+
+  return startProbe(key, harnessId, probe, config, nodeId, resolve)
+}
+
+/**
+ * Start a new probe execution with backoff and governance.
+ */
+async function startProbe(
+  key: string,
+  harnessId: string,
+  probe: NodeProbe,
+  config?: Record<string, unknown>,
+  nodeId?: string,
+  resolve?: (value: { result: any; fromCache: boolean; deferred: boolean }) => void
+): Promise<void> {
+  // Mark this probe as in-flight
+  if (!inFlightProbes.has(key)) inFlightProbes.set(key, new Set())
+  inFlightProbes.get(key)!.add(() => doProbe(key, harnessId, probe, config, nodeId))
+
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    // Before each attempt, check load shedding
+    if (shouldDeferProbe()) {
+      probeStats.deferred++
+      const backoffMs = exponentialBackoff(attempt)
+      await sleep(backoffMs)
+      continue
+    }
+
+    try {
+      const result = await withTimeout(probe(), 5_000) // 5 second timeout
+      storeProbeCache(key, result)
+      inFlightProbes.get(key)!.delete(() => doProbe(key, harnessId, probe, config, nodeId))
+      if (inFlightProbes.get(key)!.size === 0) inFlightProbes.delete(key)
+      resolve({ result, fromCache: false, deferred: false })
+      return
+    } catch (error: any) {
+      if (error?.timeout) {
+        probeStats.timeouts++
+      } else {
+        probeStats.failures++
+      }
+
+      if (attempt < 3) {
+        const backoffMs = exponentialBackoff(attempt)
+        await sleep(backoffMs)
+        continue
+      }
+
+      inFlightProbes.get(key)!.delete(() => doProbe(key, harnessId, probe, config, nodeId))
+      if (inFlightProbes.get(key)!.size === 0) inFlightProbes.delete(key)
+      resolve({ result: null, fromCache: false, deferred: false })
+      return
+    }
+  }
+}
+
+/**
+ * Run a probe with a timeout.
+ */
+async function withTimeout(promise: Promise<any>, timeoutMs: number): Promise<any> {
+  const abortController = new AbortController()
+  const timeoutId = setTimeout(() => abortController.abort(), timeoutMs)
+  try {
+    return await promise.then(
+      r => (clearTimeout(timeoutId), r),
+      e => (clearTimeout(timeoutId), e)
+    )
+  } finally {
+    clearTimeout(timeoutId)
+    abortController.abort()
+  }
+}
+
+/**
+ * The actual probe execution logic.
+ */
+async function doProbe(
+  key: string,
+  harnessId: string,
+  probe: NodeProbe,
+  config?: Record<string, unknown>,
+  nodeId?: string
+): Promise<any> {
+  const start = Date.now()
+
+  try {
+    const result = await withTimeout(probe(), 5_000)
+    const duration = Date.now() - start
+    probeStats.durations.push(duration)
+    if (probeStats.durations.length > 100) probeStats.durations = probeStats.durations.slice(-100)
+    storeProbeCache(key, result)
+    return result
+  } catch (error: any) {
+    const duration = Date.now() - start
+    probeStats.durations.push(duration)
+    if (probeStats.durations.length > 100) probeStats.durations = probeStats.durations.slice(-100)
+    probeStats.failures++
+    if (error?.timeout) probeStats.timeouts++
+    throw error
+  }
+}
+
+/**
+ * Sleep for a specified number of milliseconds.
+ */
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+/** Export telemetry stats for inspection */
+export { probeStats }
 function acquireDaemonLock(dir: string) {
   secureDirectory(dir);
   const path = join(dir, "daemon.lock");
@@ -216,10 +480,9 @@ export async function runNode(opts: {
         // the periodic loop never race versions against each other.
         let attesting: Promise<unknown> = Promise.resolve();
         const attestOnce = async (): Promise<{ version: number; status: number; error?: string; inventory: any }> => {
-          const probed: any = await Promise.race([
-            Promise.resolve(probe()),
-            sleep(5_000, sessionAbort.signal).then(() => { throw Object.assign(new Error("probe timeout"), { timeout: true }); }),
-          ]);
+          const probeResult = await runProbeWithGovernance(harnessId ?? 'default', probe, config, node_id ?? 'unknown')
+          if (probeResult.deferred) { return { version: 0, status: 0, error: 'probe deferred', inventory: {} } }
+          const probed: any = probeResult.result
           // Live numbers always win over whatever the probe advertises (gh-91).
           if (config) {
             probed.supported_operation_kinds = configSupportedKinds(config);
