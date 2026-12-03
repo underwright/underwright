@@ -10,9 +10,15 @@ describe("PgStore board dependency projection", () => {
       claimed_by: null, lease_expires: null, blocked_artifacts: 0, undelivered: 0,
     }));
     let dependencyQueries = 0;
+    const dependencyTexts: string[] = [];
+    const dependencyValues: unknown[][] = [];
     const sql: any = (strings: TemplateStringsArray, ...values: unknown[]) => {
       const text = strings.join(" ");
-      if (text.includes("task_dependencies")) dependencyQueries++;
+      if (text.includes("task_dependencies")) {
+        dependencyQueries++;
+        dependencyTexts.push(text);
+        dependencyValues.push(values);
+      }
       if (text.includes("FROM tasks t LEFT JOIN claims")) return Promise.resolve(tasks);
       if (text.includes("FROM helpers")) return Promise.resolve([{ n: 0 }]);
       return Promise.resolve([]);
@@ -25,5 +31,9 @@ describe("PgStore board dependency projection", () => {
 
     expect(board.tasks).toHaveLength(taskCount);
     expect(dependencyQueries).toBeLessThanOrEqual(2);
+    // Do not reintroduce a board-wide bind-parameter ceiling by expanding one
+    // parameter per task id; Postgres caps statements at 65,535 parameters.
+    expect(dependencyTexts.every(text => text.includes("ANY"))).toBe(true);
+    expect(dependencyValues.flat().some(value => Array.isArray(value) && value.length === taskCount)).toBe(true);
   });
 });

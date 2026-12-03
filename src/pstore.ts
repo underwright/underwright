@@ -1142,9 +1142,9 @@ export class PgStore implements IStore {
     const ids = tasks.map(t => t.id);
     if (!ids.length) return new Map<string, ReturnType<PgStore["dependencyProjection"]>>();
     const blockerRows = await this.sql`SELECT d.task_id, t.id, t.status FROM task_dependencies d
-      JOIN tasks t ON t.id=d.blocker_id WHERE d.task_id IN ${this.sql(ids)} ORDER BY d.task_id, t.id`;
+      JOIN tasks t ON t.id=d.blocker_id WHERE d.task_id = ANY(${ids}) ORDER BY d.task_id, t.id`;
     const blockRows = await this.sql`SELECT blocker_id, task_id FROM task_dependencies
-      WHERE blocker_id IN ${this.sql(ids)} ORDER BY blocker_id, task_id`;
+      WHERE blocker_id = ANY(${ids}) ORDER BY blocker_id, task_id`;
     const blockersByTask = new Map<string, Array<{ id: string; status: string }>>();
     const blocksByBlocker = new Map<string, Array<{ task_id: string }>>();
     for (const row of blockerRows as any[]) {
