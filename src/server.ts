@@ -379,6 +379,35 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
   }
 }
 
+/** Stateless MCP request handling shared by /mcp and /worker/mcp (gh-295).
+ *  Each POST gets a fresh transport + server; all durable state lives in the
+ *  store. Responses are plain JSON-RPC (enableJsonResponse) rather than
+ *  SSE-framed events — no server-initiated messages exist in stateless mode,
+ *  so streaming buys nothing and confuses clients that expect plain JSON.
+ *  GET/DELETE are refused loudly (405) instead of opening a standalone SSE
+ *  stream a client could mistake for the legacy SSE transport and hang on. */
+async function handleStatelessMcpRequest(server: McpServer, req: IncomingMessage, res: ServerResponse) {
+  if (req.method !== "POST") {
+    res.writeHead(405, { allow: "POST", "content-type": "application/json" }).end(JSON.stringify({
+      jsonrpc: "2.0",
+      error: { code: -32000, message: "Method not allowed: stateless MCP endpoint — POST JSON-RPC only (no sessions, no standalone SSE stream; the legacy SSE transport is not supported)" },
+      id: null,
+    }));
+    return;
+  }
+  // With JSON responses the reply is always application/json, so a client that
+  // only accepts JSON is still served correctly — widen the SDK's required
+  // Accept list instead of failing such clients with a 406.
+  const accept = req.headers.accept ?? "";
+  if (!accept.includes("text/event-stream")) {
+    req.headers.accept = accept ? `${accept}, text/event-stream` : "application/json, text/event-stream";
+  }
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+  res.on("close", () => { void transport.close(); void server.close(); });
+  await server.connect(transport);
+  await transport.handleRequest(req, res);
+}
+
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
@@ -419,10 +448,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       const auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' };
       if (auth.error) { res.writeHead(401).end(); return; }
       const server = createWorkerServer(store, workerToken!, auth.scope === 'groom' ? 'groom' : 'task');
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-      res.on('close', () => { void transport.close(); void server.close(); });
-      await server.connect(transport);
-      await transport.handleRequest(req, res);
+      await handleStatelessMcpRequest(server, req, res);
       return;
     }
     // Explicitly refuse scoped credentials even in legacy no-auth mode and query fallback.
@@ -455,13 +481,8 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       }
     }
     if (req.url === "/mcp") {
-      // Stateless mode: fresh transport + server per request — all shared
-      // state lives in the store, so any agent can call any tool anytime.
       const { server } = createServer(store, Boolean(token), deps);
-      const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-      res.on("close", () => { transport.close(); server.close(); });
-      await server.connect(transport);
-      await transport.handleRequest(req, res);
+      await handleStatelessMcpRequest(server, req, res);
       return;
     }
     if (req.url === "/health") {

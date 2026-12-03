@@ -262,6 +262,21 @@ HTTP block will not satisfy both. Keep HTTP config in each harness's user
 scope, and leave the repo `.mcp.json` as a local-stdio illustration rather
 than the shared-plane config.
 
+### Devin CLI
+
+```bash
+devin mcp add -s user underwright http://100.120.201.70:8741/mcp \
+  --header "Authorization: Bearer ${UNDERWRIGHT_TOKEN}"
+```
+
+`-s user` writes `~/.config/devin/mcp_config.json`; `-s project` writes a
+committable `.devin/mcp_config.json` (don't — the header carries the
+token). Devin's HTTP transport is Streamable HTTP by default; never set
+`"transport": "sse"` here — the endpoint refuses GET/DELETE with `405`
+(see [MCP HTTP transport](mcp-transport.md) for the wire contract and the
+client matrix). Versions 3000.14 and 3000.16+ are verified against the
+endpoint; 3000.15.14 had a client-side transport regression — upgrade.
+
 ## `agent_id`: harness at host
 
 `claim_task` takes a stable `agent_id` of the form `<harness>@<host>`.
