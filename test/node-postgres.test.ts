@@ -1,6 +1,9 @@
 import { expect, it } from 'vitest';
 import { PgStore } from '../src/pstore.js';
 import { nodeHash, nodeSecret } from '../src/node-protocol.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 // A dedicated test database is required: never point fixtures at a production store.
 it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres enrollment parity: concurrent approval/exchange, audit redaction, fencing and revocation', async () => {
@@ -112,3 +115,72 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres lease capacity: 
     for (const h of held) await first.finishNodeJob(n.token, n.session_id, h.id, h.lease_token, 'done', 'ok');
   } finally { for (const id of nodes) await first.revokeNode(id, 'test-cleanup'); await first.close(); await second.close(); }
 }, 120000);
+
+
+// gh-348: dispatch formation is fleet-global. Two nodes polling the same
+// eligible task may serialize capacity per-node and still race the live-job
+// check; the active dispatch partial unique index is the final arbiter.
+it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres dispatch formation: concurrent polls on disjoint nodes form at most one job for a task', async () => {
+  const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
+  const dir = mkdtempSync(join(tmpdir(), 'uw-gh348-policy-'));
+  const priorPolicy = process.env.UNDERWRIGHT_POLICY;
+  const policyPath = join(dir, 'policy.json');
+  writeFileSync(policyPath, JSON.stringify({
+    dispatch: {
+      enabled: true,
+      default_workspace: 'underwright',
+      workspaces: { 'underwright/underwright': 'underwright' },
+      harness_order: ['claude'],
+    },
+    model_routing: { enabled: false },
+  }));
+  process.env.UNDERWRIGHT_POLICY = policyPath;
+  const first = await PgStore.connect(url);
+  const second = await PgStore.connect(url);
+  const nodes: string[] = [];
+  const enroll = async (name: string) => {
+    const secret = nodeSecret();
+    const e: any = await first.createNodeEnrollment({ version: 1, name, platform: 'test', arch: 'test', device_secret_hash: nodeHash(secret) });
+    const approved: any = await first.approveNodeEnrollment(e.id, e.code, { allowed_task_types: ['launch-agent'], workspace_ids: ['underwright'], repository_ids: [] }, 'test');
+    nodes.push(approved.node_id);
+    const issued: any = await first.exchangeNodeEnrollment(e.id, secret);
+    const session: any = await first.startNodeSession(issued.token);
+    const caps = await first.putNodeCapabilities(issued.token, session.session_id, 1, {
+      protocol_version: 1,
+      max_concurrency: 1,
+      supported_operation_kinds: ['launch-agent'],
+      features: ['launch-model-flag'],
+      harnesses: [{ id: 'claude', installed: true, auth_status: 'ready', quota: { state: 'available' } }],
+    });
+    expect(caps.error).toBeUndefined();
+    return { token: issued.token as string, session_id: session.session_id as string, node_id: approved.node_id as string };
+  };
+  try {
+    const a = await enroll('dispatch-a');
+    const b = await enroll('dispatch-b');
+    const t: any = await first.createTask({
+      title: 'gh-348 concurrent dispatch probe',
+      estimate: 'M',
+      ac_ids: ['ac-1'],
+      spec_ref: 'https://github.com/underwright/underwright/issues/348',
+    });
+    const polls: any[] = await Promise.all([
+      first.pollNodeJob(a.token, a.session_id, 0),
+      second.pollNodeJob(b.token, b.session_id, 0),
+    ]);
+    expect(polls.every(p => p.id || p.empty)).toBe(true);
+    const rows = await (first as any).nodeQuery(
+      "SELECT id,target_node_id FROM jobs WHERE type='node' AND task_id=? AND dedupe_key LIKE 'dispatch:%' AND status IN ('queued','running')",
+      [t.id],
+    );
+    expect(rows).toHaveLength(1);
+    expect(new Set(polls.filter(p => p.id).map(p => p.id)).size).toBeLessThanOrEqual(1);
+  } finally {
+    for (const id of nodes) await first.revokeNode(id, 'test-cleanup');
+    await first.close();
+    await second.close();
+    if (priorPolicy === undefined) delete process.env.UNDERWRIGHT_POLICY;
+    else process.env.UNDERWRIGHT_POLICY = priorPolicy;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);

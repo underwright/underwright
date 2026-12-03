@@ -77,6 +77,20 @@ export const JOBS_INDEXES = `
 CREATE INDEX IF NOT EXISTS jobs_target_node ON jobs(target_node_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dedupe ON jobs(target_node_id, dedupe_key)
   WHERE status IN ('queued','running') AND dedupe_key IS NOT NULL AND target_node_id IS NOT NULL;
+-- gh-348: pull-through dispatch is fleet-global per task, not per node. Keep
+-- the oldest live dispatch attempt and retire later duplicates before creating
+-- the partial unique index; the loser may already be running and will stop
+-- when its next lease renewal is refused.
+UPDATE jobs SET status='failed', finished_at=datetime('now'), outcome_reason='duplicate_dispatch',
+  result='superseded by an older live dispatch job for the same task'
+WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running')
+  AND EXISTS (
+    SELECT 1 FROM jobs older
+    WHERE older.task_id=jobs.task_id AND older.type='node' AND substr(older.dedupe_key,1,9)='dispatch:'
+      AND older.status IN ('queued','running') AND older.rowid < jobs.rowid
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dispatch_task ON jobs(task_id)
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS jobs_expired_leases ON jobs(type, status, lease_expires);
 CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action);
 CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at);
@@ -243,6 +257,19 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS result_metadata TEXT;
 CREATE INDEX IF NOT EXISTS jobs_target_node ON jobs(target_node_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dedupe ON jobs(target_node_id, dedupe_key)
   WHERE status IN ('queued','running') AND dedupe_key IS NOT NULL AND target_node_id IS NOT NULL;
+-- gh-348: same fleet-global dispatch uniqueness migration for Postgres. Keep
+-- the oldest live attempt; later duplicates are failed so their next renewal
+-- stops the duplicate child instead of silently overwriting shared work.
+WITH ranked AS (
+  SELECT id, row_number() OVER (PARTITION BY task_id ORDER BY created_at ASC, id ASC) AS rn
+  FROM jobs
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running')
+)
+UPDATE jobs j SET status='failed', finished_at=now(), outcome_reason='duplicate_dispatch',
+  result='superseded by an older live dispatch job for the same task'
+FROM ranked r WHERE j.id=r.id AND r.rn > 1;
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dispatch_task ON jobs(task_id)
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running');
 UPDATE jobs SET status='queued' WHERE status='running' AND lease_expires IS NULL AND type <> 'node';
 `;
 
