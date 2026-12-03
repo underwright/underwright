@@ -47,6 +47,9 @@ export interface ExecutorConfig {
    *  timeout_seconds cannot exceed it (gh-332, see effectiveTimeoutMs). */
   timeoutMs?: number;
   onSpawn?: (pid: number) => void;
+  /** gh-120: per-job streaming output observer (metrics tracker). Set per
+   *  execution like onSpawn — the daemon builds the registry per job. */
+  onOutput?: (chunk: string) => void;
   maxOutput?: number;
   /** gh-327: locally approved pre_exec/post_exec hooks. Only the operator's
    *  config names them — node_spec can neither add, select nor parameterize a
@@ -401,7 +404,7 @@ async function executeWithHooks(task: NodeTask, plan: Plan, cfg: ExecutorConfig,
   // Worker vars win over hook env: a hook cannot rebind the job's identity.
   if (Object.keys(extraEnv).length) plan.env = { ...extraEnv, ...(plan.env ?? {}) };
 
-  let result = await runPlan(plan, cfg, signal);
+  let result = await runPlan(plan, cfg, signal, cfg.onOutput);
   if (!post.length) return withHooks(result);
   const m = result.metadata ?? {};
   const outcome = {
@@ -446,7 +449,7 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = task.worker;
-    if (!cfg.hooks) return runPlan(plan, cfg, signal);
+    if (!cfg.hooks) return runPlan(plan, cfg, signal, cfg.onOutput);
     return executeWithHooks(task, plan, cfg, signal);
   };
   return {

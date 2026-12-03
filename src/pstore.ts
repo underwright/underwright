@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext, NODE_JOB_STALL_MS} from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
@@ -19,7 +19,7 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
-import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
+import { extractUsage, parseResultJson, sumUsage, withUsage, parseJobMetrics} from "./usage.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
@@ -615,6 +615,31 @@ export class PgStore implements IStore {
     return leaseExpires.toISOString();
   }
 
+  /** gh-120: flag running node jobs whose heartbeat metrics show stale output. */
+  async sweepStalledNodeJobs() {
+    const rows = await this.nodeQuery(
+      "SELECT id, task_id, metrics_json FROM jobs WHERE type='node' AND status='running' AND metrics_json IS NOT NULL",
+    ) as any[];
+    const stalled: string[] = [];
+    for (const job of rows) {
+      const beat = parseJobMetrics(job.metrics_json);
+      if (!beat || beat.output_age_seconds === null) continue;
+      if (beat.output_age_seconds * 1000 < NODE_JOB_STALL_MS) continue;
+      const phase = typeof beat.metrics.phase === "string" ? beat.metrics.phase : "unknown";
+      const recent = (await this.nodeQuery(
+        "SELECT COUNT(*) AS n FROM events WHERE entity_type='job' AND entity_id=? AND action='stall_detected' AND created_at > now() - interval '1 hour'",
+        [job.id],
+      ))[0] as any;
+      if (Number(recent?.n)) continue;
+      await this.log("job", job.id, "stall_detected", "lease-sweeper", {
+        phase, output_age_seconds: beat.output_age_seconds, task_id: job.task_id ?? null,
+        warnings: beat.metrics.warnings ?? null,
+      });
+      stalled.push(job.id);
+    }
+    return { stalled };
+  }
+
   async sweepExpiredNodeJobs() {
     return this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
@@ -1071,7 +1096,7 @@ export class PgStore implements IStore {
     }
   }
 
-  async renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string) {
+  async renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string, metrics?: unknown) {
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const lease_expires = new Date(Date.now() + NODE_LEASE_SECONDS * 1000);
@@ -1081,6 +1106,9 @@ export class PgStore implements IStore {
        AND session_id=? AND lease_token=? AND lease_expires>now() RETURNING id`,
       [lease_expires.toISOString(), result === undefined ? null : boundNodeResult(result), jobId, principal.node_id, principal.node_id, sessionId, leaseToken],
     );
+    // gh-120: rolling metrics snapshot — overwrite in place.
+    if (metrics !== undefined)
+      await this.nodeQuery("UPDATE jobs SET metrics_json=? WHERE id=? AND type='node' AND target_node_id=?", [JSON.stringify(metrics), jobId, principal.node_id]);
     if (updated.length) {
       await this.log("job", jobId, "renewed", principal.node_id);
       return { id: jobId, lease_expires: lease_expires.toISOString() };
@@ -1177,7 +1205,7 @@ export class PgStore implements IStore {
     return res;
   }
 
-  async nodeHeartbeat(token: string, sessionId: string, body: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string } = {}) {
+  async nodeHeartbeat(token: string, sessionId: string, body: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string; health?: Record<string, unknown> } = {}) {
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
@@ -1192,6 +1220,8 @@ export class PgStore implements IStore {
       const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : []);
       await this.nodeQuery("UPDATE nodes SET active_job_ids=? WHERE id=?", [JSON.stringify(claimed.slice(0, 32)), principal.node_id]);
     }
+    if ((body as any).health && typeof (body as any).health === "object")
+      await this.nodeQuery("UPDATE nodes SET health_json=? WHERE id=?", [JSON.stringify((body as any).health), principal.node_id]);
     // Liveness doubles as attestation freshness: when the heartbeat echoes
     // the stored capabilities_version the node asserts that inventory is
     // still current — refresh observed_at so quiet nodes don't go stale.
@@ -1262,6 +1292,8 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS active_job_ids TEXT`;
+    await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS health_json TEXT`;
+    await sql`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS metrics_json TEXT`;
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
@@ -1473,6 +1505,12 @@ export class PgStore implements IStore {
     return this.getTask(id);
   }
 
+  /** gh-120: last beat for running node jobs — phase, usage, output age. */
+  private async runningJobBeats(id: string) {
+    const rows = await this.sql<any[]>`SELECT id, lease_expires, metrics_json FROM jobs WHERE task_id = ${id} AND type = 'node' AND status = 'running'`;
+    return rows.map(r => ({ id: r.id, lease_expires: r.lease_expires ?? null, beat: parseJobMetrics(r.metrics_json) }));
+  }
+
   async listTemplates() {
     return allTemplates(loadPolicy());
   }
@@ -1485,6 +1523,7 @@ export class PgStore implements IStore {
       ...t, ac_ids: jsonbArray(t.ac_ids), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
       artifacts: await this.listArtifacts(id), ledger: await this.listLedger(id), reviews: await this.reviewIds(id),
       usage: await this.taskUsage(id),
+      running_jobs: await this.runningJobBeats(id),
     };
   }
 

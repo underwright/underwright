@@ -64,11 +64,39 @@ export const nodePollSchema = z.object({
    *  wait for real work instead of livelock-looping on a held job. */
   held_job_ids: z.array(z.string().max(64)).max(NODE_MAX_CONCURRENCY).default([]),
 }).strict();
+/** gh-120: running job with no output past this is stall-flagged by the sweep. */
+export const NODE_JOB_STALL_MS = 15 * 60_000;
+
+/** gh-120: rolling in-flight metrics snapshot on the renew channel. Lenient by
+ *  design (gh-117): old nodes omit it, new fields are additive — consumers
+ *  read leniently. Metadata only, never output text (ADR-0011). */
+export const nodeJobMetricsSchema = z.object({
+  omni_session: z.string().max(512).optional(),
+  usage: z.object({
+    input_tokens: z.number().nonnegative().optional(),
+    output_tokens: z.number().nonnegative().optional(),
+    cache_read_input_tokens: z.number().nonnegative().optional(),
+    cache_creation_input_tokens: z.number().nonnegative().optional(),
+    cost_usd: z.number().nonnegative().optional(),
+    models: z.array(z.string().max(128)).max(8).optional(),
+  }).strict().optional(),
+  last_output_at: z.string().max(64).optional(),
+  output_bytes: z.number().int().nonnegative().optional(),
+  phase: z.enum(['spawning', 'running', 'finishing']).optional(),
+  work_status: z.string().max(512).optional(),
+  warnings: z.array(z.string().max(64)).max(8).optional(),
+  ledger_last_event_at: z.string().max(64).optional(),
+}).strict();
+export type NodeJobMetrics = z.output<typeof nodeJobMetricsSchema>;
 export const nodeRenewSchema = z.object({
   session_id: z.string().min(1).max(64),
   lease_token: z.string().min(1).max(128),
   result: z.string().max(NODE_RESULT_LIMIT).optional(),
-}).strict();
+  metrics: nodeJobMetricsSchema.optional(),
+}).strict().superRefine((value, ctx) => {
+  if (value.metrics && JSON.stringify(value.metrics).length > 2048)
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'metrics snapshot exceeds 2048 bytes' });
+});
 export const nodeFinishSchema = z.object({
   session_id: z.string().min(1).max(64),
   lease_token: z.string().min(1).max(128),
@@ -133,6 +161,15 @@ export const nodeHeartbeatSchema = z.object({
   active_job_id: z.string().max(64).optional(),
   active_job_ids: z.array(z.string().max(64)).max(32).optional(),
   phase: z.enum(['idle', 'polling', 'running']).optional(),
+  /** gh-120: node health on the heartbeat — fleet health without capabilities. */
+  health: z.object({
+    daemon_version: z.string().max(32).optional(),
+    uptime_seconds: z.number().nonnegative().optional(),
+    restarts: z.number().int().nonnegative().optional(),
+    loop_errors: z.number().int().nonnegative().optional(),
+    current_slots: z.number().int().nonnegative().optional(),
+    max_concurrency: z.number().int().nonnegative().optional(),
+  }).strict().optional(),
 }).strict();
 export const nodeHarnessSchema = z.object({
   id: z.string().min(1).max(64),

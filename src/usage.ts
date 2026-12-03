@@ -116,3 +116,18 @@ export function sumUsage(usages: (JobUsage | undefined)[]): TaskUsage {
   out.models = [...models].sort();
   return out;
 }
+
+/** gh-120: lenient reader for a running job's rolling heartbeat metrics.
+ *  Consumers must tolerate anything (gh-117) — old nodes beat without it. */
+export function parseJobMetrics(metricsJson: unknown): { metrics: Record<string, unknown>; output_age_seconds: number | null } | null {
+  if (!metricsJson) return null;
+  let m: any = metricsJson;
+  if (typeof m === "string") { try { m = JSON.parse(m); } catch { return null; } }
+  if (!m || typeof m !== "object" || Array.isArray(m)) return null;
+  let output_age_seconds: number | null = null;
+  if (typeof m.last_output_at === "string") {
+    const t = Date.parse(m.last_output_at);
+    if (Number.isFinite(t)) output_age_seconds = Math.max(0, Math.round((Date.now() - t) / 1000));
+  }
+  return { metrics: m, output_age_seconds };
+}
