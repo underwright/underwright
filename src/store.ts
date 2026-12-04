@@ -236,15 +236,15 @@ export class SqliteStore implements IStore {
       const code = nodeSecret().slice(0, 16).toUpperCase();
       const expires = nodeExpiry(600);
       const { device_secret_hash, ...metadata } = parsed.data;
-      s.nodeQuery(`INSERT INTO node_enrollments(id,code_hash,device_secret_hash,metadata_json,status,expires_at)
-        VALUES (?,?,?,?,'pending',?)`, [id, nodeHash(code), device_secret_hash, JSON.stringify(metadata), expires]);
+      s.nodeQuery(`INSERT INTO node_enrollments(id,code_hash,device_secret_hash,metadata_json,status,created_at,expires_at)
+        VALUES (?,?,?,?,'pending',?,?)`, [id, nodeHash(code), device_secret_hash, JSON.stringify(metadata), now, expires]);
       s.nodeAudit(id, 'enrollment_created');
       return { id, code, expires_at: expires, retry_after: 3 };
     });
   }
 
   listNodeEnrollments(): any[] {
-    return this.nodeQuery(`SELECT id,metadata_json,status,expires_at,approved_by,approved_at,node_id,redeemed_at
+    return this.nodeQuery(`SELECT id,metadata_json,status,created_at,expires_at,approved_by,approved_at,node_id,redeemed_at
       FROM node_enrollments ORDER BY expires_at DESC LIMIT 100`);
   }
 
@@ -1207,6 +1207,14 @@ export class SqliteStore implements IStore {
       );
       if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
       this.db.exec("PRAGMA user_version = 13;");
+    }
+    if (v < 14) {
+      // v14: enrollment request time for the dashboard's /nodes pending list (gh-70).
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('node_enrollments')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("created_at")) this.db.exec("ALTER TABLE node_enrollments ADD COLUMN created_at TEXT;");
+      this.db.exec("PRAGMA user_version = 14;");
     }
   }
 

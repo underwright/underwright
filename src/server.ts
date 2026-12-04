@@ -36,7 +36,7 @@ export interface ServeDeps {
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
-  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout)(\/|$)/.test(p);
+  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout|nodes)(\/|$)/.test(p);
 };
 
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
@@ -407,7 +407,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       const ms = Date.now() - reqStart;
       if (ms > 3000) console.error(`[underwright] slow request: ${req.method} ${req.url} ${ms}ms`);
     });
-    if (req.url?.startsWith("/nodes/")) {
+    if (req.url?.startsWith("/nodes/v1/")) {
       if (nodeRequests >= 32) { res.writeHead(429, { "retry-after": "3" }).end(); return; }
       nodeRequests++;
       try { await handleNodeHttp(store, req, res, Boolean(token)); }
@@ -505,7 +505,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       }
       let result;
       try {
-        result = await handleDashboardRequest(store, req.method ?? "GET", url, body, token ? url.searchParams.get("token") ?? undefined : undefined);
+        result = await handleDashboardRequest(store, req.method ?? "GET", url, body, token ? url.searchParams.get("token") ?? undefined : undefined, undefined, { admin: Boolean(token) });
       } catch (error) {
         console.error("[underwright] dashboard request failed:", error);
         res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "dashboard error" }));

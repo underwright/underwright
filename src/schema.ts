@@ -277,7 +277,7 @@ CREATE TABLE IF NOT EXISTS nodes (
 CREATE TABLE IF NOT EXISTS node_enrollments (
   id TEXT PRIMARY KEY, code_hash TEXT NOT NULL, device_secret_hash TEXT NOT NULL,
   metadata_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected','redeemed')),
-  expires_at TEXT NOT NULL, approved_by TEXT, approved_at TEXT,
+  created_at TEXT, expires_at TEXT NOT NULL, approved_by TEXT, approved_at TEXT,
   node_id TEXT REFERENCES nodes(id), redeemed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS node_enrollments_expiry ON node_enrollments(expires_at);

@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { rmSync } from "node:fs";
+import { randomBytes, createHash } from "node:crypto";
 import { SqliteStore } from "../src/store.js";
-import { renderDashboard, parseTaskQuery, filterSortTasks, handleDashboardRequest } from "../src/dashboard.js";
+import { renderDashboard, renderNodesPage, enrollmentCountdown, parseTaskQuery, filterSortTasks, handleDashboardRequest } from "../src/dashboard.js";
 
 const DB = "/tmp/uw-test-dashboard.db";
 let store: SqliteStore;
@@ -149,5 +150,106 @@ describe("dashboard rendering", () => {
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<script>alert(1)</script>");
     expect(html).not.toContain("<form");
+  });
+});
+
+describe("/nodes enrollment UI (gh-70)", () => {
+  const enroll = () => store.createNodeEnrollment({
+    version: 1, name: "laptop-2", device_secret_hash: createHash("sha256").update(randomBytes(32)).digest("hex"),
+    platform: "linux", arch: "x64", insecure_transport: true,
+  });
+  const post = (path: string, body: URLSearchParams, admin = true) =>
+    handleDashboardRequest(store, "POST", new URL(`http://x${path}`), body, "tok", undefined, { admin });
+
+  it("renders countdown text and flips to expired", () => {
+    expect(enrollmentCountdown(new Date(Date.now() + 512000).toISOString())).toMatch(/^8m \d\ds$/);
+    expect(enrollmentCountdown(new Date(Date.now() - 1000).toISOString())).toBe("expired");
+    expect(enrollmentCountdown("not-a-date")).toBe("expired");
+  });
+
+  it("lists pending enrollments with device name, requested-at, countdown, and approve/reject forms", async () => {
+    const e = enroll();
+    const res = await handleDashboardRequest(store, "GET", new URL("http://x/nodes?token=tok"), new URLSearchParams(), "tok");
+    expect(res.error).toBeUndefined();
+    expect(res.html).toContain("Pending enrollments");
+    expect(res.html).toContain(e.id);
+    expect(res.html).toContain("laptop-2");
+    expect(res.html).toContain("linux / x64");
+    expect(res.html).toContain(`data-expires="${e.expires_at}"`);
+    expect(res.html).toContain(`/nodes/enrollments/${e.id}/approve?token=tok`);
+    expect(res.html).toContain(`/nodes/enrollments/${e.id}/reject?token=tok`);
+    expect(res.html).toContain('name="code"');
+    expect(res.html).toContain('name="kinds" value="launch-agent" checked');
+    // The pending row is no longer listed as pending once approved.
+    await store.approveNodeEnrollment(e.id, e.code, { allowed_task_types: [], workspace_ids: [] }, "admin");
+    const after = await handleDashboardRequest(store, "GET", new URL("http://x/nodes"), new URLSearchParams());
+    expect(after.html).not.toContain(`/nodes/enrollments/${e.id}/approve`);
+    expect(after.html).toContain("approved");
+  });
+
+  it("approve POST validates the compare code, stores the submitted policy, and redirects", async () => {
+    const e = enroll();
+    const body = new URLSearchParams();
+    body.set("code", "WRONG-CODE");
+    const denied = await post(`/nodes/enrollments/${e.id}/approve`, body);
+    expect(denied.status).toBe(409);
+    expect(denied.error).toContain("unavailable");
+
+    body.set("code", e.code);
+    body.append("kinds", "launch-agent");
+    body.append("kinds", "run-script");
+    body.set("workspace_ids", "ws-1, ws-2");
+    body.set("repository_ids", "repo-a");
+    const ok = await post(`/nodes/enrollments/${e.id}/approve`, body);
+    expect(ok.redirect).toBe("/nodes?token=tok");
+    const node = store.listNodes()[0];
+    expect(node.name).toBe("laptop-2");
+    const row = (store as any).db.prepare("SELECT policy_json FROM nodes WHERE id=?").get(node.id);
+    expect(JSON.parse(row.policy_json)).toEqual({
+      allowed_task_types: ["launch-agent", "run-script"],
+      workspace_ids: ["ws-1", "ws-2"],
+      repository_ids: ["repo-a"],
+      allow_remote_config: false,
+    });
+    expect(store.listNodeEnrollments()[0]).toMatchObject({ id: e.id, status: "approved", approved_by: "admin" });
+  });
+
+  it("reject POST marks the enrollment rejected", async () => {
+    const e = enroll();
+    const res = await post(`/nodes/enrollments/${e.id}/reject`, new URLSearchParams());
+    expect(res.redirect).toBe("/nodes?token=tok");
+    expect(store.listNodeEnrollments()[0].status).toBe("rejected");
+    const again = await post(`/nodes/enrollments/${e.id}/reject`, new URLSearchParams());
+    expect(again.status).toBe(409);
+  });
+
+  it("refuses enrollment mutations when no admin token is configured, same as the MCP admin tools", async () => {
+    const e = enroll();
+    const res = await post(`/nodes/enrollments/${e.id}/reject`, new URLSearchParams(), false);
+    expect(res.status).toBe(503);
+    expect(res.error).toContain("UNDERWRIGHT_TOKEN");
+    expect(store.listNodeEnrollments()[0].status).toBe("pending");
+  });
+
+  it("rejects malformed enrollment ids and invalid policies", async () => {
+    const e = enroll();
+    const badId = await post(`/nodes/enrollments/..%2F..%2Fboard/approve`, new URLSearchParams({ code: e.code }));
+    expect(badId.status).toBe(404);
+    const body = new URLSearchParams({ code: e.code });
+    body.append("kinds", "not-a-kind");
+    const badPolicy = await post(`/nodes/enrollments/${e.id}/approve`, body);
+    expect(badPolicy.status).toBe(400);
+    expect(store.listNodeEnrollments()[0].status).toBe("pending");
+  });
+
+  it("renderNodesPage escapes device metadata", () => {
+    const html = renderNodesPage(
+      [{ id: "enroll-1", status: "pending", expires_at: new Date(Date.now() + 60000).toISOString(), created_at: "x",
+         metadata_json: JSON.stringify({ name: "<b>evil</b>", platform: "p", arch: "a" }) }],
+      [],
+      { token: "t" },
+    );
+    expect(html).toContain("&lt;b&gt;evil&lt;/b&gt;");
+    expect(html).not.toContain("<b>evil</b>");
   });
 });

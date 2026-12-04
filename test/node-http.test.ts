@@ -172,3 +172,34 @@ it('long-polls node jobs over scoped HTTP, isolates legacy MCP next_job, and dro
   expect(revoked.status).toBe(401);
 });
 
+it('serves the /nodes enrollment dashboard under admin auth and refuses scoped credentials (gh-70)', async () => {
+  const { url, post } = await server('admin-secret');
+  const secret = nodeSecret();
+  const e = await (await post('/nodes/v1/enrollments', { version: 1, name: 'device', device_secret_hash: nodeHash(secret), platform: 'linux', arch: 'x64' })).json() as any;
+
+  // The dashboard page requires the admin token; scoped node credentials get 401.
+  expect((await fetch(url + '/nodes')).status).toBe(401);
+  expect((await fetch(url + '/nodes', { headers: { authorization: 'Bearer uw_node_' + '3'.repeat(64) } })).status).toBe(401);
+  const page = await fetch(url + '/nodes', { headers: { authorization: 'Bearer admin-secret' } });
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  expect(html).toContain(e.id);
+  expect(html).toContain('device');
+  expect(html).toContain('data-expires=');
+
+  // Approve via the form POST — the SameSite=Strict cookie or bearer carries admin auth.
+  const form = new URLSearchParams({ code: e.code, workspace_ids: 'w1' });
+  form.append('kinds', 'launch-agent');
+  const approve = await fetch(`${url}/nodes/enrollments/${e.id}/approve`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer admin-secret' },
+    body: form,
+    redirect: 'manual',
+  });
+  expect(approve.status).toBe(303);
+  expect(approve.headers.get('location')).toBe('/nodes');
+
+  // The node API still answers under /nodes/v1/ now that /nodes is a dashboard path.
+  const issued = await (await post(`/nodes/v1/enrollments/${e.id}/exchange`, { device_secret: secret })).json() as any;
+  expect(issued.token).toMatch(/^uw_node_/);
+});
