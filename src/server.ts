@@ -394,7 +394,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-326: outbox webhook delivery is likewise control-plane only, so
   // stdio processes never race on subscriber cursors.
   const stopOutbox = startOutboxDelivery(store);
-  startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000));
+  startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000), Number(process.env.UNDERWRIGHT_LOOP_CHECK_MS ?? 5000));
   const stopSync = deps.githubSync?.issues ? startGithubSyncScheduler(store, deps.githubSync.issues) : async () => {};
   // gh-64: declarative policy `schedule` cadences fire from inside the shared
   // control plane (like starvation, not per-agent stdio servers).
