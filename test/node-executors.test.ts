@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { createExecutorRegistry, containedPath, redact, sanitizedEnv, type NodeTask, type NodeTransport } from '../src/node-executors.js';
 
 const dirs: string[] = [];
@@ -152,10 +152,11 @@ describe('prepareLaunchDir', () => {
     expect(existsSync(join(r.cwd, '.mcp.json'))).toBe(true);
     const mcp = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
     expect(mcp.mcpServers.underwright.url).toBe('http://x/worker/mcp');
-    // worktree gitdir excludes the secret-bearing config files
-    const gd = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-dir'], { encoding: 'utf8' }).trim();
-    const excl = (await import('node:fs')).readFileSync(join(resolve(r.cwd, gd), 'info', 'exclude'), 'utf8');
-    expect(excl).toContain('.mcp.json');
+    // git must actually ignore the token-bearing configs in this worktree
+    const ignored = execFileSync('git', ['-C', r.cwd, 'check-ignore', '.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json'], { encoding: 'utf8' });
+    expect(ignored).toContain('.mcp.json');
+    expect(ignored).toContain('.claude/settings.local.json');
+    expect(ignored).toContain('.cursor/mcp.json');
   });
 
   it('refuses to overwrite a tracked worker MCP config with the scoped token', async () => {
@@ -220,5 +221,26 @@ describe('prepareLaunchDir', () => {
     expect(r.status).toBe('failed');
     expect(r.result).toMatch(/credential pattern detected/);
     expect(r.result).not.toContain(token);
+  });
+
+  it('scans merge commits introduced on the job branch', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { writeFileSync } = await import('node:fs');
+    const { scanWorktree } = await import('../src/node-executors.js');
+    const ws = tmp();
+    const g = (...a: string[]) => execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' });
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, 'a.txt'), 'clean\n');
+    g('add', 'a.txt'); g('commit', '-qm', 'base');
+    const base = g('rev-parse', 'HEAD').trim();
+    g('checkout', '-qb', 'side');
+    writeFileSync(join(ws, 'b.txt'), 'uw_worker_' + 'f'.repeat(64) + '\n');
+    g('add', 'b.txt'); g('commit', '-qm', 'leak');
+    g('checkout', '-q', '-');
+    writeFileSync(join(ws, 'c.txt'), 'x\n');
+    g('add', 'c.txt'); g('commit', '-qm', 'other');
+    g('merge', '--no-ff', '-m', 'merge', 'side');
+    const hits = scanWorktree(ws, base);
+    expect(hits.some((h) => h.path === 'b.txt' && h.kind === 'worker')).toBe(true);
   });
 });

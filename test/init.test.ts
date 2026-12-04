@@ -110,7 +110,7 @@ describe("init-idempotent", () => {
     writeFileSync(join(dir, "AGENTS.md"), "keep me\n");
     writeFileSync(join(dir, ".gitignore"), "node_modules/\n");
     await initWorkspace(store, { cwd: dir });
-    expect(read(".gitignore")).toBe("node_modules/\nunderwright.db*\n.mcp.json\n.mcp.json.bak-*\n");
+    expect(read(".gitignore")).toBe("node_modules/\nunderwright.db*\n.mcp.json\n.mcp.json.bak-*\n.claude/settings.local.json\n.cursor/mcp.json\n");
 
     const result = await initWorkspace(store, { cwd: dir, force: true });
     expect(read("AGENTS.md")).toBe(AGENTS_MD);

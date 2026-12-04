@@ -6,7 +6,7 @@
 import { execFileSync } from 'node:child_process';
 import { readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { DEFAULT_SCAN_ALLOWLIST, findScopedTokens, isAllowlisted } from '../dist/scoped-tokens.js';
+import { findScopedTokens, isAllowlisted } from '../dist/scoped-tokens.js';
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const root = execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim();
@@ -15,18 +15,22 @@ const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'ut
   .filter(Boolean);
 
 const findings = [];
+let skipped = 0;
 for (const path of files) {
-  if (isAllowlisted(path, DEFAULT_SCAN_ALLOWLIST)) continue;
   let buf;
   try {
-    if (statSync(resolve(root, path)).size > MAX_BYTES) continue;
+    if (statSync(resolve(root, path)).size > MAX_BYTES) { skipped++; continue; }
     buf = readFileSync(resolve(root, path));
   } catch {
     continue; // broken symlink or unreadable file
   }
-  if (buf.subarray(0, 8000).includes(0)) continue; // binary
-  for (const hit of findScopedTokens(buf.toString('utf8'))) findings.push(`${path}:${hit.line} ${hit.kind} token`);
+  if (buf.subarray(0, 8000).includes(0)) { skipped++; continue; } // binary
+  const text = buf.toString('utf8');
+  if (isAllowlisted(path, text)) continue;
+  for (const hit of findScopedTokens(text)) findings.push(`${path}:${hit.line} ${hit.kind} token`);
 }
+
+if (skipped > 0) console.error(`note: skipped ${skipped} file(s) that are binary or larger than ${MAX_BYTES / (1024 * 1024)} MiB`);
 
 if (findings.length > 0) {
   console.error(`scoped credential pattern found in ${findings.length} location(s):`);

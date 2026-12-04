@@ -17,19 +17,21 @@ The node daemon writes the harness MCP configuration for that job only:
 - `.claude/settings.local.json`
 - `.cursor/mcp.json`
 
-Each file carries the job-scoped worker token and is added to the worktree's
-`info/exclude`, so an agent's `git add -A` cannot stage it. Two guards keep the
-boundary honest:
+Each file carries the job-scoped worker token and is added to the repository's
+`info/exclude` (resolved with `git rev-parse --git-path`, so linked worktrees
+use the shared file git actually reads) and `underwright init` gitignores the
+same three paths. Together they stop an agent's `git add -A` from staging the
+token. Two guards keep the boundary honest:
 
 1. `prepareLaunchDir` **fails closed** if any of those paths is tracked in the
    repository. A versioned `.mcp.json` cannot be silently overwritten with a
    token — untrack it first (see below).
 2. When a launch-agent job finishes, the executor scans every commit the job
-   branch added plus its uncommitted changes. A token committed and later
-   removed in the same branch is still caught, because history is scanned.
-   If a scoped token appears, the node rejects the result, so the evidence
-   gate cannot mark the work done. Only file paths and line numbers are
-   reported, never values.
+   branch added — merge commits included — plus its uncommitted changes. A
+   token committed and later removed in the same branch is still caught,
+   because history is scanned. If a scoped token appears, the node rejects
+   the result, so the evidence gate cannot mark the work done. Only file
+   paths and line numbers are reported, never values.
 
 ## Repository configuration
 
@@ -43,9 +45,10 @@ boundary honest:
 `npm run scan:secrets` fails when any tracked file contains a realistic
 `uw_worker_` / `uw_node_` pattern. CI runs it on every pull request and push to
 `main`. The only allowlisted path is
-`test/fixtures/scoped-tokens/allowed.sample`, which holds a deliberately fake
-dummy proving the allowlist works. Do not widen the allowlist for production
-files; fix the leak instead.
+`test/fixtures/scoped-tokens/allowed.sample`, and only while it contains the
+known dummy value — a real token pasted into that path is still reported. Do
+not widen the allowlist for production files; fix the leak instead. The scan
+prints a note when it skips binary or very large files.
 
 ## Incident response
 

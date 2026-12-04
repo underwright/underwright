@@ -7,10 +7,10 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
-import { DEFAULT_SCAN_ALLOWLIST, findScopedTokens, isAllowlisted } from './scoped-tokens.js';
+import { findScopedTokens, isAllowlisted } from './scoped-tokens.js';
 
 export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 export type NodeTaskType = (typeof NODE_TASK_TYPES)[number];
@@ -84,15 +84,17 @@ interface Plan { executable: string; args: string[]; cwd?: string; env?: Record<
 /** Best-effort git plumbing: failures never block a job — the fallback is a
  *  per-job directory that still isolates the worker MCP configs. */
 const git = (cwd: string, args: string[]) =>
-  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trim();
 
-/** Append entries to <gitdir>/info/exclude so worker-injected config files can
- *  never be staged by an agent's `git add -A` (they carry the scoped token). */
+/** Append entries to git's exclude file so worker-injected config files can
+ *  never be staged by an agent's `git add -A` (they carry the scoped token).
+ *  `--git-path` resolves the shared file for linked worktrees — the per-worktree
+ *  gitdir is NOT consulted by git for info/exclude. */
 const exclude = (cwd: string, ...lines: string[]) => {
   try {
-    const dir = join(resolve(cwd, git(cwd, ['rev-parse', '--git-dir'])), 'info');
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, 'exclude'), lines.join('\n') + '\n');
+    const file = resolve(cwd, git(cwd, ['rev-parse', '--git-path', 'info/exclude']));
+    mkdirSync(dirname(file), { recursive: true });
+    appendFileSync(file, lines.join('\n') + '\n');
   } catch { /* non-repo or odd gitdir — nothing to exclude */ }
 };
 
@@ -158,13 +160,16 @@ export function scanWorktree(dir: string, base: string): Array<{ path: string; l
   catch { return hits; }
   for (const sha of commits) {
     let names: string[];
-    try { names = git(dir, ['show', '--name-only', '--format=', '--no-renames', sha]).split('\n').filter(Boolean); }
+    // diff-tree with -m lists merge commits' files per parent; `git show`
+    // prints nothing for a merge, which would leave conflict resolutions
+    // unscanned.
+    try { names = git(dir, ['diff-tree', '-r', '-m', '--no-commit-id', '--name-only', '--no-renames', sha]).split('\n').filter(Boolean); }
     catch { continue; }
     for (const path of new Set(names)) {
-      if (isAllowlisted(path, DEFAULT_SCAN_ALLOWLIST)) continue;
       let text: string;
       try { text = git(dir, ['show', `${sha}:${path}`]); } catch { continue; }   // deleted in that commit
       if (text.includes('\u0000')) continue;                                      // binary
+      if (isAllowlisted(path, text)) continue;
       for (const hit of findScopedTokens(text)) hits.push({ path, ...hit });
     }
   }
@@ -172,11 +177,12 @@ export function scanWorktree(dir: string, base: string): Array<{ path: string; l
   try { files = git(dir, ['diff', '--name-only', '--no-renames', base, '--']).split('\n').filter(Boolean); }
   catch { return hits; }
   for (const path of files) {
-    if (isAllowlisted(path, DEFAULT_SCAN_ALLOWLIST)) continue;
     let buf: Buffer;
     try { buf = readFileSync(join(dir, path)); } catch { continue; }   // deleted by the diff
     if (buf.subarray(0, 8000).includes(0)) continue;                   // binary
-    for (const hit of findScopedTokens(buf.toString('utf8'))) hits.push({ path, ...hit });
+    const text = buf.toString('utf8');
+    if (isAllowlisted(path, text)) continue;
+    for (const hit of findScopedTokens(text)) hits.push({ path, ...hit });
   }
   return hits;
 }
@@ -286,7 +292,7 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     if (plan.guard) {
       const hits = scanWorktree(plan.guard.dir, plan.guard.base);
       if (hits.length > 0) {
-        const where = [...new Set(hits.map((h) => h.path))].join(', ');
+        const where = redact([...new Set(hits.map((h) => h.path))].join(', '));
         return { status: 'failed', result: `scoped credential pattern detected in worktree changes (${where}); job result rejected. If it could have been pushed, revoke the backing job/session and rotate the node token (docs/security.md).` };
       }
     }

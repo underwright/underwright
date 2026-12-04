@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DEFAULT_SCAN_ALLOWLIST, findScopedTokens, isAllowlisted } from '../src/scoped-tokens.js';
+import { ALLOWLISTED_FIXTURE, findScopedTokens, isAllowlisted } from '../src/scoped-tokens.js';
 
 const worker = 'uw_worker_' + 'a'.repeat(64);
 const node = 'uw_node_' + '0123456789abcdef'.repeat(4);
@@ -27,12 +27,13 @@ describe('scoped token scanner', () => {
     expect(findScopedTokens(`${worker} ${worker}`)).toEqual([{ line: 1, kind: 'worker' }]);
   });
 
-  it('allowlists only the dummy fixture directory', () => {
-    expect(isAllowlisted('test/fixtures/scoped-tokens/allowed.sample', DEFAULT_SCAN_ALLOWLIST)).toBe(true);
-    expect(isAllowlisted('test/fixtures/scoped-tokens/real.sample', DEFAULT_SCAN_ALLOWLIST)).toBe(false);
-    expect(isAllowlisted('src/scoped-tokens.ts', DEFAULT_SCAN_ALLOWLIST)).toBe(false);
-    expect(isAllowlisted('docs/security.md', DEFAULT_SCAN_ALLOWLIST)).toBe(false);
-    // Real detection is unchanged for non-allowlisted paths containing the same pattern.
+  it('allowlists the dummy fixture only while its content is the known dummy', () => {
+    expect(isAllowlisted(ALLOWLISTED_FIXTURE, `uw_worker_${'a'.repeat(64)}\n`)).toBe(true);
+    // A real token pasted into the fixture path is still detected.
+    expect(isAllowlisted(ALLOWLISTED_FIXTURE, 'uw_worker_' + 'b'.repeat(64))).toBe(false);
+    expect(isAllowlisted('test/fixtures/scoped-tokens/real.sample', worker)).toBe(false);
+    expect(isAllowlisted('src/scoped-tokens.ts', worker)).toBe(false);
+    expect(isAllowlisted('docs/security.md', worker)).toBe(false);
     expect(findScopedTokens(worker)).toHaveLength(1);
   });
 });

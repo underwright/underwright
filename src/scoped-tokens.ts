@@ -33,9 +33,17 @@ export function findScopedTokens(text: string): ScopedTokenHit[] {
   return hits;
 }
 
-/** The one tracked file whose contents are a deliberately realistic dummy. */
-export const DEFAULT_SCAN_ALLOWLIST: readonly RegExp[] = [/^test\/fixtures\/scoped-tokens\/allowed\.sample$/];
+/** The one tracked file allowed to contain a realistic dummy token. */
+export const ALLOWLISTED_FIXTURE = 'test/fixtures/scoped-tokens/allowed.sample';
+/** The exact dummy that fixture may contain; anything else is a real leak. */
+export const ALLOWLISTED_FIXTURE_TOKEN = 'uw_worker_' + 'a'.repeat(64);
 
-export function isAllowlisted(path: string, allowlist: readonly RegExp[]): boolean {
-  return allowlist.some((re) => re.test(path));
+const FIXTURE_TOKEN_RE = /uw_(?:worker|node)_[a-f0-9]{64}(?![a-f0-9])/g;
+
+/** Allow only the known dummy fixture, and only while it contains nothing but
+ *  the known dummy — a real token pasted into that path is still reported. */
+export function isAllowlisted(path: string, text: string): boolean {
+  if (path !== ALLOWLISTED_FIXTURE) return false;
+  const found = text.match(FIXTURE_TOKEN_RE) ?? [];
+  return found.length > 0 && found.every((t) => t === ALLOWLISTED_FIXTURE_TOKEN);
 }
