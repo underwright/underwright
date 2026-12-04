@@ -26,6 +26,10 @@ export type { TaskStatus } from "./istore.js";
 import type { TaskStatus } from "./istore.js";
 import { PgStore } from "./pstore.js";
 
+/** gh-253: slow synchronous query threshold — read once; the wedge postmortem
+ *  needs the culprit log lines, not per-query env parsing overhead. */
+const SLOW_QUERY_MS = Number(process.env.UNDERWRIGHT_SLOW_QUERY_MS ?? 500);
+
 export class SqliteStore implements IStore {
   private db: Database.Database;
   private lastDispatchAttempt = new Map<string, number>();
@@ -47,9 +51,33 @@ export class SqliteStore implements IStore {
   private nodeQuery(query: string, params: any[] = []): any[] {
     let statement = this.stmtCache.get(query);
     if (!statement) { statement = this.db.prepare(query); this.stmtCache.set(query, statement); }
-    if (statement.reader) return statement.all(...params);
-    statement.run(...params);
-    return [];
+    // gh-253: every synchronous query is timed; over the threshold the log
+    // names the query shape so a wedged event loop can be tied to its
+    // culprit. The cost is two Date.now() calls — noise next to sqlite itself.
+    const slowMs = SLOW_QUERY_MS;
+    const t0 = Date.now();
+    try {
+      if (statement.reader) return statement.all(...params);
+      statement.run(...params);
+      return [];
+    } finally {
+      const ms = Date.now() - t0;
+      if (ms > slowMs) console.error(`[underwright] slow query: ${ms}ms — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
+    }
+  }
+
+  /** Timed read for the direct-prepare paths (board/dashboard). Same slow-log
+   *  contract as nodeQuery but with .all/.get shapes and per-call statements
+   *  for parameterized IN batches that cannot be cached by query text. */
+  private timedRead(kind: 'all' | 'get', query: string, params: any[] = []): any {
+    const slowMs = SLOW_QUERY_MS;
+    const t0 = Date.now();
+    try {
+      return kind === 'all' ? this.db.prepare(query).all(...params) : this.db.prepare(query).get(...params);
+    } finally {
+      const ms = Date.now() - t0;
+      if (ms > slowMs) console.error(`[underwright] slow query: ${ms}ms — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
+    }
   }
 
   private nodeAudit(id: string, action: string, actor = 'node-protocol', data: unknown = {}) {
@@ -1289,6 +1317,36 @@ export class SqliteStore implements IStore {
       .run(entityType, entityId, title, content);
   }
 
+  /** gh-253: one batched dependency lookup for a whole task list — two grouped
+   *  queries total instead of two per task. board()/listTasks() over hundreds
+   *  of tasks ran hundreds of synchronous round trips on the single thread;
+   *  that per-request burst is a prime suspect for the serve wedges. */
+  private dependenciesBatch(rows: { id: string; status: TaskStatus; type?: string }[]): Map<string, ReturnType<SqliteStore['dependencies']>> {
+    const out = new Map<string, ReturnType<SqliteStore['dependencies']>>();
+    if (!rows.length) return out;
+    const ids = rows.map(r => r.id);
+    const marks = ids.map(() => '?').join(',');
+    const blockers = this.timedRead('all', `SELECT d.task_id, t.id AS blocker_id, t.status FROM task_dependencies d
+      JOIN tasks t ON t.id=d.blocker_id WHERE d.task_id IN (${marks}) ORDER BY t.id`, ids) as any[];
+    const blocks = this.timedRead('all', `SELECT blocker_id, task_id FROM task_dependencies WHERE blocker_id IN (${marks}) ORDER BY task_id`, ids) as any[];
+    const blockersBy = new Map<string, any[]>();
+    for (const b of blockers) { const arr = blockersBy.get(b.task_id) ?? []; arr.push(b); blockersBy.set(b.task_id, arr); }
+    const blocksBy = new Map<string, any[]>();
+    for (const b of blocks) { const arr = blocksBy.get(b.blocker_id) ?? []; arr.push(b); blocksBy.set(b.blocker_id, arr); }
+    for (const row of rows) {
+      const deps = blockersBy.get(row.id) ?? [];
+      const dependentType = row.type;
+      const unfinished = deps.filter(t => t.status !== 'done' && !(dependentType === 'review' && t.status === 'in_review')).map(t => t.blocker_id as string);
+      out.set(row.id, {
+        blocked_by: deps.map(t => t.blocker_id as string),
+        blocks: (blocksBy.get(row.id) ?? []).map(t => t.task_id as string),
+        unfinished_blockers: unfinished,
+        status: row.status === 'open' && unfinished.length ? 'blocked' : row.status,
+      });
+    }
+    return out;
+  }
+
   private dependencies(id: string, status: TaskStatus, dependentType?: string) {
     const blockers = this.db.prepare(`SELECT t.id, t.status FROM task_dependencies d
       JOIN tasks t ON t.id=d.blocker_id WHERE d.task_id=? ORDER BY t.id`).all(id) as any[];
@@ -1547,8 +1605,9 @@ export class SqliteStore implements IStore {
   }
 
   listTasks(status?: TaskStatus) {
-    const rows = this.db.prepare("SELECT id, title, status, priority FROM tasks ORDER BY priority, created_at").all() as any[];
-    return rows.map(t => ({ ...t, ...this.dependencies(t.id, t.status, t.type) }))
+    const rows = this.db.prepare("SELECT id, title, status, type, priority FROM tasks ORDER BY priority, created_at").all() as any[];
+    const batch = this.dependenciesBatch(rows);
+    return rows.map(t => ({ ...t, ...batch.get(t.id) }))
       .filter(t => !status || t.status === status);
   }
 
@@ -2310,7 +2369,7 @@ export class SqliteStore implements IStore {
   board() {
     const tasks = this.db
       .prepare(
-        `SELECT t.id, t.title, t.status, t.priority, c.agent_id AS claimed_by, c.lease_expires,
+        `SELECT t.id, t.title, t.status, t.type, t.priority, c.agent_id AS claimed_by, c.lease_expires,
                 (SELECT COUNT(*) FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts,
                 CASE WHEN t.status='in_review' AND ${undeliveredSql("sqlite")} THEN 1 ELSE 0 END AS undelivered
          FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at`
@@ -2326,8 +2385,9 @@ export class SqliteStore implements IStore {
       this.db.prepare("SELECT agent_id,substr(result,-800) result,finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-6 hours')").all() as any[],
       this.db.prepare("SELECT agent_id,status,COUNT(*) n FROM jobs WHERE type='node' AND datetime(created_at) > datetime('now','-6 hours') GROUP BY agent_id,status").all() as any[],
     );
+    const dependenciesBatch = this.dependenciesBatch(tasks as any[]);
     return {
-      tasks: (tasks as any[]).map(t => ({ ...t, ...this.dependencies(t.id, t.status, t.type) })),
+      tasks: (tasks as any[]).map(t => ({ ...t, ...dependenciesBatch.get(t.id) })),
       job_counts: jobs,
       helpers_registered: helpers,
       nodes,
@@ -2367,8 +2427,10 @@ export class SqliteStore implements IStore {
   dashboard(eventsLimit = 25) {
     const now = new Date().toISOString();
     const locks = this.db.prepare("SELECT * FROM locks WHERE lease_expires > ? ORDER BY resource").all(now);
+    // gh-253: bounded — a stuffed queue must not materialize thousands of rows
+    // synchronously on the request thread.
     const jobs = this.db
-      .prepare("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC")
+      .prepare("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC LIMIT 200")
       .all();
     return { ...this.board(), locks, jobs, events: this.auditLog(eventsLimit) };
   }
