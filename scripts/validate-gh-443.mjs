@@ -59,6 +59,25 @@ const accepted = await store.submitJob({
 check("positive: ordinary task accepts agent jobs", accepted.status === "queued" && !accepted.error);
 check("positive: ordinary task was dispatched + mailed", mail.some(m => m.task_id === normal.id && m.body.startsWith("your next task:")));
 
+// positive: the legitimate path survives — node jobs CAN be created for the
+// mirror (routing to source-workspace nodes is untouched)
+// positive: with a source-workspace-capable node enrolled, the mirror task
+// DOES route — submit_node_task has no mirror gate by design.
+const { createHash, randomBytes } = await import("node:crypto");
+const hash = x => createHash("sha256").update(x).digest("hex");
+const secret = randomBytes(32).toString("hex");
+const enr = await store.createNodeEnrollment({ version: 1, name: "src-node", device_secret_hash: hash(secret), platform: "linux", arch: "x64" });
+await store.approveNodeEnrollment(enr.id, enr.code, { allowed_task_types: ["run-script"], workspace_ids: ["kraftina"] }, "admin");
+const issued = await store.exchangeNodeEnrollment(enr.id, secret);
+const nodeJob = await store.submitNodeTask({
+  target_node_id: issued.node_id,
+  task_id: mirror.id,
+  node_spec: { version: 1, kind: "run-script", workspace_id: "kraftina", payload: { script: "true" } },
+  agent_id: "validate",
+});
+check("positive: mirror task routes to a source-workspace node (submit_node_task unaffected)",
+  Boolean(nodeJob?.id ?? nodeJob?.job_id) && !nodeJob.error, JSON.stringify(nodeJob).slice(0, 90));
+
 await store.close();
 rmSync(dir, { recursive: true, force: true });
 console.log(failures ? `\n${failures} FAILURES` : "\nALL PASS");
