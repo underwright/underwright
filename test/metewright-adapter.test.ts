@@ -11,6 +11,7 @@ import { SqliteStore } from "../src/store.js";
 import { mergeObservedQuota } from "../src/node-dispatch.js";
 import {
   buildMetewrightFailureObservation,
+  postMetewrightFailure,
   getMetewrightCapacityConfig,
   mergeMetewrightQuota,
   metewrightAdapterState,
@@ -125,6 +126,15 @@ it("failure taxonomy separates provider 429s from subscription quota exhaustion"
   expect(metewrightFailureClass("hit your 5-hour limit; resets at 8pm", "rate_limit")).toBe("quota_exhausted");
   expect(metewrightFailureClass("payment required insufficient_quota", "billing")).toBe("billing_or_credits");
   expect(metewrightFailureClass("401 unauthorized", "auth")).toBe("auth_expired");
+});
+
+it("does not export unclassified wastebasket failures as capacity evidence", async () => {
+  let calls = 0;
+  const result = await postMetewrightFailure({
+    provider: "codex", result: "tests failed: expected true to be false", kind: "other", job_id: "job-noise",
+  }, config(), {}, async () => { calls++; throw new Error("must not fetch"); });
+  expect(result).toMatchObject({ posted: false, error: "no_capacity_classification" });
+  expect(calls).toBe(0);
 });
 
 it("builds a schema-shaped sanitized failure observation with stable retry identity", () => {

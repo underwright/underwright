@@ -75,9 +75,11 @@ the gate. Positive evidence is never invented merely because a reset elapsed.
 
 ## Failure feedback
 
-When an execution failure is classified, Underwright posts a sanitized
-`metewright.observation.v1` observation to `POST /v1/observations` in the
-background. The observation:
+When an execution failure has a provider/capacity-relevant classification,
+Underwright posts a sanitized `metewright.observation.v1` observation to
+`POST /v1/observations` in the background. Ordinary unclassified task or
+executor failures (`other` with no provider-error signature) are not exported
+as capacity evidence. The observation:
 
 - uses `provenance.kind = "observed-failure"` and
   `source = "underwright-adapter"`;

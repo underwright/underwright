@@ -440,6 +440,11 @@ export async function postMetewrightFailure(
   fetchImpl: FetchLike = fetch,
 ): Promise<{ posted: boolean; status?: number; error?: string }> {
   if (!config) return { posted: false, error: "not_configured" };
+  // `other` is the local wastebasket for ordinary task/executor failures.
+  // Without a provider/capacity classification there is no useful capacity
+  // fact to export, and an unknown observation could otherwise mask fresher
+  // positive evidence in Metewright's derivation.
+  if (metewrightFailureClass(input.result, input.kind) === "unknown") return { posted: false, error: "no_capacity_classification" };
   try {
     const observation = buildMetewrightFailureObservation(input, config);
     const response = await fetchImpl(`${config.url}/v1/observations`, {
@@ -463,7 +468,7 @@ export function isoTimestampOrUndefined(value: unknown): string | undefined {
 
 export function reportMetewrightFailureAsync(input: MetewrightFailureInput): void {
   void postMetewrightFailure(input).then(result => {
-    if (!result.posted && result.error !== "not_configured") {
+    if (!result.posted && result.error !== "not_configured" && result.error !== "no_capacity_classification") {
       console.error(`[underwright] Metewright failure observation not posted for ${input.job_id}: ${result.error ?? result.status}`);
     }
   }).catch(() => undefined);
