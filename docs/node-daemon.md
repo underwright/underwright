@@ -120,8 +120,13 @@ a hand-edited entry lacks them:
 | cursor (`agent`) | `-p --force` | without `--force` edits are proposed, never applied |
 | copilot | `-p --allow-all-tools` | tool calls otherwise need interactive approval |
 | grok | `--single` | single-prompt mode already runs tools unattended |
-| devin | `-p` | operator choice — permissions are account-side policy; the smoke job proves it |
+| devin | `--permission-mode dangerous --respect-workspace-trust false --print` | non-interactive worktrees must bypass the trust prompt and permission gate |
 | omni-routed (codex, kimi, agy, opencode, pi …) | `run --harness <name> -p` | omnigent applies its own unattended policy |
+
+Native Devin launches insert `--` before the prompt (the config may override
+with `promptSep`). Smoke attestation uses the same separator, so a config that
+merely starts Devin but cannot operate in an untrusted scratch directory is
+demoted instead of reported ready.
 
 To fix a node whose jobs fail with tool-permission refusals: correct the
 harness args (`node config remove harnesses claude && node config add harness

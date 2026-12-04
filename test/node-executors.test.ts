@@ -209,6 +209,24 @@ describe('gh-247 devin prompt separator', () => {
   });
 });
 
+describe('gh-447 workspace trust for unattended launches', () => {
+  it('sets Kimi workspace trust for only that job process while preserving worker env', async () => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = {
+      kimi: { executable: node, args: ['-e', 'console.log(JSON.stringify({trust:process.env.KIMI_CODE_TRUST_WORKSPACE??null,task:process.env.UNDERWRIGHT_TASK_ID??null}))'] },
+      other: { executable: node, args: ['-e', 'console.log(process.env.KIMI_CODE_TRUST_WORKSPACE??"")'] },
+    };
+    const reg = createExecutorRegistry(policy, cfg);
+    const kimiTask = task('launch-agent', { workspace_id: 'w1', harness: 'kimi', prompt: 'PROMPT-XYZ' });
+    kimiTask.worker = { UNDERWRIGHT_TASK_ID: 'gh-447', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) };
+    const r = await reg.execute(kimiTask);
+    expect(r.status).toBe('done');
+    expect(JSON.parse(r.result)).toEqual({ trust: '1', task: 'gh-447' });
+    const other = await reg.execute(task('launch-agent', { workspace_id: 'w1', harness: 'other', prompt: 'PROMPT-XYZ' }));
+    expect(other.result.trim()).toBe('');
+  });
+});
+
 describe('prepareLaunchDir', () => {
   it('creates a git worktree on a task branch and writes worker MCP config', async () => {
     const { execFileSync } = await import('node:child_process');

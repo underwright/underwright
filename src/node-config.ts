@@ -31,15 +31,15 @@ const HARNESS_BINARIES: Record<string, string[]> = {
  *  - cursor (`agent`): `-p` without `--force` proposes edits but never applies them.
  *  - copilot: `-p` without `--allow-all-tools` refuses tool calls.
  *  - grok: `--single` runs tools without confirmation; no extra flag.
- *  - devin: operator choice — its permission model is account-side policy,
- *    so we ship the single-prompt form only and the smoke job proves it.
+ *  - devin: fleet worktrees are not interactively trusted; the probe ships its
+ *    documented non-interactive trust/permission flags and smoke proves it.
  *  Omni-routed harnesses inherit omnigent's own unattended policy. */
 export const NATIVE_ARGS: Record<string, string[]> = {
   claude: ["-p", "--dangerously-skip-permissions"],
   grok: ["--single"],
   cursor: ["-p", "--force"],
   copilot: ["-p", "--allow-all-tools"],
-  devin: ["-p"],
+  devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
 };
 
 /** Per native harness: does this argv let the CLI use tools unattended? */
@@ -51,6 +51,10 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
   },
   cursor: { ok: (a) => a.some((x) => x === "--force" || x === "-f" || x === "--yolo"), hint: "--force" },
   copilot: { ok: (a) => a.some((x) => x === "--allow-all-tools" || x === "--allow-all" || x === "--yolo"), hint: "--allow-all-tools" },
+  devin: {
+    ok: (a) => a.includes("--respect-workspace-trust=false") || a.some((x, i) => x === "--respect-workspace-trust" && a[i + 1] === "false"),
+    hint: "--respect-workspace-trust false",
+  },
 };
 
 /** True when the harness entry invokes the vendor CLI directly (not via omni). */
@@ -273,14 +277,14 @@ const lastLine = (text: string) =>
 /** Run one lightweight end-to-end job through the harness exactly as a fleet
  *  job would (same argv shape, sanitized env, envAllow) in a scratch dir. */
 export async function smokeHarness(
-  h: { executable: string; args?: string[] },
+  h: { executable: string; args?: string[]; promptSep?: string },
   opts: { envAllow?: string[]; timeoutMs?: number; run?: (plan: { executable: string; args: string[]; cwd: string }) => Promise<NodeResult>; now?: () => number } = {},
 ): Promise<SmokeResult> {
   const now = opts.now ?? Date.now;
   const started = now();
   const cwd = mkdtempSync(join(tmpdir(), "uw-smoke-"));
   try {
-    const plan = { executable: h.executable, args: [...(h.args ?? []), SMOKE_PROMPT], cwd };
+    const plan = { executable: h.executable, args: [...(h.args ?? []), ...(h.promptSep ? [h.promptSep] : []), SMOKE_PROMPT], cwd };
     const res = await (opts.run ?? ((p) => runPlan(p, { workspaces: {}, envAllow: opts.envAllow, timeoutMs: opts.timeoutMs ?? 180_000, maxOutput: 8000 })))(plan);
     let wrote = false;
     try { wrote = readFileSync(join(cwd, SMOKE_FILE), "utf8").includes(SMOKE_MARKER); } catch { /* not written */ }

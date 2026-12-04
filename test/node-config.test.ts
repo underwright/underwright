@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { attestHarnesses, attestWithSmoke, initConfig, probeHarnesses, smokeHarness, SMOKE_FILE, validateConfig, which } from "../src/node-config.js";
+import { attestHarnesses, attestWithSmoke, initConfig, probeHarnesses, smokeHarness, SMOKE_FILE, SMOKE_PROMPT, unattendedIssue, validateConfig, which } from "../src/node-config.js";
 import { nodeHarnessSchema, smokeBlocks } from "../src/node-protocol.js";
 import { launchableHarnesses } from "../src/node-dispatch.js";
 
@@ -105,7 +105,7 @@ describe("initConfig + probeHarnesses", () => {
     const bin = fakeBin(["omni", "devin"]);
     const found = probeHarnesses(bin);
     // Native devin CLI is preferred over omni (it has a single-prompt form)…
-    expect(found.devin).toEqual({ executable: join(bin, "devin"), args: ["-p"], promptSep: "--" });
+    expect(found.devin).toEqual({ executable: join(bin, "devin"), args: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"], promptSep: "--" });
     // …and the omni fallback for a devin whose native CLI is absent stays untouched.
     const omniOnly = fakeBin(["omni"]);
     expect(probeHarnesses(omniOnly).devin).toEqual({ executable: join(omniOnly, "omni"), args: ["run", "--harness", "devin-native", "-p"] });
@@ -146,7 +146,7 @@ describe("gh-288 probe defaults", () => {
     expect(found.cursor.args).toEqual(["-p", "--force"]);
     expect(found.copilot.args).toEqual(["-p", "--allow-all-tools"]);
     expect(found.grok.args).toEqual(["--single"]);
-    expect(found.devin.args).toEqual(["-p"]);
+    expect(found.devin.args).toEqual(["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"]);
     const report = validateConfig({ workspaces: { home: tmp() }, harnesses: found }, bin);
     expect(report.issues.filter((i) => i.section === "harnesses")).toEqual([]);
   });
@@ -167,9 +167,28 @@ describe("gh-288 probe defaults", () => {
     const alt = validateConfig({ workspaces: { home: tmp() }, harnesses: { claude: { executable: join(bin, "claude"), args: ["-p", "--permission-mode", "bypassPermissions"] } } }, bin);
     expect(alt.issues.filter((i) => i.section === "harnesses")).toEqual([]);
   });
+
+  it("gh-447 warns when native devin lacks the non-interactive workspace-trust bypass", () => {
+    const bin = fakeBin(["devin"]);
+    expect(unattendedIssue("devin", { executable: join(bin, "devin"), args: ["-p"] })).toContain("--respect-workspace-trust false");
+    expect(unattendedIssue("devin", {
+      executable: join(bin, "devin"),
+      args: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
+    })).toBeNull();
+  });
 });
 
 describe("gh-288 smoke attestation", () => {
+  it("gh-447 exercises the configured prompt separator exactly like launch-agent argv", async () => {
+    let argv: string[] = [];
+    const r = await smokeHarness(
+      { executable: "/bin/devin", args: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"], promptSep: "--" },
+      { run: async (plan) => { argv = plan.args; writeFileSync(join(plan.cwd, SMOKE_FILE), "UW-SMOKE-OK"); return { status: "done", result: "ok" }; } },
+    );
+    expect(r).toMatchObject({ ok: true });
+    expect(argv.slice(-2)).toEqual(["--", SMOKE_PROMPT]);
+  });
+
   it("passes only when the harness actually performed the file write", async () => {
     const good = scriptBin("claude", `echo UW-SMOKE-OK > ${SMOKE_FILE}; echo done`);
     expect(await smokeHarness({ executable: good.exe, args: ["-p", "--dangerously-skip-permissions"] })).toMatchObject({ ok: true });
