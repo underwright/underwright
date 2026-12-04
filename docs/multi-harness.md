@@ -2,8 +2,8 @@
 
 One board, many harnesses. Underwright's store is a single SQLite file
 opened by one server process. Claude Code, Cursor, Cline, OpenCode, Codex,
-Kimi Code, Grok, Command Code (`cmdc`), and agy all talk to that process.
-They do not each open the database.
+Kimi Code, Grok, Command Code (`cmdc`), Qoder CLI (`qodercli`), and agy all
+talk to that process. They do not each open the database.
 
 The shared server for this workspace is already running:
 
@@ -261,6 +261,34 @@ cmdc mcp add --transport http --scope user \
   underwright http://100.120.201.70:8741/mcp
 ```
 
+### Qoder CLI (`qodercli`)
+
+Qoder CLI is Claude-compatible: it auto-loads a project-scoped `.mcp.json`
+(Claude Code's shape) and also has its own `qodercli mcp` registry.
+
+```json
+{
+  "mcpServers": {
+    "underwright": {
+      "type": "http",
+      "url": "http://100.120.201.70:8741/mcp",
+      "headers": { "Authorization": "Bearer ${UNDERWRIGHT_TOKEN}" }
+    }
+  }
+}
+```
+
+```bash
+qodercli mcp add-json underwright \
+  "{\"type\":\"http\",\"url\":\"http://100.120.201.70:8741/mcp\",\"headers\":{\"Authorization\":\"Bearer ${UNDERWRIGHT_TOKEN}\"}}"
+```
+
+Headless workers run `qodercli -p --permission-mode bypass_permissions`. The
+default `dont_ask` mode blocks MCP tool calls without prompting, so a worker
+that must call the board needs the bypass mode; it also lets the worker edit
+the worktree. `qodercli mcp list` shows the servers a session will load, and
+`qodercli --list-models` proves the account is signed in.
+
 Claude Code and Command Code both auto-load `.mcp.json`, and they spell the
 transport field differently (`type` vs `transport`). A single checked-in
 HTTP block will not satisfy both. Keep HTTP config in each harness's user
@@ -278,6 +306,7 @@ claude@minipc
 codex@laptop-2
 kimi@laptop-2
 cmdc@winbox
+qoder@alandesktop
 ```
 
 The host is the machine running the harness, not the machine running the
@@ -368,6 +397,8 @@ grok --single "You are grok@alandesktop. Read AGENTS.md and follow it. Work the 
 cmdc -p --yolo "You are cmdc@winbox. Read AGENTS.md and follow it. Work the board until idle."
 
 agy --print "You are agy@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
+
+qodercli -p --permission-mode bypass_permissions "You are qoder@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
 ```
 
 `claude -p` is Claude Code's non-interactive print mode.
@@ -378,6 +409,9 @@ agy --print "You are agy@alandesktop. Read AGENTS.md and follow it. Work the boa
 shell commands unless the process is also started with `--yolo` (permission
 bypass for that run). A headless Command Code worker that must edit the
 tree uses both flags: `cmdc -p --yolo`.
+`qodercli -p` is Qoder CLI's print mode. Without `--permission-mode
+bypass_permissions` (or `--dangerously-skip-permissions`) its MCP tool calls
+are blocked, so the worker cannot read or write the board.
 
 ## Omnigent backend (uw-runner)
 
@@ -412,7 +446,7 @@ which may override these defaults):
 | codex | yes | yes |
 | claude-sdk | yes | yes |
 | cmdc | pending the new support landing | yes (`cmdc -p --yolo`) |
-| grok, agy, kimi, cline, opencode, cursor | not yet | yes |
+| grok, agy, kimi, cline, opencode, cursor, qoder | not yet | yes |
 
 When omnigent drives the job, the runner captures the session it prints
 (`omnigent session: <url-or-id>`, or an omnigent transcript URL) into the
@@ -467,7 +501,7 @@ Rules:
 - [ ] Client config has no `command` / stdio `serve` and no `UNDERWRIGHT_DB`
 - [ ] `agent_id` is `<harness>@<host>`, stable, one live worker per id
 - [ ] Code lives in a worktree or a separate clone on a `feat/<topic>` branch
-- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --permission-mode bypassPermissions --single`, `cmdc -t --yolo --print`, `agy --print`, `devin --permission-mode dangerous --respect-workspace-trust false --print -- <prompt>`)
+- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --permission-mode bypassPermissions --single`, `cmdc -t --yolo --print`, `agy --print`, `qodercli -p --permission-mode bypass_permissions`, `devin --permission-mode dangerous --respect-workspace-trust false --print -- <prompt>`)
 - [ ] `main` is not the branch being committed
 
 ## Cost tiers (dispatch guidance for #53)
@@ -478,7 +512,7 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 | Tier | Harnesses | Notes |
 |---|---|---|
 | free | devin (swe-2), cmdc (command-code), opencode (free models) | devin@swe-2 has no marginal cost; cmdc/opencode have usable free tiers |
-| low | codex, grok | subscription/quota-bound |
+| low | codex, grok, qoder | subscription/quota-bound |
 | high | claude, agy (Gemini), kimi | reserve for design/epics/review |
 
 Free tier does not mean unreviewed: free/low-tier implementations still

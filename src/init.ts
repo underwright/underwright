@@ -72,7 +72,7 @@ Before escalating:
 
 1. Call \`search_context\` for helpers, specs, and prior decisions.
 2. Check artifacts and handoffs already posted on the task. \`get_task\` returns them.
-3. Try the alternate harness CLI path (claude, codex, grok, agy, or cmdc; see \`docs/multi-harness.md\`).
+3. Try the alternate harness CLI path (claude, codex, grok, agy, cmdc, or qodercli; see \`docs/multi-harness.md\`).
 4. If still blocked, \`post_artifact\` with kind \`blocked\` recording what was tried, \`send_message\` the human, then \`release_task\` so the dispatcher assigns the next task. Read \`inbox\` and continue. Do not go idle.
 
 **Wrong model for the job?** Agent jobs run at a model tier routed from the

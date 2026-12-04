@@ -96,6 +96,7 @@ it("runs the reviewed installer resource from an extracted npm package", () => {
     symlinkSync(join(root, 'node_modules'), join(dir, 'package', 'node_modules'), 'dir');
     const script = join(dir, 'package', 'scripts', 'install-agents.sh');
     expect(execFileSync('bash', [script, 'list'], { encoding: 'utf8' })).toContain('codex');
+    expect(execFileSync('bash', [script, 'list'], { encoding: 'utf8' })).toContain('qoder');
     const result = execFileSync(process.execPath, ['--input-type=module', '-e', `
       import { planTask } from ${JSON.stringify('file://' + join(dir, 'package', 'dist', 'node-executors.js'))};
       const plan = planTask({id:'fixture',type:'install-harness',params:{harness:'codex'}},

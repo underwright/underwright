@@ -74,7 +74,7 @@ export function defaultInventoryProbe(): Record<string, unknown> {
     protocol_version: 1, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, os: platform(), arch: arch(),
     labels: [], supported_operation_kinds: ["run-script", "launch-agent", "provision", "install-harness"],
     approved_workspace_ids: [], max_concurrency: 1, current_slots: 0,
-    harnesses: ["claude", "codex", "grok", "agy"].map((id) => ({
+    harnesses: ["claude", "codex", "grok", "agy", "qoder"].map((id) => ({
       id, version: "unknown", installed: false, auth_status: "unknown", quota: { state: "unknown" },
     })),
   };

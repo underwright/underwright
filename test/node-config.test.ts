@@ -95,10 +95,11 @@ describe("initConfig + probeHarnesses", () => {
   });
 
   it("keeps native CLIs for harnesses with a known single-prompt form", () => {
-    const bin = fakeBin(["omni", "grok", "agent"]);
+    const bin = fakeBin(["omni", "grok", "agent", "qodercli"]);
     const found = probeHarnesses(bin);
     expect(found.grok).toEqual({ executable: join(bin, "grok"), args: ["--permission-mode", "bypassPermissions", "--single"] });
     expect(found.cursor).toEqual({ executable: join(bin, "agent"), args: ["-p", "--force", "--trust"] });
+    expect(found.qoder).toEqual({ executable: join(bin, "qodercli"), args: ["-p", "--permission-mode", "bypass_permissions"] });
   });
 
   it("tags native devin with a -- prompt separator (gh-247)", () => {
