@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "underwright": {
+      "type": "http",
+      "url": "http://100.120.201.70:8741/worker/mcp",
+      "headers": {
+        "Authorization": "Bearer uw_worker_2c2d80d41311220c8e3a609950a94b172244b6867ee905fea41014d31de2f94e"
+      }
+    }
+  }
+}
