@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "underwright": {
-      "command": "node",
-      "args": ["dist/cli.js", "serve"],
+      "command": "npx",
+      "args": ["-y", "underwright", "serve"],
       "env": { "UNDERWRIGHT_DB": "underwright.db" }
     }
   }

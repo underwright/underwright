@@ -39,7 +39,8 @@
     "test:coverage": "vitest run --coverage",
     "report:coverage": "node scripts/report-coverage.mjs",
     "test:contract": "node scripts/test-contract.mjs",
-    "depcruise": "depcruise --config .dependency-cruiser.cjs src"
+    "depcruise": "depcruise --config .dependency-cruiser.cjs src",
+    "scan:secrets": "node scripts/scan-secrets.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

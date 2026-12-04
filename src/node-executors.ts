@@ -5,11 +5,12 @@
  * link is the injected NodeTransport, so the HTTP client can land independently.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
+import { DEFAULT_SCAN_ALLOWLIST, findScopedTokens, isAllowlisted } from './scoped-tokens.js';
 
 export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 export type NodeTaskType = (typeof NODE_TASK_TYPES)[number];
@@ -78,7 +79,7 @@ export function containedPath(root: string, sub: string): string {
   return target;
 }
 
-interface Plan { executable: string; args: string[]; cwd?: string; env?: Record<string, string> }
+interface Plan { executable: string; args: string[]; cwd?: string; env?: Record<string, string>; guard?: { dir: string; base: string } }
 
 /** Best-effort git plumbing: failures never block a job — the fallback is a
  *  per-job directory that still isolates the worker MCP configs. */
@@ -95,12 +96,25 @@ const exclude = (cwd: string, ...lines: string[]) => {
   } catch { /* non-repo or odd gitdir — nothing to exclude */ }
 };
 
+/** Project-level MCP client configs the worker token may be written into. */
+const WORKER_CONFIG_PATHS = ['.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json'] as const;
+
+const isTracked = (cwd: string, path: string): boolean => {
+  try { git(cwd, ['ls-files', '--error-unmatch', '--', path]); return true; }
+  catch { return false; }
+};
+
 /** Project-level MCP client configs for the scoped worker credential. The
  *  token is task+lease-scoped and dies with the job; files are git-excluded so
- *  they cannot leak into a commit. */
+ *  they cannot leak into a commit. A versioned config path is refused rather
+ *  than overwritten — otherwise an agent commit would carry the token. */
 function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
   const url = worker?.UNDERWRIGHT_MCP_URL, token = worker?.UNDERWRIGHT_TOKEN;
   if (!url || !token) return;
+  const tracked = WORKER_CONFIG_PATHS.filter(p => isTracked(dir, p));
+  if (tracked.length > 0) {
+    throw new PolicyError(`refusing to overwrite tracked file(s) with the scoped worker token: ${tracked.join(', ')} — untrack them and gitignore .mcp.json (docs/security.md)`);
+  }
   const servers = { mcpServers: { underwright: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } };
   writeFileSync(join(dir, '.mcp.json'), JSON.stringify(servers, null, 2));
   mkdirSync(join(dir, '.claude'), { recursive: true });
@@ -114,21 +128,40 @@ function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
  *  workspace is a repo (retries check out the existing branch, preserving the
  *  prior attempt's commits), else a plain per-job subdir. Returns the launch
  *  cwd after applying the spec's cwd subdir inside it. */
-export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): { cwd: string; branch?: string } {
+export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): { cwd: string; branch?: string; guard?: { dir: string; base: string } } {
   const jobKey = task.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   const taskId = task.worker?.UNDERWRIGHT_TASK_ID ?? jobKey;
   const branch = `uw/${taskId}`.replace(/[^\w/-]/g, '-');
   const dir = join(root, '.uw', 'wt', jobKey);
   mkdirSync(join(root, '.uw', 'wt'), { recursive: true });
   let onBranch = false;
+  let base: string | undefined;
   try {
+    base = git(root, ['rev-parse', 'HEAD']);
     try { git(root, ['worktree', 'add', '--force', dir, '-b', branch, 'HEAD']); }
     catch { git(root, ['worktree', 'add', '--force', dir, branch]); }   // retry: branch exists — resume it
     onBranch = true;
     exclude(root, '.uw/');                                              // keep the parent checkout's status clean
   } catch { mkdirSync(dir, { recursive: true }); }
   writeWorkerMcpConfigs(dir, task.worker);
-  return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined };
+  return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined, guard: onBranch && base ? { dir, base } : undefined };
+}
+
+/** Locate scoped credentials in a job branch's changes (committed or not)
+ *  against its base commit. Paths and line numbers only — never values. */
+export function scanWorktree(dir: string, base: string): Array<{ path: string; line: number; kind: string }> {
+  let files: string[];
+  try { files = git(dir, ['diff', '--name-only', '--no-renames', base, '--']).split('\n').filter(Boolean); }
+  catch { return []; }
+  const hits: Array<{ path: string; line: number; kind: string }> = [];
+  for (const path of files) {
+    if (isAllowlisted(path, DEFAULT_SCAN_ALLOWLIST)) continue;
+    let buf: Buffer;
+    try { buf = readFileSync(join(dir, path)); } catch { continue; }   // deleted by the diff
+    if (buf.subarray(0, 8000).includes(0)) continue;                   // binary
+    for (const hit of findScopedTokens(buf.toString('utf8'))) hits.push({ path, ...hit });
+  }
+  return hits;
 }
 
 export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig): Plan {
@@ -156,7 +189,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       // value must stay adjacent to its flag.
       const modelArgs = p.model && p.model_flag ? [p.model_flag, p.model] : [];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
-      return { executable: h.executable, args: [...modelArgs, ...(h.args ?? []), p.prompt], cwd: prep.cwd };
+      return { executable: h.executable, args: [...modelArgs, ...(h.args ?? []), p.prompt], cwd: prep.cwd, guard: prep.guard };
     }
     case 'provision': {
       if (!(policy.repository_ids ?? []).includes(p.repository_id)) throw new PolicyError(`repository ${p.repository_id} not approved`);
@@ -232,7 +265,15 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = task.worker;
-    return runPlan(plan, cfg, signal);
+    const result = await runPlan(plan, cfg, signal);
+    if (result.status === 'done' && plan.guard) {
+      const hits = scanWorktree(plan.guard.dir, plan.guard.base);
+      if (hits.length > 0) {
+        const where = [...new Set(hits.map((h) => h.path))].join(', ');
+        return { status: 'failed', result: `scoped credential pattern detected in worktree changes (${where}); job result rejected. If it could have been pushed, revoke the backing job/session and rotate the node token (docs/security.md).` };
+      }
+    }
+    return result;
   };
   return {
     execute,

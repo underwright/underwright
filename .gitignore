@@ -3,6 +3,8 @@ dist/
 coverage/
 underwright.db*
 *.tgz
+.mcp.json
+.mcp.json.bak-*
 .claude/
 underwright-telemetry.jsonl
 .partyline/

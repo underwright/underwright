@@ -157,4 +157,37 @@ describe('prepareLaunchDir', () => {
     const excl = (await import('node:fs')).readFileSync(join(resolve(r.cwd, gd), 'info', 'exclude'), 'utf8');
     expect(excl).toContain('.mcp.json');
   });
+
+  it('refuses to overwrite a tracked worker MCP config with the scoped token', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { writeFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, '.mcp.json'), '{}\n');
+    execFileSync('git', ['-C', ws, 'add', '.mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked mcp']);
+    const t: NodeTask = { id: 'job-tracked', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-1', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'c'.repeat(64) } };
+    expect(() => prepareLaunchDir(ws, t, '.')).toThrow(/tracked/);
+  });
+
+  it('rejects a job whose branch changes contain a scoped credential, without echoing it', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { writeFileSync } = await import('node:fs');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, 'notes.txt'), 'clean\n');
+    execFileSync('git', ['-C', ws, 'add', 'notes.txt']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init']);
+    const secret = 'uw_worker_' + 'd'.repeat(64);
+    const leak = `require('node:fs').writeFileSync('notes.txt', ${JSON.stringify(secret)})`;
+    const { cfg, policy } = setup({ harnesses: { leaky: { executable: process.execPath, args: ['-e', leak] } } });
+    cfg.workspaces = { w1: ws };
+    const r = await createExecutorRegistry(policy, cfg).execute(task('launch-agent', { workspace_id: 'w1', harness: 'leaky', prompt: 'go' }));
+    expect(r.status).toBe('failed');
+    expect(r.result).toMatch(/credential pattern detected/);
+    expect(r.result).toContain('notes.txt');
+    expect(r.result).not.toContain(secret);
+  });
 });
