@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   type          TEXT NOT NULL DEFAULT 'feature',  -- drives Definition-of-Done rules
   severity      TEXT NOT NULL DEFAULT 'normal',   -- low|normal|high|critical
   estimate      TEXT NOT NULL DEFAULT '',          -- S|M|L (agent-sessions); empty = unestimated
+  token_estimate    INTEGER,                     -- predicted total tokens, stamped at triage (task-6c902a20)
+  token_estimate_src TEXT,                       -- 'heuristic'|'empirical' — which table produced the stamp
   cluster       TEXT NOT NULL DEFAULT '',          -- batching key for shared-branch clusters (gh-85)
   review_of     TEXT,                              -- subject task id when type is review
   review_kind   TEXT,                              -- code | design; set with review_of

@@ -20,6 +20,7 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
+import { getTokenEstimatePolicy, predictTokens, tokenAccuracy, type CalibrationSample } from "./tokens.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
@@ -744,7 +745,7 @@ export class PgStore implements IStore {
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const pool = (await this.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+      `SELECT id,title,type,estimate,token_estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
@@ -827,6 +828,7 @@ export class PgStore implements IStore {
       await this.log("job", id, "submitted", "dispatch", {
         type: "node", via: "pull-through", target_node_id: nodeId, task_id: task.id,
         harness: m.harness, tier: m.tier, model: m.model ?? null, workspace: m.workspace,
+        token_estimate: task.token_estimate ?? null,
       });
       meta.formed = true;
       span.end("ok", undefined, { ...matchAttrs(meta), task_id: task.id, harness: m.harness, tier: m.tier, model: m.model ?? null, job_id: id });
@@ -1034,6 +1036,8 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cluster TEXT NOT NULL DEFAULT ''`;
+    await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_estimate INTEGER`;
+    await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS token_estimate_src TEXT`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_of TEXT`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
@@ -1210,15 +1214,51 @@ export class PgStore implements IStore {
     a = linked.args;
     const invalid = await this.validateDependencies(id, a.blocked_by ?? []);
     if (invalid) return { error: invalid };
+    // Triage stamp: predicted total tokens (task-6c902a20).
+    const tokenPred = await this.predictTokenEstimate({ type: a.type ?? "feature", estimate: a.estimate });
     await this.sql`
-      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
+      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, token_estimate, token_estimate_src, review_of, review_kind, cluster)
       VALUES (${id},${a.title},${a.description ?? ""},${a.spec_ref ?? null},
               ${this.sql.json(a.ac_ids ?? [])},${a.priority ?? 2},
               ${this.sql.json(a.ownership ?? {})},${a.created_by ?? "human"},${a.type ?? "feature"},
-              ${a.severity ?? "normal"},${a.estimate ?? ""},${linked.reviewOf},${a.review_kind ?? null},${a.cluster ?? ""})`;
+              ${a.severity ?? "normal"},${a.estimate ?? ""},${tokenPred?.tokens ?? null},${tokenPred?.source ?? null},${linked.reviewOf},${a.review_kind ?? null},${a.cluster ?? ""})`;
     await this.replaceDependencies(id, a.blocked_by ?? []);
     await this.log("task", id, "created", a.created_by ?? "human", a);
     return this.getTask(id);
+  }
+
+  /** Completed-task actuals for (type, estimate) calibration — pg twin of
+   *  SqliteStore.tokenCalibrationSamples. Bounded to recent history. */
+  private async tokenCalibrationSamples(): Promise<CalibrationSample[]> {
+    const rows = await this.sql<{ task_id: string; type: string; estimate: string; result: string | null; result_metadata: unknown }[]>`
+      SELECT t.id AS task_id, t.type AS type, t.estimate AS estimate, j.result AS result, j.result_metadata AS result_metadata
+      FROM tasks t JOIN jobs j ON j.task_id = t.id
+      WHERE t.status='done' AND t.estimate<>'' AND j.status IN ('done','failed')
+      ORDER BY t.updated_at DESC LIMIT 4000`;
+    const byTask = new Map<string, { type: string; estimate: string; usages: ReturnType<typeof extractUsage>[] }>();
+    for (const r of rows) {
+      let meta = r.result_metadata;
+      if (typeof meta === "string") { try { meta = JSON.parse(meta); } catch { meta = undefined; } }
+      const u = extractUsage(meta) ?? extractUsage(parseResultJson(r.result));
+      const e = byTask.get(r.task_id) ?? { type: r.type, estimate: String(r.estimate).toUpperCase(), usages: [] };
+      e.usages.push(u);
+      byTask.set(r.task_id, e);
+    }
+    const out: CalibrationSample[] = [];
+    for (const e of byTask.values()) {
+      const sum = sumUsage(e.usages);
+      if (sum.jobs_with_usage > 0 && sum.total_tokens > 0)
+        out.push({ type: e.type, estimate: e.estimate, total_tokens: sum.total_tokens });
+    }
+    return out;
+  }
+
+  /** Stamp the predicted token cost for a task — heuristic table refined by
+   *  completed-task actuals. Null when disabled or estimate unknown. */
+  private async predictTokenEstimate(task: { type?: string | null; estimate?: string | null }) {
+    const cfg = getTokenEstimatePolicy(loadPolicy());
+    if (!cfg.enabled) return null;
+    return predictTokens(task, await this.tokenCalibrationSamples(), cfg);
   }
 
   async listTemplates() {
@@ -1229,10 +1269,13 @@ export class PgStore implements IStore {
     const [t] = await this.sql<any[]>`SELECT * FROM tasks WHERE id = ${id}`;
     if (!t) return null;
     const [claim] = await this.sql<any[]>`SELECT * FROM claims WHERE task_id = ${id}`;
+    const usage = await this.taskUsage(id);
     return {
       ...t, ac_ids: jsonbArray(t.ac_ids), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
       artifacts: await this.listArtifacts(id), ledger: await this.listLedger(id), reviews: await this.reviewIds(id),
-      usage: await this.taskUsage(id),
+      usage,
+      // Predicted-vs-actual accuracy signal (task-6c902a20).
+      token_accuracy: tokenAccuracy(t.token_estimate, usage.total_tokens),
     };
   }
 
@@ -1287,6 +1330,13 @@ export class PgStore implements IStore {
       if (patch[k] !== undefined) { sets.push(`${k}=$${vals.length + 2}`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push(`ac_ids=$${vals.length + 2}`); vals.push(JSON.stringify(patch.ac_ids)); }
+    // Re-stamp the token prediction whenever the triage fields it derives
+    // from move (task-6c902a20).
+    if (patch.estimate !== undefined || patch.type !== undefined) {
+      const pred = await this.predictTokenEstimate({ type: patch.type ?? t.type, estimate: patch.estimate ?? t.estimate });
+      sets.push(`token_estimate=$${vals.length + 2}`); vals.push(pred?.tokens ?? null);
+      sets.push(`token_estimate_src=$${vals.length + 2}`); vals.push(pred?.source ?? null);
+    }
     if (patch.blocked_by !== undefined) {
       const invalid = await this.validateDependencies(id, patch.blocked_by);
       if (invalid) return { error: invalid };

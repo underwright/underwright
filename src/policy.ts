@@ -247,6 +247,10 @@ export interface DispatchRule {
   /** Backpressure: above this many in_review tasks, only review work
    *  dispatches — implementers wait for validators. 0 = gate off. */
   review_wip_limit?: number;
+  /** task-6c902a20 budget gate: tasks whose stamped `token_estimate` exceeds
+   *  this cap are skipped at dispatch (holds oversized predictions out of the
+   *  pool for task-303f802d budgeting). 0 or absent = gate off. */
+  max_task_tokens?: number;
 }
 
 /** gh-175: weights for ranking eligible tasks at dispatch. Higher score
@@ -302,6 +306,11 @@ export interface ModelRoutingRule {
     min_ac?: number;
     review_kind?: string[];
     paths?: string[];
+    /** task-6c902a20: match on the stamped token_estimate — cheap models for
+     *  small predicted jobs, strong models for large ones. Token fields only
+     *  match tasks that carry a prediction. */
+    min_tokens?: number;
+    max_tokens?: number;
     tier: string;
   }>;
   models?: Record<string, Record<string, string>>;
@@ -356,6 +365,15 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** task-6c902a20: token-cost prediction at triage — heuristic table,
+   *  per-type factors, empirical calibration threshold. Parsed by
+   *  getTokenEstimatePolicy in tokens.ts. */
+  token_estimates?: {
+    enabled?: boolean;
+    table?: Record<string, { low?: number; high?: number }>;
+    type_factors?: Record<string, number>;
+    min_samples?: number;
+  };
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
@@ -780,7 +798,7 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
 export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {} };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, max_task_tokens: 0, timeouts: {} };
   const reviewFirst = d.review_first !== false;
   const scoring = dispatchScoring(d.scoring);
   if (!reviewFirst && d.scoring?.review_boost === undefined) scoring.review_boost = 0;
@@ -793,6 +811,7 @@ export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<
     scoring,
     review_first: reviewFirst,
     review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
+    max_task_tokens: typeof d.max_task_tokens === "number" && d.max_task_tokens > 0 ? Math.floor(d.max_task_tokens) : 0,
     timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
   };
 }
@@ -833,7 +852,7 @@ export function getModelRouting(policy: Policy = loadPolicy()): Required<Omit<Mo
  *  rule wins; fields present on a rule must all match (paths rules are skipped —
  *  tasks carry no path set at dispatch time). */
 export function tierForTask(
-  task: { type?: string; estimate?: string; ac_count?: number; review_kind?: string },
+  task: { type?: string; estimate?: string; ac_count?: number; review_kind?: string; token_estimate?: number | null },
   routing = getModelRouting(),
 ): string {
   for (const r of routing.rules ?? []) {
@@ -843,6 +862,11 @@ export function tierForTask(
     if (r.estimate?.length && !r.estimate.includes(task.estimate ?? "")) continue;
     if (r.review_kind?.length && !r.review_kind.includes(task.review_kind ?? "")) continue;
     if (r.min_ac != null && (task.ac_count ?? 0) < r.min_ac) continue;
+    // Token-bound rules only bite when the task carries a prediction — an
+    // unstamped task falls through to the estimate/type rules.
+    if ((r.min_tokens != null || r.max_tokens != null) && task.token_estimate == null) continue;
+    if (r.min_tokens != null && !(task.token_estimate! >= r.min_tokens)) continue;
+    if (r.max_tokens != null && !(task.token_estimate! <= r.max_tokens)) continue;
     return r.tier;
   }
   return routing.default_tier;

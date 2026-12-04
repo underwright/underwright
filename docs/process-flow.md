@@ -100,7 +100,20 @@ quota-classified failure the control plane marks the dead seat
 untried seat, and only marks the whole provider exhausted when the roster
 is spent (gh-191) — a dead seat must not read as a dead provider.
 
-*Customize:* `dispatcher`, `model_routing.rules/models`, `watch` budget +
+Triage also stamps a `token_estimate` on the task — predicted total tokens
+(src/tokens.ts). The bootstrap is a heuristic table (estimate × type → a
+range: S 50-150k, M 150-500k, L 500k-1.5M); once a `(type, estimate)` bucket
+has `token_estimates.min_samples` completed tasks with measured usage, the
+empirical mean replaces the heuristic. Dispatch consumes the stamp two ways:
+`model_routing` rules with `min_tokens`/`max_tokens` route cheap/strong
+models on the prediction, and `dispatch.max_task_tokens` gates the pool —
+an over-budget prediction never forms a job. `get_task` returns the stamp
+beside the measured `usage` rollup (`token_accuracy`) and the task page
+shows predicted-vs-actual, which is the calibration feedback signal.
+
+*Customize:* `token_estimates` (`enabled`, `table`, `type_factors`,
+`min_samples`), `dispatch.max_task_tokens`, `model_routing.rules`
+`min_tokens`/`max_tokens`; `dispatcher`, `model_routing.rules/models`, `watch` budget +
 seat fields, `harness_matrix` (which agent runs which backend; omnigent
 coverage table decides `omni run` vs raw CLI).
 

@@ -386,10 +386,18 @@ export function renderTaskPage(task: any, opts: { token?: string } = {}): string
     ? `<form class="inline" method="post" action="/task/${escapeHtml(task.id)}/release${tok(t)}"><input type="hidden" name="agent_id" value="${escapeHtml(claim.agent_id)}"><button>Release claim (${escapeHtml(claim.agent_id)})</button></form>
 <a href="/chat/${encodeURIComponent(claim.agent_id)}${qs({ task: task.id }, t)}">chat with ${escapeHtml(claim.agent_id)}</a>`
     : `<form class="inline" method="post" action="/task/${escapeHtml(task.id)}/claim${tok(t)}"><input name="agent_id" placeholder="agent@host" required><button>Claim</button></form>`;
+  // Predicted-vs-actual token accuracy signal (task-6c902a20).
+  const fmtTok = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`);
+  const acc = task.token_accuracy;
+  const tokenLine = acc
+    ? ` · tokens ~${fmtTok(acc.predicted)} predicted vs ${fmtTok(acc.actual)} actual (${acc.ratio}×)`
+    : typeof task.token_estimate === "number"
+      ? ` · tokens ~${fmtTok(task.token_estimate)} predicted${task.token_estimate_src ? ` (${escapeHtml(task.token_estimate_src)})` : ""}`
+      : "";
   return shell(`Task ${task.id}`, `
 <nav><a href="/board${tok(t)}">← board</a> · <a href="/chat${tok(t)}">chat</a> · <a href="/inbox/human${tok(t)}">inbox</a></nav>
 <h1>${escapeHtml(task.title)}</h1>
-<p class="meta"><code>${escapeHtml(task.id)}</code> · ${escapeHtml(task.status)} · p${escapeHtml(task.priority)} · ${escapeHtml(task.type)} · created by ${escapeHtml(task.created_by)}</p>
+<p class="meta"><code>${escapeHtml(task.id)}</code> · ${escapeHtml(task.status)} · p${escapeHtml(task.priority)} · ${escapeHtml(task.type)}${escapeHtml(task.estimate ? ` · ${task.estimate}` : "")} · created by ${escapeHtml(task.created_by)}${tokenLine}</p>
 <p>${ac || '<span class="empty">no acceptance criteria</span>'}</p>
 <p>${actions}</p>
 <h2>Description</h2><pre class="desc">${escapeHtml(task.description || "—")}</pre>

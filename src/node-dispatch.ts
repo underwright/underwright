@@ -18,6 +18,8 @@ export interface DispatchTask {
   title: string;
   type: string;
   estimate: string;
+  /** Predicted total tokens stamped at triage; null when unstamped (task-6c902a20). */
+  token_estimate?: number | null;
   ac_ids: string;
   spec_ref: string | null;
   review_kind?: string | null;
@@ -86,7 +88,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "over_budget";
 
 export interface DispatchMeta {
   eligible: number;
@@ -276,6 +278,11 @@ export function matchTaskToNode(
   now = Date.now(),
   avoidHarnesses: ReadonlySet<string> = new Set(),
 ): { match: DispatchMatch } | { skip: SkipReason } {
+  // task-6c902a20 budget gate: a task predicted to burn more than
+  // dispatch.max_task_tokens is held out of the pool entirely.
+  if (dispatch.max_task_tokens > 0 && typeof task.token_estimate === "number" && task.token_estimate > dispatch.max_task_tokens) {
+    return { skip: "over_budget" };
+  }
   const workspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace);
   if (!workspace || !((node.policy as { workspace_ids?: string[] })?.workspace_ids ?? []).includes(workspace)) {
     return { skip: "no_workspace" };
@@ -292,7 +299,7 @@ export function matchTaskToNode(
     try { return (JSON.parse(task.ac_ids || "[]") as unknown[]).length; } catch { return 0; }
   })();
   const tier = tierForTask(
-    { type: task.type, estimate: task.estimate, ac_count: acCount, review_kind: task.review_kind ?? undefined },
+    { type: task.type, estimate: task.estimate, ac_count: acCount, review_kind: task.review_kind ?? undefined, token_estimate: task.token_estimate },
     routing,
   );
   for (const harness of ready) {

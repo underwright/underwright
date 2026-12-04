@@ -19,6 +19,7 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
+import { getTokenEstimatePolicy, predictTokens, tokenAccuracy, type CalibrationSample } from "./tokens.js";
 import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
@@ -776,7 +777,7 @@ export class SqliteStore implements IStore {
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const pool = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+      `SELECT id,title,type,estimate,token_estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
@@ -869,6 +870,7 @@ export class SqliteStore implements IStore {
       s.log("job", id, "submitted", "dispatch", {
         type: "node", via: "pull-through", target_node_id: nodeId, task_id: task.id,
         harness: m.harness, tier: m.tier, model: m.model ?? null, workspace: m.workspace,
+        token_estimate: task.token_estimate ?? null,
       });
       meta.formed = true;
       span.end("ok", undefined, { ...matchAttrs(meta), task_id: task.id, harness: m.harness, tier: m.tier, model: m.model ?? null, job_id: id });
@@ -1208,6 +1210,15 @@ export class SqliteStore implements IStore {
       if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
       this.db.exec("PRAGMA user_version = 13;");
     }
+    if (v < 14) {
+      // v14: token-cost prediction at triage (task-6c902a20).
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('tasks')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("token_estimate")) this.db.exec("ALTER TABLE tasks ADD COLUMN token_estimate INTEGER;");
+      if (!cols.has("token_estimate_src")) this.db.exec("ALTER TABLE tasks ADD COLUMN token_estimate_src TEXT;");
+      this.db.exec("PRAGMA user_version = 14;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1365,21 +1376,61 @@ export class SqliteStore implements IStore {
     a = linked.args;
     const invalid = this.validateDependencies(id, a.blocked_by ?? []);
     if (invalid) return { error: invalid };
+    // Triage stamp: predicted total tokens (task-6c902a20).
+    const tokenPred = this.predictTokenEstimate({ type: a.type ?? "feature", estimate: a.estimate });
     this.db
       .prepare(
-        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, token_estimate, token_estimate_src, review_of, review_kind, cluster)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         id, a.title, a.description ?? "", a.spec_ref ?? null,
         JSON.stringify(a.ac_ids ?? []), a.priority ?? 2,
         JSON.stringify(a.ownership ?? {}), a.created_by ?? "human",
         a.type ?? "feature", a.severity ?? "normal", a.estimate ?? "",
+        tokenPred?.tokens ?? null, tokenPred?.source ?? null,
         linked.reviewOf, a.review_kind ?? null, a.cluster ?? ""
       );
     this.replaceDependencies(id, a.blocked_by ?? []);
     this.log("task", id, "created", a.created_by ?? "human", a);
     return this.getTask(id);
+  }
+
+  /** Completed-task actuals for (type, estimate) calibration: per done task,
+   *  its summed job usage. Bounded to recent history so a huge board does not
+   *  rescan everything at every triage write. */
+  private tokenCalibrationSamples(): CalibrationSample[] {
+    const rows = this.db.prepare(
+      `SELECT t.id AS task_id, t.type AS type, t.estimate AS estimate, j.result AS result, j.result_metadata AS result_metadata
+       FROM tasks t JOIN jobs j ON j.task_id = t.id
+       WHERE t.status='done' AND t.estimate<>'' AND j.status IN ('done','failed')
+       ORDER BY t.updated_at DESC LIMIT 4000`
+    ).all() as { task_id: string; type: string; estimate: string; result: string | null; result_metadata: string | null }[];
+    const byTask = new Map<string, { type: string; estimate: string; usages: ReturnType<typeof extractUsage>[] }>();
+    for (const r of rows) {
+      let meta: unknown;
+      try { meta = r.result_metadata ? JSON.parse(r.result_metadata) : undefined; } catch { meta = undefined; }
+      const u = extractUsage(meta) ?? extractUsage(parseResultJson(r.result));
+      const e = byTask.get(r.task_id) ?? { type: r.type, estimate: String(r.estimate).toUpperCase(), usages: [] };
+      e.usages.push(u);
+      byTask.set(r.task_id, e);
+    }
+    const out: CalibrationSample[] = [];
+    for (const e of byTask.values()) {
+      const sum = sumUsage(e.usages);
+      if (sum.jobs_with_usage > 0 && sum.total_tokens > 0)
+        out.push({ type: e.type, estimate: e.estimate, total_tokens: sum.total_tokens });
+    }
+    return out;
+  }
+
+  /** Stamp the predicted token cost for a task — heuristic table refined by
+   *  completed-task actuals. Null when the policy disables stamping or the
+   *  estimate is unknown. */
+  private predictTokenEstimate(task: { type?: string | null; estimate?: string | null }) {
+    const cfg = getTokenEstimatePolicy(loadPolicy());
+    if (!cfg.enabled) return null;
+    return predictTokens(task, this.tokenCalibrationSamples(), cfg);
   }
 
   listTemplates() {
@@ -1390,13 +1441,16 @@ export class SqliteStore implements IStore {
     const t = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as any;
     if (!t) return null;
     const claim = this.db.prepare("SELECT * FROM claims WHERE task_id = ?").get(id) ?? null;
+    const usage = this.taskUsage(id);
     return {
       ...t, ...this.dependencies(id, t.status, t.type),
       ac_ids: JSON.parse(t.ac_ids), ownership: JSON.parse(t.ownership), claim,
       artifacts: this.listArtifacts(id),
       ledger: this.listLedger(id),
       reviews: this.reviewIds(id),
-      usage: this.taskUsage(id),
+      usage,
+      // Predicted-vs-actual accuracy signal (task-6c902a20).
+      token_accuracy: tokenAccuracy(t.token_estimate, usage.total_tokens),
     };
   }
 
@@ -1452,6 +1506,13 @@ export class SqliteStore implements IStore {
       if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push("ac_ids=?"); vals.push(JSON.stringify(patch.ac_ids)); }
+    // Re-stamp the token prediction whenever the triage fields it derives
+    // from move (task-6c902a20).
+    if (patch.estimate !== undefined || patch.type !== undefined) {
+      const pred = this.predictTokenEstimate({ type: patch.type ?? t.type, estimate: patch.estimate ?? t.estimate });
+      sets.push("token_estimate=?", "token_estimate_src=?");
+      vals.push(pred?.tokens ?? null, pred?.source ?? null);
+    }
     if (patch.blocked_by !== undefined) {
       const invalid = this.validateDependencies(id, patch.blocked_by);
       if (invalid) return { error: invalid };

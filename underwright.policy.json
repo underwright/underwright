@@ -236,6 +236,14 @@
         "tier": "heavy"
       },
       {
+        "min_tokens": 600000,
+        "tier": "heavy"
+      },
+      {
+        "max_tokens": 150000,
+        "tier": "light"
+      },
+      {
         "estimate": [
           "S"
         ],
@@ -281,6 +289,10 @@
       "devin": "--model"
     }
   },
+  "token_estimates": {
+    "enabled": true,
+    "min_samples": 3
+  },
   "dispatch": {
     "enabled": true,
     "scoring": {
@@ -310,6 +322,7 @@
       "copilot",
       "pi"
     ],
+    "max_task_tokens": 2000000,
     "free_fallback": [
       "devin",
       "cmdc",
