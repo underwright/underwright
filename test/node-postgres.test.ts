@@ -99,21 +99,37 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres lease capacity: 
       expect(polls.every(p => p.id || p.empty)).toBe(true);
       expect(leased.size).toBe(1);
     }
-    // Positive: max_concurrency=2, 3 queued jobs, 6 concurrent polls — the
-    // node leases up to max and no further.
+    // Positive: max_concurrency=2, 3 queued jobs. gh-250 makes a poll whose
+    // session already holds a non-excluded job redeliver it, so the first
+    // concurrent batch can only ever produce one distinct lease — real slots
+    // report held_job_ids, which is what frees the second slot. Each wave
+    // below still races 6 polls so the locking is exercised: wave two holds
+    // job one (excluded) and must lease exactly one more; wave three holds
+    // both and must get 204.
     const n = await enroll('race-max2', 2);
     await queue(n.node_id, 3);
-    const polls: any[] = await Promise.all(Array.from({ length: 6 }, (_, i) =>
-      stores[i % 2].pollNodeJob(n.token, n.session_id, 0)));
-    const leased = [...new Set(polls.filter(p => p.id).map(p => p.id))] as string[];
-    expect(leased).toHaveLength(2);
+    const wave = async (exclude: string[]) =>
+      Promise.all(Array.from({ length: 6 }, (_, i) =>
+        stores[i % 2].pollNodeJob(n.token, n.session_id, 0, undefined, exclude)));
+    const firstWave: any[] = await wave([]);
+    expect(firstWave.every(p => p.id || p.empty)).toBe(true);
+    const leasedFirst = [...new Set(firstWave.filter(p => p.id).map(p => p.id))] as string[];
+    expect(leasedFirst).toHaveLength(1);
+    const secondWave: any[] = await wave(leasedFirst);
+    expect(secondWave.every(p => p.id || p.empty)).toBe(true);
+    const leasedSecond = [...new Set(secondWave.filter(p => p.id).map(p => p.id))] as string[];
+    expect(leasedSecond).toHaveLength(1);
+    expect(leasedSecond[0]).not.toBe(leasedFirst[0]);
     // Negative: at capacity a poll holding both jobs (exclude) gets 204 and
     // no third lease.
-    const held = polls.filter(p => p.id).map(p => ({ id: p.id, lease_token: p.lease_token }));
-    const over: any = await first.pollNodeJob(n.token, n.session_id, 0, undefined, held.map(h => h.id));
+    const heldIds = [...leasedFirst, ...leasedSecond];
+    const seen = new Set<string>();
+    const tokens = [...firstWave, ...secondWave].filter(p => p.id && !seen.has(p.id) && seen.add(p.id))
+      .map(p => ({ id: p.id, lease_token: p.lease_token }));
+    const over: any = await first.pollNodeJob(n.token, n.session_id, 0, undefined, heldIds);
     expect(over.empty).toBe(true);
     expect(over.status_code).toBe(204);
-    for (const h of held) await first.finishNodeJob(n.token, n.session_id, h.id, h.lease_token, 'done', 'ok');
+    for (const h of tokens) await first.finishNodeJob(n.token, n.session_id, h.id, h.lease_token, 'done', 'ok');
   } finally { for (const id of nodes) await first.revokeNode(id, 'test-cleanup'); await first.close(); await second.close(); }
 }, 120000);
 
