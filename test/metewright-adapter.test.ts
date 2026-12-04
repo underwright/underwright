@@ -146,6 +146,7 @@ it("builds a schema-shaped sanitized failure observation with stable retry ident
   expect(signal.type).toBe("failure_observation");
   expect(signal.window).toBeNull();
   expect(signal.facts.class).toBe("rate_limited");
+  expect(signal.facts.redacted_excerpt).toBe("http-429-or-rate-limit");
   expect(signal.facts.redacted_excerpt).not.toContain("abcdef123456789");
   expect(signal.facts.redacted_excerpt).not.toContain("/home/alan");
   expect(signal.facts.redacted_excerpt).not.toContain("user@example.com");

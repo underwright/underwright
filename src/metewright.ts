@@ -344,24 +344,23 @@ export function metewrightFailureClass(result: string | null | undefined, kind: 
   return "unknown";
 }
 
-/** Short sanitized failure excerpt. This is defense in depth: callers already
- *  bound node results, but observation export must never depend on that. */
+/** Canonical sanitized failure signature. Agent stderr can echo prompts,
+ *  transcripts, source, or diffs even after credential redaction, so raw
+ *  result text never crosses the Metewright boundary. Only a fixed allowlist
+ *  of provider-error signatures is exported. */
 export function redactFailureExcerpt(result: string | null | undefined): string {
-  return String(result ?? "")
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+\/=-]{8,}/gi, "$1[redacted]")
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
-    .replace(/\b(?:sk|pk)-(?:ant-|oat-)?[A-Za-z0-9_-]{12,}\b/gi, "[redacted]")
-    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}\b/g, "[redacted]")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "[redacted]")
-    .replace(/\b(?:access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|client[_-]?secret|secret|password|passwd|authorization)(\s*[=:]\s*)([^\s,;]+)/gi, "$1$2[redacted]")
-    .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, "[redacted-account]")
-    .replace(/(?:\/home\/|\/Users\/)[^\s"']+/g, "[redacted-path]")
-    .replace(/uw_(?:node|worker)_[a-f0-9]+/g, "[redacted]")
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(Boolean)
-    .at(-1)
-    ?.slice(0, 240) ?? "";
+  const text = String(result ?? "");
+  const signatures: Array<[RegExp, string]> = [
+    [/hit your\s+[^\n]{0,80}?limit|usage.?limit|quota.?exceeded|insufficient_quota|usageLimitExceeded/i, "usage-or-quota-limit"],
+    [/\bHTTP\s+429\b|too many requests|rate.?limit/i, "http-429-or-rate-limit"],
+    [/out of credits|payment|billing/i, "billing-or-credits"],
+    [/\b401\b|unauthorized|invalid (api )?key|authentication failed/i, "authentication-failure"],
+    [/unknown option|missing .*package|command not found|permission (was |is )?denied|requires? (your )?approval/i, "configuration-or-permission-error"],
+    [/aborted|timed out|outcome_unknown/i, "aborted-or-timeout"],
+    [/\b5\d\d\b|provider (error|failure)|internal server error|bad gateway|service unavailable/i, "provider-error"],
+  ];
+  for (const [pattern, signature] of signatures) if (pattern.test(text)) return signature;
+  return "";
 }
 
 export interface MetewrightFailureInput {

@@ -86,9 +86,10 @@ background. The observation:
   `underwright/failure/<job-id>/<attempt-id>`;
 - uses the job finish time as `observed_at` when available, so retry payloads
   remain deterministic;
-- includes only a short redacted excerpt — never prompts, transcripts, source,
-  diffs, raw environment, credentials, credential paths, account email
-  addresses, or bearer tokens.
+- includes only a fixed allowlist of canonical provider-error signatures in
+  `redacted_excerpt` — never arbitrary result text, prompts, transcripts,
+  source, diffs, raw environment, credentials, credential paths, account
+  email addresses, or bearer tokens.
 
 The taxonomy is refined before export. A provider HTTP 429/rate ceiling is
 `rate_limited`; subscription/window exhaustion language such as a hit usage
