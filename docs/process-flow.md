@@ -255,6 +255,13 @@ evidence-gate comment), post status comments + digests
 | groom producer (gh-84) | `schedule[]` | enqueues `type: groom` tasks (triage, dedupe, stale, blocked re-eval, split proposals); escalates undecidable items |
 | monitor (task-b39fd401 📐) | cadence | blockage detection + graduated intervention |
 
+Dispatch candidates come from `store.dispatchableTasks()` — also exposed as
+`underwright dispatchable` and the `list_dispatchable` MCP tool. `blocked` is
+a *derived* status (open + unfinished `blocked_by`), never stored on the row,
+so any producer that filters raw `tasks.status` re-offers blocked work every
+cycle (gh-69). The shared method applies the claim gate: open, DoR-ready,
+no live claim, no unfinished blockers.
+
 ## Runtime units
 
 | Unit | Role |

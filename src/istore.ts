@@ -51,6 +51,24 @@ export interface SubmitNodeTaskArgs {
   retry_of?: string;
 }
 
+/** A task claim_task would accept for dispatch right now (gh-69): open,
+ *  DoR-ready under the current policy, no live claim, and no unfinished
+ *  blocked_by edges. Shared by the in-repo dispatcher and host-side
+ *  producers (uw-watch) so "what may be dispatched" is defined once. */
+export interface DispatchableTask {
+  id: string;
+  title: string;
+  type: string | null;
+  estimate: string | null;
+  ac_ids: string[];
+  description: string | null;
+  spec_ref: string | null;
+  review_kind: string | null;
+  priority: number;
+  created_at: string | Date;
+  updated_at: string | Date;
+}
+
 /** Row shape for intake-lane visibility (gh-292). */
 export interface IntakeTaskRow {
   id: string;
@@ -142,6 +160,10 @@ export interface IStore {
   listTasks(status?: TaskStatus): Awaitable<any[]>;
   /** Cheap id-only listing for sweeps — skips the per-task dependency joins. */
   listTaskIds(status: TaskStatus): Awaitable<string[]>;
+  /** gh-69: the dispatchable set — every task claim_task would accept right
+   *  now (open, DoR-ready, unclaimed, no unfinished blockers). The single
+   *  selection producers share so derived-blocked tasks are never re-offered. */
+  dispatchableTasks(): Awaitable<DispatchableTask[]>;
   /** gh-286: move evidence-less in_review tasks to 'blocked'. */
   reconcileInReview(actor?: string): Awaitable<{ reconciled: string[] }>;
   claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object): Awaitable<any>;
