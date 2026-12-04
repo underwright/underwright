@@ -39,34 +39,17 @@ export function startOutboxDelivery(
   };
 }
 
-/** Close-out drain: in_review is the parking lot for delivered work (gh-224
- *  showed nothing exits it on its own). Each tick attempts completeTask on a
- *  bounded slice — evidence-satisfied tasks close; the rest are left for
- *  humans/agents. `scoped` skips dispatchNext so sweep closes don't send
- *  next-task mail to a non-agent actor. */
-const IN_REVIEW_SWEEP_BATCH = 5;
-
+/** In-review hygiene (gh-286): undelivered tasks never stay parked — the
+ *  reconciler reclassifies them to 'blocked' every tick. The sweeper never
+ *  marks a task complete (gh-282): completion requires an explicit
+ *  complete_task call carrying report_evidence for every ac_id, so a timer
+ *  must not close work — delivered tasks exit in_review through the
+ *  closer/reviewer path, not through a sweep. */
 async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "completeTask" | "reconcileInReview">>, onError: (e: unknown) => void) {
-  // gh-286: undelivered tasks never stay parked — reclassify them to
-  // 'blocked' before trying to close what is left.
   try {
     await store.reconcileInReview?.("sweeper");
   } catch (error) {
     onError(error);
-  }
-  if (!store.listTaskIds || !store.completeTask) return;
-  const parked = (await store.listTaskIds("in_review")) ?? [];
-  // Random slice: the stable-ordered head would retry the same unclosable
-  // tasks forever and never reach the rest of the pile.
-  const batch = parked.sort(() => Math.random() - 0.5).slice(0, IN_REVIEW_SWEEP_BATCH);
-  for (const id of batch) {
-    try {
-      // Error objects (unproven ac_ids, foreign claim) mean "not closable
-      // yet" — the store already logs completions, nothing else to do.
-      await store.completeTask(id, "sweeper", true);
-    } catch (error) {
-      onError(error);
-    }
   }
 }
 

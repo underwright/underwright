@@ -329,3 +329,62 @@ describe("gh-286 in_review guard and reconciliation (SQLite)", () => {
     expect(raw(id)).toBe("blocked");
   });
 });
+
+describe("gh-282: sweeper never completes; evidence gate respects blocked signals (SQLite)", () => {
+  let dir: string;
+  let store: SqliteStore;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "uw-gh282-"));
+    store = new SqliteStore(join(dir, "store.db"));
+  });
+  afterEach(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const raw = (id: string) => (store.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as any).status;
+
+  /** A task exactly like gh-5018: delivered (evidence for every ac_id) and
+   *  parked in in_review — the state the old drain auto-completed. */
+  const deliveredInReview = (ac: string[] = ["a"]) => {
+    const t = store.createTask({ title: "delivered epic", ac_ids: ac }) as any;
+    for (const acId of ac) {
+      store.reportEvidence({ task_id: t.id, agent_id: "agent", kind: "test_run", ac_ids: [acId], output: "ok" });
+    }
+    store.db.prepare("UPDATE tasks SET status='in_review' WHERE id=?").run(t.id);
+    return t.id as string;
+  };
+
+  it("sweeper leaves an evidence-satisfied in_review task open — it must not complete", async () => {
+    const id = deliveredInReview();
+    const stop = startLeaseSweeper(store, 60_000, () => {});
+    await stop();
+    expect(raw(id)).toBe("in_review");
+    const ev = store.db.prepare("SELECT COUNT(*) n FROM events WHERE entity_id=? AND action='completed'").get(id) as any;
+    expect(ev.n).toBe(0);
+  });
+
+  it("complete_task refuses when a blocked ledger entry is newer than the latest evidence", () => {
+    const id = deliveredInReview();
+    store.db.prepare("UPDATE evidence SET created_at='2026-01-01T00:00:00.000Z' WHERE task_id=?").run(id);
+    store.recordProgress({ task_id: id, agent_id: "agent", status: "blocked", summary: "dispatch paused" } as any);
+    const res = store.completeTask(id, "closer") as any;
+    expect(res.error).toContain("blocked");
+    expect(raw(id)).toBe("in_review");
+  });
+
+  it("complete_task refuses when a blocked artifact is newer than the latest evidence", () => {
+    const id = deliveredInReview();
+    store.db.prepare("UPDATE evidence SET created_at='2026-01-01T00:00:00.000Z' WHERE task_id=?").run(id);
+    store.postArtifact({ task_id: id, agent_id: "agent", kind: "blocked", content: "stuck" });
+    expect((store.completeTask(id, "closer") as any).error).toContain("blocked");
+  });
+
+  it("complete_task still completes when evidence outdates every blocked signal (positive)", () => {
+    const id = deliveredInReview();
+    store.postArtifact({ task_id: id, agent_id: "agent", kind: "blocked", content: "earlier stop" });
+    store.reportEvidence({ task_id: id, agent_id: "agent", kind: "test_run", ac_ids: ["a"], output: "re-delivered" });
+    const res = store.completeTask(id, "closer") as any;
+    expect(res.completed).toBe(id);
+    expect(raw(id)).toBe("done");
+  });
+});
