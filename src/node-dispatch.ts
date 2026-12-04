@@ -25,7 +25,7 @@ export interface DispatchTask {
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "workspace_denied";
 
 export interface DispatchMeta {
   eligible: number;
@@ -46,6 +46,20 @@ export function repoFromSpecRef(specRef: string | null | undefined): string | nu
   if (!specRef) return null;
   const m = specRef.match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?(?:\/|$)/);
   return m ? m[1] : null;
+}
+
+/** Ids a node's executor refused locally, parsed from recent job results
+ *  (gh-380). Pull-through dispatch must not keep re-forming work whose
+ *  workspace/script that node has already rejected — the lease reports a local
+ *  configuration refusal, not transient failure. */
+export function deniedLocalIds(results: Array<string | null | undefined>): { workspaces: Set<string>; scripts: Set<string> } {
+  const workspaces = new Set<string>(), scripts = new Set<string>();
+  for (const result of results) {
+    if (!result) continue;
+    for (const m of result.matchAll(/denied: workspace (\S+) (?:not configured locally|not approved)/g)) workspaces.add(m[1]);
+    for (const m of result.matchAll(/denied: script (\S+) not approved/g)) scripts.add(m[1]);
+  }
+  return { workspaces, scripts };
 }
 
 /** Resolve the workspace_id a task should run in for this policy. */

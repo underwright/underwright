@@ -57,7 +57,7 @@ export function defaultInventoryProbe(): Record<string, unknown> {
   return {
     protocol_version: 1, daemon_version: "0.1.0", os: platform(), arch: arch(),
     labels: [], supported_operation_kinds: ["run-script", "launch-agent", "provision", "install-harness"],
-    approved_workspace_ids: [], max_concurrency: 1, current_slots: 0,
+    approved_workspace_ids: [], approved_script_ids: [], max_concurrency: 1, current_slots: 0,
     harnesses: ["claude", "codex", "grok", "agy"].map((id) => ({
       id, version: "unknown", installed: false, auth_status: "unknown", quota: { state: "unknown" },
     })),
@@ -174,6 +174,7 @@ export async function runNode(opts: {
               if (opts.config) {
                 probed.supported_operation_kinds = configSupportedKinds(opts.config);
                 probed.approved_workspace_ids = Object.keys(opts.config.workspaces ?? {});
+                probed.approved_script_ids = Object.keys(opts.config.scripts ?? {});
               }
               const inventory = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
               capabilities_version += 1;

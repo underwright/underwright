@@ -227,6 +227,7 @@ it("attests operation kinds and workspaces derived from config, not a partial in
     const caps = JSON.parse((store as any).nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
     expect(caps.supported_operation_kinds).toEqual(["run-script", "launch-agent"]);
     expect(caps.approved_workspace_ids.sort()).toEqual(["home", "underwright"]);
+    expect(caps.approved_script_ids).toEqual(["smoke"]);
     expect(caps.harnesses[0].auth_status).toBe("ready");
   }, { timeout: 10_000 });
   shutdown.abort();
