@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
 import { SqliteStore } from "../src/store.js";
-import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import type { IStore } from "../src/istore.js";
 import { startLeaseSweeper } from "../src/sweeper.js";
 import { serve, serveHttp } from "../src/server.js";
@@ -133,7 +133,7 @@ describe("SQLite lease sweeper", () => {
 });
 
 describe.skipIf(!process.env.DATABASE_URL)("Postgres lease sweeper", () => {
-  sweepContract(() => PgStore.connect(process.env.DATABASE_URL!));
+  sweepContract(() => connectFreshPg(process.env.DATABASE_URL!));
 });
 
 describe("background lease sweeper", () => {

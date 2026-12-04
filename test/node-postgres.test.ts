@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { PgStore } from '../src/pstore.js';
+import { connectFreshPg } from './helpers/pg-fresh.js';
 import { nodeHash, nodeSecret } from '../src/node-protocol.js';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 // A dedicated test database is required: never point fixtures at a production store.
 it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres enrollment parity: concurrent approval/exchange, audit redaction, fencing and revocation', async () => {
   const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
-  const first = await PgStore.connect(url); const second = await PgStore.connect(url);
+  const first = await connectFreshPg(url); const second = await PgStore.connect(url);
   let node: string | undefined;
   try {
     const secret = nodeSecret();
@@ -63,7 +64,7 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres enrollment parit
 // processes; repeated rounds make the interleave likely on an unfixed store.
 it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres lease capacity: concurrent polls never exceed max_concurrency', async () => {
   const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
-  const first = await PgStore.connect(url); const second = await PgStore.connect(url);
+  const first = await connectFreshPg(url); const second = await PgStore.connect(url);
   const stores = [first, second];
   const nodes: string[] = [];
   const policy = { allowed_task_types: ['run-script'] as const, workspace_ids: [] };
@@ -135,7 +136,7 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres dispatch formati
     model_routing: { enabled: false },
   }));
   process.env.UNDERWRIGHT_POLICY = policyPath;
-  const first = await PgStore.connect(url);
+  const first = await connectFreshPg(url);
   const second = await PgStore.connect(url);
   const nodes: string[] = [];
   const enroll = async (name: string) => {

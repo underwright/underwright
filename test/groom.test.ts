@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { SqliteStore } from "../src/store.js";
-import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import type { Policy } from "../src/policy.js";
 import { createScheduler } from "../src/scheduler.js";
 import {
@@ -136,7 +136,7 @@ for (const backend of ["sqlite", "postgres"]) {
       oldPolicy = process.env.UNDERWRIGHT_POLICY;
       process.env.UNDERWRIGHT_POLICY = join(dir, "policy.json");
       setPolicy({ enforcement: "warn", lifecycle: { enabled: true }, dor: { require_ac_ids: true, require_estimate: true } });
-      store = backend === "sqlite" ? new SqliteStore(join(dir, "store.db")) : await PgStore.connect(process.env.DATABASE_URL!);
+      store = backend === "sqlite" ? new SqliteStore(join(dir, "store.db")) : await connectFreshPg(process.env.DATABASE_URL!);
     });
     afterEach(async () => {
       await store.close();

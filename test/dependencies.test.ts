@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { SqliteStore } from "../src/store.js";
-import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import type { IStore } from "../src/istore.js";
 
 for (const backend of ["sqlite", "postgres"]) {
@@ -17,7 +17,7 @@ for (const backend of ["sqlite", "postgres"]) {
       oldPolicy = process.env.UNDERWRIGHT_POLICY;
       process.env.UNDERWRIGHT_POLICY = join(dir, "no-policy.json");
       store = backend === "sqlite" ? new SqliteStore(join(dir, "store.db"))
-        : await PgStore.connect(process.env.DATABASE_URL!);
+        : await connectFreshPg(process.env.DATABASE_URL!);
     });
     afterEach(async () => {
       await store.close();

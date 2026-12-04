@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store.js";
-import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import type { IStore } from "../src/istore.js";
 import type { Policy } from "../src/policy.js";
 import { checkStarvation, detectStarvation, getStarvationPolicy, startStarvationMonitor } from "../src/starvation.js";
@@ -135,7 +135,7 @@ describe("SQLite starvation monitor", () => {
 describe.skipIf(!process.env.DATABASE_URL)("Postgres fleetActivity", () => {
   // Shared database: assert deltas, not absolute counts.
   it("counts job outcomes in the window and tracks the latest alert state", async () => {
-    const store = await PgStore.connect(process.env.DATABASE_URL!);
+    const store = await connectFreshPg(process.env.DATABASE_URL!);
     try {
       const since = new Date(Date.now() - HOUR).toISOString();
       const before = await store.fleetActivity(since);
