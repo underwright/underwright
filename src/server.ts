@@ -18,6 +18,7 @@ import { startScheduler, type ScheduleHook } from "./scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
+import { startMetewrightAdapter } from "./metewright.js";
 import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
@@ -399,7 +400,8 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-64: declarative policy `schedule` cadences fire from inside the shared
   // control plane (like starvation, not per-agent stdio servers).
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
-  const stopAll = async () => { await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  const stopMetewright = startMetewrightAdapter();
+  const stopAll = async () => { await stopMetewright(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();

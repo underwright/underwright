@@ -9,6 +9,7 @@ import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as 
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
+import { isoTimestampOrUndefined, mergeMetewrightQuota, reportMetewrightFailureAsync } from "./metewright.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
@@ -140,7 +141,7 @@ export class SqliteStore implements IStore {
     // The spec's harness id is the provider identity — agent_id is whoever
     // claimed the job (a dispatcher id like `uw-watch` for legacy-runner jobs),
     // which is not a provider.
-    const job = (this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command FROM jobs WHERE id=?", [jobId]) as any[])[0];
+    const job = (this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command,attempt_id,finished_at FROM jobs WHERE id=?", [jobId]) as any[])[0];
     let spec: any = null;
     try { spec = JSON.parse(job?.agent_spec || job?.node_spec || "null"); } catch { /* non-JSON spec */ }
     const provider = spec?.harness ?? spec?.payload?.harness ?? agentId?.split("@")[0];
@@ -152,6 +153,20 @@ export class SqliteStore implements IStore {
     }
     if (status !== "failed") return;
     const kind = classifyFailure(result);
+    if (kind) {
+      const env = (spec?.env ?? {}) as Record<string, unknown>;
+      reportMetewrightFailureAsync({
+        provider,
+        seat: seatKeyOfEnv(env),
+        node: nodeId ?? job?.target_node_id ?? null,
+        result,
+        kind,
+        reset_at: parseResetAt(result ?? ""),
+        job_id: jobId,
+        attempt_id: typeof job?.attempt_id === "string" ? job.attempt_id : null,
+        observed_at: isoTimestampOrUndefined(job?.finished_at),
+      });
+    }
     if (kind === "rate_limit" || kind === "billing") {
       const resetsAt = parseResetAt(result ?? "")
         ?? new Date(Date.now() + (kind === "billing" ? 24 : 1.5) * 3_600_000).toISOString();
@@ -187,17 +202,17 @@ export class SqliteStore implements IStore {
   /** Providers currently observed-exhausted (reset window not yet passed).
    *  gh-191: a provider whose whole seat roster is marked dead reads as
    *  provider-exhausted even without a provider-level row. */
-  private observedExhaustedProviders(now = Date.now()): Map<string, { state: string; resets_at: string | null }> {
-    const rows = this.nodeQuery("SELECT provider, resets_at FROM provider_quota WHERE state='exhausted'", []) as { provider: string; resets_at: string | null }[];
-    const m = new Map<string, { state: string; resets_at: string | null }>();
-    const seatMarks = new Map<string, Array<{ state: string; resets_at: string | null }>>();
+  private observedExhaustedProviders(now = Date.now()): Map<string, { state: string; resets_at: string | null; observed_at?: string | null }> {
+    const rows = this.nodeQuery("SELECT provider, resets_at, observed_at FROM provider_quota WHERE state='exhausted'", []) as { provider: string; resets_at: string | null; observed_at: string | null }[];
+    const m = new Map<string, { state: string; resets_at: string | null; observed_at?: string | null }>();
+    const seatMarks = new Map<string, Array<{ state: string; resets_at: string | null; observed_at?: string | null }>>();
     for (const r of rows) {
       if (r.resets_at && Date.parse(r.resets_at) <= now) continue;
-      m.set(r.provider, { state: "exhausted", resets_at: r.resets_at });
+      m.set(r.provider, { state: "exhausted", resets_at: r.resets_at, observed_at: r.observed_at });
       const seat = r.provider.match(/^(.+):([^:]+)$/);
       if (seat && !m.has(seat[1])) {
         const list = seatMarks.get(seat[1]) ?? [];
-        list.push({ state: "exhausted", resets_at: r.resets_at });
+        list.push({ state: "exhausted", resets_at: r.resets_at, observed_at: r.observed_at });
         seatMarks.set(seat[1], list);
       }
     }
@@ -205,7 +220,8 @@ export class SqliteStore implements IStore {
       const roster = seatRosterFor(provider, loadPolicy());
       if (!roster.length || marks.length < roster.length) continue;
       const resets = marks.map(x => x.resets_at).filter((x): x is string => !!x).sort();
-      m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null });
+      const observedAt = marks.map(x => x.observed_at).filter((x): x is string => !!x).sort().at(-1) ?? null;
+      m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null, observed_at: observedAt });
     }
     return m;
   }
@@ -846,8 +862,10 @@ export class SqliteStore implements IStore {
     // dispatch.free_fallback promotes zero-cost harnesses while quota is scarce.
     // Node-local harness breakage (harness_health) overlays the same way.
     const observed = this.observedExhaustedProviders();
-    for (const [h, st] of this.observedBrokenHarnesses(nodeId)) observed.set(h, st);
-    const capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
+    let capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
+    capabilitiesJson = mergeMetewrightQuota(capabilitiesJson);
+    const nodeBroken = this.observedBrokenHarnesses(nodeId);
+    capabilitiesJson = mergeObservedQuota(capabilitiesJson, nodeBroken);
     // Per-(node,harness) backoff: dispatch-formed failures in the last 15 min
     // (excluding gh-327 hook-decided outcomes) park that harness — attested quota/readiness can lie (out-of-credits,
     // bad node-local config) and only execution reveals it.
