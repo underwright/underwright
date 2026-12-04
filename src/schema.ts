@@ -125,6 +125,7 @@ CREATE TABLE IF NOT EXISTS claims (
   agent_id       TEXT NOT NULL,
   lease_expires  TEXT NOT NULL,          -- ISO8601; reclaimable after expiry
   scope          TEXT NOT NULL DEFAULT '{}',
+  generation     TEXT NOT NULL DEFAULT '', -- gh-80 fencing token; minted per claim acquisition
   created_at     TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

@@ -108,11 +108,13 @@ describe("coverage evidence", () => {
     process.env.UNDERWRIGHT_POLICY = join(dir, "pol.json");
     try {
       const t = store.createTask({ title: "below", type: "feature" });
+      store.claimTask(t.id, "agent-A");
       store.reportEvidence({ task_id: t.id, agent_id: "agent-A", kind: "coverage", output: TABLE });
       const r = store.completeTask(t.id, "agent-A") as any;
       expect(r.error).toMatch(/coverage lines 85\.23% below minimum 90%/);
 
       const ok = store.createTask({ title: "above", type: "feature" });
+      store.claimTask(ok.id, "agent-A");
       store.reportEvidence({ task_id: ok.id, agent_id: "agent-A", kind: "coverage", output: SUMMARY });
       expect(store.completeTask(ok.id, "agent-A")).toHaveProperty("completed", ok.id);
     } finally {

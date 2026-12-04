@@ -19,12 +19,16 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, CreateTaskArgs, CompleteTaskOpts, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
 import type { TaskStatus } from "./istore.js";
 import { PgStore } from "./pstore.js";
+
+/** gh-80: pull the optional fencing token off a workerTool args bag. */
+const claimGenerationOf = (args: Record<string, unknown>) =>
+  typeof args.claim_generation === "string" ? args.claim_generation : undefined;
 
 export class SqliteStore implements IStore {
   private db: Database.Database;
@@ -577,9 +581,9 @@ export class SqliteStore implements IStore {
         case 'get_evidence': return s.getEvidence(w.task_id);
         case 'list_artifacts': return s.listArtifacts(w.task_id);
         case 'claim_task': return s.claimTask(w.task_id, w.agent_id);
-        case 'renew_lease': return s.renewLease(w.task_id, w.agent_id);
-        case 'release_task': return s.releaseTask(w.task_id, w.agent_id, true);
-        case 'complete_task': return s.completeTask(w.task_id, w.agent_id, true);
+        case 'renew_lease': return s.renewLease(w.task_id, w.agent_id, 1800, claimGenerationOf(args));
+        case 'release_task': return s.releaseTask(w.task_id, w.agent_id, true, claimGenerationOf(args));
+        case 'complete_task': return s.completeTask(w.task_id, w.agent_id, { scoped: true, claimGeneration: claimGenerationOf(args) });
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'report_evidence': return s.reportEvidence({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
@@ -1231,6 +1235,17 @@ export class SqliteStore implements IStore {
       if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
       this.db.exec("PRAGMA user_version = 13;");
     }
+    if (v < 14) {
+      // v14: claims.generation — gh-80 fencing token distinguishing a stale
+      // process from a live holder. Pre-existing claims get '' — they can
+      // never match a presented token, so their holders must re-claim
+      // (fail-closed).
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('claims')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("generation")) this.db.exec("ALTER TABLE claims ADD COLUMN generation TEXT NOT NULL DEFAULT '';");
+      this.db.exec("PRAGMA user_version = 14;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1583,12 +1598,16 @@ export class SqliteStore implements IStore {
     }
 
     const expires = new Date(Date.now() + ttlSeconds * 1000).toISOString();
+    // gh-80: a fresh generation mints on every claim acquisition — even a
+    // same-agent refresh — so a stale process sharing this agent_id is fenced
+    // off complete_task/renew_lease by its older token.
+    const generation = randomUUID();
     this.db
       .prepare(
-        `INSERT INTO claims (task_id, agent_id, lease_expires, scope) VALUES (?,?,?,?)
-         ON CONFLICT(task_id) DO UPDATE SET agent_id=excluded.agent_id, lease_expires=excluded.lease_expires, scope=excluded.scope`
+        `INSERT INTO claims (task_id, agent_id, lease_expires, scope, generation) VALUES (?,?,?,?,?)
+         ON CONFLICT(task_id) DO UPDATE SET agent_id=excluded.agent_id, lease_expires=excluded.lease_expires, scope=excluded.scope, generation=excluded.generation`
       )
-      .run(taskId, agentId, expires, JSON.stringify(scope));
+      .run(taskId, agentId, expires, JSON.stringify(scope), generation);
     this.db.prepare("UPDATE tasks SET status='claimed', updated_at=datetime('now') WHERE id=?").run(taskId);
     this.log("task", taskId, "claimed", agentId, { ttlSeconds, scope });
 
@@ -1596,9 +1615,9 @@ export class SqliteStore implements IStore {
     const paths = (task.ownership as any)?.paths ?? [];
     if (paths.length) {
       const lr = this.claimResources(paths, agentId, taskId, ttlSeconds);
-      if ((lr as any).error) return { task_id: taskId, agent_id: agentId, lease_expires: expires, warning: `claimed task but resource locks conflict: ${JSON.stringify((lr as any).conflicts)}` };
+      if ((lr as any).error) return { task_id: taskId, agent_id: agentId, lease_expires: expires, generation, warning: `claimed task but resource locks conflict: ${JSON.stringify((lr as any).conflicts)}` };
     }
-    return { task_id: taskId, agent_id: agentId, lease_expires: expires };
+    return { task_id: taskId, agent_id: agentId, lease_expires: expires, generation };
   }
 
   claimResources(resources: string[], agentId: string, taskId?: string, ttlSeconds = 1800) {
@@ -1662,11 +1681,14 @@ export class SqliteStore implements IStore {
     return { watching: taskId };
   }
 
-  releaseTask(taskId: string, agentId: string, scoped = false) {
+  releaseTask(taskId: string, agentId: string, scoped = false, claimGeneration?: string) {
     return this.db.transaction(() => {
-      const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId) as any;
+      const claim = this.db.prepare("SELECT agent_id, generation FROM claims WHERE task_id = ?").get(taskId) as any;
       if (!claim) return { error: `task ${taskId} is not claimed` };
       if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
+      if (claimGeneration !== undefined && claimGeneration !== claim.generation) {
+        return { error: `stale claim generation for task ${taskId}` };
+      }
       this.db.prepare("DELETE FROM claims WHERE task_id = ?").run(taskId);
       this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=?").run(taskId);
       this.log("task", taskId, "released", agentId);
@@ -1675,12 +1697,22 @@ export class SqliteStore implements IStore {
     }).immediate();
   }
 
-  renewLease(taskId: string, agentId: string, ttlSeconds = 1800) {
-    const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId) as any;
+  /** gh-80: renewing requires a live claim — an expired lease must be
+   *  reclaimed (fresh generation), not extended past the sweep boundary. A
+   *  presented claim_generation must match the live claim. */
+  renewLease(taskId: string, agentId: string, ttlSeconds = 1800, claimGeneration?: string) {
+    const claim = this.db.prepare("SELECT agent_id, lease_expires, generation FROM claims WHERE task_id = ?").get(taskId) as any;
     if (!claim || claim.agent_id !== agentId) return { error: `task ${taskId} not claimed by ${agentId}` };
+    const now = new Date().toISOString();
+    if (claim.lease_expires <= now) {
+      return { error: `task ${taskId} claim expired at ${claim.lease_expires}; reclaim it with claim_task` };
+    }
+    if (claimGeneration !== undefined && claimGeneration !== claim.generation) {
+      return { error: `stale claim generation for task ${taskId}` };
+    }
     const expires = new Date(Date.now() + ttlSeconds * 1000).toISOString();
     this.db.prepare("UPDATE claims SET lease_expires=? WHERE task_id=?").run(expires, taskId);
-    return { task_id: taskId, lease_expires: expires };
+    return { task_id: taskId, lease_expires: expires, generation: claim.generation };
   }
 
   /** Reclaim leases and publish their effects atomically, even across servers. */
@@ -1808,9 +1840,11 @@ export class SqliteStore implements IStore {
       : { id, warning: "coverage output could not be parsed (expected vitest table, JSON summary, or a percentage)" };
   }
 
-  /** Close a task. Requires evidence for every declared acceptance criterion. */
-  completeTask(taskId: string, agentId: string, scoped = false) {
-    const res = this.db.transaction(() => this.completeTaskAtomic(taskId, agentId, scoped)).immediate() as any;
+  /** Close a task. Requires a live claim held by the caller and evidence for
+   *  every declared acceptance criterion. A presented claim_generation must
+   *  match the live claim's — stale tokens are rejected (gh-80). */
+  completeTask(taskId: string, agentId: string, opts: CompleteTaskOpts = {}) {
+    const res = this.db.transaction(() => this.completeTaskAtomic(taskId, agentId, opts)).immediate() as any;
     if (res && res._notify) {
       const { _notify, ...publicRes } = res;
       void sendHumanNotification(_notify, loadPolicy());
@@ -1819,12 +1853,24 @@ export class SqliteStore implements IStore {
     return res;
   }
 
-  private completeTaskAtomic(taskId: string, agentId: string, scoped = false) {
+  private completeTaskAtomic(taskId: string, agentId: string, opts: CompleteTaskOpts = {}) {
+    const { scoped = false, claimGeneration, allowUnclaimed = false } = opts;
     const task = this.getTask(taskId);
     if (!task) return { error: `task ${taskId} not found` };
     if (task.status === "done") return { completed: taskId };
-    const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id=?").get(taskId) as any;
-    if (claim && claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
+    const claim = this.db.prepare("SELECT agent_id, lease_expires, generation FROM claims WHERE task_id=?").get(taskId) as any;
+    if (claim) {
+      if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
+      const now = new Date().toISOString();
+      if (claim.lease_expires <= now) {
+        return { error: `task ${taskId} claim expired at ${claim.lease_expires}; reclaim it with claim_task` };
+      }
+      if (claimGeneration !== undefined && claimGeneration !== claim.generation) {
+        return { error: `stale claim generation for task ${taskId}` };
+      }
+    } else if (!allowUnclaimed) {
+      return { error: `task ${taskId} is not claimed; claim it with claim_task before completing` };
+    }
 
     const rows = this.getEvidence(taskId) as any[];
     const proven = new Set(rows.flatMap((r) => JSON.parse(r.ac_ids)));

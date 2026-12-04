@@ -149,6 +149,7 @@ describe("checks-gate: checkPRGate", () => {
     expect(gate.pending).toBe(1);
 
     // completeTask must refuse because checks-gate has no valid proof
+    store.claimTask("task-gate-1", "test-agent");
     const completion = store.completeTask("task-gate-1", "test-agent");
     expect(completion).toHaveProperty("error");
     expect(completion.error).toContain("checks-gate");
@@ -195,6 +196,7 @@ describe("checks-gate: checkPRGate", () => {
     expect(gate.passed).toBe(2);
     expect(gate.failed).toBe(0);
 
+    store.claimTask("task-gate-2", "gate-agent");
     const completion = store.completeTask("task-gate-2", "gate-agent");
     expect(completion).toHaveProperty("completed", "task-gate-2");
   });
@@ -237,6 +239,7 @@ describe("evidence-comment: postEvidenceComment", () => {
     expect(postedInput).toContain("npm test");
 
     // Check evidence-comment was proven
+    store.claimTask("task-comm-1", "agent-1");
     const completion = store.completeTask("task-comm-1", "agent-1");
     expect(completion).toHaveProperty("completed", "task-comm-1");
   });

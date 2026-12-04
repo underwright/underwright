@@ -16,7 +16,7 @@ async function fixture() {
   cleanup.push(() => new Promise<void>(resolve => { http.close(() => resolve()); http.closeAllConnections(); }));
   const url = `http://127.0.0.1:${(http.address() as any).port}`;
   const post = (path: string, body: unknown, token: string) => fetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token }, body: JSON.stringify(body) });
-  store.createTask({ id: 'mine', title: 'mine', ac_ids: ['proof'], type: 'docs' });
+  store.createTask({ id: 'mine', title: 'mine', ac_ids: ['proof'], type: 'docs', estimate: 'S' });
   store.createTask({ id: 'other', title: 'secret other task' });
   const secret = nodeSecret();
   const e = store.createNodeEnrollment({ version: 1, name: 'node', device_secret_hash: nodeHash(secret), platform: 'linux', arch: 'x64' });

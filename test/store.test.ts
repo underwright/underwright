@@ -42,9 +42,84 @@ describe("claims", () => {
   });
 });
 
+describe("claim generation fencing (gh-80)", () => {
+  const ready = (title = "x", ac_ids = ["ac1"]) =>
+    store.createTask({ title, ac_ids, type: "feature", estimate: "S" }) as any;
+  const proven = (id: string, agent = "agent-A") =>
+    store.reportEvidence({ task_id: id, agent_id: agent, kind: "test_run", exit_code: 0, ac_ids: ["ac1"] });
+
+  it("claim_task mints a generation and each acquisition bumps it", () => {
+    const t = ready();
+    const a = store.claimTask(t.id, "agent-A") as any;
+    expect(a.generation).toBeTruthy();
+    const b = store.claimTask(t.id, "agent-A") as any; // same-agent refresh
+    expect(b.generation).toBeTruthy();
+    expect(b.generation).not.toBe(a.generation);
+  });
+
+  it("rejects renew_lease on an expired claim until reclaimed", () => {
+    const t = ready();
+    store.claimTask(t.id, "agent-A", -1);
+    const r = store.renewLease(t.id, "agent-A") as any;
+    expect(r.error).toMatch(/claim expired/);
+    const fresh = store.claimTask(t.id, "agent-A") as any;
+    expect(fresh).not.toHaveProperty("error");
+    const ok = store.renewLease(t.id, "agent-A", 1800, fresh.generation) as any;
+    expect(ok.lease_expires).toBeTruthy();
+  });
+
+  it("rejects a stale generation on renew_lease, release_task and complete_task", () => {
+    const t = ready();
+    const stale = (store.claimTask(t.id, "agent-A") as any).generation;
+    const fresh = (store.claimTask(t.id, "agent-A") as any).generation; // new epoch
+    proven(t.id);
+    expect((store.renewLease(t.id, "agent-A", 1800, stale) as any).error).toMatch(/stale claim generation/);
+    expect((store.releaseTask(t.id, "agent-A", false, stale) as any).error).toMatch(/stale claim generation/);
+    expect((store.completeTask(t.id, "agent-A", { claimGeneration: stale }) as any).error).toMatch(/stale claim generation/);
+    // The live token still works everywhere.
+    expect((store.renewLease(t.id, "agent-A", 1800, fresh) as any)).not.toHaveProperty("error");
+    expect((store.completeTask(t.id, "agent-A", { claimGeneration: fresh }) as any)).toHaveProperty("completed", t.id);
+  });
+
+  it("refuses completion on an expired claim before the sweep", () => {
+    const t = ready();
+    const gen = (store.claimTask(t.id, "agent-A", -1) as any).generation;
+    proven(t.id);
+    expect((store.completeTask(t.id, "agent-A") as any).error).toMatch(/claim expired/);
+    expect((store.completeTask(t.id, "agent-A", { claimGeneration: gen }) as any).error).toMatch(/claim expired/);
+    expect(store.getTask(t.id).status).not.toBe("done");
+  });
+
+  it("refuses completion by an expired holder after the sweep reclaims the claim", () => {
+    const t = ready();
+    const gen = (store.claimTask(t.id, "agent-A", -1) as any).generation;
+    proven(t.id);
+    expect(store.sweepExpiredClaims()).toEqual({ reclaimed: [t.id] });
+    // Claim row is gone: both a fencing-token and a tokenless call are rejected.
+    expect((store.completeTask(t.id, "agent-A", { claimGeneration: gen }) as any).error).toMatch(/not claimed/);
+    expect((store.completeTask(t.id, "agent-A") as any).error).toMatch(/not claimed/);
+    expect(store.getTask(t.id).status).not.toBe("done");
+  });
+
+  it("refuses completion of a task that was never claimed", () => {
+    const t = ready();
+    proven(t.id);
+    expect((store.completeTask(t.id, "agent-A") as any).error).toMatch(/not claimed/);
+    expect(store.getTask(t.id).status).not.toBe("done");
+  });
+
+  it("documents the system exception: allowUnclaimed closes parked work", () => {
+    const t = ready();
+    proven(t.id);
+    expect(store.completeTask(t.id, "sweeper", { scoped: true, allowUnclaimed: true }))
+      .toHaveProperty("completed", t.id);
+  });
+});
+
 describe("evidence gate", () => {
   it("refuses completion with unproven ACs and lists them", () => {
     const t = store.createTask({ title: "x", ac_ids: ["ac1", "ac2"] });
+    store.claimTask(t.id, "agent-A");
     const r = store.completeTask(t.id, "agent-A");
     expect(r.error).toContain("ac1");
     expect(r.error).toContain("ac2");
@@ -52,6 +127,7 @@ describe("evidence gate", () => {
 
   it("completes when every AC has evidence", () => {
     const t = store.createTask({ title: "x", ac_ids: ["ac1"] });
+    store.claimTask(t.id, "agent-A");
     store.reportEvidence({ task_id: t.id, agent_id: "agent-A", kind: "test_run", exit_code: 0, ac_ids: ["ac1"] });
     expect(store.completeTask(t.id, "agent-A")).toHaveProperty("completed", t.id);
   });
@@ -108,9 +184,9 @@ describe.skipIf(!process.env.DATABASE_URL)("pg backend", () => {
 describe("definition of done", () => {
   it("warns (not blocks) when policy missing requirements at warn level", async () => {
     process.env.UNDERWRIGHT_POLICY = new URL("../underwright.policy.json", import.meta.url).pathname;
-    const t = store.createTask({ title: "feat", type: "feature" });
+    const t = store.createTask({ title: "feat", type: "feature", estimate: "S", ac_ids: ["a1"] });
     store.claimTask(t.id, "agent-A");
-    store.reportEvidence({ task_id: t.id, agent_id: "agent-A", kind: "test_run", exit_code: 0 });
+    store.reportEvidence({ task_id: t.id, agent_id: "agent-A", kind: "test_run", exit_code: 0, ac_ids: ["a1"] });
     const r = store.completeTask(t.id, "agent-A") as any;
     expect(r).toHaveProperty("completed", t.id);
     expect(r.warnings?.join(" ")).toContain("coverage");

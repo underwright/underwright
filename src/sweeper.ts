@@ -63,7 +63,9 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
     try {
       // Error objects (unproven ac_ids, foreign claim) mean "not closable
       // yet" — the store already logs completions, nothing else to do.
-      await store.completeTask(id, "sweeper", true);
+      // gh-80: allowUnclaimed is the documented system exception — the drain
+      // closes delivered work parked in_review without a live claim.
+      await store.completeTask(id, "sweeper", { scoped: true, allowUnclaimed: true });
     } catch (error) {
       onError(error);
     }

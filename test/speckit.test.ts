@@ -135,6 +135,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       expect(updated.spec_ref).toBe("specs/001/spec.md");
 
       // Evidence gate enforces the newly linked ACs
+      await store.claimTask(task.id, "test-agent");
       const failComplete = await store.completeTask(task.id, "test-agent");
       expect(failComplete).toHaveProperty("error");
       expect(failComplete.error).toContain("speckit-import");

@@ -159,7 +159,7 @@ Rules of engagement:
     task_id: z.string(),
   }, async ({ task_id }) => text(await store.taskUsage(task_id)));
 
-  server.tool("claim_task", "Atomically claim a task with a lease. Fails if another agent holds an unexpired claim.", {
+  server.tool("claim_task", "Atomically claim a task with a lease. Fails if another agent holds an unexpired claim. Returns a `generation` fencing token — pass it as claim_generation to renew_lease/release_task/complete_task to prove your process holds the live claim.", {
     task_id: z.string(),
     agent_id: z.string().describe("stable identity for this agent/session"),
     ttl_seconds: z.number().int().optional().describe("lease duration, default 1800"),
@@ -169,11 +169,13 @@ Rules of engagement:
 
   server.tool("release_task", "Release your claim, returning the task to open.", {
     task_id: z.string(), agent_id: z.string(),
-  }, async ({ task_id, agent_id }) => text(await store.releaseTask(task_id, agent_id)));
+    claim_generation: z.string().optional().describe("fencing token returned by claim_task; a stale token is rejected"),
+  }, async ({ task_id, agent_id, claim_generation }) => text(await store.releaseTask(task_id, agent_id, false, claim_generation)));
 
-  server.tool("renew_lease", "Extend your claim's lease.", {
+  server.tool("renew_lease", "Extend your claim's lease. Fails if the claim already expired — reclaim it with claim_task.", {
     task_id: z.string(), agent_id: z.string(), ttl_seconds: z.number().int().optional(),
-  }, async (a) => text(await store.renewLease(a.task_id, a.agent_id, a.ttl_seconds)));
+    claim_generation: z.string().optional().describe("fencing token returned by claim_task; a stale token is rejected"),
+  }, async (a) => text(await store.renewLease(a.task_id, a.agent_id, a.ttl_seconds, a.claim_generation)));
 
   server.tool("claim_resources", "Lock files/folders/entities so no other agent duplicates your intermediate work. Call check_locks first for batch conflict check.", {
     resources: z.array(z.string()).describe("file globs, folders, or entity refs e.g. 'src/db/**'"),
@@ -281,9 +283,10 @@ Rules of engagement:
     ac_ids: z.array(z.string()).optional(),
   }, async (a) => text(await store.reportEvidence(a)));
 
-  server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence.", {
+  server.tool("complete_task", "Mark a task done. Requires a live claim held by agent_id — an expired or swept claim must be reclaimed first — and evidence for every declared acceptance criterion.", {
     task_id: z.string(), agent_id: z.string(),
-  }, async ({ task_id, agent_id }) => text(await store.completeTask(task_id, agent_id)));
+    claim_generation: z.string().optional().describe("fencing token returned by claim_task; a stale token is rejected"),
+  }, async ({ task_id, agent_id, claim_generation }) => text(await store.completeTask(task_id, agent_id, { claimGeneration: claim_generation })));
 
   server.tool("submit_job", "Submit long-running work (test/build/deploy/review) to the job queue and continue other work. Don't poll in-context — check job_status later or let the runner callback.", {
     agent_id: z.string(),

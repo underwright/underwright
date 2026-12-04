@@ -155,11 +155,13 @@ describe("repo rubrics (gh-155)", () => {
       const r = store.createTask({ title: "rubric review", type: "review", review_of: subj.id, review_kind: "code", estimate: "M", ac_ids: ["ac1"] }) as any;
       store.claimTask(r.id, "codex@laptop");
       store.reportEvidence({ task_id: r.id, agent_id: "codex@laptop", kind: "review", output: "PASS", exit_code: 0, ac_ids: ["ac1"] });
-      const denied = store.completeTask(r.id, "codex@laptop") as any;
+      // gh-80: the review is claim-blocked on its unfinished subject, so the
+      // DoD-gate check uses the system bypass rather than the claim path.
+      const denied = store.completeTask(r.id, "codex@laptop", { allowUnclaimed: true }) as any;
       expect(denied.error).toContain("artifact kind: review");
       expect(store.getTask(r.id).status).not.toBe("done");
       store.postArtifact({ task_id: r.id, agent_id: "codex@laptop", kind: "review", title: "rubric verdict", content: "ACs verified" });
-      const ok = store.completeTask(r.id, "codex@laptop") as any;
+      const ok = store.completeTask(r.id, "codex@laptop", { allowUnclaimed: true }) as any;
       expect(ok.completed).toBe(r.id);
       store.close();
     });
