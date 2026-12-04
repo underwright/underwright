@@ -252,7 +252,8 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const tail = sep ? [sep, p.prompt] : [p.prompt];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
       const args = [...modelArgs, ...(h.args ?? []), ...tail];
-      return { executable: h.executable, args, cwd: prep.cwd, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
+      const env = p.harness === "kimi" ? { KIMI_CODE_TRUST_WORKSPACE: "1" } : undefined;
+      return { executable: h.executable, args, cwd: prep.cwd, env, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
     }
     case 'provision': {
       if (!(policy.repository_ids ?? []).includes(p.repository_id)) throw new PolicyError(`repository ${p.repository_id} not approved`);
@@ -445,7 +446,7 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     let plan: Plan;
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
-    plan.env = task.worker;
+    plan.env = { ...(plan.env ?? {}), ...(task.worker ?? {}) };
     if (!cfg.hooks) return runPlan(plan, cfg, signal);
     return executeWithHooks(task, plan, cfg, signal);
   };
