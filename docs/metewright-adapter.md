@@ -60,9 +60,10 @@ contract before `quotaAllows()` runs:
 
 - any fresh `available` or `constrained` seat makes the mapped harness
   consumable;
-- otherwise a fresh `exhausted`, `expired`, or `disabled` seat closes the gate
-  as `quota.state = "exhausted"` with the nearest future `resets_at` when one
-  is known;
+- otherwise every fresh row for the harness must be `exhausted`, `expired`,
+  or `disabled` before the gate closes as `quota.state = "exhausted"` with
+  the nearest future `resets_at` when one is known; mixed blocking+unknown
+  evidence is unknown and does not hard-stop dispatch;
 - fresh positive evidence can clear an older exhausted compatibility mark;
   a newer local failure is not erased before it has had a chance to reach
   Metewright;

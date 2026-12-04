@@ -108,6 +108,19 @@ it("older positive Metewright evidence does not erase a newer local failure mark
   expect(merged.harnesses[0].quota.state).toBe("exhausted");
 });
 
+it("mixed exhausted and unknown seats stay degraded instead of hard-stopping a multi-seat harness", () => {
+  const cfg = config({ seats: { codex: [
+    { provider: "codex", account: "work", seat: "primary" },
+    { provider: "codex", account: "work", seat: "secondary" },
+  ] } });
+  updateMetewrightStatus(statusDoc([
+    statusRow("exhausted"),
+    statusRow("unknown", { identity: { provider: "codex", account: "work", seat: "secondary" }, reset_at: null }),
+  ]));
+  const merged = JSON.parse(mergeMetewrightQuota(JSON.stringify(caps), cfg));
+  expect(merged.harnesses[0].quota.state).toBe("available");
+});
+
 it("reset passage makes an exhausted status non-blocking instead of inventing positive evidence", () => {
   const cfg = config();
   updateMetewrightStatus(statusDoc([

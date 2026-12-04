@@ -230,7 +230,8 @@ function rowsForHarness(config: MetewrightCapacityConfig, state: MetewrightAdapt
 
 /** Aggregate current Metewright rows into the coarse quota gate Underwright
  *  already understands. Any fresh positive seat proves the harness consumable;
- *  otherwise a fresh blocking seat is treated conservatively as exhausted.
+ *  otherwise every fresh row must be blocking before the harness is treated as
+ *  exhausted. Mixed blocking+unknown evidence is unknown, not a hard stop.
  *  Unknown/stale rows produce no overlay and therefore explicit degraded-mode
  *  fallback to existing readiness/quota behavior. */
 export function metewrightQuotaOverlay(
@@ -261,7 +262,7 @@ export function metewrightQuotaOverlay(
       continue;
     }
     const blocking = rows.filter(row => row.state === "exhausted" || row.state === "expired" || row.state === "disabled");
-    if (!blocking.length) continue;
+    if (!blocking.length || blocking.length !== rows.length) continue;
     const resets = blocking
       .map(row => row.reset_at)
       .filter((value): value is string => !!value)
