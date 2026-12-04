@@ -3,11 +3,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
+import { spawn } from "node:child_process";
 import { SqliteStore } from "../src/store.js";
 import { PgStore } from "../src/pstore.js";
 import type { IStore } from "../src/istore.js";
 import { startLeaseSweeper } from "../src/sweeper.js";
 import { serve, serveHttp } from "../src/server.js";
+import Database from "better-sqlite3";
 
 beforeEach(() => {
   vi.stubEnv("UNDERWRIGHT_POLICY", "/tmp/uw-lease-no-policy.json");
@@ -189,6 +191,66 @@ describe("background lease sweeper", () => {
     await pending;
     expect(stopped).toHaveBeenCalledOnce();
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("gh-72 startup lock resilience", () => {
+  const busy = () => Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+
+  it("keeps ticking when every per-tick store call fails with SQLITE_BUSY", async () => {
+    vi.useFakeTimers();
+    const store = {
+      sweepExpiredClaims: vi.fn().mockRejectedValue(busy()),
+      sweepIdleDispatches: vi.fn().mockRejectedValue(busy()),
+      sweepExpiredNodeJobs: vi.fn().mockRejectedValue(busy()),
+      listTaskIds: vi.fn().mockRejectedValue(busy()),
+      reconcileInReview: vi.fn().mockRejectedValue(busy()),
+    };
+    const onError = vi.fn();
+    const stop = startLeaseSweeper(store, 100, onError);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(store.sweepExpiredClaims).toHaveBeenCalledTimes(4);
+    expect(onError).toHaveBeenCalled();
+    await stop();
+  });
+
+  it("survives an onError handler that throws", async () => {
+    vi.useFakeTimers();
+    const sweep = vi.fn().mockRejectedValue(busy());
+    const onError = vi.fn(() => { throw new Error("reporter exploded"); });
+    const stop = startLeaseSweeper({ sweepExpiredClaims: sweep }, 100, onError);
+    // If the tick promise rejected, stop() would reject and the process would
+    // see an unhandled rejection — the original gh-72 crash.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(sweep).toHaveBeenCalledTimes(3);
+    await stop();
+  });
+
+  it("serve does not exit when the DB is write-locked at startup", async () => {
+    vi.stubEnv("DATABASE_URL", "");
+    const dir = mkdtempSync(join(tmpdir(), "uw-gh72-lock-"));
+    const dbPath = join(dir, "store.db");
+    new Database(dbPath).close();
+    // A competing process inside a write transaction: schema init and the
+    // startup sweep would hit SQLITE_BUSY without a busy timeout. A child
+    // process is required — better-sqlite3 calls are synchronous and would
+    // starve an in-process releaser.
+    const holder = spawn(process.execPath, ["-e",
+      `const db = require("better-sqlite3")(process.argv[1]);
+       db.pragma("journal_mode = WAL");
+       db.exec("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS lock_probe (id INTEGER);");
+       setTimeout(() => { db.exec("COMMIT"); db.close(); }, 800);`,
+      dbPath], { stdio: "ignore" });
+    let server: Awaited<ReturnType<typeof serve>> | undefined;
+    try {
+      server = await serve(dbPath);
+      expect(server).toBeDefined();
+      await once(holder, "exit");
+    } finally {
+      if (server) await server.close();
+      holder.kill();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

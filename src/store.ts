@@ -1054,6 +1054,9 @@ export class SqliteStore implements IStore {
 
   constructor(path = "underwright.db") {
     this.db = new Database(path);
+    // gh-72: without a busy timeout a single concurrent writer makes schema
+    // init throw SQLITE_BUSY and `serve` dies at startup.
+    this.db.pragma("busy_timeout = 5000");
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);

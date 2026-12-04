@@ -15,6 +15,9 @@ export function startOutboxDelivery(
   let stopped = false;
   let running = false;
   let pending = Promise.resolve();
+  // gh-72: an error reporter that throws must not turn the tick's promise
+  // into an unhandled rejection — that kills the hosting process.
+  const report = (error: unknown) => { try { onError(error); } catch { /* never let reporting kill the loop */ } };
   const tick = () => {
     if (stopped || running) return;
     running = true;
@@ -23,7 +26,7 @@ export function startOutboxDelivery(
         const subscribers = getWebhookSubscribers(loadPolicy());
         if (subscribers.length) await deliverWebhooks(store, subscribers, { budgetMs: Math.max(1_000, intervalMs * 2) });
       } catch (error) {
-        onError(error);
+        report(error);
       } finally {
         running = false;
       }
@@ -82,6 +85,10 @@ export function startLeaseSweeper(
   let stopped = false;
   let running = false;
   let pending = Promise.resolve();
+  // gh-72: every per-tick failure routes to onError and reporting itself can
+  // never throw, so `pending` never rejects — a transient SQLITE_BUSY must not
+  // take the stdio server down with an unhandled rejection.
+  const report = (error: unknown) => { try { onError(error); } catch { /* never let reporting kill the loop */ } };
   const tick = () => {
     if (stopped || running) return;
     running = true;
@@ -90,23 +97,25 @@ export function startLeaseSweeper(
         try {
           await store.sweepExpiredClaims();
         } catch (error) {
-          onError(error);
+          report(error);
         }
         try {
           await store.sweepIdleDispatches?.();
         } catch (error) {
-          onError(error);
+          report(error);
         }
         try {
           await store.sweepExpiredNodeJobs?.();
         } catch (error) {
-          onError(error);
+          report(error);
         }
         try {
-          await sweepInReview(store, onError);
+          await sweepInReview(store, report);
         } catch (error) {
-          onError(error);
+          report(error);
         }
+      } catch (error) {
+        report(error);
       } finally {
         running = false;
       }
