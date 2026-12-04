@@ -16,7 +16,7 @@ import {
 } from "./service.js";
 import { runNode } from "./node-run.js";
 import { hostname } from "node:os";
-import { executeLeasedJob } from "./runner.js";
+import { runLocalJobs } from "./runner.js";
 import { openStore, serve, serveHttp } from "./server.js";
 import { formatInitResult, initWorkspace } from "./init.js";
 import {
@@ -231,7 +231,7 @@ switch (cmd) {
     const sub = args[0];
     const target = (args[1] && !args[1].startsWith("--") ? args[1] : "serve") as ServiceTarget;
     if (!["install", "uninstall", "status", "print"].includes(sub ?? "") || !["serve", "node", "run", "runner"].includes(target)) {
-      console.error("usage: underwright service install [serve|node|run|runner] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--name N] [--system] [--run-as USER] [--env-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner] [--name N] [--system]");
+      console.error("usage: underwright service install [serve|node|run|runner] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--poll MS] [--name N] [--system] [--run-as USER] [--env-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner] [--name N] [--system]");
       process.exit(1);
     }
     const report = (r: ServiceResult) => {
@@ -255,6 +255,7 @@ switch (cmd) {
           url: flag("url"),
           host: flag("host"),
           agentId: flag("agent-id"),
+          pollMs: flag("poll") !== undefined ? Number(flag("poll")) : undefined,
           runAs: flag("run-as"),
           envFile: flag("env-file"),
           entrypoint,
@@ -351,23 +352,22 @@ switch (cmd) {
     // Local job runner: executes queued jobs one at a time, records results.
     // This is the "agents wait on processes" half of the loop.
     const store = await openStore(dbPath);
+    const pollFlag = flag("poll");
+    const pollMs = pollFlag === undefined ? undefined : Number(pollFlag);
+    if (pollMs !== undefined && (!Number.isFinite(pollMs) || pollMs <= 0)) {
+      console.error("--poll must be a positive number of milliseconds");
+      process.exitCode = 1;
+      break;
+    }
     const shutdown = new AbortController();
     const stop = () => shutdown.abort();
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);
-    let ran = 0;
     try {
-      let job;
-      while (!shutdown.signal.aborted && (job = await store.nextJob("local-runner", hostname()))) {
-        ran++;
-        console.log(`[underwright] running ${job.id}: ${job.command}`);
-        const finished = await executeLeasedJob(job, async (name, a) => name === "renew_job"
-          ? store.renewJob(a.job_id as string, a.agent_id as string, a.lease_token as string, a.ttl_seconds as number, a.result as string)
-          : store.finishJob(a.job_id as string, a.status as "done" | "failed", a.result as string, a.agent_id as string, a.lease_token as string),
-          { agentId: "local-runner", host: hostname(), signal: shutdown.signal, output: chunk => process.stdout.write(chunk) });
-        console.log(`[underwright] ${job.id} ${finished?.status ?? "interrupted"}`);
-      }
-      if (!ran) console.log("[underwright] no queued jobs");
+      await runLocalJobs(store, {
+        agentId: "local-runner", host: hostname(), signal: shutdown.signal,
+        pollMs, output: chunk => process.stdout.write(chunk),
+      });
     } finally {
       process.off("SIGTERM", stop);
       process.off("SIGINT", stop);

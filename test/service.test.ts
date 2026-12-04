@@ -50,7 +50,9 @@ describe("renderUnit", () => {
     expect(defaultServiceName("node")).toBe("underwright-node");
     const run = renderUnit({ target: "run", cwd: "/srv/uw" });
     expect(run).toContain("Restart=always");
-    expect(run).toMatch(/cli\.js run$/m);
+    expect(run).toMatch(/cli\.js run --poll 5000$/m);
+    const slow = renderUnit({ target: "run", pollMs: 30000, cwd: "/srv/uw" });
+    expect(slow).toMatch(/cli\.js run --poll 30000$/m);
   });
 
   it("renders the fleet runner with url/host/agent-id and always restart", () => {
