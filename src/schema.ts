@@ -89,6 +89,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   description   TEXT NOT NULL DEFAULT '',
   spec_ref      TEXT,                    -- path/URI to the governing spec artifact
   ac_ids        TEXT NOT NULL DEFAULT '[]',  -- acceptance criterion ids from the spec
+  ac_map        TEXT NOT NULL DEFAULT '{}',  -- {ac_id: criterion text or resolvable reference}
   type          TEXT NOT NULL DEFAULT 'feature',  -- drives Definition-of-Done rules
   severity      TEXT NOT NULL DEFAULT 'normal',   -- low|normal|high|critical
   estimate      TEXT NOT NULL DEFAULT '',          -- S|M|L (agent-sessions); empty = unestimated

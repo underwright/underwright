@@ -12,6 +12,7 @@ import { parseCoverage } from "./coverage.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
+import { acTextMissing, parseAcMap } from "./actext.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
@@ -1017,6 +1018,16 @@ export class SqliteStore implements IStore {
       if (!cols.has("active_job_ids")) this.db.exec("ALTER TABLE nodes ADD COLUMN active_job_ids TEXT;");
       this.db.exec("PRAGMA user_version = 12;");
     }
+    if (v < 13) {
+      // v13: per-criterion acceptance text keyed by ac_id (gh-444). Bare
+      // ac_ids from pre-fix mirrors stay '{}' — intake marks them
+      // ac_text_missing in the audit log instead.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('tasks')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("ac_map")) this.db.exec("ALTER TABLE tasks ADD COLUMN ac_map TEXT NOT NULL DEFAULT '{}';");
+      this.db.exec("PRAGMA user_version = 13;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1099,18 +1110,20 @@ export class SqliteStore implements IStore {
     if (invalid) return { error: invalid };
     this.db
       .prepare(
-        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, ac_map, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         id, a.title, a.description ?? "", a.spec_ref ?? null,
-        JSON.stringify(a.ac_ids ?? []), a.priority ?? 2,
+        JSON.stringify(a.ac_ids ?? []), JSON.stringify(a.ac_map ?? {}), a.priority ?? 2,
         JSON.stringify(a.ownership ?? {}), a.created_by ?? "human",
         a.type ?? "feature", a.severity ?? "normal", a.estimate ?? "",
         linked.reviewOf, a.review_kind ?? null
       );
     this.replaceDependencies(id, a.blocked_by ?? []);
     this.log("task", id, "created", a.created_by ?? "human", a);
+    const missing = acTextMissing(a.ac_ids, a.ac_map, a.description);
+    if (missing.length) this.log("task", id, "ac_text_missing", a.created_by ?? "human", { missing });
     return this.getTask(id);
   }
 
@@ -1124,7 +1137,9 @@ export class SqliteStore implements IStore {
     const claim = this.db.prepare("SELECT * FROM claims WHERE task_id = ?").get(id) ?? null;
     return {
       ...t, ...this.dependencies(id, t.status, t.type),
-      ac_ids: JSON.parse(t.ac_ids), ownership: JSON.parse(t.ownership), claim,
+      ac_ids: JSON.parse(t.ac_ids), ac_map: parseAcMap(t.ac_map),
+      ac_text_missing: acTextMissing(JSON.parse(t.ac_ids), parseAcMap(t.ac_map), t.description),
+      ownership: JSON.parse(t.ownership), claim,
       artifacts: this.listArtifacts(id),
       ledger: this.listLedger(id),
       reviews: this.reviewIds(id),
@@ -1177,6 +1192,7 @@ export class SqliteStore implements IStore {
       if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push("ac_ids=?"); vals.push(JSON.stringify(patch.ac_ids)); }
+    if (patch.ac_map !== undefined) { sets.push("ac_map=?"); vals.push(JSON.stringify(patch.ac_map)); }
     if (patch.blocked_by !== undefined) {
       const invalid = this.validateDependencies(id, patch.blocked_by);
       if (invalid) return { error: invalid };
@@ -1186,7 +1202,12 @@ export class SqliteStore implements IStore {
     sets.push("updated_at=datetime('now')");
     this.db.prepare(`UPDATE tasks SET ${sets.join(",")} WHERE id=?`).run(...vals, id);
     this.log("task", id, "updated", actor, patch);
-    return this.getTask(id);
+    const updated = this.getTask(id);
+    const missingBefore = acTextMissing(t.ac_ids, t.ac_map, t.description);
+    const missingAfter = acTextMissing(updated.ac_ids, updated.ac_map, updated.description);
+    if (missingAfter.length) this.log("task", id, "ac_text_missing", actor, { missing: missingAfter });
+    else if (missingBefore.length) this.log("task", id, "ac_text_groomed", actor, {});
+    return updated;
   }
 
   linkTask(id: string, spec_ref: string) {

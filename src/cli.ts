@@ -260,10 +260,15 @@ switch (cmd) {
     // underwright create --template feature --title ... [--type T] [--ac a,b] [--spec REF]
     const title = flag("title");
     if (!title) {
-      console.error("usage: underwright create --title TITLE [--template ID] [--type TYPE] [--ac id,id] [--spec REF] [--description TEXT]");
+      console.error("usage: underwright create --title TITLE [--template ID] [--type TYPE] [--ac id,id] [--ac-map '{\"id\":\"text\"}'] [--spec REF] [--description TEXT]");
       process.exit(1);
     }
     const ac = flag("ac");
+    const acMapRaw = flag("ac-map");
+    let ac_map: Record<string, string> | undefined;
+    if (acMapRaw) {
+      try { ac_map = JSON.parse(acMapRaw); } catch { console.error("--ac-map must be a JSON object {\"ac-id\": \"text\"}"); process.exit(1); }
+    }
     const store = await openStore(dbPath);
     console.log(JSON.stringify(await store.createTask({
       title,
@@ -272,6 +277,7 @@ switch (cmd) {
       spec_ref: flag("spec"),
       description: flag("description"),
       ac_ids: ac ? ac.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+      ac_map,
       created_by: flag("by") ?? "cli",
     }), null, 2));
     await store.close();

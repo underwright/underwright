@@ -11,6 +11,9 @@ export type TaskType = "feature" | "bug" | "deploy" | "architecture" | "docs" | 
 
 export interface CreateTaskArgs {
   title: string; description?: string; spec_ref?: string; ac_ids?: string[];
+  /** Per-criterion acceptance text (or host-resolvable reference) keyed by
+   *  ac_id. Mirrors must populate this — bare ac_ids are marked ac_text_missing. */
+  ac_map?: Record<string, string>;
   priority?: number; ownership?: object; created_by?: string; id?: string;
   blocked_by?: string[];
   type?: TaskType;

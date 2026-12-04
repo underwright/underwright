@@ -12,6 +12,7 @@ import { parseCoverage } from "./coverage.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, sendHumanNotification } from "./digest.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
+import { acTextMissing, parseAcMap } from "./actext.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult } from "./istore.js";
 
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   description TEXT NOT NULL DEFAULT '',
   spec_ref    TEXT,
   ac_ids      JSONB NOT NULL DEFAULT '[]',
+  ac_map      JSONB NOT NULL DEFAULT '{}',
   type        TEXT NOT NULL DEFAULT 'feature',
   severity    TEXT NOT NULL DEFAULT 'normal',
   estimate    TEXT NOT NULL DEFAULT '',
@@ -836,6 +838,7 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
+    await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ac_map JSONB NOT NULL DEFAULT '{}'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_of TEXT`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
@@ -921,13 +924,15 @@ export class PgStore implements IStore {
     const invalid = await this.validateDependencies(id, a.blocked_by ?? []);
     if (invalid) return { error: invalid };
     await this.sql`
-      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
+      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, ac_map, priority, ownership, created_by, type, severity, estimate, review_of, review_kind)
       VALUES (${id},${a.title},${a.description ?? ""},${a.spec_ref ?? null},
-              ${this.sql.json(a.ac_ids ?? [])},${a.priority ?? 2},
+              ${this.sql.json(a.ac_ids ?? [])},${this.sql.json(a.ac_map ?? {})},${a.priority ?? 2},
               ${this.sql.json(a.ownership ?? {})},${a.created_by ?? "human"},${a.type ?? "feature"},
               ${a.severity ?? "normal"},${a.estimate ?? ""},${linked.reviewOf},${a.review_kind ?? null})`;
     await this.replaceDependencies(id, a.blocked_by ?? []);
     await this.log("task", id, "created", a.created_by ?? "human", a);
+    const missing = acTextMissing(a.ac_ids, a.ac_map, a.description);
+    if (missing.length) await this.log("task", id, "ac_text_missing", a.created_by ?? "human", { missing });
     return this.getTask(id);
   }
 
@@ -940,7 +945,9 @@ export class PgStore implements IStore {
     if (!t) return null;
     const [claim] = await this.sql<any[]>`SELECT * FROM claims WHERE task_id = ${id}`;
     return {
-      ...t, ac_ids: jsonbArray(t.ac_ids), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
+      ...t, ac_ids: jsonbArray(t.ac_ids), ac_map: parseAcMap(t.ac_map),
+      ac_text_missing: acTextMissing(jsonbArray(t.ac_ids), parseAcMap(t.ac_map), t.description),
+      ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
       artifacts: await this.listArtifacts(id), ledger: await this.listLedger(id), reviews: await this.reviewIds(id),
       usage: await this.taskUsage(id),
     };
@@ -990,6 +997,7 @@ export class PgStore implements IStore {
       if (patch[k] !== undefined) { sets.push(`${k}=$${vals.length + 2}`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push(`ac_ids=$${vals.length + 2}`); vals.push(JSON.stringify(patch.ac_ids)); }
+    if (patch.ac_map !== undefined) { sets.push(`ac_map=$${vals.length + 2}`); vals.push(JSON.stringify(patch.ac_map)); }
     if (patch.blocked_by !== undefined) {
       const invalid = await this.validateDependencies(id, patch.blocked_by);
       if (invalid) return { error: invalid };
@@ -998,7 +1006,12 @@ export class PgStore implements IStore {
     if (!sets.length && patch.blocked_by === undefined) return { id, unchanged: true };
     await this.sql.unsafe(`UPDATE tasks SET ${[...sets, "updated_at=now()"].join(",")} WHERE id=$1`, [id, ...vals]);
     await this.log("task", id, "updated", actor, patch);
-    return this.getTask(id);
+    const updated = await this.getTask(id);
+    const missingBefore = acTextMissing(t.ac_ids, t.ac_map, t.description);
+    const missingAfter = acTextMissing(updated.ac_ids, updated.ac_map, updated.description);
+    if (missingAfter.length) await this.log("task", id, "ac_text_missing", actor, { missing: missingAfter });
+    else if (missingBefore.length) await this.log("task", id, "ac_text_groomed", actor, {});
+    return updated;
   }
 
   async linkTask(id: string, spec_ref: string) {
