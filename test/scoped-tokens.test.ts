@@ -29,6 +29,7 @@ describe('scoped token scanner', () => {
 
   it('allowlists only the dummy fixture directory', () => {
     expect(isAllowlisted('test/fixtures/scoped-tokens/allowed.sample', DEFAULT_SCAN_ALLOWLIST)).toBe(true);
+    expect(isAllowlisted('test/fixtures/scoped-tokens/real.sample', DEFAULT_SCAN_ALLOWLIST)).toBe(false);
     expect(isAllowlisted('src/scoped-tokens.ts', DEFAULT_SCAN_ALLOWLIST)).toBe(false);
     expect(isAllowlisted('docs/security.md', DEFAULT_SCAN_ALLOWLIST)).toBe(false);
     // Real detection is unchanged for non-allowlisted paths containing the same pattern.

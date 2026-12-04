@@ -147,13 +147,30 @@ export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): 
   return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined, guard: onBranch && base ? { dir, base } : undefined };
 }
 
-/** Locate scoped credentials in a job branch's changes (committed or not)
- *  against its base commit. Paths and line numbers only — never values. */
+/** Locate scoped credentials in a job branch's history and working tree
+ *  against its base commit. Scanning every commit catches a token that a later
+ *  commit removes — the final tree would look clean while history still ships
+ *  the secret. Paths and line numbers only — never values. */
 export function scanWorktree(dir: string, base: string): Array<{ path: string; line: number; kind: string }> {
+  const hits: Array<{ path: string; line: number; kind: string }> = [];
+  let commits: string[];
+  try { commits = git(dir, ['rev-list', `${base}..HEAD`]).split('\n').filter(Boolean); }
+  catch { return hits; }
+  for (const sha of commits) {
+    let names: string[];
+    try { names = git(dir, ['show', '--name-only', '--format=', '--no-renames', sha]).split('\n').filter(Boolean); }
+    catch { continue; }
+    for (const path of new Set(names)) {
+      if (isAllowlisted(path, DEFAULT_SCAN_ALLOWLIST)) continue;
+      let text: string;
+      try { text = git(dir, ['show', `${sha}:${path}`]); } catch { continue; }   // deleted in that commit
+      if (text.includes('\u0000')) continue;                                      // binary
+      for (const hit of findScopedTokens(text)) hits.push({ path, ...hit });
+    }
+  }
   let files: string[];
   try { files = git(dir, ['diff', '--name-only', '--no-renames', base, '--']).split('\n').filter(Boolean); }
-  catch { return []; }
-  const hits: Array<{ path: string; line: number; kind: string }> = [];
+  catch { return hits; }
   for (const path of files) {
     if (isAllowlisted(path, DEFAULT_SCAN_ALLOWLIST)) continue;
     let buf: Buffer;
@@ -266,7 +283,7 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = task.worker;
     const result = await runPlan(plan, cfg, signal);
-    if (result.status === 'done' && plan.guard) {
+    if (plan.guard) {
       const hits = scanWorktree(plan.guard.dir, plan.guard.base);
       if (hits.length > 0) {
         const where = [...new Set(hits.map((h) => h.path))].join(', ');

@@ -33,8 +33,8 @@ export function findScopedTokens(text: string): ScopedTokenHit[] {
   return hits;
 }
 
-/** Repo-relative paths whose fixture contents are deliberately realistic dummies. */
-export const DEFAULT_SCAN_ALLOWLIST: readonly RegExp[] = [/^test\/fixtures\/scoped-tokens\//];
+/** The one tracked file whose contents are a deliberately realistic dummy. */
+export const DEFAULT_SCAN_ALLOWLIST: readonly RegExp[] = [/^test\/fixtures\/scoped-tokens\/allowed\.sample$/];
 
 export function isAllowlisted(path: string, allowlist: readonly RegExp[]): boolean {
   return allowlist.some((re) => re.test(path));

@@ -190,4 +190,35 @@ describe('prepareLaunchDir', () => {
     expect(r.result).toContain('notes.txt');
     expect(r.result).not.toContain(secret);
   });
+
+  it('detects a token in an earlier job commit even when a later commit removes it', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { writeFileSync } = await import('node:fs');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, 'notes.txt'), 'clean\n');
+    execFileSync('git', ['-C', ws, 'add', 'notes.txt']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init']);
+    // Commit the job's own worker token, then revert it: the final tree is clean
+    // but the branch history still ships the secret.
+    const script = `
+      const cp = require('node:child_process');
+      const fs = require('node:fs');
+      const git = (...a) => cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a]);
+      fs.writeFileSync('notes.txt', process.env.UNDERWRIGHT_TOKEN);
+      git('commit', '-qam', 'leak');
+      fs.writeFileSync('notes.txt', 'clean\\n');
+      git('commit', '-qam', 'revert');
+    `;
+    const { cfg, policy } = setup({ harnesses: { leaky: { executable: process.execPath, args: ['-e', script] } } });
+    cfg.workspaces = { w1: ws };
+    const token = 'uw_worker_' + 'e'.repeat(64);
+    const t: NodeTask = { id: 'job-history', type: 'launch-agent',
+      params: { workspace_id: 'w1', harness: 'leaky', prompt: 'go' },
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-2', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: token } };
+    const r = await createExecutorRegistry(policy, cfg).execute(t);
+    expect(r.status).toBe('failed');
+    expect(r.result).toMatch(/credential pattern detected/);
+    expect(r.result).not.toContain(token);
+  });
 });
