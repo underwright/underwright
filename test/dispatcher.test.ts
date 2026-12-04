@@ -172,6 +172,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
     }
 
     async function finish(id: string, agentId = "agent-A") {
+      await store.claimTask(id, agentId);
       await store.reportEvidence({
         task_id: id, agent_id: agentId, kind: "test_run", exit_code: 0, ac_ids: ["ac"],
       });

@@ -27,6 +27,7 @@ for (const backend of ["sqlite", "postgres"]) {
     });
 
     async function finish(id: string) {
+      await store.claimTask(id, "a");
       await store.reportEvidence({ task_id: id, agent_id: "a", kind: "test_run", exit_code: 0, ac_ids: ["ac"] });
       expect(await store.completeTask(id, "a")).toHaveProperty("completed", id);
     }
@@ -220,7 +221,7 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(first).toHaveLength(1);
       expect(first[0].body).toContain("unblocked");
 
-      await store.completeTask(subject.id, "impl");
+      await store.completeTask(subject.id, "impl", { allowUnclaimed: true });
       expect(await store.inbox("rev-watcher")).toEqual([]);
       expect((await store.auditLog(100)).filter(e => e.entity_id === review.id && e.action === "unblocked")).toHaveLength(1);
     });

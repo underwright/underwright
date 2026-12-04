@@ -766,8 +766,9 @@ it("poll injects blocker-resolution resume context into launch prompt on re-disp
 
   // Complete the blocker (scoped so dispatcher doesn't claim dep for agent-a)
   // so dep becomes unblocked and receives its resolution note.
+  await store.claimTask(blocker.id, "agent-a");
   await store.reportEvidence({ task_id: blocker.id, agent_id: "agent-a", kind: "test_run", exit_code: 0, output: "PR #99 merged", ac_ids: ["ac-1"] });
-  await store.completeTask(blocker.id, "agent-a", true);
+  await store.completeTask(blocker.id, "agent-a", { scoped: true });
 
   const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(leased.task_id).toBe(dep.id);

@@ -289,7 +289,12 @@ row must come from an id other than the claim holder when the policy
 requires review.
 
 Renew the lease on long work (`renew_lease`, default claim TTL is 30
-minutes). Release the claim if you stop.
+minutes). Release the claim if you stop. `claim_task` returns a
+`generation` fencing token — pass it back as `claim_generation` on
+`renew_lease`, `release_task`, and `complete_task` so a stale process
+sharing your `agent_id` is rejected (gh-80). Completion and renewal both
+require a live claim: an expired or swept lease must be reclaimed first —
+renewing an expired claim is refused.
 
 ## Worktree vs separate clone
 

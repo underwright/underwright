@@ -23,6 +23,18 @@ export interface CreateTaskArgs {
   review_kind?: "code" | "design";
 }
 
+/** gh-80: completeTask requires a live claim held by the caller. */
+export interface CompleteTaskOpts {
+  /** Internal: scoped callers (worker surface, sweeps) skip dispatchNext. */
+  scoped?: boolean;
+  /** Fencing token returned by claim_task; when presented it must equal the
+   *  live claim's generation or the call is rejected as stale. */
+  claimGeneration?: string;
+  /** Internal system exception: closes parked work with no claim (in_review
+   *  drain). Not reachable from the agent MCP surface. */
+  allowUnclaimed?: boolean;
+}
+
 export type AgentBackend = "raw" | "omnigent";
 
 export interface AgentJobSpec {
@@ -146,8 +158,8 @@ export interface IStore {
   reconcileInReview(actor?: string): Awaitable<{ reconciled: string[] }>;
   claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object): Awaitable<any>;
   updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string): Awaitable<any>;
-  releaseTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
-  renewLease(taskId: string, agentId: string, ttlSeconds?: number): Awaitable<any>;
+  releaseTask(taskId: string, agentId: string, scoped?: boolean, claimGeneration?: string): Awaitable<any>;
+  renewLease(taskId: string, agentId: string, ttlSeconds?: number, claimGeneration?: string): Awaitable<any>;
   sweepExpiredClaims(): Awaitable<{ reclaimed: string[] }>;
   /** Reassign dispatcher "your next task" mail whose task is still unclaimed. */
   sweepIdleDispatches(): Awaitable<{ reassigned: string[]; logged: string[] }>;
@@ -181,7 +193,7 @@ export interface IStore {
     exit_code?: number; output?: string; ac_ids?: string[];
   }): Awaitable<any>;
   getEvidence(taskId: string): Awaitable<any[]>;
-  completeTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
+  completeTask(taskId: string, agentId: string, opts?: CompleteTaskOpts): Awaitable<any>;
   registerHelper(a: { agent_id: string; path: string; symbol?: string; kind: string; summary: string }): Awaitable<any>;
   searchContext(query: string, kinds?: string[]): Awaitable<any[]>;
   submitJob(a: SubmitJobArgs): Awaitable<any>;

@@ -6,7 +6,7 @@ import { DOR_PATCH_FIELDS, type WorkerScope } from './worker-scope.js';
 
 export function createWorkerServer(store: IStore, token: string, workerScope: WorkerScope = 'task') {
   const server = new McpServer({ name: 'underwright-worker', version: '1.0.0' });
-  const scope = { task_id: z.string().optional(), agent_id: z.string().optional() };
+  const scope = { task_id: z.string().optional(), agent_id: z.string().optional(), claim_generation: z.string().optional() };
   const register = (name: string, schema: Record<string, z.ZodType>) => {
     server.tool(name, schema, async args => {
       const result = await store.workerTool(token, name, args);

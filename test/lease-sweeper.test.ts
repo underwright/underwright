@@ -49,7 +49,7 @@ function sweepContract(open: () => Promise<IStore>) {
     const active = await store.createTask({ title: "active" });
     const renewed = await store.createTask({ title: "renewed" });
     await store.claimTask(active.id, "active-holder");
-    await store.claimTask(renewed.id, "renewed-holder", -1);
+    await store.claimTask(renewed.id, "renewed-holder", 1);
     await store.renewLease(renewed.id, "renewed-holder");
     expect(await store.sweepExpiredClaims()).toEqual({ reclaimed: [] });
     for (const task of [active, renewed]) {

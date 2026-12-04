@@ -20,7 +20,11 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, CompleteTaskOpts, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+
+/** gh-80: pull the optional fencing token off a workerTool args bag. */
+const claimGenerationOf = (args: Record<string, unknown>) =>
+  typeof args.claim_generation === "string" ? args.claim_generation : undefined;
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -76,6 +80,7 @@ CREATE TABLE IF NOT EXISTS claims (
   agent_id      TEXT NOT NULL,
   lease_expires TIMESTAMPTZ NOT NULL,
   scope         JSONB NOT NULL DEFAULT '{}',
+  generation    TEXT NOT NULL DEFAULT '', -- gh-80 fencing token; minted per claim acquisition
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -551,9 +556,9 @@ export class PgStore implements IStore {
         case 'get_evidence': return s.getEvidence(w.task_id);
         case 'list_artifacts': return s.listArtifacts(w.task_id);
         case 'claim_task': return s.claimTaskAtomic(w.task_id, w.agent_id, 1800);
-        case 'renew_lease': return s.renewLease(w.task_id, w.agent_id);
-        case 'release_task': return s.releaseTaskAtomic(w.task_id, w.agent_id, true);
-        case 'complete_task': { const { _notify, ...result } = await s.completeTaskAtomic(w.task_id, w.agent_id, true) as any; return result; }
+        case 'renew_lease': return s.renewLease(w.task_id, w.agent_id, 1800, claimGenerationOf(args));
+        case 'release_task': return s.releaseTaskAtomic(w.task_id, w.agent_id, true, claimGenerationOf(args));
+        case 'complete_task': { const { _notify, ...result } = await s.completeTaskAtomic(w.task_id, w.agent_id, { scoped: true, claimGeneration: claimGenerationOf(args) }) as any; return result; }
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'report_evidence': return s.reportEvidence({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
@@ -1038,6 +1043,9 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS active_job_ids TEXT`;
+    // gh-80: pre-existing claims get '' — no presented token matches, so
+    // their holders must re-claim (fail-closed).
+    await sql`ALTER TABLE claims ADD COLUMN IF NOT EXISTS generation TEXT NOT NULL DEFAULT ''`;
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
@@ -1391,9 +1399,13 @@ export class PgStore implements IStore {
     }
 
     const expires = new Date(Date.now() + ttlSeconds * 1000);
+    // gh-80: a fresh generation mints on every claim acquisition — even a
+    // same-agent refresh — so a stale process sharing this agent_id is fenced
+    // off complete_task/renew_lease by its older token.
+    const generation = randomUUID();
     await this.sql`
-      INSERT INTO claims (task_id, agent_id, lease_expires, scope) VALUES (${taskId},${agentId},${expires},${this.sql.json(scope)})
-      ON CONFLICT(task_id) DO UPDATE SET agent_id=EXCLUDED.agent_id, lease_expires=EXCLUDED.lease_expires, scope=EXCLUDED.scope`;
+      INSERT INTO claims (task_id, agent_id, lease_expires, scope, generation) VALUES (${taskId},${agentId},${expires},${this.sql.json(scope)},${generation})
+      ON CONFLICT(task_id) DO UPDATE SET agent_id=EXCLUDED.agent_id, lease_expires=EXCLUDED.lease_expires, scope=EXCLUDED.scope, generation=EXCLUDED.generation`;
     await this.sql`UPDATE tasks SET status='claimed', updated_at=now() WHERE id=${taskId}`;
     await this.log("task", taskId, "claimed", agentId, { ttlSeconds, scope });
 
@@ -1401,9 +1413,9 @@ export class PgStore implements IStore {
     const paths = (task.ownership as any)?.paths ?? [];
     if (paths.length) {
       const lr = await this.claimResources(paths, agentId, taskId, ttlSeconds);
-      if ((lr as any).error) return { task_id: taskId, agent_id: agentId, lease_expires: expires.toISOString(), warning: `claimed task but resource locks conflict: ${JSON.stringify((lr as any).conflicts)}` };
+      if ((lr as any).error) return { task_id: taskId, agent_id: agentId, lease_expires: expires.toISOString(), generation, warning: `claimed task but resource locks conflict: ${JSON.stringify((lr as any).conflicts)}` };
     }
-    return { task_id: taskId, agent_id: agentId, lease_expires: expires.toISOString() };
+    return { task_id: taskId, agent_id: agentId, lease_expires: expires.toISOString(), generation };
   }
 
   async claimResources(resources: string[], agentId: string, taskId?: string, ttlSeconds = 1800) {
@@ -1431,17 +1443,20 @@ export class PgStore implements IStore {
     return this.sql`SELECT * FROM locks WHERE resource = ANY(${resources}) AND lease_expires > now()`;
   }
 
-  async releaseTask(taskId: string, agentId: string, scoped = false) {
+  async releaseTask(taskId: string, agentId: string, scoped = false, claimGeneration?: string) {
     return this.sql.begin(async sql => {
       const tx = new PgStore(sql as unknown as postgres.Sql);
-      return tx.releaseTaskAtomic(taskId, agentId, scoped);
+      return tx.releaseTaskAtomic(taskId, agentId, scoped, claimGeneration);
     });
   }
 
-  private async releaseTaskAtomic(taskId: string, agentId: string, scoped = false) {
-    const [claim] = await this.sql<any[]>`SELECT agent_id FROM claims WHERE task_id=${taskId}`;
+  private async releaseTaskAtomic(taskId: string, agentId: string, scoped = false, claimGeneration?: string) {
+    const [claim] = await this.sql<any[]>`SELECT agent_id, generation FROM claims WHERE task_id=${taskId}`;
     if (!claim) return { error: `task ${taskId} is not claimed` };
     if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
+    if (claimGeneration !== undefined && claimGeneration !== claim.generation) {
+      return { error: `stale claim generation for task ${taskId}` };
+    }
     await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
     await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${taskId}`;
     await this.log("task", taskId, "released", agentId);
@@ -1449,12 +1464,21 @@ export class PgStore implements IStore {
     return { released: taskId, ...(dispatched ? { dispatched } : {}) };
   }
 
-  async renewLease(taskId: string, agentId: string, ttlSeconds = 1800) {
-    const [claim] = await this.sql<any[]>`SELECT agent_id FROM claims WHERE task_id=${taskId}`;
+  /** gh-80: renewing requires a live claim — an expired lease must be
+   *  reclaimed (fresh generation), not extended past the sweep boundary. A
+   *  presented claim_generation must match the live claim. */
+  async renewLease(taskId: string, agentId: string, ttlSeconds = 1800, claimGeneration?: string) {
+    const [claim] = await this.sql<any[]>`SELECT agent_id, lease_expires, generation FROM claims WHERE task_id=${taskId}`;
     if (!claim || claim.agent_id !== agentId) return { error: `task ${taskId} not claimed by ${agentId}` };
+    if (new Date(claim.lease_expires) <= new Date()) {
+      return { error: `task ${taskId} claim expired at ${new Date(claim.lease_expires).toISOString()}; reclaim it with claim_task` };
+    }
+    if (claimGeneration !== undefined && claimGeneration !== claim.generation) {
+      return { error: `stale claim generation for task ${taskId}` };
+    }
     const expires = new Date(Date.now() + ttlSeconds * 1000);
     await this.sql`UPDATE claims SET lease_expires=${expires} WHERE task_id=${taskId}`;
-    return { task_id: taskId, lease_expires: expires.toISOString() };
+    return { task_id: taskId, lease_expires: expires.toISOString(), generation: claim.generation };
   }
 
   async sweepExpiredClaims() {
@@ -1577,8 +1601,8 @@ export class PgStore implements IStore {
     return rows.map((r) => (r.kind === "coverage" ? { ...r, coverage: parseCoverage(r.output ?? "") } : r));
   }
 
-  async completeTask(taskId: string, agentId: string, scoped = false) {
-    const res = await this.dependencyTransaction(store => store.completeTaskAtomic(taskId, agentId, scoped));
+  async completeTask(taskId: string, agentId: string, opts: CompleteTaskOpts = {}) {
+    const res = await this.dependencyTransaction(store => store.completeTaskAtomic(taskId, agentId, opts));
     if (res && res._notify) {
       const { _notify, ...publicRes } = res;
       await sendHumanNotification(_notify, loadPolicy());
@@ -1587,12 +1611,23 @@ export class PgStore implements IStore {
     return res;
   }
 
-  private async completeTaskAtomic(taskId: string, agentId: string, scoped = false) {
+  private async completeTaskAtomic(taskId: string, agentId: string, opts: CompleteTaskOpts = {}) {
+    const { scoped = false, claimGeneration, allowUnclaimed = false } = opts;
     const task = await this.getTask(taskId);
     if (!task) return { error: `task ${taskId} not found` };
     if (task.status === "done") return { completed: taskId };
     const claim = task.claim;
-    if (claim && claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
+    if (claim) {
+      if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
+      if (new Date(claim.lease_expires) <= new Date()) {
+        return { error: `task ${taskId} claim expired at ${new Date(claim.lease_expires).toISOString()}; reclaim it with claim_task` };
+      }
+      if (claimGeneration !== undefined && claimGeneration !== claim.generation) {
+        return { error: `stale claim generation for task ${taskId}` };
+      }
+    } else if (!allowUnclaimed) {
+      return { error: `task ${taskId} is not claimed; claim it with claim_task before completing` };
+    }
     const rows = await this.getEvidence(taskId);
     const proven = new Set(rows.flatMap((r: any) => jsonbArray(r.ac_ids)));
     const acs = jsonbArray(task.ac_ids);
