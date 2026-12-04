@@ -36,8 +36,9 @@ const HARNESS_BINARIES: Record<string, string[]> = {
  *  Omni-routed harnesses inherit omnigent's own unattended policy. */
 export const NATIVE_ARGS: Record<string, string[]> = {
   claude: ["-p", "--dangerously-skip-permissions"],
-  grok: ["--single"],
-  cursor: ["-p", "--force"],
+  grok: ["--permission-mode", "bypassPermissions", "--single"],
+  "command-code": ["-t", "--yolo", "--print"],
+  cursor: ["-p", "--force", "--trust"],
   copilot: ["-p", "--allow-all-tools"],
   devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
 };
@@ -49,7 +50,13 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
       || a.some((x, i) => x === "--permission-mode" && a[i + 1] === "bypassPermissions"),
     hint: "--dangerously-skip-permissions",
   },
-  cursor: { ok: (a) => a.some((x) => x === "--force" || x === "-f" || x === "--yolo"), hint: "--force" },
+  grok: {
+    ok: (a) => a.includes("--always-approve") || a.includes("--permission-mode=bypassPermissions")
+      || a.some((x, i) => x === "--permission-mode" && a[i + 1] === "bypassPermissions"),
+    hint: "--permission-mode bypassPermissions",
+  },
+  "command-code": { ok: (a) => a.includes("--yolo"), hint: "--yolo" },
+  cursor: { ok: (a) => a.includes("--trust") || a.includes("--yolo") || a.includes("-f"), hint: "--trust" },
   copilot: { ok: (a) => a.some((x) => x === "--allow-all-tools" || x === "--allow-all" || x === "--yolo"), hint: "--allow-all-tools" },
   devin: {
     ok: (a) => a.includes("--respect-workspace-trust=false") || a.some((x, i) => x === "--respect-workspace-trust" && a[i + 1] === "false"),

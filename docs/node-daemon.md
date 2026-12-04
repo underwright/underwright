@@ -117,9 +117,10 @@ a hand-edited entry lacks them:
 | Harness | Args | Why |
 |---|---|---|
 | claude | `-p --dangerously-skip-permissions` | `-p` alone refuses every tool call (`--permission-mode bypassPermissions` also accepted) |
-| cursor (`agent`) | `-p --force` | without `--force` edits are proposed, never applied |
 | copilot | `-p --allow-all-tools` | tool calls otherwise need interactive approval |
-| grok | `--single` | single-prompt mode already runs tools unattended |
+| grok | `--permission-mode bypassPermissions --single` | current Grok CLI otherwise blocks tool writes pending approval |
+| command-code (`cmdc`) | `-t --yolo --print` | print mode alone withholds tool use |
+| cursor (`agent`) | `-p --force --trust` | `--force` alone still prompts to trust the job worktree |
 | devin | `--permission-mode dangerous --respect-workspace-trust false --print` | non-interactive worktrees must bypass the trust prompt and permission gate |
 | omni-routed (codex, kimi, agy, opencode, pi …) | `run --harness <name> -p` | omnigent applies its own unattended policy |
 
