@@ -48,18 +48,18 @@ export function repoFromSpecRef(specRef: string | null | undefined): string | nu
   return m ? m[1] : null;
 }
 
-/** Ids a node's executor refused locally, parsed from recent job results
- *  (gh-380). Pull-through dispatch must not keep re-forming work whose
- *  workspace/script that node has already rejected — the lease reports a local
- *  configuration refusal, not transient failure. */
-export function deniedLocalIds(results: Array<string | null | undefined>): { workspaces: Set<string>; scripts: Set<string> } {
-  const workspaces = new Set<string>(), scripts = new Set<string>();
+/** Workspaces a node's executor refused locally, parsed from recent job results
+ *  (gh-380). Pull-through dispatch only forms launch-agent jobs, so the
+ *  workspace is the only refusal that can recur there; scripts are gated by
+ *  the advertised allowlist at submit. A local refusal is a lasting config
+ *  mismatch, not a transient failure, so dispatch must not re-form it. */
+export function deniedLocalWorkspaces(results: Array<string | null | undefined>): Set<string> {
+  const workspaces = new Set<string>();
   for (const result of results) {
-    if (!result) continue;
+    if (typeof result !== 'string') continue;
     for (const m of result.matchAll(/denied: workspace (\S+) (?:not configured locally|not approved)/g)) workspaces.add(m[1]);
-    for (const m of result.matchAll(/denied: script (\S+) not approved/g)) scripts.add(m[1]);
   }
-  return { workspaces, scripts };
+  return workspaces;
 }
 
 /** Resolve the workspace_id a task should run in for this policy. */

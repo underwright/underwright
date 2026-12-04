@@ -245,7 +245,12 @@ export function nodeSpecAllowed(
   now = Date.now(),
 ): boolean {
   if (!policy.allowed_task_types.includes(spec.kind as NodePolicy["allowed_task_types"][number])) return false;
-  if (spec.workspace_id && !policy.workspace_ids.includes(spec.workspace_id)) return false;
+  // The executor runs in payload.workspace_id; the top-level field is optional
+  // (launch-agent) or advisory. Gate every declared workspace so a spec cannot
+  // smuggle an unapproved one past the check (gh-380 review).
+  const declared = [spec.workspace_id, spec.payload?.workspace_id]
+    .filter((w): w is string => typeof w === 'string' && w.length > 0);
+  if (declared.some(w => !policy.workspace_ids.includes(w))) return false;
   try {
     const capabilities = JSON.parse(capabilitiesJson || "{}");
     const observed = observedAt ? Date.parse(isoTimestamp(observedAt) ?? '') : NaN;
@@ -258,7 +263,7 @@ export function nodeSpecAllowed(
     if (Array.isArray(kinds) && kinds.length && !kinds.includes(spec.kind)) return false;
     if (fresh) {
       const workspaces = capabilities.approved_workspace_ids;
-      if (spec.workspace_id && Array.isArray(workspaces) && workspaces.length && !workspaces.includes(spec.workspace_id)) return false;
+      if (declared.length && Array.isArray(workspaces) && workspaces.length && declared.some(w => !workspaces.includes(w))) return false;
       if (spec.kind === 'run-script') {
         const scripts = capabilities.approved_script_ids;
         if (Array.isArray(scripts) && scripts.length && !scripts.includes(spec.payload?.script)) return false;

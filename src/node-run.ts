@@ -106,6 +106,9 @@ export async function runNode(opts: {
   signal.addEventListener("abort", onAbort);
   let session_id = "";
   let capabilities_version = 0;
+  // Set after an old control plane rejects approved_script_ids; the rest of
+  // the session advertises inventories it accepts.
+  let legacyInventory = false;
   // gh-91: N parallel worker loops. The jobs themselves already run as child
   // processes via the executor registry — the serial part was only the
   // poll/execute/finish bookkeeping, which is now per-slot.
@@ -173,12 +176,26 @@ export async function runNode(opts: {
               // Live numbers always win over whatever the probe advertises (gh-91).
               if (opts.config) {
                 probed.supported_operation_kinds = configSupportedKinds(opts.config);
-                probed.approved_workspace_ids = Object.keys(opts.config.workspaces ?? {});
-                probed.approved_script_ids = Object.keys(opts.config.scripts ?? {});
+                // Both lists are capped by nodeInventorySchema; over-long configs
+                // truncate instead of rejecting the whole attestation.
+                probed.approved_workspace_ids = Object.keys(opts.config.workspaces ?? {}).slice(0, 32);
+                probed.approved_script_ids = Object.keys(opts.config.scripts ?? {}).slice(0, 32);
               }
-              const inventory = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
+              const buildInventory = () => {
+                const inventory: any = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
+                if (legacyInventory) delete inventory.approved_script_ids;
+                return inventory;
+              };
               capabilities_version += 1;
-              const result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
+              let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: buildInventory() }, "PUT", sessionAbort.signal);
+              // A pre-gh-380 control plane validates the inventory with a strict
+              // schema and 400s the new field. Degrade once, then keep running —
+              // otherwise a new daemon loses all capabilities against old servers.
+              if (result.status === 400 && !legacyInventory) {
+                legacyInventory = true;
+                capabilities_version += 1;
+                result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: buildInventory() }, "PUT", sessionAbort.signal);
+              }
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
               // Surface silent attestation failures — a schema/policy rejection
               // otherwise retries invisibly forever while heartbeats keep the

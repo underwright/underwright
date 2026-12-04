@@ -47,8 +47,8 @@ try {
   console.log('PASS advertised script still queues');
 
   const queued = store.nodeQuery("SELECT COUNT(*) AS n FROM jobs WHERE target_node_id=? AND status='queued'", [approved.node_id])[0].n;
-  assert.equal(queued, 1, `expected exactly the accepted job to be queued, found ${queued}`);
-  console.log('PASS no refused work was leased');
+  assert.equal(queued, 1, `expected only the accepted job in the queue, found ${queued}`);
+  console.log('PASS only the accepted job is queued (0 refused jobs leased)');
 } finally {
   store.close();
   rmSync(dir, { recursive: true, force: true });

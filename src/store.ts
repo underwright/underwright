@@ -4,7 +4,7 @@ import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA } from "./schema.js";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, deniedLocalIds, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
@@ -662,7 +662,7 @@ export class SqliteStore implements IStore {
       [nodeId],
     ) as Array<{ agent_id: string; result: string | null }>;
     const avoid = new Set(failures.map(r => r.agent_id.split("@")[0]));
-    const denied = deniedLocalIds(failures.map(r => r.result));
+    const denied = deniedLocalWorkspaces(failures.map(r => r.result));
     for (const task of candidates) {
       meta.considered++;
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
@@ -693,7 +693,7 @@ export class SqliteStore implements IStore {
       }, matchDispatch, routing, Date.parse(now), avoid);
       if ("skip" in result) { skip(result.skip); continue; }
       const m = result.match;
-      if (m.workspace && denied.workspaces.has(m.workspace)) { skip("workspace_denied"); continue; }
+      if (m.workspace && denied.has(m.workspace)) { skip("workspace_denied"); continue; }
       // A task claimed to one of this node's agents must run AS that agent —
       // the worker's claim_task only renews its own claim, so a different
       // harness would be denied and burn the attempt.

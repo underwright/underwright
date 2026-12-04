@@ -61,6 +61,17 @@ describe('nodeSpecAllowed / selectNode', () => {
     expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_workspace_ids: ['w1'], approved_script_ids: ['smoke'] }), fresh)).toBe(true);
     expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_workspace_ids: ['w2'] }), fresh)).toBe(false);
     expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_script_ids: ['other'] }), fresh)).toBe(false);
+    // Executors run in payload.workspace_id even when the top-level field is absent
+    // or disagrees — both declarations are gated.
+    const payloadOnly = { version: 1 as const, kind: 'run-script' as const, payload: { workspace_id: 'w2', script: 'smoke' } };
+    expect(nodeSpecAllowed(p, payloadOnly, caps({ approved_workspace_ids: ['w1'] }), fresh)).toBe(false);
+    expect(nodeSpecAllowed(p, payloadOnly, caps({ approved_workspace_ids: ['w1', 'w2'] }), fresh)).toBe(false); // policy denies w2
+    const disagrees = { version: 1 as const, kind: 'run-script' as const, workspace_id: 'w1', payload: { workspace_id: 'w2', script: 'smoke' } };
+    expect(nodeSpecAllowed(p, disagrees, caps({ approved_workspace_ids: ['w1', 'w2'] }), fresh)).toBe(false);
+    // Both declared workspaces must be advertised, not just the top-level one.
+    const bothApproved = policy(['run-script'], ['w1', 'w2']) as any;
+    expect(nodeSpecAllowed(bothApproved, disagrees, caps({ approved_workspace_ids: ['w1'] }), fresh)).toBe(false);
+    expect(nodeSpecAllowed(bothApproved, disagrees, caps({ approved_workspace_ids: ['w1', 'w2'] }), fresh)).toBe(true);
     // Empty/absent lists mean "not advertised" — older daemons keep working.
     expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_workspace_ids: [], approved_script_ids: [] }), fresh)).toBe(true);
     expect(nodeSpecAllowed(p, runScript('w1'), caps({}), fresh)).toBe(true);

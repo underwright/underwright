@@ -233,3 +233,51 @@ it("attests operation kinds and workspaces derived from config, not a partial in
   shutdown.abort();
   await running.catch(() => undefined);
 });
+
+it("degrades to a legacy inventory when an older control plane rejects approved_script_ids", async () => {
+  const { createServer } = await import("node:http");
+  const { once } = await import("node:events");
+  const { dir } = fixture();
+  const inventories: any[] = [];
+  // Old control plane: strict inventory schema, no approved_script_ids.
+  const http = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => { body += c; });
+    req.on("end", () => {
+      const send = (status: number, payload: object) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(payload)); };
+      if (req.url === "/nodes/v1/session") return send(200, {
+        node_id: "n1", session_id: "s1", expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        server_time: new Date().toISOString(), heartbeat_seconds: 15, lease_seconds: 60,
+        policy: { allowed_task_types: ["run-script"], workspace_ids: [], repository_ids: [] },
+      });
+      if (req.url === "/nodes/v1/capabilities") {
+        const inventory = JSON.parse(body).inventory;
+        inventories.push(inventory);
+        if (Object.hasOwn(inventory, "approved_script_ids")) return send(400, { error: "invalid inventory" });
+        return send(200, { ok: true });
+      }
+      if (req.url === "/nodes/v1/heartbeat") return send(200, { ok: true });
+      if (req.url === "/nodes/v1/poll") return send(204, {});
+      send(404, { error: "not found" });
+    });
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  cleanup.push(() => new Promise<void>(resolve => { http.close(() => resolve()); http.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(http.address() as any).port}`;
+  saveNodeCredential({ version: 1, url, node_id: "n1", token: "uw_node_" + nodeSecret(), expires_at: new Date(Date.now() + 3600_000).toISOString(), insecure_transport: true }, dir);
+  const shutdown = new AbortController();
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 40, capabilitiesMs: 40,
+    executor: async () => ({ status: "done" as const, result: "x" }),
+    config: { workspaces: { home: "/tmp" }, scripts: { smoke: { executable: "echo" } } },
+  });
+  await vi.waitFor(() => {
+    expect(inventories.length).toBeGreaterThanOrEqual(2);
+    expect(Object.hasOwn(inventories[0], "approved_script_ids")).toBe(true);
+    expect(Object.hasOwn(inventories[inventories.length - 1], "approved_script_ids")).toBe(false);
+    expect(inventories[inventories.length - 1].approved_workspace_ids).toEqual(["home"]);
+  }, { timeout: 10_000 });
+  shutdown.abort();
+  await running.catch(() => undefined);
+});

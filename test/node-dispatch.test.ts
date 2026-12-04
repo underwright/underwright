@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { SqliteStore } from "../src/store.js";
-import { deniedLocalIds } from "../src/node-dispatch.js";
+import { deniedLocalWorkspaces } from "../src/node-dispatch.js";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -215,14 +215,15 @@ it("starves cleanly when every harness is exhausted", async () => {
 });
 
 it("parses local refusals from job results (gh-380)", () => {
-  const d = deniedLocalIds([
+  const denied = deniedLocalWorkspaces([
     "denied: workspace underwright not configured locally",
     "boom",
     null,
+    42 as unknown as string, // non-string column values are ignored, not fatal
+    "denied: workspace aura4 not approved",
     "denied: script smoke not approved locally",
   ]);
-  expect([...d.workspaces]).toEqual(["underwright"]);
-  expect([...d.scripts]).toEqual(["smoke"]);
+  expect([...denied]).toEqual(["underwright", "aura4"]);
 });
 
 it("does not dispatch a workspace the node's fresh inventory excludes (gh-380)", async () => {
@@ -233,6 +234,7 @@ it("does not dispatch a workspace the node's fresh inventory excludes (gh-380)",
 
   const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(res.empty).toBe(true); // refused at match time, not leased then denied
+  expect(res.match.skipped.no_harness).toBe(1);
 });
 
 it("stops re-forming work after a local refusal (gh-380)", async () => {
