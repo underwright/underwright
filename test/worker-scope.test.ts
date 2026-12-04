@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { SqliteStore } from "../src/store.js";
-import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import { createWorkerServer } from "../src/node-worker.js";
 import { groomPatch, workerScope } from "../src/worker-scope.js";
 
@@ -23,7 +23,7 @@ for (const backend of ["sqlite", "postgres"]) {
       dir = mkdtempSync(join(tmpdir(), "uw-wscope-"));
       oldPolicy = process.env.UNDERWRIGHT_POLICY;
       process.env.UNDERWRIGHT_POLICY = join(dir, "no-policy.json");
-      store = backend === "sqlite" ? new SqliteStore(join(dir, "store.db")) : await PgStore.connect(process.env.DATABASE_URL!);
+      store = backend === "sqlite" ? new SqliteStore(join(dir, "store.db")) : await connectFreshPg(process.env.DATABASE_URL!);
     });
     afterEach(async () => {
       if (nodeId) await store.revokeNode(nodeId, "test-cleanup");

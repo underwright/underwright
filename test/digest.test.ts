@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SqliteStore } from "../src/store.js";
-import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import type { IStore } from "../src/istore.js";
 import { getHumanNotifyPolicy } from "../src/policy.js";
 import { buildHumanNotifyPayload, flushNotifications, resolveSinceTimestamp, sendHumanNotification } from "../src/digest.js";
@@ -139,7 +139,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       process.env.UNDERWRIGHT_POLICY = policyPath;
       store = backend === "sqlite"
         ? new SqliteStore(join(dir, "store.db"))
-        : await PgStore.connect(process.env.DATABASE_URL!);
+        : await connectFreshPg(process.env.DATABASE_URL!);
     });
 
     afterEach(async () => {
@@ -270,6 +270,9 @@ for (const backend of ["sqlite", "postgres"] as const) {
         await flushNotifications();
 
         expect(received).toHaveLength(2);
+        // The two POSTs race; assert by event, not arrival order.
+        const order = ["task_completed", "claim_reclaimed"];
+        received.sort((a, b) => order.indexOf(a.body.event) - order.indexOf(b.body.event));
         expect(received[0].method).toBe("POST");
         expect(received[0].headers["content-type"]).toContain("application/json");
         expect(received[0].body).toMatchObject({

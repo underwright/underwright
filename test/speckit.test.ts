@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SqliteStore } from "../src/store.js";
-import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import { extractAcIds, parseSpecKitContent, importSpecKit } from "../src/speckit.js";
 import type { IStore } from "../src/istore.js";
 
@@ -74,7 +74,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       process.env.UNDERWRIGHT_POLICY = join(dir, "no-policy.json");
       store = backend === "sqlite"
         ? new SqliteStore(":memory:")
-        : await PgStore.connect(process.env.DATABASE_URL!);
+        : await connectFreshPg(process.env.DATABASE_URL!);
     });
 
     afterEach(async () => {
@@ -174,9 +174,18 @@ describe("CLI speckit import", () => {
     writeFileSync(specFile, SAMPLE_SPEC);
 
     try {
+      // This test targets the sqlite file at UNDERWRIGHT_DB: blank the pg
+      // env vars or openStore picks Postgres and getTask misses the task.
+      const cliEnv = {
+        ...process.env,
+        DATABASE_URL: "",
+        UNDERWRIGHT_TEST_DATABASE_URL: "",
+        UNDERWRIGHT_DB: db,
+        UNDERWRIGHT_POLICY: join(dir, "no-policy.json"),
+      };
       const created = JSON.parse(execFileSync(process.execPath, [cli, "create", "--title", "CLI SpecKit Task"], {
         encoding: "utf8",
-        env: { ...process.env, UNDERWRIGHT_DB: db, UNDERWRIGHT_POLICY: join(dir, "no-policy.json") },
+        env: cliEnv,
       }));
 
       const imported = JSON.parse(execFileSync(
@@ -184,7 +193,7 @@ describe("CLI speckit import", () => {
         [cli, "speckit", "import", "--path", specFile, "--task", created.id],
         {
           encoding: "utf8",
-          env: { ...process.env, UNDERWRIGHT_DB: db, UNDERWRIGHT_POLICY: join(dir, "no-policy.json") },
+          env: cliEnv,
         }
       ));
 
