@@ -154,11 +154,18 @@ export interface HumanNotifyPolicy {
  *  `harness_order` is a preference list — attested harnesses not listed are
  *  tried afterwards in attestation order. `free_fallback` names no-marginal-
  *  cost harnesses promoted first whenever quota blocks any ready harness —
- *  spend free capacity before draining other paid providers. */
+ *  spend free capacity before draining other paid providers.
+ *  `mirror_workspaces` maps a uw-mirror source board ("uw-mirror:kraftina:…")
+ *  to the workspace_id that board's checkout lives in. Without an entry a
+ *  source still maps to itself when it is already a dispatch workspace id
+ *  (a `workspaces` value or `default_workspace`); anything else is
+ *  unroutable — mirror tasks never fall back to the mirror repo's default
+ *  workspace (gh-443). */
 export interface DispatchRule {
   enabled?: boolean;
   default_workspace?: string;
   workspaces?: Record<string, string>;
+  mirror_workspaces?: Record<string, string>;
   harness_order?: string[];
   free_fallback?: string[];
 }
@@ -588,11 +595,12 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
 export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<DispatchRule> & { workspaces: Record<string, string> } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [] };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, mirror_workspaces: {}, harness_order: [], free_fallback: [] };
   return {
     enabled: d.enabled !== false,
     default_workspace: typeof d.default_workspace === "string" ? d.default_workspace : "",
     workspaces: d.workspaces && typeof d.workspaces === "object" ? d.workspaces : {},
+    mirror_workspaces: d.mirror_workspaces && typeof d.mirror_workspaces === "object" ? d.mirror_workspaces : {},
     harness_order: Array.isArray(d.harness_order) ? d.harness_order.filter(h => typeof h === "string") : [],
     free_fallback: Array.isArray(d.free_fallback) ? d.free_fallback.filter(h => typeof h === "string") : ["devin", "cmdc", "command-code", "opencode"],
   };

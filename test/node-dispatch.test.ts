@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { SqliteStore } from "../src/store.js";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -166,6 +166,77 @@ it("skips tasks whose workspace the node policy does not allow", async () => {
   const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(res.empty).toBe(true);
   expect(res.match.skipped.no_workspace).toBe(1);
+});
+
+// gh-443: uw-mirror tasks run in the SOURCE board's workspace — they must
+// never fall back to default_workspace and land in the mirror repo's
+// worktrees on hosts with no source checkout.
+it("routes a uw-mirror task to the source board's workspace on an approved node", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);                            // underwright + omnigent
+  await attest(store, node);
+  const t = await store.createTask(task({ spec_ref: "uw-mirror:omnigent:task-61376e92" }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(t.id);
+  expect(leased.node_spec.workspace_id).toBe("omnigent");        // source workspace, not "underwright"
+  expect(leased.node_spec.payload.workspace_id).toBe("omnigent");
+});
+
+it("a uw-mirror task is never leased into an underwright worktree", async () => {
+  const { store } = fixture();
+  // underwright-only node — exactly the shape that kept leasing kraftina mirrors
+  const node = await enrolled(store, "node", { ...LAUNCH_POLICY, workspace_ids: ["underwright"] });
+  await attest(store, node);
+  const t = await store.createTask(task({ spec_ref: "uw-mirror:omnigent:task-40a0ec8c" }));
+
+  const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(res.empty).toBe(true);
+  expect(res.match.skipped.no_workspace).toBe(1);
+  // no job row at all — the task stays queued rather than burning a session
+  const jobs = store.db.prepare("SELECT COUNT(*) c FROM jobs WHERE task_id=?").get(t.id) as { c: number };
+  expect(jobs.c).toBe(0);
+});
+
+it("a uw-mirror task with an unmapped source stays queued — one routing skip per sweep", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task({ spec_ref: "uw-mirror:nowhere:task-4b3e6166" }));
+
+  // repeated sweeps skip it the same way — each poll emits exactly one
+  // dispatch.match telemetry payload carrying the skip counter (no hot loop,
+  // no per-skip audit rows, no jobs)
+  for (let i = 0; i < 3; i++) {
+    const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
+    expect(res.empty).toBe(true);
+    expect(res.match.eligible).toBe(1);
+    expect(res.match.skipped.mirror_unrouted).toBe(1);
+  }
+  const jobs = store.db.prepare("SELECT COUNT(*) c FROM jobs WHERE task_id=?").get(t.id) as { c: number };
+  expect(jobs.c).toBe(0);
+  const events = store.db.prepare("SELECT COUNT(*) c FROM events WHERE entity_type='job'").get() as { c: number };
+  expect(events.c).toBe(0);
+  const row = store.db.prepare("SELECT status FROM tasks WHERE id=?").get(t.id) as { status: string };
+  expect(row.status).toBe("open");
+});
+
+it("dispatch.mirror_workspaces overrides a source with no identity mapping", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);                            // approves omnigent
+  await attest(store, node);
+  // rewrite the policy file: route uw-mirror:nowhere:* into the omnigent workspace
+  const policyPath = process.env.UNDERWRIGHT_POLICY!;
+  const policy = JSON.parse(readFileSync(policyPath, "utf8"));
+  policy.dispatch.mirror_workspaces = { nowhere: "omnigent" };
+  writeFileSync(policyPath, JSON.stringify(policy));
+
+  const t = await store.createTask(task({ spec_ref: "uw-mirror:nowhere:task-x" }));
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(t.id);
+  expect(leased.node_spec.workspace_id).toBe("omnigent");
 });
 
 it("prefers pre-queued jobs over pull-through dispatch", async () => {

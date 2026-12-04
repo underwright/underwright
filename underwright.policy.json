@@ -278,6 +278,9 @@
       "alandennis1024/kraftina": "kraftina",
       "covasant/Aura": "auraa_0"
     },
+    "mirror_workspaces": {
+      "kraftina": "kraftina"
+    },
     "harness_order": [
       "kimi",
       "claude",

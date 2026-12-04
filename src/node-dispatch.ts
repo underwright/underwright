@@ -25,7 +25,7 @@ export interface DispatchTask {
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure";
+export type SkipReason = "no_workspace" | "mirror_unrouted" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure";
 
 export interface DispatchMeta {
   eligible: number;
@@ -48,8 +48,38 @@ export function repoFromSpecRef(specRef: string | null | undefined): string | nu
   return m ? m[1] : null;
 }
 
-/** Resolve the workspace_id a task should run in for this policy. */
-export function workspaceForTask(task: DispatchTask, workspaces: Record<string, string>, fallback: string): string {
+/** Mirror tasks are synced FROM another board for visibility ("work happens
+ *  on the source board"): spec_ref "uw-mirror:<source>:<task-id>". */
+export function isMirrorSpecRef(specRef: string | null | undefined): boolean {
+  return Boolean(specRef?.startsWith("uw-mirror:"));
+}
+
+/** Source board of a uw-mirror spec_ref ("uw-mirror:kraftina:task-x" →
+ *  "kraftina"); null for non-mirror refs and for a ref with no source. */
+export function mirrorSourceFromSpecRef(specRef: string | null | undefined): string | null {
+  if (!isMirrorSpecRef(specRef)) return null;
+  return specRef!.slice("uw-mirror:".length).split(":")[0].trim() || null;
+}
+
+/** Resolve the workspace_id a task should run in for this policy. A
+ *  uw-mirror task executes in the SOURCE board's workspace — dispatch.
+ *  mirror_workspaces wins, then a source that is already a workspace id this
+ *  board dispatches to maps to itself; anything else returns "" (unroutable,
+ *  stays queued). Mirrors never fall back to default_workspace — that was
+ *  gh-443: they landed in the mirror repo's worktrees on hosts with no
+ *  source checkout. */
+export function workspaceForTask(
+  task: DispatchTask,
+  workspaces: Record<string, string>,
+  fallback: string,
+  mirrorWorkspaces: Record<string, string> = {},
+): string {
+  if (isMirrorSpecRef(task.spec_ref)) {
+    const source = mirrorSourceFromSpecRef(task.spec_ref);
+    if (source && mirrorWorkspaces[source]) return mirrorWorkspaces[source];
+    if (source && (source === fallback || Object.values(workspaces).includes(source))) return source;
+    return "";
+  }
   const repo = repoFromSpecRef(task.spec_ref);
   return (repo && workspaces[repo]) || fallback;
 }
@@ -161,9 +191,12 @@ export function matchTaskToNode(
   now = Date.now(),
   avoidHarnesses: ReadonlySet<string> = new Set(),
 ): { match: DispatchMatch } | { skip: SkipReason } {
-  const workspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace);
+  const workspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace, dispatch.mirror_workspaces);
   if (!workspace || !((node.policy as { workspace_ids?: string[] })?.workspace_ids ?? []).includes(workspace)) {
-    return { skip: "no_workspace" };
+    // A mirror with no source-workspace mapping can never be routed from
+    // this board — a distinct skip so parked mirrors show separately from
+    // nodes that merely lack the workspace.
+    return { skip: !workspace && isMirrorSpecRef(task.spec_ref) ? "mirror_unrouted" : "no_workspace" };
   }
   const ready = launchableHarnesses(node.capabilitiesJson, dispatch.harness_order, now, dispatch.free_fallback)
     .filter(h => !avoidHarnesses.has(h));
