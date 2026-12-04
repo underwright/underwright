@@ -1145,16 +1145,19 @@ export class PgStore implements IStore {
       const metaObj = resultMetadata != null && typeof resultMetadata === "object" ? resultMetadata as Record<string, unknown> : undefined;
       const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
+      const reportedReason = nodeOutcomeReason(status, metaObj);
+      const outcomeReason = !isHookOutcome(reportedReason) && ["rate_limit", "billing"].includes(classifyFailure(bounded))
+        ? "quota_exhausted" : reportedReason;
       const updated = await s.nodeQuery(
         `UPDATE jobs SET status=?, result=?, finished_at=now(), lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
          WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>now() RETURNING id`,
-        [status, bounded, digest, status, metadata, nodeOutcomeReason(status, metaObj), jobId, leaseToken, sessionId],
+        [status, bounded, digest, status, metadata, outcomeReason, jobId, leaseToken, sessionId],
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
       await s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
       // gh-327: a hook-decided outcome (block/skip/hook failure) says nothing about
       // the harness or provider — hook text must never quarantine or mark quota.
-      if (!isHookOutcome(nodeOutcomeReason(status, metaObj))) await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
+      if (!isHookOutcome(outcomeReason)) await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
       if (job.task_id) await s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
       let finishedSpec: any = job.node_spec;
       if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }

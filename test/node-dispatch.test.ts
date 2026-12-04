@@ -527,6 +527,22 @@ it("a rate-limit failure marks the provider exhausted on every node", async () =
   expect(j2.agent_id).toBe("codex@box2");
 });
 
+it("gh-248: a quota-limited launch records quota_exhausted, not a generic harness failure", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store, "box");
+  await attest(store, node);
+  const t = await store.createTask(task());
+  const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  await store.finishNodeJob(node.token, node.session.session_id, j.id, j.lease_token, "failed",
+    "Error: Agent error: Reached free model rate limit. Upgrade to Max for higher limits",
+    { outcome_reason: "exit_nonzero", exit_code: 1 });
+  expect((store.db.prepare("SELECT outcome_reason FROM jobs WHERE id=?").get(j.id) as any).outcome_reason).toBe("quota_exhausted");
+  expect((store.db.prepare("SELECT status FROM tasks WHERE id=?").get(t.id) as any).status).toBe("open");
+  const quota = store.db.prepare("SELECT state,reason,resets_at FROM provider_quota WHERE provider='claude'").get() as any;
+  expect(quota).toMatchObject({ state: "exhausted", reason: "rate_limit" });
+  expect(Date.parse(quota.resets_at)).toBeGreaterThan(Date.now() + 60 * 60_000);
+});
+
 it("a successful job clears observed provider exhaustion", async () => {
   const { store } = fixture();
   const node = await enrolled(store, "box");
