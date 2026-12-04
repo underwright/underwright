@@ -938,7 +938,7 @@ export class PgStore implements IStore {
     const now = new Date().toISOString();
     const avoid = new Set(
       ((await this.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND COALESCE(outcome_reason,'') <> 'quota_exhausted' AND finished_at > now() - interval '15 minutes'",
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
@@ -1046,7 +1046,7 @@ export class PgStore implements IStore {
       : dispatch;
     const avoid = new Set(
       ((await this.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND COALESCE(outcome_reason,'') <> 'quota_exhausted' AND finished_at > now() - interval '15 minutes'",
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
@@ -2134,6 +2134,11 @@ export class PgStore implements IStore {
     if (status !== "failed") return;
     const kind = classifyFailure(result);
     if (kind === "rate_limit" || kind === "billing") {
+      // gh-248: capacity, not work failure — stamp the job so accounting,
+      // the per-node avoid set, and forensics can tell a quota window from
+      // a task-level loss. The task itself is never touched: it stays in
+      // the dispatchable pool for the next eligible harness/seat.
+      this.nodeQuery("UPDATE jobs SET outcome_reason='quota_exhausted' WHERE id=? AND status='failed'", [jobId]);
       const resetsAt = parseResetAt(result ?? "")
         ?? new Date(Date.now() + (kind === "billing" ? 24 : 1.5) * 3_600_000).toISOString();
       const roster = seatRosterFor(provider, loadPolicy());
