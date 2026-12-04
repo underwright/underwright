@@ -3,10 +3,17 @@ import type { CreateTaskArgs, IStore, TaskStatus } from "./istore.js";
 import {
   getAutoMergePolicy,
   getGithubLabelRule,
+  getPrTypeRubric,
   labelsToTaskFields,
   loadPolicy,
   type Policy,
 } from "./policy.js";
+import {
+  evaluatePrRubric,
+  renderRubricComment,
+  type PrChecksSummary,
+  type PrRubricEvaluation,
+} from "./rubric.js";
 
 // GitHub adapter v1: issue & PR sync + review gates via the `gh` CLI.
 // Requires `gh` to be installed and authenticated — no token plumbing here.
@@ -192,6 +199,7 @@ export async function syncPRs(
     closed_tasks: [] as string[],
     merged: [] as { taskId: string; pr: number }[],
     conflicts: [] as { taskId: string; pr: number }[],
+    rubric_failed: [] as { taskId: string; pr: number }[],
     skipped: 0,
   };
 
@@ -230,20 +238,27 @@ export async function syncPRs(
         if ((pr.state === "MERGED" || pr.state === "CLOSED") && task.status !== "done") {
           await store.setTaskStatus(marker, "done", actor);
           out.closed_tasks.push(marker);
-        } else if (pr.state === "OPEN" && amPolicy.enabled) {
-          const mRes = await autoMergePR(store, repo, marker, {
-            actor,
-            runner,
-            policy,
-            prNumber: pr.number,
-            mergeable: (pr as any).mergeable,
-            mergeStateStatus: (pr as any).mergeStateStatus,
-          });
-          if (mRes.merged) {
-            out.merged.push({ taskId: marker, pr: pr.number });
-            out.closed_tasks.push(marker);
-          } else if (mRes.conflict) {
-            out.conflicts.push({ taskId: marker, pr: pr.number });
+        } else if (pr.state === "OPEN") {
+          // gh-89 pr-eval: score the linked PR against the per-type rubric —
+          // runs whether or not the repo opted into automerge.
+          await evaluatePrRubricGate(store, repo, task, { actor, runner, policy, prNumber: pr.number });
+          if (amPolicy.enabled) {
+            const mRes = await autoMergePR(store, repo, marker, {
+              actor,
+              runner,
+              policy,
+              prNumber: pr.number,
+              mergeable: (pr as any).mergeable,
+              mergeStateStatus: (pr as any).mergeStateStatus,
+            });
+            if (mRes.merged) {
+              out.merged.push({ taskId: marker, pr: pr.number });
+              out.closed_tasks.push(marker);
+            } else if (mRes.conflict) {
+              out.conflicts.push({ taskId: marker, pr: pr.number });
+            } else if (mRes.reason === "rubric_failed") {
+              out.rubric_failed.push({ taskId: marker, pr: pr.number });
+            }
           }
         }
         continue;
@@ -336,47 +351,10 @@ export async function linkPR(
   return { linked: taskId, url: prUrl };
 }
 
-/** Check PR check-runs / CI status, gating task completion on required checks.
- *  Reports passing ci_check evidence proving checks-gate when all checks pass,
- *  or exit_code 1 failure without proving checks-gate when checks fail/pending. */
-export async function checkPRGate(
-  store: IStore,
-  repo: string,
-  taskId: string,
-  options: { actor?: string; requiredOnly?: boolean; runner?: GhRunner } = {}
-): Promise<CheckGateResult> {
-  const actor = options.actor ?? "github-adapter";
-  const runner = options.runner ?? defaultGhRunner;
-
-  const task = await store.getTask(taskId);
-  if (!task) {
-    return { ok: false, total: 0, passed: 0, failed: 0, pending: 0, checks: [], error: `task ${taskId} not found` };
-  }
-
-  if (!task.spec_ref) {
-    return { ok: false, total: 0, passed: 0, failed: 0, pending: 0, checks: [], error: `task ${taskId} has no spec_ref` };
-  }
-
-  const m = String(task.spec_ref).match(/\/pull\/(\d+)/);
-  if (!m) {
-    return { ok: false, total: 0, passed: 0, failed: 0, pending: 0, checks: [], error: `spec_ref ${task.spec_ref} is not a pull request URL` };
-  }
-  const prNumber = m[1];
-
-  let rawChecks: any = null;
-  try {
-    rawChecks = await runner(`pr view ${prNumber} --repo ${repo} --json statusCheckRollup`);
-  } catch (err: any) {
-    return {
-      ok: false,
-      total: 0,
-      passed: 0,
-      failed: 0,
-      pending: 0,
-      checks: [],
-      error: `Failed to fetch PR checks: ${err.message}`,
-    };
-  }
+/** Fetch and normalize a PR's check rollup. Throws when the gh call fails —
+ *  callers that treat CI as optional (rubric evaluation) catch and degrade. */
+export async function getPrChecks(runner: GhRunner, repo: string, prNumber: number | string): Promise<CheckGateResult> {
+  const rawChecks = await runner(`pr view ${prNumber} --repo ${repo} --json statusCheckRollup`);
 
   const rollup = Array.isArray(rawChecks?.statusCheckRollup)
     ? rawChecks.statusCheckRollup
@@ -428,6 +406,52 @@ export async function checkPRGate(
 
   const total = checks.length;
   const ok = total > 0 && failed === 0 && pending === 0;
+  return { ok, total, passed, failed, pending, checks };
+}
+
+/** Check PR check-runs / CI status, gating task completion on required checks.
+ *  Reports passing ci_check evidence proving checks-gate when all checks pass,
+ *  or exit_code 1 failure without proving checks-gate when checks fail/pending. */
+export async function checkPRGate(
+  store: IStore,
+  repo: string,
+  taskId: string,
+  options: { actor?: string; requiredOnly?: boolean; runner?: GhRunner } = {}
+): Promise<CheckGateResult> {
+  const actor = options.actor ?? "github-adapter";
+  const runner = options.runner ?? defaultGhRunner;
+
+  const task = await store.getTask(taskId);
+  if (!task) {
+    return { ok: false, total: 0, passed: 0, failed: 0, pending: 0, checks: [], error: `task ${taskId} not found` };
+  }
+
+  if (!task.spec_ref) {
+    return { ok: false, total: 0, passed: 0, failed: 0, pending: 0, checks: [], error: `task ${taskId} has no spec_ref` };
+  }
+
+  const m = String(task.spec_ref).match(/\/pull\/(\d+)/);
+  if (!m) {
+    return { ok: false, total: 0, passed: 0, failed: 0, pending: 0, checks: [], error: `spec_ref ${task.spec_ref} is not a pull request URL` };
+  }
+  const prNumber = m[1];
+
+  let gate: CheckGateResult;
+  try {
+    gate = await getPrChecks(runner, repo, prNumber);
+  } catch (err: any) {
+    return {
+      ok: false,
+      total: 0,
+      passed: 0,
+      failed: 0,
+      pending: 0,
+      checks: [],
+      error: `Failed to fetch PR checks: ${err.message}`,
+    };
+  }
+
+  const { ok, total, passed, failed, pending, checks } = gate;
 
   let evidenceId: string | undefined;
   if (ok) {
@@ -470,6 +494,136 @@ export async function checkPRGate(
     evidenceId,
     ...(ok ? {} : { error: `PR #${prNumber} checks gate: ${failed} failed, ${pending} pending.` }),
   };
+}
+
+export interface PrRubricTaskRun {
+  taskId: string;
+  type: string;
+  evaluation: PrRubricEvaluation;
+  /** A new rubric artifact was posted this run (false = outcome unchanged). */
+  artifacted: boolean;
+}
+
+export interface PrRubricGateResult {
+  pr: number;
+  evaluations: PrRubricTaskRun[];
+  /** Some member evaluation is blocked (fail at block enforcement). */
+  blocked: boolean;
+  /** Task ids whose evaluation blocks the merge. */
+  failing: string[];
+  commented: boolean;
+  commentError?: string;
+}
+
+/** gh-89 pr-eval: score a linked PR against the per-type quality rubric for
+ *  the task and — on a clustered PR (gh-85) — for every unfinished member
+ *  task of the cluster, each under its own type rubric. Findings are posted
+ *  as a `rubric` artifact on each member task and summarized in one PR
+ *  comment; both are deduped on the evaluation fingerprint so a steady state
+ *  does not spam. CI and diff fetches degrade to warnings when gh fails. */
+export async function evaluatePrRubricGate(
+  store: IStore,
+  repo: string,
+  task: any,
+  options: {
+    actor?: string;
+    runner?: GhRunner;
+    policy?: Policy;
+    prNumber: number | string;
+    checks?: PrChecksSummary | null;
+    diff?: string | null;
+  }
+): Promise<PrRubricGateResult> {
+  const actor = options.actor ?? "github-adapter";
+  const runner = options.runner ?? defaultGhRunner;
+  const policy = options.policy ?? loadPolicy();
+  const prNumber = Number(options.prNumber);
+
+  // Cluster members share the PR: the rubric applies per member task.
+  const members: any[] = [task];
+  if (task.cluster) {
+    for (const row of await store.listTasks()) {
+      if (row.id !== task.id && row.cluster === task.cluster && row.status !== "done") members.push(row);
+    }
+  }
+
+  let checks = options.checks;
+  if (checks === undefined) {
+    try {
+      checks = await getPrChecks(runner, repo, prNumber);
+    } catch {
+      checks = null;
+    }
+  }
+
+  const resolved = members.map((m) => ({ m, r: getPrTypeRubric(m.type, repo, policy) }));
+  let diff = options.diff;
+  if (
+    diff === undefined &&
+    resolved.some(
+      ({ r }) => r.enabled && (r.rubric.criteria ?? []).some((c) => c.check === "diff_match")
+    )
+  ) {
+    try {
+      diff = String(await runner(`pr diff ${prNumber} --repo ${repo}`));
+    } catch {
+      diff = null;
+    }
+  }
+
+  const evaluations: PrRubricTaskRun[] = [];
+  for (const { m, r } of resolved) {
+    if (!r.enabled) continue;
+    const evidence = await store.getEvidence(m.id);
+    const evaluation = evaluatePrRubric({
+      type: m.type || "default",
+      evidence,
+      checks: checks ?? null,
+      diff: diff ?? null,
+      rubric: r.rubric,
+      enforcement: r.enforcement,
+    });
+    const last = (await store.listArtifacts(m.id))
+      .filter((a: any) => a.kind === "rubric")
+      .pop();
+    let lastFingerprint: string | undefined;
+    try {
+      lastFingerprint = JSON.parse(String(last?.content ?? ""))?.fingerprint;
+    } catch {
+      lastFingerprint = undefined;
+    }
+    let artifacted = false;
+    if (lastFingerprint !== evaluation.fingerprint) {
+      await store.postArtifact({
+        task_id: m.id,
+        agent_id: actor,
+        kind: "rubric",
+        title: `PR #${prNumber} rubric: ${evaluation.verdict} (${evaluation.enforcement})`,
+        content: JSON.stringify({ repo, pr: prNumber, task_id: m.id, ...evaluation }),
+      });
+      artifacted = true;
+    }
+    evaluations.push({ taskId: m.id, type: m.type || "default", evaluation, artifacted });
+  }
+
+  const failing = evaluations.filter((e) => e.evaluation.blocked).map((e) => e.taskId);
+  const changed = evaluations.some((e) => e.artifacted);
+  const audible = evaluations.some((e) => e.evaluation.enforcement !== "observe");
+  let commented = false;
+  let commentError: string | undefined;
+  if (changed && audible && evaluations.length) {
+    try {
+      await runner(
+        `pr comment ${prNumber} --repo ${repo} --body-file -`,
+        renderRubricComment(repo, prNumber, evaluations)
+      );
+      commented = true;
+    } catch (err: any) {
+      commentError = err?.message ?? String(err);
+    }
+  }
+
+  return { pr: prNumber, evaluations, blocked: failing.length > 0, failing, commented, ...(commentError ? { commentError } : {}) };
 }
 
 /** Render a task's evidence pack as markdown (for PR/issue comments or review gates). */
@@ -534,12 +688,15 @@ export interface AutoMergeResult {
   pr?: number;
   taskId?: string;
   gate?: CheckGateResult;
+  rubric?: PrRubricGateResult;
   error?: string;
 }
 
-/** Evaluate PR gate and independent review evidence for a task's linked PR;
- *  when opted-in per repo via policy and both pass, merge via `gh pr merge`.
- *  On merge conflict, comment on the PR, notify task watchers, and leave to agent. */
+/** Evaluate PR gate, independent review evidence and the gh-89 quality
+ *  rubric for a task's linked PR; when opted-in per repo via policy and all
+ *  pass, merge via `gh pr merge`. On merge conflict, comment on the PR,
+ *  notify task watchers, and leave to agent. On rubric fail (block
+ *  enforcement), reopen the failing tasks with findings artifacted. */
 export async function autoMergePR(
   store: IStore,
   repo: string,
@@ -638,6 +795,49 @@ export async function autoMergePR(
 
   if (options.mergeable === "CONFLICTING" || options.mergeStateStatus === "DIRTY") {
     return handleConflict("PR is CONFLICTING / DIRTY");
+  }
+
+  // gh-89 merge gate: automerge requires a rubric pass per member task, not
+  // just green checks. A blocked evaluation reopens the failing tasks with
+  // the findings artifacted; warn/observe enforcement only annotates.
+  const rubric = await evaluatePrRubricGate(store, repo, task, {
+    actor,
+    runner,
+    policy,
+    prNumber,
+    checks: gate,
+  });
+  if (rubric.blocked) {
+    for (const run of rubric.evaluations.filter((e) => e.evaluation.blocked)) {
+      const failing = run.evaluation.criteria
+        .filter((c) => c.status === "fail" && c.severity === "block")
+        .map((c) => `${c.id} (${c.detail})`)
+        .join("; ");
+      const member = await store.getTask(run.taskId);
+      if (member && member.status !== "open") {
+        await store.setTaskStatus(run.taskId, "open", actor);
+      }
+      await store.notifyWatchers(
+        run.taskId,
+        `task ${run.taskId}: PR #${prNumber} (${repo}) blocked by the rubric gate — ${failing}. Findings artifacted; task reopened.`
+      );
+      if (member?.claim?.agent_id) {
+        await store.sendMessage(
+          member.claim.agent_id,
+          actor,
+          `Rubric gate blocked PR #${prNumber} for task ${run.taskId}: ${failing}. The task is reopened — address the findings on the branch and push again.`,
+          run.taskId
+        );
+      }
+      await store.log("task", run.taskId, "rubric_gate", actor, {
+        repo,
+        pr: prNumber,
+        verdict: run.evaluation.verdict,
+        enforcement: run.evaluation.enforcement,
+        failed: run.evaluation.criteria.filter((c) => c.status === "fail").map((c) => c.id),
+      });
+    }
+    return { merged: false, reason: "rubric_failed", pr: prNumber, taskId, gate, rubric };
   }
 
   const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${amPolicy.method}${

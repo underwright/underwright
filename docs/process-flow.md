@@ -218,15 +218,20 @@ The worker opens a PR on its feature branch (`gh pr create`), links it via
 `pr-link` evidence, and the PR ⇄ review gate wires status back to the
 task (gh-2). Clustering (one PR for N related tasks, one CI run) is gh-85.
 
-### 9. PR evaluation — CI + rubrics 🟡
+### 9. PR evaluation — CI + rubrics ✅
 
 CI status rolls up onto the task via check suites (GitHub App evidence
-packs). Rubric evaluation — per-type quality criteria scored against the
-diff before merge — is designed but blocked today: gh-89 (supersedes
-task-3507c835).
+packs). Rubric evaluation (gh-89, superseding task-3507c835) scores every
+linked PR against the per-type quality rubric — required evidence kinds,
+`ci_green`, `diff_match` and `evidence` criteria — resolved from
+`policy.rubrics.<repo>.pr.types.<type>` with best-practice defaults for
+feature/bug/docs. Findings post as a `rubric` artifact on the task and a
+score comment on the PR, deduped on the outcome fingerprint; a clustered
+PR (gh-85) is scored per member task. Enforcement is progressive:
+`observe` records, `warn` also comments, `block` gates the merge.
 
-*Customize (when built):* `policy.rubrics` per type, same override pattern
-as `lifecycle.pipelines`.
+*Customize:* `policy.rubrics.<repo>.pr` — `types` per task type (same
+override pattern as `lifecycle.pipelines`), `enforcement`, `enabled`.
 
 ### 10. Merge — auto-merge gate ✅
 
@@ -234,9 +239,12 @@ as `lifecycle.pipelines`.
 `policy.automerge` (per-repo bool/list/rule map), posting `automerge`
 evidence. Conflict → `automerge_conflict` event, task stays open.
 Target branch today is `main` (trunk-based flow — no `develop`).
+A rubric fail at `block` enforcement refuses the merge (`rubric_failed`),
+reopens the failing tasks with findings artifacted, and notifies watchers
+and the claim holder.
 
-*Customize:* `policy.automerge` per repo; rubric gate adds a second
-condition when gh-89 lands.
+*Customize:* `policy.automerge` per repo; the rubric gate adds a second
+condition via `policy.rubrics.<repo>.pr.enforcement: "block"`.
 
 ### 11. Close & retro ✅
 
@@ -279,7 +287,7 @@ evidence-gate comment), post status comments + digests
 | Intake labels | `github_labels` | per-repo label→field map (sp→estimate, P→priority, cluster:→cluster, type labels); `*` fallback, defaults cover the Aura conventions |
 | Status mirror | `github_status` | issue comments, digest cadence |
 | Ceremonies | `sdlc` | retro days, grooming interval/staleness |
-| Rubrics 📐 | `rubrics` (gh-89) | per-type quality criteria at PR stage |
+| Rubrics | `rubrics.<repo>.pr` (gh-89) | per-type quality criteria at PR stage; `enforcement: block` gates automerge |
 | Groom | `lifecycle.groom`, `lifecycle.pipelines.<type>.groom`, `schedule[]` action `groom` | staleness windows, per-type stage, cadence |
 | Nodes | node policy per device | op kinds, workspace_ids, repository_ids |
 

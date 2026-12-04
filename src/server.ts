@@ -203,10 +203,10 @@ Rules of engagement:
     agent_id: z.string(), task_id: z.string(),
   }, async (a) => text(await store.watchTask(a.agent_id, a.task_id)));
 
-  server.tool("post_artifact", "Post a durable artifact (spec, design, handoff, note, review, blocked) — the only inter-agent communication channel. kind blocked records an escalation after self-recovery fails.", {
+  server.tool("post_artifact", "Post a durable artifact (spec, design, handoff, note, review, blocked, rubric) — the only inter-agent communication channel. kind blocked records an escalation after self-recovery fails.", {
     task_id: z.string().optional(),
     agent_id: z.string(),
-    kind: z.enum(["spec", "design", "handoff", "note", "review", "blocked"]),
+    kind: z.enum(["spec", "design", "handoff", "note", "review", "blocked", "rubric"]),
     title: z.string().optional(),
     content: z.string(),
   }, async (a) => text(await store.postArtifact(a)));

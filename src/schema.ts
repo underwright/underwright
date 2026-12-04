@@ -1,8 +1,9 @@
 // Underwright control-plane schema. Local-first: one SQLite file per workspace.
 // Portable edge DDL used by both backends and applied on existing databases.
 
-/** Artifact kinds. `blocked` is an escalation record, not a dependency edge. */
-export const ARTIFACT_KINDS = ["spec", "design", "handoff", "note", "review", "blocked"] as const;
+/** Artifact kinds. `blocked` is an escalation record, not a dependency edge.
+ *  `rubric` is a machine-scored PR quality-gate finding (gh-89). */
+export const ARTIFACT_KINDS = ["spec", "design", "handoff", "note", "review", "blocked", "rubric"] as const;
 
 export const ARTIFACT_KIND_SQL = ARTIFACT_KINDS.map((kind) => `'${kind}'`).join(",");
 
