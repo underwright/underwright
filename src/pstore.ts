@@ -1880,6 +1880,16 @@ export class PgStore implements IStore {
       return { error: "no evidence attached. Done requires proof." };
     }
 
+    // gh-282: see SqliteStore.completeTaskAtomic — a blocked ledger/artifact
+    // signal newer than the latest evidence closes the completion gate.
+    const lastBlocked = (await this.sql`
+      SELECT MAX(b) AS b FROM (
+        SELECT created_at AS b FROM artifacts WHERE task_id=${taskId} AND kind='blocked'
+        UNION ALL SELECT created_at FROM task_ledger WHERE task_id=${taskId} AND status='blocked') q`)[0]?.b;
+    const lastEvidence = (await this.sql`SELECT MAX(created_at) AS e FROM evidence WHERE task_id=${taskId}`)[0]?.e;
+    if (lastBlocked && (!lastEvidence || new Date(lastBlocked) > new Date(lastEvidence))) {
+      return { error: `task ${taskId} was blocked after its latest evidence — post fresh evidence to close` };
+    }
     const policy = loadPolicy();
     // gh-84: the DoR is the groom phase's exit gate (see groom.ts).
     const groomSubjectRows = [];
