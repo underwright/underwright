@@ -93,8 +93,14 @@ const git = (cwd: string, args: string[]) =>
 const exclude = (cwd: string, ...lines: string[]) => {
   try {
     const file = resolve(cwd, git(cwd, ['rev-parse', '--git-path', 'info/exclude']));
+    let current = '';
+    try { current = readFileSync(file, 'utf8'); } catch { /* not created yet */ }
+    const present = new Set(current.split('\n').map((l) => l.trim()));
+    const missing = lines.filter((l) => !present.has(l.trim()));
+    if (missing.length === 0) return;
     mkdirSync(dirname(file), { recursive: true });
-    appendFileSync(file, lines.join('\n') + '\n');
+    const sep = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
+    appendFileSync(file, sep + missing.join('\n') + '\n');
   } catch { /* non-repo or odd gitdir — nothing to exclude */ }
 };
 
@@ -144,7 +150,7 @@ export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): 
     catch { git(root, ['worktree', 'add', '--force', dir, branch]); }   // retry: branch exists — resume it
     onBranch = true;
     exclude(root, '.uw/');                                              // keep the parent checkout's status clean
-  } catch { mkdirSync(dir, { recursive: true }); }
+  } catch { mkdirSync(dir, { recursive: true }); exclude(root, '.uw/'); }
   writeWorkerMcpConfigs(dir, task.worker);
   return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined, guard: onBranch && base ? { dir, base } : undefined };
 }

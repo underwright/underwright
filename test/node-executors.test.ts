@@ -223,24 +223,30 @@ describe('prepareLaunchDir', () => {
     expect(r.result).not.toContain(token);
   });
 
-  it('scans merge commits introduced on the job branch', async () => {
+  it('scans a token introduced only by a merge conflict resolution', async () => {
     const { execFileSync } = await import('node:child_process');
     const { writeFileSync } = await import('node:fs');
     const { scanWorktree } = await import('../src/node-executors.js');
     const ws = tmp();
     const g = (...a: string[]) => execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' });
     execFileSync('git', ['init', '-q', ws]);
-    writeFileSync(join(ws, 'a.txt'), 'clean\n');
+    writeFileSync(join(ws, 'a.txt'), 'base\n');
     g('add', 'a.txt'); g('commit', '-qm', 'base');
     const base = g('rev-parse', 'HEAD').trim();
     g('checkout', '-qb', 'side');
-    writeFileSync(join(ws, 'b.txt'), 'uw_worker_' + 'f'.repeat(64) + '\n');
-    g('add', 'b.txt'); g('commit', '-qm', 'leak');
+    writeFileSync(join(ws, 'a.txt'), 'side\n'); g('commit', '-qam', 'side');
     g('checkout', '-q', '-');
-    writeFileSync(join(ws, 'c.txt'), 'x\n');
-    g('add', 'c.txt'); g('commit', '-qm', 'other');
-    g('merge', '--no-ff', '-m', 'merge', 'side');
+    writeFileSync(join(ws, 'a.txt'), 'main\n'); g('commit', '-qam', 'main');
+    try { g('merge', 'side'); } catch { /* expected conflict */ }
+    // The token exists in neither parent — only the merge resolution.
+    writeFileSync(join(ws, 'a.txt'), 'uw_worker_' + 'f'.repeat(64) + '\n');
+    g('add', 'a.txt'); g('commit', '-qm', 'merge');
+    // A later commit removes it, so only the merge snapshot carries it.
+    writeFileSync(join(ws, 'a.txt'), 'clean\n'); g('commit', '-qam', 'revert');
     const hits = scanWorktree(ws, base);
-    expect(hits.some((h) => h.path === 'b.txt' && h.kind === 'worker')).toBe(true);
+    expect(hits.some((h) => h.path === 'a.txt' && h.kind === 'worker')).toBe(true);
+    // Neither parent of the merge contains the token.
+    expect(g('show', 'HEAD~1^1:a.txt')).not.toContain('uw_worker_');
+    expect(g('show', 'HEAD~1^2:a.txt')).not.toContain('uw_worker_');
   });
 });
