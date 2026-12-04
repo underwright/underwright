@@ -197,6 +197,52 @@ for (const backend of ["sqlite", "postgres"] as const) {
       })]);
     });
 
+    it("selects only tasks claim_task would accept — never blocked, claimed, or unready (gh-69)", async () => {
+      const blocker = await ready("blocker");
+      const blocked = await ready("blocked", { priority: 0, blocked_by: [blocker.id] });
+      const claimed = await ready("claimed");
+      await store.claimTask(claimed.id, "agent-B");
+      const unready = await store.createTask({ title: "unready", priority: 0 });
+      const open = await ready("open");
+
+      const ids = (await store.dispatchableTasks()).map((t) => t.id);
+      expect(ids).toEqual(expect.arrayContaining([open.id, blocker.id]));
+      expect(ids).not.toEqual(expect.arrayContaining([blocked.id, claimed.id, unready.id]));
+
+      // A stored 'blocked' row is out too — the status column alone is never
+      // the dispatch predicate (gh-286 parks undelivered work there).
+      const parked = await ready("parked");
+      await store.setTaskStatus(parked.id, "blocked", "test");
+      expect((await store.dispatchableTasks()).map((t) => t.id)).not.toContain(parked.id);
+
+      // A review whose subject is delivered (in_review) IS dispatchable —
+      // that blocker is satisfied, matching claim_task's derived rule.
+      const subject = await ready("subject");
+      const review = await store.createTask({
+        title: "review subject", review_of: subject.id, ac_ids: ["ac"], estimate: "S", type: "review",
+      });
+      await store.reportEvidence({ task_id: subject.id, agent_id: "agent-A", kind: "test_run", exit_code: 0, ac_ids: ["ac"] });
+      await store.setTaskStatus(subject.id, "in_review", "test");
+      expect((await store.dispatchableTasks()).map((t) => t.id)).toContain(review.id);
+    });
+
+    it("gives a blocked task no dispatch and no next-task message (gh-69)", async () => {
+      const blocker = await ready("blocker");
+      const blocked = await ready("blocked", { priority: 0, blocked_by: [blocker.id] });
+      const unready = await store.createTask({ title: "unready", priority: 0 });
+      const open = await ready("open", { priority: 1 });
+      const done = await ready("done", { priority: 3 });
+
+      const result = await finish(done.id);
+      expect(result.dispatched).toEqual({ task_id: open.id, agent_id: "agent-A" });
+      expect(await store.getTask(blocked.id)).toMatchObject({ status: "blocked", claim: null });
+      expect(await store.getTask(unready.id)).toMatchObject({ status: "open", claim: null });
+      const mail = await store.inbox("agent-A");
+      for (const id of [blocked.id, unready.id]) {
+        expect(mail.some((m: any) => m.task_id === id || m.body === nextTaskMessage(id))).toBe(false);
+      }
+    });
+
     it("offers a dependent as soon as the last blocker completes", async () => {
       const blocker = await ready("blocker", { priority: 2 });
       const dep = await ready("dep", { priority: 1, blocked_by: [blocker.id] });

@@ -275,6 +275,17 @@ switch (cmd) {
     break;
   }
 
+  case "dispatchable": {
+    // underwright dispatchable — tasks claim_task would accept right now
+    // (open, DoR-ready, unclaimed, no unfinished blockers). Host producers
+    // (uw-watch) must select from this instead of raw tasks.status SQL:
+    // 'blocked' is a derived status and never lands on the row (gh-69).
+    const store = await openStore(dbPath);
+    console.log(JSON.stringify(await store.dispatchableTasks(), null, 2));
+    await store.close();
+    break;
+  }
+
   case "digest": {
     // underwright digest [--since TIMESTAMP] [--to AGENT] [--from AGENT] [--text]
     // underwright digest --intake [--repo OWNER/NAME] [--stale-hours N] [--text]
