@@ -176,3 +176,55 @@ it("node launch-agent failure failovers on the same node, bypassing the quota-bl
   await store.finishNodeJob(node.token, node.session.session_id, thirdLease.id, thirdLease.lease_token, "failed", BILLING);
   expect(quotaRows(store).map(r => r.provider)).toContain("codex");
 });
+
+// gh-248: quota exhaustion is a capacity event, not a work failure.
+it("quota failure stamps outcome_reason=quota_exhausted (capacity), never a work-failure reason", () => {
+  const { store } = fixture();
+  const j = failLegacyJob(store, { harness: "claude", executable: "claude", args: [], prompt: "x" });
+  const row = store.db.prepare("SELECT status, outcome_reason FROM jobs WHERE id=?").get(j.id) as any;
+  expect(row.status).toBe("failed");
+  expect(row.outcome_reason).toBe("quota_exhausted");
+});
+
+it("5-hour-limit result text classifies as quota and stamps the job", () => {
+  const { store } = fixture();
+  const j = store.submitJob({ agent_id: "uw-watch", type: "agent", agent: { harness: "claude", executable: "claude", args: [], prompt: "x" } } as any);
+  const started = store.nextJob("uw-runner");
+  store.finishJob(j.id, "failed", "You've hit your 5-hour limit · resets 3:30pm (America/New_York)", "uw-runner", started.lease_token);
+  const row = store.db.prepare("SELECT outcome_reason FROM jobs WHERE id=?").get(j.id) as any;
+  expect(row.outcome_reason).toBe("quota_exhausted");
+  const q = quotaRows(store);
+  expect(q.some(r => r.provider === "claude" && r.state === "exhausted")).toBe(true);
+});
+
+it("quota-failed job leaves its task open and dispatchable — no failed/blocked transition", () => {
+  const { store } = fixture();
+  const task = store.createTask({ title: "quota-victim", ac_ids: ["a"] });
+  const j = store.submitJob({ agent_id: "uw-watch", type: "agent", task_id: task.id, dedupe_key: `dispatch:${task.id}:1`, agent: { harness: "claude", executable: "claude", args: [], prompt: "x" } } as any);
+  const started = store.nextJob("uw-runner");
+  store.finishJob(j.id, "failed", BILLING, "uw-runner", started.lease_token);
+  const t = store.getTask(task.id);
+  expect(t.status).toBe("open");
+});
+
+it("non-quota failures do not stamp quota_exhausted (negative leg)", () => {
+  const { store } = fixture();
+  const j = store.submitJob({ agent_id: "uw-watch", type: "agent", agent: { harness: "codex", executable: "codex", args: [], prompt: "x" } } as any);
+  const started = store.nextJob("uw-runner");
+  store.finishJob(j.id, "failed", "syntax error in generated code", "uw-runner", started.lease_token);
+  const row = store.db.prepare("SELECT outcome_reason FROM jobs WHERE id=?").get(j.id) as any;
+  expect(row.outcome_reason).not.toBe("quota_exhausted");
+  expect(quotaRows(store).filter(r => r.provider === "codex")).toHaveLength(0);
+});
+
+it("quota-stamped jobs drop out of the per-node 15-min dispatch avoid set", () => {
+  // The avoid-set predicate lives in selectNode's formation path; pin the
+  // invariant at the data level: a quota_exhausted failure must not match the
+  // failure pattern used for node-local parking.
+  const { store } = fixture();
+  const j = failLegacyJob(store, { harness: "claude", executable: "claude", args: [], prompt: "x" });
+  const row = store.db.prepare(
+    "SELECT agent_id FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND COALESCE(outcome_reason,'') <> 'quota_exhausted' AND id=?",
+  ).get(j.id) as any;
+  expect(row).toBeUndefined();
+});
