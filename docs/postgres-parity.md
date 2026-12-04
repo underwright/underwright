@@ -2,7 +2,7 @@
 
 `PgStore` (`src/pstore.ts`) implements the same `IStore` contract as the SQLite
 store. Its suites are gated on `DATABASE_URL` (and `UNDERWRIGHT_TEST_DATABASE_URL`
-for `test/node-postgres.test.ts`) and skip without it.
+for `test/node-postgres.test.ts` and `test/outbox.test.ts`) and skip without it.
 
 ## CI (gh-28)
 

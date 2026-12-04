@@ -21,6 +21,10 @@ export const PG_TEST_FILES = [
   "test/speckit.test.ts",
   "test/webhook.test.ts",
   "test/node-postgres.test.ts",
+  "test/outbox.test.ts",
+  "test/starvation.test.ts",
+  "test/groom.test.ts",
+  "test/worker-scope.test.ts",
 ];
 
 export function checkReport(report, expectedFiles = PG_TEST_FILES) {
