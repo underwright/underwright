@@ -1231,6 +1231,27 @@ export class SqliteStore implements IStore {
       if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
       this.db.exec("PRAGMA user_version = 13;");
     }
+    if (v < 14) {
+      // v14: artifacts.kind gains 'rubric' for PR quality-gate findings (gh-89).
+      this.db.transaction(() => {
+        this.db.exec(`
+          CREATE TABLE artifacts_v14 (
+            id          TEXT PRIMARY KEY,
+            task_id     TEXT REFERENCES tasks(id),
+            agent_id    TEXT NOT NULL,
+            kind        TEXT NOT NULL CHECK (kind IN (${ARTIFACT_KIND_SQL})),
+            title       TEXT NOT NULL DEFAULT '',
+            content     TEXT NOT NULL,
+            created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+          );
+          INSERT INTO artifacts_v14 (id, task_id, agent_id, kind, title, content, created_at)
+            SELECT id, task_id, agent_id, kind, title, content, created_at FROM artifacts;
+          DROP TABLE artifacts;
+          ALTER TABLE artifacts_v14 RENAME TO artifacts;
+          PRAGMA user_version = 14;
+        `);
+      })();
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1547,7 +1568,7 @@ export class SqliteStore implements IStore {
   }
 
   listTasks(status?: TaskStatus) {
-    const rows = this.db.prepare("SELECT id, title, status, priority FROM tasks ORDER BY priority, created_at").all() as any[];
+    const rows = this.db.prepare("SELECT id, title, status, priority, type, cluster FROM tasks ORDER BY priority, created_at").all() as any[];
     return rows.map(t => ({ ...t, ...this.dependencies(t.id, t.status, t.type) }))
       .filter(t => !status || t.status === status);
   }

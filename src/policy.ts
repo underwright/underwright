@@ -32,16 +32,51 @@ export interface RubricDodRule extends DodRule {
   evidence_match?: EvidenceMatch[];
 }
 
+/** gh-89: one machine-checkable line of a PR-stage quality rubric.
+ *  `evidence` — a row of `kind` must exist (optionally matching `pattern`
+ *  against `field`, default any of command/output); `ci_green` — the PR's
+ *  check rollup must be green; `diff_match` — the PR diff must match
+ *  `pattern`. severity "warn" annotates the score without failing it. */
+export interface PrCriterion {
+  id: string;
+  check: "evidence" | "ci_green" | "diff_match";
+  kind?: string;
+  pattern?: string;
+  field?: "output" | "command" | "any";
+  severity?: "block" | "warn";
+  desc?: string;
+}
+
+/** Per-task-type PR rubric: `evidence` is shorthand for block-severity
+ *  evidence criteria; `criteria` adds the rest. */
+export interface PrTypeRubric {
+  evidence?: string[];
+  criteria?: PrCriterion[];
+}
+
+/** PR-stage block of a repo rubric (`rubrics.<repo>.pr`). `types` is keyed
+ *  by task type with a "default" fallback — the same override pattern as
+ *  lifecycle.pipelines: repo entry wins, then the best-practice defaults in
+ *  DEFAULT_PR_TYPE_RUBRICS. enforcement governs the merge gate for this
+ *  repo's PRs, falling back to the rubric's then the policy's enforcement. */
+export interface PrRubricBlock {
+  enabled?: boolean;
+  enforcement?: "observe" | "warn" | "block";
+  types?: Record<string, PrTypeRubric>;
+}
+
 /** Per-repo rubric (policy `rubrics` map, keyed "owner/name", "*" fallback):
  *  prompt — appended to the launch prompt so the implementer builds to the bar;
  *  dod — merged over the type-scoped dod rule at completeTask;
  *  review.auto — completion spawns a linked review task (different-harness
- *  routed) carrying `checklist`; enforcement — overrides policy.enforcement. */
+ *  routed) carrying `checklist`; enforcement — overrides policy.enforcement;
+ *  pr — gh-89 PR-stage rubric evaluated before merge. */
 export interface RubricRule {
   prompt?: string;
   dod?: RubricDodRule;
   review?: { auto?: boolean; types?: string[]; checklist?: string };
   enforcement?: "observe" | "warn" | "block";
+  pr?: PrRubricBlock;
 }
 
 /** Resolve the rubric for a repo slug (owner/name) — repo wins over "*". */
@@ -49,6 +84,59 @@ export function getRubric(repo: string | null, policy: Policy = loadPolicy()): R
   const table = policy.rubrics;
   if (!table || typeof table !== "object") return undefined;
   return (repo ? table[repo] : undefined) ?? table["*"];
+}
+
+/** gh-89 best-practice PR rubrics, applied when the repo's rubric declares
+ *  no `pr.types` entry for the task type. Feature/bug work must show tests
+ *  and an independent review on the linked PR; docs owes the review; CI must
+ *  be green everywhere. */
+export const DEFAULT_PR_TYPE_RUBRICS: Record<string, PrTypeRubric> = {
+  feature: {
+    evidence: ["test_run", "review"],
+    criteria: [{ id: "ci-green", check: "ci_green", desc: "CI checks green on the PR" }],
+  },
+  bug: {
+    evidence: ["test_run", "review"],
+    criteria: [{ id: "ci-green", check: "ci_green", desc: "CI checks green on the PR" }],
+  },
+  docs: {
+    evidence: ["review"],
+    criteria: [{ id: "ci-green", check: "ci_green", desc: "CI checks green on the PR" }],
+  },
+  default: {
+    evidence: ["review"],
+    criteria: [{ id: "ci-green", check: "ci_green", desc: "CI checks green on the PR" }],
+  },
+};
+
+export interface ResolvedPrRubric {
+  enabled: boolean;
+  enforcement: "observe" | "warn" | "block";
+  rubric: PrTypeRubric;
+  source: "policy" | "default";
+}
+
+/** Resolve the PR-stage rubric for a task type in a repo: the repo rubric's
+ *  `pr.types.<type>` wins, then its `pr.types.default`, then the
+ *  best-practice defaults. Enforcement: `pr.enforcement` overrides the repo
+ *  rubric's, which overrides the policy's (default "warn" — annotate, don't
+ *  block — so repos opt into the hard gate explicitly). */
+export function getPrTypeRubric(
+  type: string | null | undefined,
+  repo: string | null,
+  policy: Policy = loadPolicy()
+): ResolvedPrRubric {
+  const repoRubric = getRubric(repo, policy);
+  const pr = repoRubric?.pr;
+  const t = type || "default";
+  const types = pr?.types && typeof pr.types === "object" ? pr.types : {};
+  const fromPolicy = types[t] ?? (t !== "default" ? types.default : undefined);
+  return {
+    enabled: pr?.enabled !== false,
+    enforcement: pr?.enforcement ?? repoRubric?.enforcement ?? policy.enforcement ?? "warn",
+    rubric: fromPolicy ?? DEFAULT_PR_TYPE_RUBRICS[t] ?? DEFAULT_PR_TYPE_RUBRICS.default,
+    source: fromPolicy ? "policy" : "default",
+  };
 }
 
 export interface AutoMergeRule {

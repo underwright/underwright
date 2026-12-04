@@ -1631,7 +1631,7 @@ export class PgStore implements IStore {
   }
 
   async listTasks(status?: TaskStatus) {
-    const rows = await this.sql`SELECT id, title, status, priority FROM tasks ORDER BY priority, created_at`;
+    const rows = await this.sql`SELECT id, title, status, priority, type, cluster FROM tasks ORDER BY priority, created_at`;
     const tasks = await Promise.all(rows.map(async t => ({ ...t, ...await this.dependencies(t.id, t.status, t.type) })));
     return tasks.filter(t => !status || t.status === status);
   }
