@@ -2,6 +2,7 @@
 // Auto-refreshes with a meta refresh so it works in any browser without assets.
 // Responsive: on phones/tablets tables collapse into labelled cards (MOBILE_CSS).
 import { createHash, timingSafeEqual } from "node:crypto";
+import { NODE_JOB_KINDS, nodePolicySchema } from "./node-protocol.js";
 
 const escapeHtml = (value: unknown): string =>
   String(value ?? "").replace(/[&<>"']/g, (ch) => (
@@ -179,6 +180,21 @@ ${sel("sort", TASK_SORTS, query.sort)}
 const field = (key: string, fallback?: string) => (item: any) => escapeHtml(item?.[key] ?? fallback);
 const idTitle = (titleKey: string) => (item: any) => `<code>${escapeHtml(item.id)}</code> <span class="title">${escapeHtml(item[titleKey])}</span>`;
 
+/** Node table columns shared by the /board section and the /nodes page (gh-70). */
+const NODE_COLUMNS: Column[] = [
+  { label: "Node", render: idTitle("name") },
+  { label: "State", render: field("state") },
+  { label: "Liveness", render: field("liveness") },
+  { label: "Last heartbeat", render: field("last_seen_at", "—") },
+  { label: "Poll", render: (n) => {
+    const cls = n.poll_liveness === 'silent' ? 'poll-silent' : n.poll_liveness === 'polling' ? 'poll-ok' : 'muted';
+    return `<span class="${cls}">${escapeHtml(n.poll_liveness ?? 'unknown')}</span> <span class="muted">${escapeHtml(n.last_poll_at ?? '—')}</span>`;
+  } },
+  { label: "Current job", render: field("current_job_id", "—") },
+  { label: "Capabilities", render: field("capabilities_freshness") },
+  { label: "Harnesses", render: (n) => escapeHtml((n.harnesses ?? []).map((h: any) => h.id).join(", ") || "—") },
+];
+
 /** Server-rendered, dependency-free read-only view. Auto-refreshes via meta refresh. */
 export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string } } = {}): string {
   const refresh = opts.refreshSeconds ?? 5;
@@ -278,19 +294,7 @@ ${section("Active resource locks", locks, [
   { label: "Lease expires", render: field("lease_expires") },
 ])}
 
-${section("Nodes", nodes, [
-  { label: "Node", render: idTitle("name") },
-  { label: "State", render: field("state") },
-  { label: "Liveness", render: field("liveness") },
-  { label: "Last heartbeat", render: field("last_seen_at", "—") },
-  { label: "Poll", render: (n) => {
-    const cls = n.poll_liveness === 'silent' ? 'poll-silent' : n.poll_liveness === 'polling' ? 'poll-ok' : 'muted';
-    return `<span class="${cls}">${escapeHtml(n.poll_liveness ?? 'unknown')}</span> <span class="muted">${escapeHtml(n.last_poll_at ?? '—')}</span>`;
-  } },
-  { label: "Current job", render: field("current_job_id", "—") },
-  { label: "Capabilities", render: field("capabilities_freshness") },
-  { label: "Harnesses", render: (n) => escapeHtml((n.harnesses ?? []).map((h: any) => h.id).join(", ") || "—") },
-])}
+${section("Nodes", nodes, NODE_COLUMNS)}
 
 ${section("Providers", providers, [
   { label: "Provider", render: field("id") },
@@ -350,6 +354,7 @@ button{background:#1d4ed8;color:#fff;border:0;border-radius:4px;padding:6px 14px
 button:hover{background:#2563eb}
 form.inline{display:inline}
 form.stack{display:flex;flex-direction:column;gap:8px;max-width:640px}
+.check{display:inline-block;margin-right:10px;font-size:12px;color:#9aa4b2}
 .meta{color:#6f7a89}.empty{color:#566070;font-style:italic}
 pre.desc{white-space:pre-wrap;background:#11151d;border:1px solid #232a36;padding:10px;border-radius:6px;max-height:400px;overflow:auto}
 .badge{display:inline-block;padding:1px 8px;border:1px solid #334155;border-radius:999px;font-size:11px;color:#9aa4b2}
@@ -430,6 +435,71 @@ export function renderInboxPage(agentId: string, messages: any[], opts: { token?
 <input name="from_agent" value="${escapeHtml(agentId)}" required>
 <input name="task_id" placeholder="task id (optional)">
 <textarea name="body" required></textarea><button>Send</button></form>`);
+}
+
+// ---------- Node enrollments ----------
+// Self-serve approval UI (gh-70): pending enrollments show the expiry
+// countdown and a form that takes the compare code printed on the enrolling
+// device plus the node's policy. The POSTs are gated like the MCP admin tools
+// (handleDashboardRequest opts.admin); scoped uw_node_/uw_worker_ credentials
+// are refused at the server edge before reaching here.
+
+const enrollmentMeta = (e: any): Record<string, unknown> => {
+  try {
+    const m = JSON.parse(e?.metadata_json ?? "{}");
+    return m && typeof m === "object" ? m : {};
+  } catch { return {}; }
+};
+
+/** "in 8m 32s" / "expired" text for an enrollment expiry. Server-rendered; a
+ *  small script on the page ticks it live, and the meta refresh re-renders. */
+export function enrollmentCountdown(expiresAt: string, now = Date.now()): string {
+  const s = Math.floor((Date.parse(expiresAt) - now) / 1000);
+  if (!Number.isFinite(s) || s <= 0) return "expired";
+  return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+}
+
+const EXPIRY_TICK = `<script>setInterval(function(){document.querySelectorAll("[data-expires]").forEach(function(el){var s=Math.floor((Date.parse(el.getAttribute("data-expires"))-Date.now())/1000);el.textContent=s>0?Math.floor(s/60)+"m "+String(s%60).padStart(2,"0")+"s":"expired"})},1000)</script>`;
+
+/** Admin node page: pending enrollments with approve/reject, enrollment history, enrolled nodes. */
+export function renderNodesPage(enrollments: any[], nodes: any[], opts: { token?: string; refreshSeconds?: number } = {}): string {
+  const t = opts.token;
+  const now = Date.now();
+  const isPending = (e: any) => e.status === "pending" && Date.parse(e.expires_at ?? "") > now;
+  const pending = enrollments.filter(isPending);
+  const recent = enrollments.filter((e) => !isPending(e));
+  const kinds = NODE_JOB_KINDS.map((k) =>
+    `<label class="check"><input type="checkbox" name="kinds" value="${k}"${k === "launch-agent" ? " checked" : ""}> ${k}</label>`).join(" ");
+  const pendingSection = section("Pending enrollments", pending, [
+    { label: "Enrollment", render: (e) => `<code>${escapeHtml(e.id)}</code><br>${escapeHtml(enrollmentMeta(e).name ?? "—")}` },
+    { label: "Device", render: (e) => escapeHtml(`${enrollmentMeta(e).platform ?? "?"} / ${enrollmentMeta(e).arch ?? "?"}`) },
+    { label: "Requested", render: field("created_at", "—") },
+    { label: "Expires", render: (e) => `<span data-expires="${escapeHtml(e.expires_at)}">${escapeHtml(enrollmentCountdown(e.expires_at, now))}</span><br><span class="meta">${escapeHtml(e.expires_at)}</span>` },
+    { label: "Approve", render: (e) => `<form class="stack" method="post" action="/nodes/enrollments/${encodeURIComponent(e.id)}/approve${tok(t)}">
+<input name="code" autocomplete="off" placeholder="compare code shown on device" required>
+<div>${kinds}</div>
+<input name="workspace_ids" placeholder="workspace ids, comma-separated">
+<input name="repository_ids" placeholder="repository ids, comma-separated">
+<label class="check"><input type="checkbox" name="allow_remote_config" value="1"> allow_remote_config</label>
+<button>Approve</button></form>` },
+    { label: "Reject", render: (e) => `<form method="post" action="/nodes/enrollments/${encodeURIComponent(e.id)}/reject${tok(t)}"><button>Reject</button></form>` },
+  ]);
+  const recentSection = section("Enrollment history", recent, [
+    { label: "Enrollment", render: (e) => `<code>${escapeHtml(e.id)}</code><br>${escapeHtml(enrollmentMeta(e).name ?? "—")}` },
+    { label: "Status", render: field("status") },
+    { label: "Requested", render: field("created_at", "—") },
+    { label: "Expired", render: field("expires_at") },
+    { label: "Approved by", render: field("approved_by", "—") },
+    { label: "Node", render: (e) => e.node_id ? `<code>${escapeHtml(e.node_id)}</code>` : "—" },
+  ]);
+  return shell("Nodes", `
+<nav><a href="/board${tok(t)}">← board</a> · <a href="/inbox/${encodeURIComponent(DEFAULT_OPERATOR)}${tok(t)}">inbox</a></nav>
+<h1>Nodes</h1>
+<p class="meta">enrollment codes are shown only on the enrolling device — paste the compare code into Approve within the 10-minute window</p>
+${pendingSection}
+${recentSection}
+${section("Enrolled nodes", nodes, NODE_COLUMNS)}
+${EXPIRY_TICK}`, { head: `<meta http-equiv="refresh" content="${opts.refreshSeconds ?? 15}">` });
 }
 
 // ---------- Remote chat ----------
@@ -548,8 +618,10 @@ export interface DashboardResult { html?: string; redirect?: string; error?: str
 const validAgent = (s: string | undefined): s is string => Boolean(s) && s!.length <= MAX_AGENT_ID;
 const safeDecode = (s: string): string | undefined => { try { return decodeURIComponent(s); } catch { return undefined; } };
 
-/** Interactive dashboard router. Returns {html} or {redirect}; errors as {error,status}. */
-export async function handleDashboardRequest(store: any, method: string, url: URL, body: URLSearchParams, token?: string, principal?: string): Promise<DashboardResult> {
+/** Interactive dashboard router. Returns {html} or {redirect}; errors as {error,status}.
+ *  opts.admin mirrors the MCP admin gate: privileged actions (node enrollment
+ *  approval) refuse unless an admin token is configured on the server. */
+export async function handleDashboardRequest(store: any, method: string, url: URL, body: URLSearchParams, token?: string, principal?: string, opts: { admin?: boolean } = {}): Promise<DashboardResult> {
   const path = url.pathname;
   const raw = (k: string) => (body.get(k) ?? "").trim() || undefined;
   // A platform-authenticated user (Databricks Apps) is the actor for every
@@ -559,6 +631,30 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
   const me = principal ?? ((url.searchParams.get("me") ?? "").trim() || DEFAULT_OPERATOR);
   if (method === "POST") {
     const back = (id: string) => ({ redirect: `${id}${tok(token)}` });
+    const nm = path.match(/^\/nodes\/enrollments\/(enroll-[a-f0-9-]{36})\/(approve|reject)$/);
+    if (nm) {
+      if (!opts.admin) return { error: "Configure UNDERWRIGHT_TOKEN before administering nodes", status: 503 };
+      const [, id, action] = nm;
+      const actor = principal ?? "admin";
+      let result: any;
+      if (action === "approve") {
+        const code = raw("code");
+        if (!code) return { error: "code required", status: 400 };
+        const csv = (k: string) => (body.get(k) ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+        const parsed = nodePolicySchema.safeParse({
+          allowed_task_types: body.getAll("kinds"),
+          workspace_ids: csv("workspace_ids"),
+          repository_ids: csv("repository_ids"),
+          allow_remote_config: body.get("allow_remote_config") === "1" || body.get("allow_remote_config") === "on",
+        });
+        if (!parsed.success) return { error: "invalid node policy", status: 400 };
+        result = await store.approveNodeEnrollment(id, code, parsed.data, actor);
+      } else {
+        result = await store.rejectNodeEnrollment(id, actor);
+      }
+      if (result?.error) return { error: result.error, status: result.status_code ?? 409 };
+      return back("/nodes");
+    }
     if (path === "/tasks") {
       const title = form("title");
       if (!title) return { error: "title required", status: 400 };
@@ -603,7 +699,7 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
       tasks: { query: parseTaskQuery(url), token },
     })
       .replace("<main>", `<main>
-<nav><a href="/chat${tok(token)}">chat</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
+<nav><a href="/chat${tok(token)}">chat</a> · <a href="/nodes${tok(token)}">nodes</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
       .replace("</main>", `
 <h2>Create task</h2>
 <form class="stack" method="post" action="/tasks${tok(token)}">
@@ -620,6 +716,10 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
       .replace("</style>", `a{color:#7dd3fc}input,select,textarea{background:#11151d;color:#d6dae2;border:1px solid #2a3342;padding:6px 8px;font:inherit;border-radius:4px}textarea{width:100%;min-height:60px}button{background:#1d4ed8;color:#fff;border:0;border-radius:4px;padding:6px 14px;font:inherit;cursor:pointer}form.stack{display:flex;flex-direction:column;gap:8px;max-width:640px}form.inline{display:inline}nav{margin-bottom:10px}
 ${MOBILE_CSS}</style>`);
     return { html };
+  }
+  if (path === "/nodes" || path === "/nodes/") {
+    const [enrollments, nodes] = await Promise.all([store.listNodeEnrollments(), store.listNodes()]);
+    return { html: renderNodesPage(enrollments ?? [], nodes ?? [], { token, refreshSeconds: Number(url.searchParams.get("refresh") ?? 15) }) };
   }
   if (!validAgent(me)) return { error: "invalid agent id", status: 400 };
   if (path === "/chat" || path === "/chat/") {
