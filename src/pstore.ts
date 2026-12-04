@@ -655,6 +655,27 @@ export class PgStore implements IStore {
     });
   }
 
+  async sweepClosedTaskJobs() {
+    return this.sql.begin(async sql => {
+      const s = new PgStore(sql as unknown as postgres.Sql);
+      const stale = await s.nodeQuery(
+        `SELECT j.id,j.task_id FROM jobs j JOIN tasks t ON t.id=j.task_id
+         WHERE j.status='queued' AND t.status IN ('done','cancelled') LIMIT 100`, []) as any[];
+      const reaped: string[] = [];
+      for (const job of stale) {
+        const updated = await s.nodeQuery(
+          `UPDATE jobs SET status='failed', finished_at=now(), result=?, outcome_reason='task_closed', lease_expires=NULL
+           WHERE id=? AND status='queued' RETURNING id`,
+          [`reaped: parent task ${job.task_id} is closed`, job.id],
+        ) as any[];
+        if (!updated.length) continue;
+        reaped.push(job.id);
+        await s.log("job", job.id, "failed", "job-sweeper", { reason: "task_closed", task_id: job.task_id });
+      }
+      return { reaped };
+    });
+  }
+
   private async leaseNodeJob(token: string, sessionId: string, exclude: string[] = [], seededDispatchMeta?: PullThroughMatch): Promise<any> {
     const lastSweep = this.lastJobSweep ?? 0;
     if (Date.now() - lastSweep >= 1000) { this.lastJobSweep = Date.now(); await this.sweepExpiredNodeJobs(); }
