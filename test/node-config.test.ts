@@ -84,7 +84,7 @@ describe("initConfig + probeHarnesses", () => {
     const config = initConfig({ workspaces: { home: tmp() }, pathEnv: bin });
     const report = validateConfig(config, bin);
     expect(report.issues.filter((i) => i.level === "error")).toEqual([]);
-    expect(config.harnesses?.grok).toEqual({ executable: join(bin, "grok"), args: ["--single"] });
+    expect(config.harnesses?.grok).toEqual({ executable: join(bin, "grok"), args: ["--permission-mode", "bypassPermissions", "--single"] });
   });
 
   it("prefers omni for harnesses without a single-prompt native form", () => {
@@ -97,8 +97,8 @@ describe("initConfig + probeHarnesses", () => {
   it("keeps native CLIs for harnesses with a known single-prompt form", () => {
     const bin = fakeBin(["omni", "grok", "agent"]);
     const found = probeHarnesses(bin);
-    expect(found.grok).toEqual({ executable: join(bin, "grok"), args: ["--single"] });
-    expect(found.cursor).toEqual({ executable: join(bin, "agent"), args: ["-p", "--force"] });
+    expect(found.grok).toEqual({ executable: join(bin, "grok"), args: ["--permission-mode", "bypassPermissions", "--single"] });
+    expect(found.cursor).toEqual({ executable: join(bin, "agent"), args: ["-p", "--force", "--trust"] });
   });
 
   it("tags native devin with a -- prompt separator (gh-247)", () => {
@@ -140,12 +140,13 @@ function scriptBin(name: string, body: string) {
 
 describe("gh-288 probe defaults", () => {
   it("native harness defaults are unattended (tool use without a terminal)", () => {
-    const bin = fakeBin(["claude", "agent", "copilot", "grok", "devin"]);
+    const bin = fakeBin(["claude", "agent", "copilot", "grok", "devin", "cmdc"]);
     const found = probeHarnesses(bin);
     expect(found.claude.args).toEqual(["-p", "--dangerously-skip-permissions"]);
-    expect(found.cursor.args).toEqual(["-p", "--force"]);
+    expect(found.cursor.args).toEqual(["-p", "--force", "--trust"]);
     expect(found.copilot.args).toEqual(["-p", "--allow-all-tools"]);
-    expect(found.grok.args).toEqual(["--single"]);
+    expect(found["command-code"].args).toEqual(["-t", "--yolo", "--print"]);
+    expect(found.grok.args).toEqual(["--permission-mode", "bypassPermissions", "--single"]);
     expect(found.devin.args).toEqual(["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"]);
     const report = validateConfig({ workspaces: { home: tmp() }, harnesses: found }, bin);
     expect(report.issues.filter((i) => i.section === "harnesses")).toEqual([]);
@@ -166,6 +167,16 @@ describe("gh-288 probe defaults", () => {
     expect(warn.find((i) => i.id === "claude")!.message).toContain("--dangerously-skip-permissions");
     const alt = validateConfig({ workspaces: { home: tmp() }, harnesses: { claude: { executable: join(bin, "claude"), args: ["-p", "--permission-mode", "bypassPermissions"] } } }, bin);
     expect(alt.issues.filter((i) => i.section === "harnesses")).toEqual([]);
+  });
+
+  it("gh-358 warns when grok, command-code, or cursor lack current unattended argv", () => {
+    const bin = fakeBin(["grok", "cmdc", "agent"]);
+    expect(unattendedIssue("grok", { executable: join(bin, "grok"), args: ["--single"] })).toContain("bypassPermissions");
+    expect(unattendedIssue("command-code", { executable: join(bin, "cmdc"), args: ["-t", "--print"] })).toContain("--yolo");
+    expect(unattendedIssue("cursor", { executable: join(bin, "agent"), args: ["-p", "--force"] })).toContain("--trust");
+    expect(unattendedIssue("grok", { executable: join(bin, "grok"), args: ["--permission-mode", "bypassPermissions", "--single"] })).toBeNull();
+    expect(unattendedIssue("command-code", { executable: join(bin, "cmdc"), args: ["-t", "--yolo", "--print"] })).toBeNull();
+    expect(unattendedIssue("cursor", { executable: join(bin, "agent"), args: ["-p", "--force", "--trust"] })).toBeNull();
   });
 
   it("gh-447 warns when native devin lacks the non-interactive workspace-trust bypass", () => {
