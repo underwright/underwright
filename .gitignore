@@ -8,3 +8,7 @@ underwright-telemetry.jsonl
 .partyline/
 .neon
 .env.local
+
+# machine-local MCP config (holds a bearer token; init/service write it)
+.mcp.json
+.mcp.json.bak-*
