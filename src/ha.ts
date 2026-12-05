@@ -181,6 +181,11 @@ export async function migrateHa(adminUrl: string, options: MigrateOptions): Prom
     `;
     const groupExists = await sql`SELECT 1 FROM pg_roles WHERE rolname = ${group}`;
     if (groupExists.length === 0) await sql.unsafe(`CREATE ROLE "${group}"`);
+    // The ownership transfer below is checked against the *new* owner, and
+    // Postgres requires that role to have CREATE on the schema. A superuser
+    // admin never sees this; a CREATEROLE-only admin (Lakebase) otherwise
+    // fails "permission denied for schema public" inside the trigger block.
+    await sql.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO "${group}"`);
     for (const id of instances) {
       const role = roleName(domain, id);
       const password = options.rolePassword.replace(/'/g, "''");
@@ -188,7 +193,12 @@ export async function migrateHa(adminUrl: string, options: MigrateOptions): Prom
       if (existing.length === 0) {
         await sql.unsafe(`CREATE ROLE "${role}" LOGIN PASSWORD '${password}'`);
       }
-      await sql.unsafe(`ALTER ROLE "${role}" WITH LOGIN PASSWORD '${password}'`);
+      await sql.unsafe(`ALTER ROLE "${role}" WITH LOGIN PASSWORD '${password}'`).catch((error: Error) => {
+        // A superuser admin never hits this. On Lakebase only the admin that
+        // created a role (or one with ADMIN OPTION) may alter it, so a rerun
+        // under a different identity must fail loudly, not half-configure.
+        throw new Error(`cannot set the password on ${role}; run ha init as the admin role that created it (${error.message})`);
+      });
       await sql.unsafe(`GRANT "${group}" TO "${role}"`);
       await sql.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO "${role}"`);
       await sql.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "${role}"`);

@@ -102,4 +102,44 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
     } finally { await stale.end(); }
     expect(await writeAs('b')).toMatch(/lease expired/);
   }, 60000);
+
+  it('init works as a CREATEROLE-only admin, not just superuser', async () => {
+    // Lakebase's admin can create roles but is not a superuser. Ownership
+    // transfer inside ha init is checked against the new owner, so the group
+    // needs CREATE on the schema explicitly; without it init dies with
+    // "permission denied for schema public" inside the trigger block.
+    const tag = Date.now().toString(36);
+    const domain = `ns${tag}`;
+    const group = `uw_cp_${domain}_group`;
+    const role = `drill_admin_${tag}`;
+    const db = `drill_ns_${tag}`;
+    const root = postgres(url!, { max: 1, onnotice: () => {} });
+    try {
+      await root.unsafe(`CREATE ROLE "${role}" LOGIN PASSWORD 'drillpw' CREATEROLE CREATEDB`);
+      await root`CREATE DATABASE ${root(db)} OWNER ${root(role)}`;
+    } finally { await root.end(); }
+    const asAdmin = new URL(url!);
+    asAdmin.username = role; asAdmin.password = 'drillpw'; asAdmin.pathname = '/' + db;
+    try {
+      await expect(migrateHa(asAdmin.toString(), { domainId: domain, instanceIds: ['a', 'b'], rolePassword: 'drillpw' }))
+        .resolves.toBeUndefined();
+      const check = postgres(asAdmin.toString(), { max: 1, onnotice: () => {} });
+      try {
+        const g = await check`SELECT has_schema_privilege(${group}, 'public', 'CREATE') AS ok`;
+        expect(g[0].ok).toBe(true);
+        const t = await check`SELECT count(*)::int AS n FROM pg_trigger WHERE tgname = 'uw_fence_write'`;
+        expect(t[0].n).toBeGreaterThan(0);
+        const own = await check`SELECT count(*)::int AS n FROM pg_class c
+          WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
+            AND pg_get_userbyid(c.relowner) = ${group}`;
+        expect(own[0].n).toBeGreaterThan(0);
+      } finally { await check.end(); }
+    } finally {
+      const cleanup = postgres(url!, { max: 1, onnotice: () => {} });
+      try {
+        await cleanup`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${db}`;
+        await cleanup`DROP DATABASE IF EXISTS ${cleanup(db)}`;
+      } finally { await cleanup.end(); }
+    }
+  }, 60000);
 });

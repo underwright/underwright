@@ -84,6 +84,12 @@ and writable by the leader.
 It is idempotent, but fence triggers are **not** automatic: rerun `ha init`
 after any migration that adds tables, or the new tables are unfenced.
 
+Rerun it as the same admin role. It creates the group and member roles, and
+Postgres only lets the creating role (or one with ADMIN OPTION on it) change
+their passwords; a different admin fails loudly rather than half-configuring.
+The group also needs CREATE on the schema — `ha init` grants it, which a
+superuser admin hides and a Lakebase CREATEROLE admin does not.
+
 `ha init` no longer needs `ALTER ROLE … SET`. Fencing resolves the member
 from `current_user` and checks the live lease, so nothing is stored per
 connection and a reconnecting pool can never come back with a stale fence.
