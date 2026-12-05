@@ -250,8 +250,27 @@ Rolling back to a single-writer deploy does not need a restore:
    END $$;
    ```
 
-   Tables owned by `uw_cp_<domain>_group` stay readable by the group's
-   members; re-run `ha init` (or an ownership `ALTER TABLE … OWNER TO`
-   script) when the pair comes back.
+   If the surviving leader is still running it can drop them itself: it is
+   a member of `uw_cp_<domain>_group`, which owns the tables. `ha init` also
+   grants the connecting admin role the group, so the old single-writer
+   connection inherits access while the group still owns the tables. The
+   fence functions are left unreferenced; dropping them is optional.
+
+   Tables stay owned by `uw_cp_<domain>_group`. If you would rather hand
+   them back, this is the whole recipe (rehearsed against the scratch pair):
+
+   ```sql
+   DO $$ DECLARE t record; BEGIN
+     FOR t IN SELECT c.relname, c.relkind FROM pg_class c
+              WHERE c.relnamespace = current_schema()::regnamespace
+                AND c.relkind IN ('r','p','v','m','S')
+                AND pg_get_userbyid(c.relowner) = 'uw_cp_<domain>_group' LOOP
+       EXECUTE format('ALTER %s %I OWNER TO <admin role>',
+                      CASE t.relkind WHEN 'S' THEN 'SEQUENCE' ELSE 'TABLE' END, t.relname);
+     END LOOP;
+   END $$;
+   ```
+
+   Re-run `ha init` when the pair comes back either way.
 3. Leave `uw_cp_*` tables and roles in place. They are inert without the
    triggers and make the next `ha init` a no-op.
