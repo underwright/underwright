@@ -162,7 +162,10 @@ If the prebuilt binary is unavailable for that Node/architecture, `npm i -g`
 falls back to `node-gyp`; the host then needs `python3`, `make`, and a C++
 compiler before the window. Point the units at the installed CLI and give
 the service a writable working directory (system units get it via
-`ReadWritePaths`):
+`ReadWritePaths`). `service install` pins the Node that ran it
+(`process.execPath`) into `ExecStart`, so run the install with the host's
+own `node` — on a box where `nvm` and `/usr/local/bin/node` differ, invoking
+the install under the wrong one bakes that path into the unit:
 
 ```bash
 mkdir -p /var/lib/underwright
@@ -175,6 +178,11 @@ underwright service install proxy --system \
   --upstream a=https://cp-a.example:8741 --upstream b=https://cp-b.example:8741 \
   --entrypoint "$CLI" --cwd /var/lib/underwright
 ```
+
+A host that once ran a legacy, unfenced standby may still have a unit of that
+name pointing at a local SQLite DB. Stop and disable it before installing the
+fenced one (`systemctl disable --now <old-unit>`), and give the new unit its
+own env file so the old `UNDERWRIGHT_DB` cannot leak in.
 
 `DATABASE_URL` is used for provisioning and as the URL template (host,
 database) the member-role URLs are derived from; the runtime election and
@@ -247,6 +255,12 @@ triggers fence it automatically when it loses leadership. Member roles share
   `SIGTERM`) closes the listener and releases the lease in `onClose`, so the
   other member promotes on its next heartbeat without waiting out the TTL. A
   crash or `kill -9` cannot release, so that path waits for `ttl_ms`.
+  `systemctl` (system scope) only sees units installed with `--system`; a
+  leader installed by hand as a user unit under another name must be stopped
+  in that scope — `systemctl --user list-units 'underwright*'`, then
+  `systemctl --user stop <unit>`. `systemd --user` services survive logout
+  only with linger enabled (`loginctl enable-linger <user>`). Stopping the
+  wrong scope leaves the old writer running and `ha init` will refuse it.
   Never plan on both serving; the fence makes it harmless if they do, but
   clients still see errors.
 - **Reclaim is manual.** Restarting the old leader does not take leadership
