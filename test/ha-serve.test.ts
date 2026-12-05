@@ -319,6 +319,41 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
     spawnMember(domain, workdir, 'b', portB, originB);
     await until(async () => { const r = await readinessProbe(portB); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'b standby');
 
+    // A live node holds a 25 s long-poll on the leader. Shutdown must abort
+    // in-flight connections, or onClose never runs before systemd's
+    // TimeoutStopSec and the lease is left to expire.
+    const secret = randomBytes(32).toString('hex');
+    const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+    const enroll = await fetch(originA + '/nodes/v1/enrollments', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 1, name: 'sigterm-node', platform: 'linux', arch: 'x64', device_secret_hash: hash(secret), insecure_transport: true }),
+    }).then(r => r.json() as Promise<any>);
+    const asLeader = await PgStore.connect(roleUrl(url!, domain, 'a', 'drillpw'));
+    cleanup.push(async () => { await asLeader.close(); });
+    const approved = await asLeader.approveNodeEnrollment(enroll.id, enroll.code, { allowed_task_types: ['run-script'], workspace_ids: [] }, 'drill');
+    const exchanged = await fetch(originA + `/nodes/v1/enrollments/${enroll.id}/exchange`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ device_secret: secret }),
+    }).then(r => r.json() as Promise<any>);
+    const nodeDir = mkdtempSync(join(tmpdir(), 'uw-ha-node-'));
+    cleanup.push(() => rmSync(nodeDir, { recursive: true, force: true }));
+    saveNodeCredential({
+      version: 1, url: originA, urls: [originA], node_id: approved.node_id,
+      token: exchanged.token, expires_at: exchanged.expires_at, insecure_transport: true,
+    }, nodeDir);
+    const nodeAbort = new AbortController();
+    const nodeDone = runNode({
+      dir: nodeDir, signal: nodeAbort.signal, executor: harmlessExecutor,
+      heartbeatMs: 250, capabilitiesMs: 800,
+    }).catch(e => e);
+    cleanup.push(async () => { nodeAbort.abort(); await nodeDone; });
+    const admin = postgres(url!, { max: 1, onnotice: () => {} });
+    cleanup.push(async () => { await admin.end(); });
+    await until(async () => {
+      const rows = await admin`SELECT last_seen_at FROM nodes WHERE id = ${approved.node_id}`;
+      return rows.length > 0 && Date.parse(String(rows[0].last_seen_at)) > 0;
+    }, 10000, 'node reaches the leader');
+    await sleep(300); // let the daemon enter its 25 s poll
+
     const exited = new Promise<number | null>(res => a.once('exit', code => res(code)));
     a.kill('SIGTERM');
     expect(await exited).toBe(0);
@@ -330,11 +365,8 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
     expect(body.holder_id).toBe('b');
     expect(body.generation).toBeGreaterThan(genA);
 
-    const admin = postgres(url!, { max: 1, onnotice: () => {} });
-    try {
-      const events = await admin`SELECT kind, instance_id FROM uw_ha_events WHERE domain_id = ${domain} ORDER BY id`;
-      expect(events.map(e => `${e.kind}:${e.instance_id}`)).toEqual(['acquire:a', 'release:a', 'acquire:b']);
-    } finally { await admin.end(); }
+    const events = await admin`SELECT kind, instance_id FROM uw_ha_events WHERE domain_id = ${domain} ORDER BY id`;
+    expect(events.map(e => `${e.kind}:${e.instance_id}`)).toEqual(['acquire:a', 'release:a', 'acquire:b']);
   }, 60000);
 
   it('CLI bootstrap: the documented ha init command provisions both members', async () => {

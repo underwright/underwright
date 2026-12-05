@@ -253,8 +253,11 @@ triggers fence it automatically when it loses leadership. Member roles share
 
 - **Manual demote / graceful stop:** `systemctl stop underwright` (or
   `SIGTERM`) closes the listener and releases the lease in `onClose`, so the
-  other member promotes on its next heartbeat without waiting out the TTL. A
-  crash or `kill -9` cannot release, so that path waits for `ttl_ms`.
+  other member promotes on its next heartbeat without waiting out the TTL.
+  Shutdown aborts in-flight requests — node polls hold for 25 s, which would
+  otherwise outlive a short `TimeoutStopSec` and end in `SIGKILL` with the
+  lease left to expire. A crash or `kill -9` cannot release, so that path
+  waits for `ttl_ms`.
   `systemctl` (system scope) only sees units installed with `--system`; a
   leader installed by hand as a user unit under another name must be stopped
   in that scope — `systemctl --user list-units 'underwright*'`, then
