@@ -71,6 +71,18 @@ describe('HaClient', () => {
     expect(await c.call('/x', {})).toMatchObject({ empty: true, status: 204 });
   });
 
+  it('caps learned origins so a hostile member list cannot grow the rotation set', async () => {
+    const many = Array.from({ length: 20 }, (_, i) => `http://m${i}`);
+    const c = client(async u =>
+      u.startsWith('http://a')
+        ? json(503, { error: 'not leader', leader_url: null, members: many })
+        : json(200, { ok: true }));
+    await c.call('/x', {});
+    expect(c.knownOrigins).toHaveLength(8);
+    expect(c.knownOrigins).toContain('http://m0');
+    expect(c.knownOrigins).not.toContain('http://m19');
+  });
+
   it('dedupes and normalizes origins', async () => {
     const c = client(async () => json(200, {}), ['http://a/', 'http://a', 'http://b/path']);
     expect(c.knownOrigins).toEqual(['http://a', 'http://b']);

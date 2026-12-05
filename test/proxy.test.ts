@@ -5,7 +5,7 @@ import { startProxy, type ProxyUpstream } from '../src/proxy.js';
 
 interface Member {
   url: string;
-  readiness: { ready: boolean; leader_url?: string | null; members?: string[] };
+  readiness: { ready: boolean; leader_url?: string | null; members?: string[]; generation?: number };
   close: () => Promise<void>;
 }
 
@@ -124,6 +124,32 @@ describe('leader-aware proxy', () => {
       const second = new TextDecoder().decode((await reader.read()).value);
       expect(first).toContain('data: one');
       expect(second).toContain('data: two');
+    } finally { await proxy.close(); await server.close(); }
+  });
+
+  it('prefers the highest election generation when two upstreams both claim ready', async () => {
+    // During takeover the ex-leader still answers ready until its next
+    // heartbeat; the promoted member reports the higher generation.
+    const a = await member({ generation: 4 }, true);
+    const b = await member({ generation: 5 }, true);
+    const { proxy, base } = await proxyFor([a, b]);
+    try {
+      await proxy.probeOnce();
+      expect(proxy.state().leader).toBe(b.url);
+      const res = await fetch(`${base}/mcp`, { method: 'POST', body: '{}' });
+      expect(res.headers.get('x-upstream')).toBe(b.url);
+    } finally { await proxy.close(); await a.close(); await b.close(); }
+  });
+
+  it('ignores a 200 readiness that does not say ready', async () => {
+    const server = await listen((req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ state: 'standby' }));
+    });
+    const { proxy, base } = await proxyFor([{ id: 'a', url: server.url }]);
+    try {
+      const res = await fetch(`${base}/mcp`);
+      expect(res.status).toBe(503);
+      expect((await res.json()).error).toBe('no leader');
     } finally { await proxy.close(); await server.close(); }
   });
 

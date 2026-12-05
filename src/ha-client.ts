@@ -39,6 +39,10 @@ function baseOrigin(value: string): string {
   return new URL(value).origin;
 }
 
+/** Learned origins come from member-answered readiness bodies; cap them so a
+ *  bad or hostile member list cannot grow the rotation set without bound. */
+const MAX_ORIGINS = 8;
+
 export class HaClient {
   private origins: string[];
   private index = 0;
@@ -75,12 +79,19 @@ export class HaClient {
     return [...this.origins];
   }
 
+  private remember(origin: string): number {
+    const at = this.origins.indexOf(origin);
+    if (at !== -1) return at;
+    if (this.origins.length >= MAX_ORIGINS) return -1;
+    this.origins.push(origin);
+    return this.origins.length - 1;
+  }
+
   private prefer(url: string): void {
     let origin: string;
     try { origin = baseOrigin(url); } catch { return; }
-    const at = this.origins.indexOf(origin);
-    const next = at === -1 ? (this.origins.push(origin), this.origins.length - 1) : at;
-    if (next !== this.index) {
+    const next = this.remember(origin);
+    if (next !== -1 && next !== this.index) {
       this.index = next;
       this.onOrigin?.(origin);
     }
@@ -98,10 +109,7 @@ export class HaClient {
     try {
       const body = await res.json() as { leader_url?: string | null; members?: string[] };
       for (const member of body.members ?? []) {
-        try {
-          const origin = baseOrigin(member);
-          if (!this.origins.includes(origin)) this.origins.push(origin);
-        } catch { /* unparseable member entry — ignore */ }
+        try { this.remember(baseOrigin(member)); } catch { /* unparseable member entry — ignore */ }
       }
       if (body.leader_url) this.prefer(body.leader_url);
       else this.rotate();

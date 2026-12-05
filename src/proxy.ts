@@ -48,6 +48,8 @@ interface ProbeResult {
   url: string;
   state: UpstreamState;
   leader_url: string | null;
+  /** Election generation the member reports; higher wins if two claim ready. */
+  generation: number | null;
   detail?: string;
 }
 
@@ -104,13 +106,16 @@ export function startProxy(options: ProxyOptions) {
         redirect: "error",
         headers: { accept: "application/json" },
       });
-      const body = await res.json().catch(() => ({})) as { ready?: boolean; leader_url?: string | null; members?: string[] };
+      const body = await res.json().catch(() => ({})) as { ready?: boolean; leader_url?: string | null; members?: string[]; generation?: number };
       for (const member of body.members ?? []) { try { learn(member); } catch { /* bad member entry */ } }
       if (body.leader_url) learn(body.leader_url);
-      const state: UpstreamState = res.status === 200 && body.ready !== false ? "leader" : "standby";
-      return { url: target.url, state, leader_url: body.leader_url ?? null, detail: `http ${res.status}` };
+      // A ready answer is the readiness contract (200 + ready:true). A plain
+      // 200 from something else on the port is not a leader.
+      const state: UpstreamState = res.status === 200 && body.ready === true ? "leader" : "standby";
+      const generation = typeof body.generation === "number" ? body.generation : null;
+      return { url: target.url, state, leader_url: body.leader_url ?? null, generation, detail: `http ${res.status}` };
     } catch (error) {
-      return { url: target.url, state: "unreachable", leader_url: null, detail: error instanceof Error ? error.message : String(error) };
+      return { url: target.url, state: "unreachable", leader_url: null, generation: null, detail: error instanceof Error ? error.message : String(error) };
     } finally {
       const prior = health.get(target.url);
       if (prior) prior.checked_at = checked_at;
@@ -124,7 +129,13 @@ export function startProxy(options: ProxyOptions) {
       const row = health.get(r.url);
       if (row) { row.state = r.state; row.checked_at = now; row.detail = r.detail; }
     }
-    const ready = results.find(r => r.state === "leader");
+    // During a takeover the ex-leader can still answer ready until its next
+    // heartbeat, so two upstreams may claim leadership. The lease generation
+    // is shared state: the highest one is the current holder.
+    const leaders = results.filter(r => r.state === "leader");
+    const ready = leaders.length
+      ? leaders.reduce((best, r) => ((r.generation ?? -1) > (best.generation ?? -1) ? r : best))
+      : undefined;
     const hint = results.find(r => r.leader_url)?.leader_url ?? null;
     let next: string | null;
     if (ready) {

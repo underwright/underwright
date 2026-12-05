@@ -469,25 +469,26 @@ export class HaController {
     if (!this.sql) return;
     this.transition("acquiring");
     const sql = this.sql;
-    const acquired = await sql.begin(async tx => {
-      const rows = await tx`
-        SELECT holder_id, generation, lease_expires_at
-        FROM uw_cp_leader WHERE domain_id = ${this.domain} FOR UPDATE
-      `;
-      const row = rows[0] as LeaderRow | undefined;
-      const generation = Number(row?.generation ?? 0);
-      if (row?.holder_id && row.lease_expires_at && new Date(row.lease_expires_at).getTime() > Date.now()) {
-        return null;
-      }
-      const next = generation + 1;
+    let acquired: number | null = null;
+    await sql.begin(async tx => {
+      // One conditional UPDATE is the whole election: whoever flips an
+      // expired-or-empty lease wins, and the expiry test runs on the DB
+      // clock under the row lock, so a host whose own clock is ahead cannot
+      // seize a lease that is still live (and a clock behind cannot stall
+      // takeover past a genuinely expired lease).
       const role = roleName(this.domain, this.instance);
-      await tx`
+      const rows = await tx`
         UPDATE uw_cp_leader
-        SET holder_id = ${this.instance}, role_name = ${role}, generation = ${next},
+        SET holder_id = ${this.instance}, role_name = ${role},
+            generation = generation + 1,
             lease_expires_at = clock_timestamp() + ${this.ttlMs} * interval '1 millisecond',
             updated_at = clock_timestamp()
         WHERE domain_id = ${this.domain}
+          AND (holder_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= clock_timestamp())
+        RETURNING generation
       `;
+      if (!rows.length) return;
+      const next = Number((rows[0] as { generation: string | number }).generation);
       await tx`
         UPDATE uw_cp_members SET epoch = ${next}
         WHERE domain_id = ${this.domain} AND instance_id = ${this.instance}
@@ -496,7 +497,7 @@ export class HaController {
         INSERT INTO uw_ha_events (domain_id, kind, instance_id, generation, detail)
         VALUES (${this.domain}, 'acquire', ${this.instance}, ${next}, ${`ttl_ms=${this.ttlMs}`})
       `;
-      return next;
+      acquired = next;
     });
     if (acquired == null) {
       this.transition("standby");
