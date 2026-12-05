@@ -5,7 +5,7 @@ import { nodePolicySchema, nodeSpecSchema } from "./node-protocol.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createServer as createHttpServer, type ServerResponse } from "node:http";
+import { createServer as createHttpServer } from "node:http";
 import { z } from "zod";
 import { openStore } from "./store.js";
 import { PgStore } from "./pstore.js";

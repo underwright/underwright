@@ -1,5 +1,5 @@
-import postgres from "postgres";
-import { PgStore } from "./pstore.js";
+import type postgres from "postgres";
+import { PgStore, pgClient } from "./pstore.js";
 
 export type HaState = "standby" | "acquiring" | "active" | "draining";
 
@@ -85,7 +85,7 @@ export interface MigrateOptions {
 export async function migrateHa(adminUrl: string, options: MigrateOptions): Promise<void> {
   const domain = checkName(options.domainId, "domain id");
   const instances = options.instanceIds.map(id => checkName(id, "instance id"));
-  const sql = postgres(adminUrl, { max: 3, onnotice: () => {} });
+  const sql = pgClient(adminUrl, { max: 3, onnotice: () => {} });
   try {
     await sql`SELECT pg_advisory_lock(hashtext(${`uw-ha:${domain}`}))`;
     const core = await PgStore.connect(adminUrl);
@@ -118,33 +118,56 @@ export async function migrateHa(adminUrl: string, options: MigrateOptions): Prom
         detail text,
         at timestamptz NOT NULL DEFAULT clock_timestamp()
       );
+      -- Fence by identity + lease, never by a per-connection GUC. Lakebase
+      -- blocks ALTER ROLE SET for custom GUCs and postgres.js has no
+      -- onconnect hook, so a pool that reconnects during promotion could stay
+      -- permanently fenced. current_user cannot be spoofed and the database
+      -- clock ends an ex-leader's writes even before it notices demotion.
       CREATE OR REPLACE FUNCTION uw_fenced_write() RETURNS trigger LANGUAGE plpgsql AS $fn$
       DECLARE
-        claim text := current_setting('uw.epoch', true);
-        dom text := current_setting('uw.domain', true);
-        gen bigint;
+        me uw_cp_members%ROWTYPE;
+        lead uw_cp_leader%ROWTYPE;
       BEGIN
-        SELECT generation INTO gen FROM uw_cp_leader WHERE domain_id = dom;
-        IF gen IS NULL THEN
-          RAISE EXCEPTION 'fenced: no leader for domain %', dom;
+        SELECT * INTO me FROM uw_cp_members WHERE role_name = current_user;
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'fenced: role % is not an HA member', current_user;
         END IF;
-        IF claim IS NULL OR claim !~ '^[0-9]+$' OR claim::bigint <> gen THEN
-          RAISE EXCEPTION 'fenced: epoch % != generation %', coalesce(claim, '<missing>'), gen;
+        SELECT * INTO lead FROM uw_cp_leader WHERE domain_id = me.domain_id;
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'fenced: no leader for domain %', me.domain_id;
+        END IF;
+        IF lead.holder_id IS DISTINCT FROM me.instance_id THEN
+          RAISE EXCEPTION 'fenced: % is not the leader (holder %)', current_user, coalesce(lead.holder_id, '<none>');
+        END IF;
+        IF me.epoch <> lead.generation THEN
+          RAISE EXCEPTION 'fenced: epoch % != generation %', me.epoch, lead.generation;
+        END IF;
+        IF lead.lease_expires_at IS NULL OR lead.lease_expires_at <= clock_timestamp() THEN
+          RAISE EXCEPTION 'fenced: leader lease expired at %', coalesce(lead.lease_expires_at::text, '<none>');
         END IF;
         RETURN NEW;
       END $fn$;
       CREATE OR REPLACE FUNCTION uw_fenced_delete() RETURNS trigger LANGUAGE plpgsql AS $fn$
       DECLARE
-        claim text := current_setting('uw.epoch', true);
-        dom text := current_setting('uw.domain', true);
-        gen bigint;
+        me uw_cp_members%ROWTYPE;
+        lead uw_cp_leader%ROWTYPE;
       BEGIN
-        SELECT generation INTO gen FROM uw_cp_leader WHERE domain_id = dom;
-        IF gen IS NULL THEN
-          RAISE EXCEPTION 'fenced: no leader for domain %', dom;
+        SELECT * INTO me FROM uw_cp_members WHERE role_name = current_user;
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'fenced: role % is not an HA member', current_user;
         END IF;
-        IF claim IS NULL OR claim !~ '^[0-9]+$' OR claim::bigint <> gen THEN
-          RAISE EXCEPTION 'fenced: epoch % != generation %', coalesce(claim, '<missing>'), gen;
+        SELECT * INTO lead FROM uw_cp_leader WHERE domain_id = me.domain_id;
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'fenced: no leader for domain %', me.domain_id;
+        END IF;
+        IF lead.holder_id IS DISTINCT FROM me.instance_id THEN
+          RAISE EXCEPTION 'fenced: % is not the leader (holder %)', current_user, coalesce(lead.holder_id, '<none>');
+        END IF;
+        IF me.epoch <> lead.generation THEN
+          RAISE EXCEPTION 'fenced: epoch % != generation %', me.epoch, lead.generation;
+        END IF;
+        IF lead.lease_expires_at IS NULL OR lead.lease_expires_at <= clock_timestamp() THEN
+          RAISE EXCEPTION 'fenced: leader lease expired at %', coalesce(lead.lease_expires_at::text, '<none>');
         END IF;
         RETURN OLD;
       END $fn$;
@@ -163,7 +186,6 @@ export async function migrateHa(adminUrl: string, options: MigrateOptions): Prom
         await sql.unsafe(`CREATE ROLE "${role}" LOGIN PASSWORD '${password}'`);
       }
       await sql.unsafe(`ALTER ROLE "${role}" WITH LOGIN PASSWORD '${password}'`);
-      await sql.unsafe(`ALTER ROLE "${role}" SET uw.domain = '${domain}'`);
       await sql.unsafe(`GRANT "${group}" TO "${role}"`);
       await sql.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO "${role}"`);
       await sql.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "${role}"`);
@@ -175,22 +197,56 @@ export async function migrateHa(adminUrl: string, options: MigrateOptions): Prom
         ON CONFLICT (domain_id, instance_id) DO NOTHING
       `;
     }
+    const adminRow = await sql`SELECT current_user AS name`;
+    const adminRole: string = adminRow[0].name;
+    const roles = instances.map(roleName);
+    const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
+    // The admin must be able to act as the group (so it keeps ALTER rights
+    // after ownership transfer) and as each member role (so it can set that
+    // role's default privileges without superuser).
+    await sql.unsafe(`GRANT ${ident(group)} TO ${ident(adminRole)}`);
+    for (const role of roles) if (role !== adminRole) await sql.unsafe(`GRANT ${ident(role)} TO ${ident(adminRole)}`);
+    // Trigger creation needs ownership; non-superuser admins otherwise fail
+    // "must be owner of table" on tables they do not own.
+    const owners = await sql<{ owner: string }[]>`
+      SELECT DISTINCT pg_get_userbyid(c.relowner) AS owner
+      FROM pg_class c
+      WHERE c.relkind IN ('r','p') AND c.relnamespace = current_schema()::regnamespace
+    `;
+    for (const { owner } of owners) {
+      if (owner === adminRole || owner === group || owner.startsWith('pg_')) continue;
+      await sql.unsafe(`GRANT ${ident(owner)} TO ${ident(adminRole)}`);
+    }
+    // Create triggers while the admin still controls the tables, then hand
+    // ownership to the group. Re-running is idempotent: triggers are dropped
+    // and recreated, ownership is already the group.
     await sql.unsafe(`
       DO $do$
-      DECLARE t record;
+      DECLARE
+        grp text := '${group}';
+        t record;
       BEGIN
-        FOR t IN SELECT tablename FROM pg_tables
-                 WHERE schemaname = current_schema() AND tablename NOT LIKE 'uw_%' LOOP
-          EXECUTE format('ALTER TABLE %I OWNER TO "${group}"', t.tablename);
-          EXECUTE format('DROP TRIGGER IF EXISTS uw_fence_write ON %I', t.tablename);
-          EXECUTE format('DROP TRIGGER IF EXISTS uw_fence_delete ON %I', t.tablename);
+        FOR t IN SELECT c.relname FROM pg_class c
+                 WHERE c.relkind IN ('r','p')
+                   AND c.relnamespace = current_schema()::regnamespace
+                   AND c.relname NOT LIKE 'uw\\_%' LOOP
+          EXECUTE format('DROP TRIGGER IF EXISTS uw_fence_write ON %I', t.relname);
+          EXECUTE format('DROP TRIGGER IF EXISTS uw_fence_delete ON %I', t.relname);
           EXECUTE format('CREATE TRIGGER uw_fence_write BEFORE INSERT OR UPDATE ON %I
-                          FOR EACH ROW EXECUTE FUNCTION uw_fenced_write()', t.tablename);
+                          FOR EACH ROW EXECUTE FUNCTION uw_fenced_write()', t.relname);
           EXECUTE format('CREATE TRIGGER uw_fence_delete BEFORE DELETE ON %I
-                          FOR EACH ROW EXECUTE FUNCTION uw_fenced_delete()', t.tablename);
+                          FOR EACH ROW EXECUTE FUNCTION uw_fenced_delete()', t.relname);
+          EXECUTE format('ALTER TABLE %I OWNER TO %I', t.relname, grp);
         END LOOP;
       END $do$;
     `);
+    // Tables created later by PgStore.connect DDL must stay visible to the
+    // standby and writable by the leader. Fence triggers are NOT automatic:
+    // re-run `ha init` after any migration that adds tables (docs/ha.md).
+    for (const role of new Set([group, adminRole, ...roles])) {
+      await sql.unsafe(`ALTER DEFAULT PRIVILEGES FOR ROLE ${ident(role)} IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${ident(group)}`);
+      await sql.unsafe(`ALTER DEFAULT PRIVILEGES FOR ROLE ${ident(role)} IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO ${ident(group)}`);
+    }
   } finally {
     await sql`SELECT pg_advisory_unlock(hashtext(${`uw-ha:${domain}`}))`;
     await sql.end();
@@ -245,7 +301,7 @@ export class HaController {
 
   async start(): Promise<void> {
     if (this.sql) return;
-    this.sql = postgres(this.adminUrl, { max: 3, onnotice: () => {} });
+    this.sql = pgClient(this.adminUrl, { max: 3, onnotice: () => {} });
     if (this.advertiseUrl) {
       await this.sql`
         INSERT INTO uw_cp_members (domain_id, instance_id, role_name, epoch, advertise_url)
@@ -395,7 +451,6 @@ export class HaController {
       }
       const next = generation + 1;
       const role = roleName(this.instance);
-      await tx.unsafe(`ALTER ROLE "${role}" SET uw.epoch = '${next}'`);
       await tx`
         UPDATE uw_cp_leader
         SET holder_id = ${this.instance}, role_name = ${role}, generation = ${next},

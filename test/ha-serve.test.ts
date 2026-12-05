@@ -1,0 +1,234 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { spawn } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import postgres from 'postgres';
+import { serveHa } from '../src/server.js';
+import { SqliteStore } from '../src/store.js';
+import { migrateHa, roleUrl, type HaReadiness } from '../src/ha.js';
+import { saveNodeCredential } from '../src/node-client.js';
+import { runNode, harmlessExecutor } from '../src/node-run.js';
+import { PgStore } from '../src/pstore.js';
+
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  for (const fn of cleanup.splice(0).reverse()) await fn();
+});
+
+const readiness = (over: Partial<HaReadiness>): HaReadiness => ({
+  ready: false, state: 'standby', domain_id: 'd', instance_id: 'b',
+  holder_id: 'a', generation: 3, epoch: 2, lease_expires_at: null,
+  reason: 'state=standby', leader_url: 'http://leader:8741',
+  members: ['http://leader:8741', 'http://b:8741'], ...over,
+});
+
+function stubController(r: HaReadiness) {
+  return { readiness: () => r, state: r.state, start: async () => {}, stop: async () => {} };
+}
+
+async function stubServe(r: HaReadiness, mutate?: (store: SqliteStore) => void, token?: string) {
+  const dir = mkdtempSync(join(tmpdir(), 'uw-ha-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new SqliteStore(join(dir, 'store.db'));
+  mutate?.(store);
+  cleanup.push(() => store.close());
+  const http = await serveHa({
+    domainId: 'd', instanceId: 'b', adminUrl: '', rolePassword: '',
+    host: '127.0.0.1', port: 0, advertiseUrl: 'http://b:8741', token,
+    store, controller: stubController(r) as any,
+  });
+  cleanup.push(async () => { await new Promise(res => http.close(res)); });
+  const port = (http.address() as { port: number }).port;
+  return `http://127.0.0.1:${port}`;
+}
+
+describe('serveHa readiness gate', () => {
+  it('standby: only /health and /ha/readiness respond; everything else is a retryable 503 with a leader hint', async () => {
+    const base = await stubServe(readiness({}));
+    const get = async (path: string) => fetch(base + path);
+    expect((await get('/health')).status).toBe(200);
+    const r = await get('/ha/readiness');
+    expect(r.status).toBe(503);
+    const body = await r.json() as HaReadiness;
+    expect(body.state).toBe('standby');
+    expect(body.leader_url).toBe('http://leader:8741');
+    for (const path of ['/mcp', '/nodes/v1/session', '/board', '/worker/mcp']) {
+      const res = await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      expect(res.status, path).toBe(503);
+      expect(res.headers.get('retry-after')).toBe('3');
+      expect(res.headers.get('x-underwright-leader')).toBe('http://leader:8741');
+      expect((await res.json() as any).leader_url).toBe('http://leader:8741');
+    }
+  });
+
+  it('active: readiness 200 and surfaces serve normally', async () => {
+    const base = await stubServe(readiness({ ready: true, state: 'active', instance_id: 'a', holder_id: 'a', generation: 3, epoch: 3, leader_url: 'http://a:8741', reason: null }));
+    const r = await fetch(base + '/ha/readiness');
+    expect(r.status).toBe(200);
+    expect(((await r.json()) as HaReadiness).ready).toBe(true);
+    // Dashboard GET is a real handler, not the gate.
+    const board = await fetch(base + '/board');
+    expect(board.status).toBe(200);
+    expect(await board.text()).toContain('Underwright');
+  });
+
+  it('maps fenced writes to a retryable 503 instead of a 500', async () => {
+    const base = await stubServe(
+      readiness({ ready: true, state: 'active', holder_id: 'a', instance_id: 'a', leader_url: null, members: [] }),
+      store => { store.createNodeEnrollment = async () => { throw new Error('fenced: epoch 2 != generation 3'); }; },
+      'drill-admin',
+    );
+    const res = await fetch(base + '/nodes/v1/enrollments', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 1, name: 'n', device_secret_hash: createHash('sha256').update('x').digest('hex'), platform: 'linux', arch: 'x64', insecure_transport: true }),
+    });
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBe('3');
+    expect((await res.json() as any).error).toBe('not leader');
+  });
+});
+
+// Process drill: two real `serve --http` HA processes over a scratch Postgres
+// database. Needs dist/ built and an admin-capable test database.
+const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL;
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+async function until(fn: () => Promise<boolean> | boolean, ms = 15000, label = 'condition') {
+  const t = Date.now();
+  while (!(await fn())) { if (Date.now() - t > ms) throw new Error(`timeout waiting for ${label}`); await sleep(120); }
+  return Date.now() - t;
+}
+const freePort = () => new Promise<number>((res, rej) => {
+  const s = createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as { port: number }).port; s.close(() => res(p)); });
+  s.on('error', rej);
+});
+
+describe.skipIf(!url)('ha process drill (postgres)', () => {
+  it('two-host failover: kill -9 leader, standby promotes and serves, node keeps heartbeating, ex-leader rejoins as standby', async () => {
+    const domain = 'procdrill';
+    const adminUrl = url!;
+    await migrateHa(adminUrl, { domainId: domain, instanceIds: ['a', 'b'], rolePassword: 'drillpw' });
+    const portA = await freePort();
+    const portB = await freePort();
+    const originA = `http://127.0.0.1:${portA}`;
+    const originB = `http://127.0.0.1:${portB}`;
+    const cli = new URL('../dist/cli.js', import.meta.url).pathname;
+    const workdir = mkdtempSync(join(tmpdir(), 'uw-ha-drill-'));
+    cleanup.push(() => rmSync(workdir, { recursive: true, force: true }));
+    const spawnMember = (instance: string, port: number, origin: string) => {
+      const child = spawn('node', [cli, 'serve', '--http', `127.0.0.1:${port}`], {
+        cwd: workdir,
+        env: {
+          ...process.env, DATABASE_URL: adminUrl,
+          UNDERWRIGHT_HA_DOMAIN: domain, UNDERWRIGHT_HA_INSTANCE: instance,
+          UNDERWRIGHT_HA_PASSWORD: 'drillpw', UNDERWRIGHT_HA_ADVERTISE_URL: origin,
+          UNDERWRIGHT_HA_TTL_MS: '2000', UNDERWRIGHT_HA_HEARTBEAT_MS: '300',
+          UNDERWRIGHT_TOKEN: 'drill-admin', UNDERWRIGHT_TELEMETRY: 'off',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      child.stderr?.on('data', d => process.stderr.write(`[ha-${instance}] ${d}`));
+      cleanup.push(async () => { child.kill('SIGKILL'); });
+      return child;
+    };
+
+    const ready = async (port: number) => {
+      try {
+        const res = await fetch(`http://127.0.0.1:${port}/ha/readiness`, { signal: AbortSignal.timeout(2000) });
+        return { status: res.status, body: await res.json() as HaReadiness };
+      } catch { return null; }
+    };
+
+    let a = spawnMember('a', portA, originA);
+    const b = spawnMember('b', portB, originB);
+    await until(async () => (await ready(portA))?.body.ready === true, 20000, 'a active');
+    await until(async () => { const r = await ready(portB); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'b standby');
+    const aReadiness = (await ready(portA))!.body;
+    expect(aReadiness.leader_url).toBe(originA);
+    const genA = aReadiness.generation;
+
+    // Enroll a real node through the leader, then run the daemon in-process.
+    // Credential carries both member origins — continuity without re-enrollment.
+    const secret = randomBytes(32).toString('hex');
+    const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+    const enroll = await fetch(originA + '/nodes/v1/enrollments', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ version: 1, name: 'drill-node', platform: 'linux', arch: 'x64', device_secret_hash: hash(secret), insecure_transport: true }),
+    }).then(r => r.json() as Promise<any>);
+    expect(enroll.id).toBeTruthy();
+    // Approve through the leader's fenced member-role connection.
+    const asLeader = await PgStore.connect(roleUrl(adminUrl, 'a', 'drillpw'));
+    cleanup.push(async () => { await asLeader.close(); });
+    const approved = await asLeader.approveNodeEnrollment(enroll.id, enroll.code, { allowed_task_types: ['run-script'], workspace_ids: [] }, 'drill');
+    expect(approved.node_id).toBeTruthy();
+    const exchanged = await fetch(originA + `/nodes/v1/enrollments/${enroll.id}/exchange`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ device_secret: secret }),
+    }).then(r => r.json() as Promise<any>);
+    expect(exchanged.token).toMatch(/^uw_node_/);
+    const nodeDir = mkdtempSync(join(tmpdir(), 'uw-ha-node-'));
+    cleanup.push(() => rmSync(nodeDir, { recursive: true, force: true }));
+    saveNodeCredential({
+      version: 1, url: originA, urls: [originA, originB], node_id: approved.node_id,
+      token: exchanged.token, expires_at: exchanged.expires_at, insecure_transport: true,
+    }, nodeDir);
+    const nodeAbort = new AbortController();
+    cleanup.push(async () => { nodeAbort.abort(); await sleep(50); });
+    const nodeDone = runNode({
+      dir: nodeDir, signal: nodeAbort.signal, executor: harmlessExecutor,
+      heartbeatMs: 250, capabilitiesMs: 800,
+    }).catch(e => e);
+    cleanup.push(async () => { await nodeDone; });
+
+    const admin = postgres(adminUrl, { max: 1, onnotice: () => {} });
+    cleanup.push(async () => { await admin.end(); });
+    const lastSeen = async () => {
+      const rows = await admin`SELECT last_seen_at FROM nodes WHERE id = ${approved.node_id}`;
+      return rows.length ? Date.parse(String(rows[0].last_seen_at)) : 0;
+    };
+    await until(async () => (await lastSeen()) > 0, 10000, 'node heartbeat on leader a');
+    const seenBefore = await lastSeen();
+
+    // === Failover drill: kill -9 the leader process (host/process death). ===
+    const killedAt = Date.now();
+    a.kill('SIGKILL');
+    const promotionMs = await until(async () => (await ready(portB))?.body.ready === true, 20000, 'b promotion');
+    expect(promotionMs).toBeLessThan(2000 /* ttl */ + 2 * 300 /* heartbeat */ + 1500 /* slack */);
+    const bReadiness = (await ready(portB))!.body;
+    expect(bReadiness.holder_id).toBe('b');
+    expect(bReadiness.generation).toBeGreaterThan(genA);
+    expect(bReadiness.leader_url).toBe(originB);
+
+    // The serving surface answers on the new leader — a real MCP call.
+    const mcp = await fetch(originB + '/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: 'Bearer drill-admin', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    expect(mcp.status).toBe(200);
+
+    // === Node continuity: the daemon must resume heartbeats on b without
+    // re-enrollment — HaClient rotates to the surviving origin. ===
+    await until(async () => (await lastSeen()) > seenBefore, 15000, 'node heartbeat after failover');
+
+    // === Rejoin: restart a — it must come up standby, never a second leader. ===
+    a = spawnMember('a', portA, originA);
+    await until(async () => { const r = await ready(portA); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'a rejoins as standby');
+    expect((await ready(portB))!.body.ready).toBe(true); // still sole leader
+
+    // === Evidence: strictly increasing generations, single audit stream. ===
+    const events = await admin`SELECT kind, instance_id, generation FROM uw_ha_events WHERE domain_id = ${domain} ORDER BY id`;
+    const acquires = events.filter(e => e.kind === 'acquire');
+    expect(acquires.map(e => e.instance_id)).toEqual(['a', 'b']);
+    const gens = acquires.map(e => Number(e.generation));
+    expect(gens).toEqual([...gens].sort((x, y) => x - y));
+    expect(new Set(gens).size).toBe(gens.length); // exactly one holder per generation
+
+    // Leader can move back: kill b, the rejoined a promotes again.
+    const genB = (await ready(portB))!.body.generation;
+    b.kill('SIGKILL');
+    await until(async () => (await ready(portA))?.body.ready === true, 20000, 'a promotes after rejoin');
+    expect((await ready(portA))!.body.generation).toBeGreaterThan(genB);
+  }, 90000);
+});

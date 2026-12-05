@@ -19,6 +19,7 @@ import { hostname } from "node:os";
 import { executeLeasedJob } from "./runner.js";
 import { openStore, serve, serveHttp, serveHa } from "./server.js";
 import { migrateHa } from "./ha.js";
+import { startProxy } from "./proxy.js";
 import { formatInitResult, initWorkspace } from "./init.js";
 import {
   syncIssues,
@@ -110,6 +111,24 @@ switch (cmd) {
     } else {
       await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs } });
     }
+    break;
+  }
+
+  case "proxy": {
+    // underwright proxy --listen 0.0.0.0:8740 \
+    //   --upstream alandennis=http://100.100.250.70:8741 --upstream yoga=http://127.0.0.1:8741
+    const listen = flag("listen") ?? "127.0.0.1:8740";
+    const upstreams = flagAll("upstream").map(pair => {
+      const at = pair.indexOf("=");
+      if (at <= 0) { console.error(`bad --upstream entry: ${pair} (want id=URL)`); process.exit(1); }
+      return { id: pair.slice(0, at), url: pair.slice(at + 1) };
+    });
+    if (!upstreams.length) { console.error("proxy requires at least one --upstream id=URL"); process.exit(1); }
+    const proxy = startProxy({ listen, upstreams });
+    await proxy.listen();
+    const shutdown = () => { void proxy.close().then(() => process.exit(0)); };
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
     break;
   }
 
