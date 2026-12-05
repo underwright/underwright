@@ -166,6 +166,9 @@ export const nodeInventorySchema = z.object({
   labels: z.array(z.string().max(64)).max(16).default([]),
   supported_operation_kinds: z.array(z.enum(NODE_OPERATION_KINDS)).max(NODE_OPERATION_KINDS.length).default([]),
   approved_workspace_ids: z.array(z.string().max(128)).max(32).default([]),
+  /** Script ids the daemon can actually execute locally (gh-380). Routing that
+   *  ignores this leases run-script work the node then refuses. */
+  approved_script_ids: z.array(z.string().max(128)).max(32).default([]),
   max_concurrency: z.number().int().min(1).max(NODE_MAX_CONCURRENCY).default(1),
   current_slots: z.number().int().min(0).max(NODE_MAX_CONCURRENCY).default(0),
   harnesses: z.array(nodeHarnessSchema).max(16).default([]),
@@ -289,7 +292,10 @@ export interface NodeCandidate {
 /** Shared policy+capability gate: may this node run spec?
  *  Mirrors the per-store nodePolicyAllows; kept here so both stores and the
  *  router apply one rule. Launch-agent additionally needs fresh capability
- *  observation plus an installed/auth-ready harness. */
+ *  observation plus an installed/auth-ready harness. A fresh inventory is also
+ *  authoritative about what the daemon can execute locally (gh-380): routing
+ *  never sends work outside its advertised workspaces/scripts. Empty lists mean
+ *  "not advertised" (older daemons), so they keep the previous behavior. */
 export function nodeSpecAllowed(
   policy: NodePolicy,
   spec: { kind: string; workspace_id?: string; payload?: Record<string, unknown> },
@@ -307,16 +313,30 @@ export function nodeSpecAllowed(
     } catch { return false; }
   }
   if (!policy.allowed_task_types.includes(spec.kind as NodePolicy["allowed_task_types"][number])) return false;
-  if (spec.workspace_id && !policy.workspace_ids.includes(spec.workspace_id)) return false;
+  // The executor runs in payload.workspace_id; the top-level field is optional
+  // (launch-agent) or advisory. Gate every declared workspace so a spec cannot
+  // smuggle an unapproved one past the check (gh-380 review).
+  const declared = [spec.workspace_id, spec.payload?.workspace_id]
+    .filter((w): w is string => typeof w === 'string' && w.length > 0);
+  if (declared.some(w => !policy.workspace_ids.includes(w))) return false;
   try {
     const capabilities = JSON.parse(capabilitiesJson || "{}");
+    const observed = observedAt ? Date.parse(isoTimestamp(observedAt) ?? '') : NaN;
+    const fresh = Number.isFinite(observed) && now - observed <= NODE_STALE_MS;
     if (spec.kind === 'launch-agent') {
       const harness = capabilities.harnesses?.find((h: any) => h.id === spec.payload?.harness);
-      const observed = observedAt ? Date.parse(isoTimestamp(observedAt) ?? '') : NaN;
-      if (!Number.isFinite(observed) || now - observed > NODE_STALE_MS || !harness?.installed || harness.auth_status !== 'ready' || smokeBlocks(harness) || !quotaAllows(harness.quota, now)) return false;
+      if (!fresh || !harness?.installed || harness.auth_status !== 'ready' || smokeBlocks(harness) || !quotaAllows(harness.quota, now)) return false;
     }
     const kinds = capabilities.supported_operation_kinds;
     if (Array.isArray(kinds) && kinds.length && !kinds.includes(spec.kind)) return false;
+    if (fresh) {
+      const workspaces = capabilities.approved_workspace_ids;
+      if (declared.length && Array.isArray(workspaces) && workspaces.length && declared.some(w => !workspaces.includes(w))) return false;
+      if (spec.kind === 'run-script') {
+        const scripts = capabilities.approved_script_ids;
+        if (Array.isArray(scripts) && scripts.length && !scripts.includes(spec.payload?.script)) return false;
+      }
+    }
   } catch { return false; }
   return true;
 }

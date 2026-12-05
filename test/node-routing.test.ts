@@ -54,6 +54,42 @@ describe('nodeSpecAllowed / selectNode', () => {
     expect(nodeSpecAllowed(policy(['run-script'], ['w1']) as any, runScript('w1'), JSON.stringify({ supported_operation_kinds: ['provision'] }))).toBe(false);
   });
 
+  it('honors fresh advertised workspace and script allowlists (gh-380)', () => {
+    const fresh = new Date().toISOString();
+    const p = policy(['run-script'], ['w1']) as any;
+    const caps = (extra: object) => JSON.stringify({ supported_operation_kinds: ['run-script'], ...extra });
+    expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_workspace_ids: ['w1'], approved_script_ids: ['smoke'] }), fresh)).toBe(true);
+    expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_workspace_ids: ['w2'] }), fresh)).toBe(false);
+    expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_script_ids: ['other'] }), fresh)).toBe(false);
+    // Executors run in payload.workspace_id even when the top-level field is absent
+    // or disagrees — both declarations are gated.
+    const payloadOnly = { version: 1 as const, kind: 'run-script' as const, payload: { workspace_id: 'w2', script: 'smoke' } };
+    expect(nodeSpecAllowed(p, payloadOnly, caps({ approved_workspace_ids: ['w1'] }), fresh)).toBe(false);
+    expect(nodeSpecAllowed(p, payloadOnly, caps({ approved_workspace_ids: ['w1', 'w2'] }), fresh)).toBe(false); // policy denies w2
+    const disagrees = { version: 1 as const, kind: 'run-script' as const, workspace_id: 'w1', payload: { workspace_id: 'w2', script: 'smoke' } };
+    expect(nodeSpecAllowed(p, disagrees, caps({ approved_workspace_ids: ['w1', 'w2'] }), fresh)).toBe(false);
+    // Both declared workspaces must be advertised, not just the top-level one.
+    const bothApproved = policy(['run-script'], ['w1', 'w2']) as any;
+    expect(nodeSpecAllowed(bothApproved, disagrees, caps({ approved_workspace_ids: ['w1'] }), fresh)).toBe(false);
+    expect(nodeSpecAllowed(bothApproved, disagrees, caps({ approved_workspace_ids: ['w1', 'w2'] }), fresh)).toBe(true);
+    // Empty/absent lists mean "not advertised" — older daemons keep working.
+    expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_workspace_ids: [], approved_script_ids: [] }), fresh)).toBe(true);
+    expect(nodeSpecAllowed(p, runScript('w1'), caps({}), fresh)).toBe(true);
+    // A stale observation is not authoritative about the node's local config.
+    expect(nodeSpecAllowed(p, runScript('w1'), caps({ approved_workspace_ids: ['w2'] }), new Date(Date.now() - 10 * 60_000).toISOString())).toBe(true);
+  });
+
+  it('never selects a node whose fresh inventory excludes the workspace', () => {
+    const fresh = new Date().toISOString();
+    const withCaps = (id: string, extra: object): NodeCandidate => ({
+      ...cand(id, policy(['run-script'], ['w1'])),
+      capabilities_observed_at: fresh,
+      capabilities_json: JSON.stringify({ supported_operation_kinds: ['run-script'], ...extra }),
+    });
+    expect(selectNode([withCaps('n1', { approved_workspace_ids: ['w2'] })], runScript('w1'), now)).toBeNull();
+    expect(selectNode([withCaps('n1', { approved_workspace_ids: ['w1'] })], runScript('w1'), now)).toBe('n1');
+  });
+
   it('returns null when nothing is eligible and picks the only fit', () => {
     expect(selectNode([cand('n1', policy(['provision'], ['w1']))], runScript('w1'), now)).toBeNull();
     expect(selectNode([
@@ -105,6 +141,23 @@ describe('submitNodeTask routing', () => {
     expect(ok.status).toBe('queued');
     const bad = await store.submitNodeTask({ target_node_id: denied, node_spec: runScript(), agent_id: 'admin' });
     expect(bad.error).toBeTruthy();
+  });
+
+  it('refuses work outside the node’s advertised inventory instead of leasing it (gh-380)', async () => {
+    const store = fixture();
+    const noWorkspace = await approvedNode(store, { name: 'no-ws', caps: {
+      supported_operation_kinds: ['run-script'], approved_workspace_ids: ['elsewhere'], approved_script_ids: ['smoke'],
+    } });
+    const noScript = await approvedNode(store, { name: 'no-script', caps: {
+      supported_operation_kinds: ['run-script'], approved_workspace_ids: ['underwright'], approved_script_ids: ['other'],
+    } });
+    const ws = await store.submitNodeTask({ target_node_id: noWorkspace, node_spec: runScript(), agent_id: 'admin' });
+    expect(ws.status_code).toBe(403);
+    const script = await store.submitNodeTask({ target_node_id: noScript, node_spec: runScript(), agent_id: 'admin' });
+    expect(script.status_code).toBe(403);
+    // Implicit routing refuses too — a leased job the node then rejects is the bug.
+    const routed = await store.submitNodeTask({ node_spec: runScript(), agent_id: 'admin' });
+    expect(routed.error).toMatch(/no capable node/);
   });
 });
 

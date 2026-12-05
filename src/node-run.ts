@@ -73,7 +73,7 @@ export function defaultInventoryProbe(): Record<string, unknown> {
   return {
     protocol_version: 1, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, os: platform(), arch: arch(),
     labels: [], supported_operation_kinds: ["run-script", "launch-agent", "provision", "install-harness"],
-    approved_workspace_ids: [], max_concurrency: 1, current_slots: 0,
+    approved_workspace_ids: [], approved_script_ids: [], max_concurrency: 1, current_slots: 0,
     harnesses: ["claude", "codex", "grok", "agy"].map((id) => ({
       id, version: "unknown", installed: false, auth_status: "unknown", quota: { state: "unknown" },
     })),
@@ -149,6 +149,9 @@ export async function runNode(opts: {
   signal.addEventListener("abort", onAbort);
   let session_id = "";
   let capabilities_version = 0;
+  // Set after an old control plane rejects approved_script_ids; the rest of
+  // the session advertises inventories it accepts.
+  let legacyInventory = false;
   // gh-91: N parallel worker loops. The jobs themselves already run as child
   // processes via the executor registry — the serial part was only the
   // poll/execute/finish bookkeeping, which is now per-slot.
@@ -231,20 +234,34 @@ export async function runNode(opts: {
           // Live numbers always win over whatever the probe advertises (gh-91).
           if (config) {
             probed.supported_operation_kinds = configSupportedKinds(config);
-            probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
+            // Both lists are capped by nodeInventorySchema; over-long configs
+            // truncate instead of rejecting the whole attestation.
+            probed.approved_workspace_ids = Object.keys(config.workspaces ?? {}).slice(0, 32);
+            probed.approved_script_ids = Object.keys(config.scripts ?? {}).slice(0, 32);
           }
           const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
-          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
+          const buildInventory = (legacy: boolean) => {
+            const inventory: any = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
+            if (legacy) {
+              delete inventory.approved_script_ids;
+              if (Array.isArray(inventory.harnesses)) inventory.harnesses = inventory.harnesses.map(({ smoke: _smoke, ...h }: any) => h);
+            }
+            return inventory;
+          };
           capabilities_version += 1;
+          let inventory = buildInventory(legacyInventory);
           let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
-          // gh-288 compat: servers predating the harness `smoke` field
-          // reject it (strict schema). attest already folded the smoke
-          // outcome into auth_status/quota, so re-send without it.
+          // gh-288/gh-380 compat: servers predating the harness `smoke` field or
+          // approved_script_ids reject them (strict schema). attest already
+          // folded the smoke outcome into auth_status/quota, so re-send without
+          // both and remember that for the rest of the session.
           const hs = (inventory as { harnesses?: Array<Record<string, unknown>> }).harnesses;
-          if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
+          if (result.status === 400 && !legacyInventory
+            && ((Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) || Object.hasOwn(inventory, "approved_script_ids"))) {
+            legacyInventory = true;
             capabilities_version += 1;
-            const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
-            result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+            inventory = buildInventory(true);
+            result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
           }
           if ([401, 409].includes(result.status)) sessionAbort.abort();
           // Surface silent attestation failures — a schema/policy rejection

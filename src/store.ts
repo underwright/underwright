@@ -6,7 +6,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
@@ -849,14 +849,17 @@ export class SqliteStore implements IStore {
     for (const [h, st] of this.observedBrokenHarnesses(nodeId)) observed.set(h, st);
     const capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
     // Per-(node,harness) backoff: dispatch-formed failures in the last 15 min
-    // (excluding gh-327 hook-decided outcomes) park that harness — attested quota/readiness can lie (out-of-credits,
-    // bad node-local config) and only execution reveals it.
-    const avoid = new Set(
-      (s.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-15 minutes')",
-        [nodeId],
-      ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
-    );
+    // (excluding gh-327 hook-decided outcomes) park that harness — attested
+    // quota/readiness can lie (out-of-credits, bad node-local config) and only
+    // execution reveals it. A local refusal ("denied: workspace … locally") is
+    // lasting: also park that workspace so dispatch stops re-forming work the
+    // node cannot run (gh-380).
+    const failures = s.nodeQuery(
+      "SELECT agent_id,result FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-15 minutes')",
+      [nodeId],
+    ) as Array<{ agent_id: string; result: string | null }>;
+    const avoid = new Set(failures.map(r => r.agent_id.split("@")[0]));
+    const denied = deniedLocalWorkspaces(failures.map(r => r.result));
     for (const task of candidates) {
       meta.considered++;
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
@@ -888,6 +891,7 @@ export class SqliteStore implements IStore {
       }, matchDispatch, routing, Date.parse(now), avoid);
       if ("skip" in result) { skip(result.skip); continue; }
       const m = result.match;
+      if (m.workspace && denied.has(m.workspace)) { skip("workspace_denied"); continue; }
       // A task claimed to one of this node's agents must run AS that agent —
       // the worker's claim_task only renews its own claim, so a different
       // harness would be denied and burn the attempt.

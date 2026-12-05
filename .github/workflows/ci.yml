@@ -15,6 +15,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm run scan:secrets
+      - run: npm run validate:routing
       - run: npm run depcruise
       - run: npm run test:coverage
       - name: Upload coverage artifact
