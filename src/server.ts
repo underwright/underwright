@@ -446,7 +446,11 @@ async function serveHttpStore(store: IStore, host: string, port: number, token: 
         return;
       }
       if (req.url === "/ha/readiness") {
-        res.writeHead(503, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(ready));
+        const headers: Record<string, string> = {
+          "content-type": "application/json", "cache-control": "no-store", "retry-after": "3",
+        };
+        if (ready.leader_url) headers["x-underwright-leader"] = ready.leader_url;
+        res.writeHead(503, headers).end(JSON.stringify(ready));
         return;
       }
       gatedReply(res, ready);

@@ -52,6 +52,8 @@ describe('serveHa readiness gate', () => {
     expect((await get('/health')).status).toBe(200);
     const r = await get('/ha/readiness');
     expect(r.status).toBe(503);
+    expect(r.headers.get('retry-after')).toBe('3');
+    expect(r.headers.get('x-underwright-leader')).toBe('http://leader:8741');
     const body = await r.json() as HaReadiness;
     expect(body.state).toBe('standby');
     expect(body.leader_url).toBe('http://leader:8741');
