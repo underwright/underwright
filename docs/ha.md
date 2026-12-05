@@ -11,8 +11,8 @@ Design properties (gh-266, #223, #271):
 
 - **One writer.** The winner increments `generation` in the same transaction
   that begins serving. Serving connections run as a per-instance
-  `uw_cp_<instance>` role; `uw_fence_write`/`uw_fence_delete` triggers on
-  every domain table resolve that role back to its member row
+  `uw_cp_<domain>_<instance>` role; `uw_fence_write`/`uw_fence_delete`
+  triggers on every domain table resolve that role back to its member row
   (`role_name = current_user`) and verify the row still holds the lease —
   same domain, same instance, same epoch as the live generation, and
   `lease_expires_at` ahead of the database clock. A partitioned or demoted
@@ -40,7 +40,7 @@ Design properties (gh-266, #223, #271):
    admin conn │ election     │ admin conn │ election
    role conn  │ fence check  │ role conn  │ fence check
         ┌─────┴─────┐  ┌─────┴─────┐
-        │ host A    │  │ host B    │      member roles: uw_cp_a, uw_cp_b
+        │ host A    │  │ host B    │      roles: uw_cp_prod_a, uw_cp_prod_b
         │ serve     │  │ serve     │      one shared password per domain
         │ leader ✓  │  │ standby   │
         └─────▲─────┘  └─────▲─────┘
@@ -74,7 +74,8 @@ underwright ha init --domain prod \
 
 This creates `uw_cp_leader` / `uw_cp_members` / `uw_ha_events`, the
 `uw_cp_<domain>_group` owner role, per-instance login roles
-(`uw_cp_a`, `uw_cp_b`) with the shared password, and the fencing functions
+(`uw_cp_<domain>_<instance>`, e.g. `uw_cp_prod_a`) with the shared password,
+and the fencing functions
 and triggers on all non-`uw_%` tables. It also grants the connecting admin
 role the group and member roles, hands every domain table to the group, and
 sets default privileges so tables created later stay visible to the standby
@@ -117,7 +118,8 @@ underwright serve --http 0.0.0.0:8741
 `--ha-ttl-ms` / `--ha-heartbeat-ms` tune the lease.)
 
 `DATABASE_URL` stays the **admin** connection — election and migrations only.
-The serving store connects as this instance's `uw_cp_<instance>` role, so the
+The serving store connects as this instance's `uw_cp_<domain>_<instance>`
+role, so the
 triggers fence it automatically when it loses leadership. Member roles share
 `UNDERWRIGHT_HA_PASSWORD`; keep it distinct from the admin credential.
 

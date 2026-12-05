@@ -620,7 +620,7 @@ export interface ServeHaOptions {
   instanceId: string;
   /** Admin/superuser Postgres URL — used only for leader election. */
   adminUrl: string;
-  /** Shared password of the per-instance uw_cp_* serving roles. */
+  /** Shared password of the per-instance uw_cp_<domain>_<instance> serving roles. */
   rolePassword: string;
   host: string;
   port: number;
@@ -640,14 +640,14 @@ export interface ServeHaOptions {
 
 /** gh-266 — HA control plane (Pro topology): fenced active/passive over the
  *  shared Postgres store. Election runs through HaController; the serving
- *  store connects as this instance's uw_cp_<instance> role so the fencing
+ *  store connects as this instance's uw_cp_<domain>_<instance> role so the fencing
  *  triggers reject writes the moment this instance is no longer the leader.
  *  The lease sweeper runs only while active; /ha/readiness reports election
  *  state (503 while standby) and advertises the leader's URL for client
  *  failover. */
 export async function serveHa(opts: ServeHaOptions) {
   if (!opts.advertiseUrl) opts = { ...opts, advertiseUrl: `http://${opts.host}:${opts.port}` };
-  const store = opts.store ?? await PgStore.connect(roleUrl(opts.adminUrl, opts.instanceId, opts.rolePassword));
+  const store = opts.store ?? await PgStore.connect(roleUrl(opts.adminUrl, opts.domainId, opts.instanceId, opts.rolePassword));
   const deps = opts.deps ?? {};
   let stopLoops: (() => Promise<void>) | null = null;
   const controller = opts.controller ?? new HaController({

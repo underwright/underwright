@@ -141,9 +141,11 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
       } catch { return null; }
     };
 
+    // Deploy order: the primary must hold the lease before the standby starts,
+    // otherwise the standby can legitimately win the first election.
     let a = spawnMember('a', portA, originA);
-    const b = spawnMember('b', portB, originB);
     await until(async () => (await ready(portA))?.body.ready === true, 20000, 'a active');
+    const b = spawnMember('b', portB, originB);
     await until(async () => { const r = await ready(portB); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'b standby');
     const aReadiness = (await ready(portA))!.body;
     expect(aReadiness.leader_url).toBe(originA);
@@ -159,7 +161,7 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
     }).then(r => r.json() as Promise<any>);
     expect(enroll.id).toBeTruthy();
     // Approve through the leader's fenced member-role connection.
-    const asLeader = await PgStore.connect(roleUrl(adminUrl, 'a', 'drillpw'));
+    const asLeader = await PgStore.connect(roleUrl(adminUrl, domain, 'a', 'drillpw'));
     cleanup.push(async () => { await asLeader.close(); });
     const approved = await asLeader.approveNodeEnrollment(enroll.id, enroll.code, { allowed_task_types: ['run-script'], workspace_ids: [] }, 'drill');
     expect(approved.node_id).toBeTruthy();

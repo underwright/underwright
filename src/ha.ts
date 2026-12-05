@@ -54,13 +54,16 @@ function checkName(value: string, label: string): string {
   return value;
 }
 
-export function roleName(instanceId: string): string {
-  return `uw_cp_${checkName(instanceId, "instance id").toLowerCase().replace(/[^a-z0-9_]/g, "_")}`;
+// The fence resolves a member from current_user alone, so the role must be
+// unique across domains sharing one database: uw_cp_<domain>_<instance>.
+export function roleName(domainId: string, instanceId: string): string {
+  const slug = (value: string, label: string) => checkName(value, label).toLowerCase().replace(/[^a-z0-9_]/g, "_");
+  return `uw_cp_${slug(domainId, "domain id")}_${slug(instanceId, "instance id")}`;
 }
 
-export function roleUrl(adminUrl: string, instanceId: string, password: string): string {
+export function roleUrl(adminUrl: string, domainId: string, instanceId: string, password: string): string {
   const url = new URL(adminUrl);
-  url.username = roleName(instanceId);
+  url.username = roleName(domainId, instanceId);
   url.password = password;
   return url.toString();
 }
@@ -179,7 +182,7 @@ export async function migrateHa(adminUrl: string, options: MigrateOptions): Prom
     const groupExists = await sql`SELECT 1 FROM pg_roles WHERE rolname = ${group}`;
     if (groupExists.length === 0) await sql.unsafe(`CREATE ROLE "${group}"`);
     for (const id of instances) {
-      const role = roleName(id);
+      const role = roleName(domain, id);
       const password = options.rolePassword.replace(/'/g, "''");
       const existing = await sql`SELECT 1 FROM pg_roles WHERE rolname = ${role}`;
       if (existing.length === 0) {
@@ -199,7 +202,7 @@ export async function migrateHa(adminUrl: string, options: MigrateOptions): Prom
     }
     const adminRow = await sql`SELECT current_user AS name`;
     const adminRole: string = adminRow[0].name;
-    const roles = instances.map(roleName);
+    const roles = instances.map(id => roleName(domain, id));
     const ident = (name: string) => `"${name.replace(/"/g, '""')}"`;
     // The admin must be able to act as the group (so it keeps ALTER rights
     // after ownership transfer) and as each member role (so it can set that
@@ -286,7 +289,8 @@ export class HaController {
     this.advertiseUrl = config.advertiseUrl;
     this.ttlMs = config.ttlMs ?? 30_000;
     this.heartbeatMs = config.heartbeatMs ?? 5_000;
-    this.marginMs = config.admissionMarginMs ?? 5_000;
+    // Default must scale with short test TTLs; 30s prod TTL keeps 5s.
+    this.marginMs = config.admissionMarginMs ?? Math.min(5_000, Math.floor(this.ttlMs / 4));
     if (this.marginMs >= this.ttlMs) throw new Error("admission margin must be shorter than ttl");
     this.onStateChange = config.onStateChange;
   }
@@ -305,7 +309,7 @@ export class HaController {
     if (this.advertiseUrl) {
       await this.sql`
         INSERT INTO uw_cp_members (domain_id, instance_id, role_name, epoch, advertise_url)
-        VALUES (${this.domain}, ${this.instance}, ${roleName(this.instance)}, 0, ${this.advertiseUrl})
+        VALUES (${this.domain}, ${this.instance}, ${roleName(this.domain, this.instance)}, 0, ${this.advertiseUrl})
         ON CONFLICT (domain_id, instance_id) DO UPDATE SET advertise_url = EXCLUDED.advertise_url
       `;
     }
@@ -450,7 +454,7 @@ export class HaController {
         return null;
       }
       const next = generation + 1;
-      const role = roleName(this.instance);
+      const role = roleName(this.domain, this.instance);
       await tx`
         UPDATE uw_cp_leader
         SET holder_id = ${this.instance}, role_name = ${role}, generation = ${next},
@@ -462,10 +466,15 @@ export class HaController {
         UPDATE uw_cp_members SET epoch = ${next}
         WHERE domain_id = ${this.domain} AND instance_id = ${this.instance}
       `;
+      // Drop the other members' serving connections so an ex-leader cannot
+      // finish a transaction. Never terminate our own role: those connections
+      // are valid the moment this transaction commits.
       await tx`
         SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-        WHERE usename IN (SELECT role_name FROM uw_cp_members WHERE domain_id = ${this.domain})
-          AND pid <> pg_backend_pid()
+        WHERE usename IN (
+          SELECT role_name FROM uw_cp_members
+          WHERE domain_id = ${this.domain} AND instance_id <> ${this.instance}
+        ) AND pid <> pg_backend_pid()
       `;
       await tx`
         INSERT INTO uw_ha_events (domain_id, kind, instance_id, generation, detail)

@@ -11,9 +11,11 @@ describe('ha fencing helpers', () => {
     expect(epochOf('x')).toBeNull();
   });
   it('derives safe role names and urls', () => {
-    expect(roleName('A-1')).toBe('uw_cp_a_1');
-    expect(() => roleName("a'; drop")).toThrow();
-    expect(roleUrl('postgres://admin:x@h:5432/db', 'a', 'pw')).toContain('uw_cp_a:pw@');
+    expect(roleName('prod', 'A-1')).toBe('uw_cp_prod_a_1');
+    expect(roleName('prod', 'a')).not.toBe(roleName('stage', 'a'));
+    expect(() => roleName('prod', "a'; drop")).toThrow();
+    expect(() => roleName("p'; drop", 'a')).toThrow();
+    expect(roleUrl('postgres://admin:x@h:5432/db', 'prod', 'a', 'pw')).toContain('uw_cp_prod_a:pw@');
   });
 });
 
@@ -26,7 +28,7 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
   const domain = 'drill';
   const cfg = (id: string) => ({ domainId: domain, instanceId: id, adminUrl: url!, ttlMs: 2000, heartbeatMs: 300, admissionMarginMs: 300 });
   async function writeAs(id: string) {
-    const sql = postgres(roleUrl(url!, id, 'drillpw'), { max: 1, onnotice: () => {} });
+    const sql = postgres(roleUrl(url!, domain, id, 'drillpw'), { max: 1, onnotice: () => {} });
     try { await sql`INSERT INTO tasks (id, title, status, priority, created_by) VALUES (${'t-' + id + '-' + Date.now()}, 'x', 'open', 2, ${id})`; return 'ok'; }
     catch (e: any) { return String(e.message); } finally { await sql.end(); }
   }
@@ -42,7 +44,7 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
     await b.start();
     expect(b.state).toBe('standby');
     preId = 'pre-' + Date.now();
-    const asA = postgres(roleUrl(url!, 'a', 'drillpw'), { max: 1, onnotice: () => {} });
+    const asA = postgres(roleUrl(url!, domain, 'a', 'drillpw'), { max: 1, onnotice: () => {} });
     await asA`INSERT INTO tasks (id, title, status, priority, created_by) VALUES (${preId}, 'pre-failover', 'open', 2, 'a')`;
     // paused leader: A keeps a live session open across the failover
     await asA`SELECT 1`;
@@ -90,10 +92,14 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
       expect(leader[0].holder_id).toBe('b');
       expect(Number(leader[0].generation)).toBe(gens[gens.length - 1]);
       expect(ev[ev.length - 1].instance_id).toBe('b');
-      // Identity alone is not authority: holder b with lapsed lease is fenced.
-      await sql`UPDATE uw_cp_leader SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE domain_id = ${domain}`;
-      expect(await writeAs('b')).toMatch(/lease expired/);
     } finally { await sql.end(); }
-    await a2.stop(); await b.stop();
+    await a2.stop(); await b.stop(false);
+    // Identity alone is not authority: holder b with a lapsed lease is fenced.
+    // b stops without release, so the row still names it and no renewer runs.
+    const stale = admin();
+    try {
+      await stale`UPDATE uw_cp_leader SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE domain_id = ${domain}`;
+    } finally { await stale.end(); }
+    expect(await writeAs('b')).toMatch(/lease expired/);
   }, 60000);
 });
