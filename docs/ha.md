@@ -129,7 +129,7 @@ nothing in the unit differs between leader and standby:
 
 ```bash
 underwright service install serve --name underwright-standby \
-  --http 0.0.0.0:8741 --env-file /etc/underwright/standby.env
+  --http 0.0.0.0:8741 --environment-file /etc/underwright/standby.env
 ```
 
 `DATABASE_URL` stays the **admin** connection — election and migrations only.

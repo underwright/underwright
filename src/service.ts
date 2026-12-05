@@ -23,7 +23,7 @@ export interface ServiceOptions {
   name?: string;          // unit name (default underwright[-node|-run])
   system?: boolean;       // install into /etc/systemd/system instead of the user manager
   runAs?: string;         // system units only: User=/Group= to run as
-  envFile?: string;       // EnvironmentFile path for secrets (UNDERWRIGHT_TOKEN, ...)
+  envFile?: string;       // --environment-file path for secrets (UNDERWRIGHT_TOKEN, ...)
   environment?: Record<string, string>; // Environment= lines, e.g. UNDERWRIGHT_DB
   entrypoint?: string;    // path to cli.js (runner uses the sibling uw-runner.js)
   cwd?: string;           // WorkingDirectory (default process.cwd())

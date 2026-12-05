@@ -306,12 +306,12 @@ switch (cmd) {
   case "service": {
     // underwright service install [serve|node|run|runner|proxy] [--http H:P] [--config FILE]
     //   [--url URL] [--host NAME] [--agent-id ID] [--listen H:P] [--upstream id=URL]...
-    //   [--name N] [--system] [--run-as USER] [--env-file PATH] [--no-start]
+    //   [--name N] [--system] [--run-as USER] [--environment-file PATH] [--no-start]
     // underwright service status|uninstall|print [target] [--name N] [--system]
     const sub = args[0];
     const target = (args[1] && !args[1].startsWith("--") ? args[1] : "serve") as ServiceTarget;
     if (!["install", "uninstall", "status", "print"].includes(sub ?? "") || !["serve", "node", "run", "runner", "proxy"].includes(target)) {
-      console.error("usage: underwright service install [serve|node|run|runner|proxy] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--listen H:P] [--upstream id=URL]... [--name N] [--system] [--run-as USER] [--env-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner|proxy] [--name N] [--system]");
+      console.error("usage: underwright service install [serve|node|run|runner|proxy] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--listen H:P] [--upstream id=URL]... [--name N] [--system] [--run-as USER] [--environment-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner|proxy] [--name N] [--system]");
       process.exit(1);
     }
     const report = (r: ServiceResult) => {
@@ -326,6 +326,9 @@ switch (cmd) {
       else {
         const config = flag("config");
         const entrypoint = flag("entrypoint");
+        // Node itself parses --env-file (and --env-file=...) even after the
+        // script path, so the CLI flag cannot use that name.
+        const envFile = flag("environment-file") ?? flag("env-file");
         if (target === "node" && config && !existsSync(config)) throw new Error(`node config not found: ${config}`);
         if (entrypoint && !existsSync(entrypoint)) throw new Error(`entrypoint not found: ${entrypoint}`);
         const opts: ServiceOptions = {
@@ -342,10 +345,12 @@ switch (cmd) {
           host: flag("host"),
           agentId: flag("agent-id"),
           runAs: flag("run-as"),
-          envFile: flag("env-file"),
+          envFile,
           entrypoint,
           start: !args.includes("--no-start"),
-          environment: target === "node" || target === "runner" || target === "proxy" ? undefined : { UNDERWRIGHT_DB: resolve(dbPath) },
+          // An explicit env file owns the whole environment; the default
+          // SQLite path would otherwise lurk beside DATABASE_URL.
+          environment: target === "node" || target === "runner" || target === "proxy" || envFile ? undefined : { UNDERWRIGHT_DB: resolve(dbPath) },
         };
         if (sub === "print") process.stdout.write(renderUnit(opts));
         else report(installService(opts));
