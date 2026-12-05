@@ -218,15 +218,15 @@ export class PgStore implements IStore {
       const code = nodeSecret().slice(0, 16).toUpperCase();
       const expires = nodeExpiry(600);
       const { device_secret_hash, ...metadata } = parsed.data;
-      await s.nodeQuery(`INSERT INTO node_enrollments(id,code_hash,device_secret_hash,metadata_json,status,expires_at)
-        VALUES (?,?,?,?,'pending',?)`, [id, nodeHash(code), device_secret_hash, JSON.stringify(metadata), expires]);
+      await s.nodeQuery(`INSERT INTO node_enrollments(id,code_hash,device_secret_hash,metadata_json,status,created_at,expires_at)
+        VALUES (?,?,?,?,'pending',?,?)`, [id, nodeHash(code), device_secret_hash, JSON.stringify(metadata), now, expires]);
       await s.nodeAudit(id, 'enrollment_created');
       return { id, code, expires_at: expires, retry_after: 3 };
     });
   }
 
   async listNodeEnrollments(): Promise<any[]> {
-    return this.nodeQuery(`SELECT id,metadata_json,status,expires_at,approved_by,approved_at,node_id,redeemed_at
+    return this.nodeQuery(`SELECT id,metadata_json,status,created_at,expires_at,approved_by,approved_at,node_id,redeemed_at
       FROM node_enrollments ORDER BY expires_at DESC LIMIT 100`);
   }
 
@@ -1286,6 +1286,7 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS active_job_ids TEXT`;
+    await sql`ALTER TABLE node_enrollments ADD COLUMN IF NOT EXISTS created_at TEXT`;
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
