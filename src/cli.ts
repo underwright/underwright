@@ -304,14 +304,14 @@ switch (cmd) {
   }
 
   case "service": {
-    // underwright service install [serve|node|run|runner] [--http H:P] [--config FILE]
-    //   [--url URL] [--host NAME] [--agent-id ID]
+    // underwright service install [serve|node|run|runner|proxy] [--http H:P] [--config FILE]
+    //   [--url URL] [--host NAME] [--agent-id ID] [--listen H:P] [--upstream id=URL]...
     //   [--name N] [--system] [--run-as USER] [--env-file PATH] [--no-start]
     // underwright service status|uninstall|print [target] [--name N] [--system]
     const sub = args[0];
     const target = (args[1] && !args[1].startsWith("--") ? args[1] : "serve") as ServiceTarget;
-    if (!["install", "uninstall", "status", "print"].includes(sub ?? "") || !["serve", "node", "run", "runner"].includes(target)) {
-      console.error("usage: underwright service install [serve|node|run|runner] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--name N] [--system] [--run-as USER] [--env-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner] [--name N] [--system]");
+    if (!["install", "uninstall", "status", "print"].includes(sub ?? "") || !["serve", "node", "run", "runner", "proxy"].includes(target)) {
+      console.error("usage: underwright service install [serve|node|run|runner|proxy] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--listen H:P] [--upstream id=URL]... [--name N] [--system] [--run-as USER] [--env-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner|proxy] [--name N] [--system]");
       process.exit(1);
     }
     const report = (r: ServiceResult) => {
@@ -331,6 +331,12 @@ switch (cmd) {
         const opts: ServiceOptions = {
           ...base,
           http: flag("http"),
+          listen: flag("listen"),
+          upstreams: flagAll("upstream").map(pair => {
+            const eq = pair.indexOf("=");
+            if (eq <= 0) throw new Error(`bad --upstream entry "${pair}" (want id=URL)`);
+            return { id: pair.slice(0, eq), url: pair.slice(eq + 1) };
+          }),
           config: config ? resolve(config) : undefined,
           url: flag("url"),
           host: flag("host"),
@@ -339,7 +345,7 @@ switch (cmd) {
           envFile: flag("env-file"),
           entrypoint,
           start: !args.includes("--no-start"),
-          environment: target === "node" || target === "runner" ? undefined : { UNDERWRIGHT_DB: resolve(dbPath) },
+          environment: target === "node" || target === "runner" || target === "proxy" ? undefined : { UNDERWRIGHT_DB: resolve(dbPath) },
         };
         if (sub === "print") process.stdout.write(renderUnit(opts));
         else report(installService(opts));
@@ -524,8 +530,9 @@ Usage:
   underwright node config        Manage node-executors.json: validate|init|set|add|remove|attest [--smoke]|set-auth
                                  [--config FILE] (default ~/.config/underwright/node-executors.json).
   underwright service install    Install a systemd unit for autostart on reboot:
-                                 [serve|node|run|runner] [--http H:P] [--config FILE]
-                                 [--url URL] [--system] [--no-start].
+                                 [serve|node|run|runner|proxy] [--http H:P] [--config FILE]
+                                 [--url URL] [--listen H:P] [--upstream id=URL]...
+                                 [--system] [--no-start].
                                  status/uninstall/print too.
   underwright board              Print the task board.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].

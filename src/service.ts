@@ -9,11 +9,13 @@ import { homedir, platform, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export type ServiceTarget = 'serve' | 'node' | 'run' | 'runner';
+export type ServiceTarget = 'serve' | 'node' | 'run' | 'runner' | 'proxy';
 
 export interface ServiceOptions {
   target: ServiceTarget;
   http?: string;          // serve --http bind address (default 127.0.0.1:8741)
+  listen?: string;        // proxy --listen bind address (default 127.0.0.1:8740)
+  upstreams?: ProxyUpstreamSpec[]; // proxy: repeatable --upstream id=URL
   config?: string;        // node: --config path (required for target 'node')
   url?: string;           // runner: control-plane MCP URL
   host?: string;          // runner: --host NAME (default machine hostname)
@@ -26,6 +28,11 @@ export interface ServiceOptions {
   entrypoint?: string;    // path to cli.js (runner uses the sibling uw-runner.js)
   cwd?: string;           // WorkingDirectory (default process.cwd())
   start?: boolean;        // start the unit after enabling (default true)
+}
+
+export interface ProxyUpstreamSpec {
+  id: string;
+  url: string;
 }
 
 export interface ServiceDeps {
@@ -68,6 +75,17 @@ function execLine(opts: ServiceOptions) {
     return `${node} ${cli} node run --config ${systemdQuote(opts.config)}`;
   }
   if (opts.target === 'run') return `${node} ${cli} run`;
+  if (opts.target === 'proxy') {
+    const upstreams = opts.upstreams ?? [];
+    if (!upstreams.length) throw new Error('service install proxy requires at least one --upstream id=URL');
+    const pairs = upstreams
+      .map(u => {
+        if (!/^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,63}$/.test(u.id)) throw new Error(`invalid --upstream id "${u.id}"`);
+        return `--upstream ${systemdQuote(`${u.id}=${u.url}`)}`;
+      })
+      .join(' ');
+    return `${node} ${cli} proxy --listen ${systemdQuote(opts.listen ?? '127.0.0.1:8740')} ${pairs}`;
+  }
   if (opts.target === 'runner') {
     const url = opts.url ?? process.env.UNDERWRIGHT_URL;
     if (!url) throw new Error('service install runner requires --url URL or UNDERWRIGHT_URL');
@@ -91,7 +109,7 @@ export function renderUnit(opts: ServiceOptions): string {
   const name = validateServiceName(opts.name ?? defaultServiceName(opts.target));
   const lines: string[] = [
     '[Unit]',
-    `Description=Underwright ${{ serve: 'MCP control plane', node: 'node agent daemon', run: 'local job runner', runner: 'fleet job runner' }[opts.target]} (${name})`,
+    `Description=Underwright ${{ serve: 'MCP control plane', node: 'node agent daemon', run: 'local job runner', runner: 'fleet job runner', proxy: 'leader-aware proxy' }[opts.target]} (${name})`,
     'Documentation=https://github.com/underwright/underwright',
     'After=network-online.target',
     'Wants=network-online.target',
@@ -113,7 +131,7 @@ export function renderUnit(opts: ServiceOptions): string {
   );
   if (opts.target === 'node') lines.push('KillMode=control-group', 'TimeoutStopSec=10');
   else lines.push(`TimeoutStopSec=${opts.target === 'run' ? 30 : 15}`);
-  if (opts.system && opts.target === 'serve') {
+  if (opts.system && (opts.target === 'serve' || opts.target === 'proxy')) {
     lines.push(
       'NoNewPrivileges=true',
       'PrivateTmp=true',

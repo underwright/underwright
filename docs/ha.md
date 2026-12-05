@@ -123,6 +123,15 @@ underwright serve --http 0.0.0.0:8741
 (or flags: `--ha-domain prod --ha-instance a --ha-advertise URL`;
 `--ha-ttl-ms` / `--ha-heartbeat-ms` tune the lease.)
 
+For autostart, put the same variables in the unit's env file and install a
+`serve` unit under its own name — `ha init` keeps the two hosts identical, so
+nothing in the unit differs between leader and standby:
+
+```bash
+underwright service install serve --name underwright-standby \
+  --http 0.0.0.0:8741 --env-file /etc/underwright/standby.env
+```
+
 `DATABASE_URL` stays the **admin** connection — election and migrations only.
 The serving store connects as this instance's `uw_cp_<domain>_<instance>`
 role, so the
@@ -145,6 +154,16 @@ triggers fence it automatically when it loses leadership. Member roles share
 
   ```bash
   underwright proxy --listen 0.0.0.0:8740 \
+    --upstream a=https://cp-a.example:8741 \
+    --upstream b=https://cp-b.example:8741
+  ```
+
+  To run it as a unit on the proxy host (yoga, `--system` if it should
+  start before login; drop `--system` for a user unit on the leader host):
+
+  ```bash
+  underwright service install proxy --system --run-as underwright \
+    --listen 0.0.0.0:8740 \
     --upstream a=https://cp-a.example:8741 \
     --upstream b=https://cp-b.example:8741
   ```
