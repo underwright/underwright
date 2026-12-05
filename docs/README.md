@@ -17,6 +17,7 @@ of "looks done to me."
 - [Node executors](node-executors.md)
 - [Multi-harness](multi-harness.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
+- [Control-plane HA](ha.md)
 - [GitHub webhook](webhook.md)
 - [Glossary](glossary.md)
 - [Engineering standards](engineering-standards.md)
