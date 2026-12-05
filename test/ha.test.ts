@@ -326,4 +326,34 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
       } finally { await cleanup.end(); }
     }
   }, 60000);
+
+  it('rollback drill: dropping the fence triggers lets a non-member writer commit again', async () => {
+    // docs/ha.md rollback step 2, rehearsed: the documented DO block drops
+    // both triggers from every non-uw table, after which a connection that
+    // is not in uw_cp_members writes normally (the pre-HA single writer).
+    const domain = `rb${Date.now().toString(36)}`;
+    await migrateHa(url!, { domainId: domain, instanceIds: ['a'], rolePassword: 'drillpw' });
+    const id = 'rb-' + Date.now();
+    const admin = postgres(url!, { max: 1, onnotice: () => {} });
+    const insert = () =>
+      admin`INSERT INTO tasks (id, title, status, priority, created_by) VALUES (${id}, 'rollback', 'open', 2, 'admin')`;
+    try {
+      await expect(insert()).rejects.toThrow(/fenced/);
+      await admin.unsafe(`DO $$ DECLARE t record; BEGIN
+        FOR t IN SELECT c.relname FROM pg_class c
+                 WHERE c.relkind IN ('r','p')
+                   AND c.relnamespace = current_schema()::regnamespace
+                   AND c.relname NOT LIKE 'uw\\_%' LOOP
+          EXECUTE format('DROP TRIGGER IF EXISTS uw_fence_write ON %I', t.relname);
+          EXECUTE format('DROP TRIGGER IF EXISTS uw_fence_delete ON %I', t.relname);
+        END LOOP;
+      END $$`);
+      await expect(insert()).resolves.toBeTruthy();
+    } finally {
+      await admin.end();
+      // Restore fencing so later drills against this scratch database still
+      // exercise the fence.
+      await migrateHa(url!, { domainId: domain, instanceIds: ['a'], rolePassword: 'drillpw' });
+    }
+  }, 60000);
 });

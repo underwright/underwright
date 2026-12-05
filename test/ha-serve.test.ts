@@ -161,6 +161,35 @@ describe('leadership loop gate', () => {
 });
 
 describe.skipIf(!url)('ha process drill (postgres)', () => {
+  const cli = new URL('../dist/cli.js', import.meta.url).pathname;
+  const spawnMember = (domain: string, workdir: string, instance: string, port: number, origin: string) => {
+    const child = spawn('node', [cli, 'serve', '--http', `127.0.0.1:${port}`], {
+      cwd: workdir,
+      env: {
+        ...process.env, DATABASE_URL: url!,
+        UNDERWRIGHT_HA_DOMAIN: domain, UNDERWRIGHT_HA_INSTANCE: instance,
+        UNDERWRIGHT_HA_PASSWORD: 'drillpw', UNDERWRIGHT_HA_ADVERTISE_URL: origin,
+        UNDERWRIGHT_HA_TTL_MS: '2000', UNDERWRIGHT_HA_HEARTBEAT_MS: '300',
+        UNDERWRIGHT_TOKEN: 'drill-admin', UNDERWRIGHT_TELEMETRY: 'off',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    child.stderr?.on('data', d => process.stderr.write(`[ha-${instance}] ${d}`));
+    cleanup.push(async () => { child.kill('SIGKILL'); });
+    return child;
+  };
+  const readinessProbe = async (port: number) => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/ha/readiness`, { signal: AbortSignal.timeout(2000) });
+      return { status: res.status, body: await res.json() as HaReadiness };
+    } catch { return null; }
+  };
+  const workdirFor = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'uw-ha-drill-'));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+
   it('two-host failover: kill -9 leader, standby promotes and serves, node keeps heartbeating, ex-leader rejoins as standby', async () => {
     // Fresh domain per run: the lease/event tables are shared in the scratch
     // database, and role names are domain-scoped.
@@ -171,40 +200,15 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
     const portB = await freePort();
     const originA = `http://127.0.0.1:${portA}`;
     const originB = `http://127.0.0.1:${portB}`;
-    const cli = new URL('../dist/cli.js', import.meta.url).pathname;
-    const workdir = mkdtempSync(join(tmpdir(), 'uw-ha-drill-'));
-    cleanup.push(() => rmSync(workdir, { recursive: true, force: true }));
-    const spawnMember = (instance: string, port: number, origin: string) => {
-      const child = spawn('node', [cli, 'serve', '--http', `127.0.0.1:${port}`], {
-        cwd: workdir,
-        env: {
-          ...process.env, DATABASE_URL: adminUrl,
-          UNDERWRIGHT_HA_DOMAIN: domain, UNDERWRIGHT_HA_INSTANCE: instance,
-          UNDERWRIGHT_HA_PASSWORD: 'drillpw', UNDERWRIGHT_HA_ADVERTISE_URL: origin,
-          UNDERWRIGHT_HA_TTL_MS: '2000', UNDERWRIGHT_HA_HEARTBEAT_MS: '300',
-          UNDERWRIGHT_TOKEN: 'drill-admin', UNDERWRIGHT_TELEMETRY: 'off',
-        },
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      child.stderr?.on('data', d => process.stderr.write(`[ha-${instance}] ${d}`));
-      cleanup.push(async () => { child.kill('SIGKILL'); });
-      return child;
-    };
-
-    const ready = async (port: number) => {
-      try {
-        const res = await fetch(`http://127.0.0.1:${port}/ha/readiness`, { signal: AbortSignal.timeout(2000) });
-        return { status: res.status, body: await res.json() as HaReadiness };
-      } catch { return null; }
-    };
+    const workdir = workdirFor();
 
     // Deploy order: the primary must hold the lease before the standby starts,
     // otherwise the standby can legitimately win the first election.
-    let a = spawnMember('a', portA, originA);
-    await until(async () => (await ready(portA))?.body.ready === true, 20000, 'a active');
-    const b = spawnMember('b', portB, originB);
-    await until(async () => { const r = await ready(portB); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'b standby');
-    const aReadiness = (await ready(portA))!.body;
+    let a = spawnMember(domain, workdir, 'a', portA, originA);
+    await until(async () => (await readinessProbe(portA))?.body.ready === true, 20000, 'a active');
+    const b = spawnMember(domain, workdir, 'b', portB, originB);
+    await until(async () => { const r = await readinessProbe(portB); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'b standby');
+    const aReadiness = (await readinessProbe(portA))!.body;
     expect(aReadiness.leader_url).toBe(originA);
     const genA = aReadiness.generation;
 
@@ -253,9 +257,9 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
     // === Failover drill: kill -9 the leader process (host/process death). ===
     const killedAt = Date.now();
     a.kill('SIGKILL');
-    const promotionMs = await until(async () => (await ready(portB))?.body.ready === true, 20000, 'b promotion');
+    const promotionMs = await until(async () => (await readinessProbe(portB))?.body.ready === true, 20000, 'b promotion');
     expect(promotionMs).toBeLessThan(2000 /* ttl */ + 2 * 300 /* heartbeat */ + 1500 /* slack */);
-    const bReadiness = (await ready(portB))!.body;
+    const bReadiness = (await readinessProbe(portB))!.body;
     expect(bReadiness.holder_id).toBe('b');
     expect(bReadiness.generation).toBeGreaterThan(genA);
     expect(bReadiness.leader_url).toBe(originB);
@@ -273,9 +277,9 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
     await until(async () => (await lastSeen()) > seenBefore, 15000, 'node heartbeat after failover');
 
     // === Rejoin: restart a — it must come up standby, never a second leader. ===
-    a = spawnMember('a', portA, originA);
-    await until(async () => { const r = await ready(portA); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'a rejoins as standby');
-    expect((await ready(portB))!.body.ready).toBe(true); // still sole leader
+    a = spawnMember(domain, workdir, 'a', portA, originA);
+    await until(async () => { const r = await readinessProbe(portA); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'a rejoins as standby');
+    expect((await readinessProbe(portB))!.body.ready).toBe(true); // still sole leader
 
     // === Evidence: strictly increasing generations, single audit stream. ===
     const events = await admin`SELECT kind, instance_id, generation FROM uw_ha_events WHERE domain_id = ${domain} ORDER BY id`;
@@ -286,9 +290,41 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
     expect(new Set(gens).size).toBe(gens.length); // exactly one holder per generation
 
     // Leader can move back: kill b, the rejoined a promotes again.
-    const genB = (await ready(portB))!.body.generation;
+    const genB = (await readinessProbe(portB))!.body.generation;
     b.kill('SIGKILL');
-    await until(async () => (await ready(portA))?.body.ready === true, 20000, 'a promotes after rejoin');
-    expect((await ready(portA))!.body.generation).toBeGreaterThan(genB);
+    await until(async () => (await readinessProbe(portA))?.body.ready === true, 20000, 'a promotes after rejoin');
+    expect((await readinessProbe(portA))!.body.generation).toBeGreaterThan(genB);
   }, 90000);
+
+  it('SIGTERM release: graceful stop hands over on the next heartbeat, not at lease expiry', async () => {
+    const domain = `sigterm_${Date.now().toString(36)}`;
+    await migrateHa(url!, { domainId: domain, instanceIds: ['a', 'b'], rolePassword: 'drillpw' });
+    const portA = await freePort();
+    const portB = await freePort();
+    const originA = `http://127.0.0.1:${portA}`;
+    const originB = `http://127.0.0.1:${portB}`;
+    const workdir = workdirFor();
+    const a = spawnMember(domain, workdir, 'a', portA, originA);
+    await until(async () => (await readinessProbe(portA))?.body.ready === true, 20000, 'a active');
+    const genA = (await readinessProbe(portA))!.body.generation;
+    spawnMember(domain, workdir, 'b', portB, originB);
+    await until(async () => { const r = await readinessProbe(portB); return r?.status === 503 && r.body.state === 'standby'; }, 20000, 'b standby');
+
+    const exited = new Promise<number | null>(res => a.once('exit', code => res(code)));
+    a.kill('SIGTERM');
+    expect(await exited).toBe(0);
+    // release() in onClose nulls the holder, so b's next heartbeat (300 ms)
+    // takes the lease. Waiting out the 2000 ms TTL would fail this bound.
+    const promotionMs = await until(async () => (await readinessProbe(portB))?.body.ready === true, 5000, 'b promotion after SIGTERM');
+    expect(promotionMs).toBeLessThan(1500);
+    const body = (await readinessProbe(portB))!.body;
+    expect(body.holder_id).toBe('b');
+    expect(body.generation).toBeGreaterThan(genA);
+
+    const admin = postgres(url!, { max: 1, onnotice: () => {} });
+    try {
+      const events = await admin`SELECT kind, instance_id FROM uw_ha_events WHERE domain_id = ${domain} ORDER BY id`;
+      expect(events.map(e => `${e.kind}:${e.instance_id}`)).toEqual(['acquire:a', 'release:a', 'acquire:b']);
+    } finally { await admin.end(); }
+  }, 60000);
 });

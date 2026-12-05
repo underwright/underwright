@@ -305,11 +305,16 @@ Drill coverage:
   audit stream in `uw_ha_events`. Migration drills run `ha init` against a
   live schema: a populated store (rows preserved, every pre-existing table
   gains both triggers) and a store owned by a separate role with the admin
-  holding membership and ADMIN OPTION (the Lakebase/`uw_owner` shape).
+  holding membership and ADMIN OPTION (the Lakebase/`uw_owner` shape). The
+  rollback drill runs the drop-triggers block from below against the scratch
+  store and proves a non-member writer commits again afterwards.
 - `ha-serve.test.ts` — process level: two real `serve --http` HA processes,
   `kill -9` on the leader, standby promotes and serves `/mcp` + `/nodes`
   within bound; the killed instance rejoins as standby and never splits
   brain; node traffic continues through the failover without re-enrollment.
+  A second drill sends `SIGTERM` to the leader and asserts it exits `0`,
+  logs `release`, and the standby takes the lease on its next heartbeat —
+  not at `ttl_ms`.
 - `proxy.test.ts` — proxy level: method/path/header/body forwarding with
   `x-forwarded-for`, no-leader `503` + `retry-after`, following a standby's
   `leader_url` hint, switching after promotion, chunked streaming without
