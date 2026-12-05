@@ -173,7 +173,21 @@ export async function runNode(opts: {
       const linkAbort = () => sessionAbort.abort();
       signal.addEventListener("abort", linkAbort);
       try {
-        const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
+        let session: Awaited<ReturnType<typeof nodeCall>>;
+        try {
+          session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
+        } catch (error) {
+          // Unreachable controller (network error, timeout) is retried with the
+          // same backoff as a denied session — exiting here made an offline
+          // control plane crash-loop every node pointed at it.
+          if (sessionAbort.signal.aborted) continue;
+          sessionFailures += 1;
+          const detail = error instanceof Error ? error.message : String(error);
+          const waitMs = nodeAuthBackoffMs(sessionFailures, Number((error as any)?.retry_after) || 0);
+          console.error(`[underwright-node] session unreachable (${detail}); retrying in ${Math.ceil(waitMs / 1000)}s failure=${sessionFailures} node=${cred.node_id} credential=${credentialFingerprint}`);
+          await sleep(waitMs, sessionAbort.signal).catch(() => undefined);
+          continue;
+        }
         if (session.error || !session.session_id) {
           sessionFailures += 1;
           const waitMs = nodeAuthBackoffMs(sessionFailures, Number(session.retry_after) || 0);
