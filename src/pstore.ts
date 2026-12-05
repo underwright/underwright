@@ -20,7 +20,7 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, DispatchableTask, IntakeTaskRow } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -2022,21 +2022,38 @@ export class PgStore implements IStore {
     return Number(row?.n ?? 0);
   }
 
-  private async dispatchCandidates(excludeTaskId: string) {
+  /** gh-69: the single "claim_task would accept this" selection, shared by
+   *  the mailbox dispatcher and host producers (uw-watch calls it via the
+   *  installed package or `underwright dispatchable`). 'blocked' is derived
+   *  (open + unfinished blockers), so a raw status filter cannot see it —
+   *  this is the one place the rule lives. */
+  async dispatchableTasks(): Promise<DispatchableTask[]> {
     const now = new Date();
-    const rows = await this.sql<{ id: string }[]>`
-      SELECT t.id FROM tasks t
-      WHERE t.status = 'open' AND t.id <> ${excludeTaskId}
+    const rows = await this.sql<any[]>`
+      SELECT t.id, t.title, t.type, t.estimate, t.ac_ids, t.description,
+             t.spec_ref, t.review_kind, t.priority, t.created_at, t.updated_at
+      FROM tasks t
+      WHERE t.status = 'open'
         AND NOT EXISTS (
           SELECT 1 FROM task_dependencies d
           JOIN tasks b ON b.id = d.blocker_id
-          WHERE d.task_id = t.id AND b.status <> 'done'
+          WHERE d.task_id = t.id
+            AND b.status <> 'done'
+            AND NOT (t.type = 'review' AND b.status = 'in_review')
         )
         AND NOT EXISTS (
           SELECT 1 FROM claims c WHERE c.task_id = t.id AND c.lease_expires > ${now}
         )
       ORDER BY t.priority ASC, t.created_at ASC, t.id ASC`;
-    return rows.map((row) => row.id);
+    const policy = loadPolicy();
+    return rows
+      .map((row) => ({ ...row, ac_ids: jsonbArray(row.ac_ids) }))
+      .filter((task) => evaluateDoR(task, policy).ready);
+  }
+
+  private async dispatchCandidates(excludeTaskId: string) {
+    const rows = await this.dispatchableTasks();
+    return rows.filter((task) => task.id !== excludeTaskId).map((task) => task.id);
   }
 
   private async staleNextTasks(idleMinutes: number) {
