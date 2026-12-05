@@ -302,7 +302,10 @@ Drill coverage:
   `ttl + 2×heartbeat + slack`, pre-failover rows intact, fenced writes from
   the demoted member rejected (including an expired lease while still
   `holder_id`), rejoin as standby, strictly increasing generations, single
-  audit stream in `uw_ha_events`.
+  audit stream in `uw_ha_events`. Migration drills run `ha init` against a
+  live schema: a populated store (rows preserved, every pre-existing table
+  gains both triggers) and a store owned by a separate role with the admin
+  holding membership and ADMIN OPTION (the Lakebase/`uw_owner` shape).
 - `ha-serve.test.ts` — process level: two real `serve --http` HA processes,
   `kill -9` on the leader, standby promotes and serves `/mcp` + `/nodes`
   within bound; the killed instance rejoins as standby and never splits
@@ -359,3 +362,31 @@ Rolling back to a single-writer deploy does not need a restore:
    Re-run `ha init` when the pair comes back either way.
 3. Leave `uw_cp_*` tables and roles in place. They are inert without the
    triggers and make the next `ha init` a no-op.
+
+### Retiring a pre-HA standby credential
+
+`ha init` fences writes by any role that is not in `uw_cp_members`, but it
+does not touch privileges a legacy standby role already holds. Two things
+survive and should be removed once the fenced pair is live:
+
+- table grants (`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES …`) —
+  harmless while every table carries a trigger, but
+- **default privileges** — a migration that adds a table and skips the
+  documented `ha init` re-run would hand that new, untriggered table DML
+  rights for the legacy role. That is the unfenced writer the plan says
+  must not exist.
+
+Retire it per database where it holds grants (as the admin). First confirm
+the legacy role owns nothing — `DROP OWNED` deletes anything it owns:
+
+```sql
+SELECT relname FROM pg_class
+WHERE relowner = (SELECT oid FROM pg_roles WHERE rolname = '<legacy>');
+-- must return no rows; if it does, transfer ownership first
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '<legacy>';
+DROP OWNED BY "<legacy>";   -- revokes its grants and default ACL entries
+DROP ROLE "<legacy>";
+```
+
+`DROP OWNED` is what makes `DROP ROLE` succeed: default-privilege entries
+are dependencies on the role until revoked.
