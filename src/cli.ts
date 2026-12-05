@@ -102,7 +102,9 @@ switch (cmd) {
         });
         // Close the listener on SIGTERM so onClose → controller.stop() →
         // release() fences this instance immediately, without waiting a TTL.
-        const shutdown = () => { http.close(); };
+        // Node polls hold 25 s; server.close() alone would stall past the unit's
+        // TimeoutStopSec and get SIGKILLed before the release runs.
+        const shutdown = () => { http.close(); http.closeAllConnections(); };
         process.once("SIGTERM", shutdown);
         process.once("SIGINT", shutdown);
       } else {
