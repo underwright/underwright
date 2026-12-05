@@ -6,7 +6,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import postgres from 'postgres';
-import { serveHa } from '../src/server.js';
+import { serveHa, leadershipLoopGate } from '../src/server.js';
 import { SqliteStore } from '../src/store.js';
 import { migrateHa, roleUrl, type HaReadiness } from '../src/ha.js';
 import { saveNodeCredential } from '../src/node-client.js';
@@ -108,6 +108,56 @@ async function until(fn: () => Promise<boolean> | boolean, ms = 15000, label = '
 const freePort = () => new Promise<number>((res, rej) => {
   const s = createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as { port: number }).port; s.close(() => res(p)); });
   s.on('error', rej);
+});
+
+describe('leadership loop gate', () => {
+  function counters() {
+    const c = { starts: 0, stops: 0, failNextStop: false };
+    const start = () => {
+      c.starts++;
+      return async () => { c.stops++; if (c.failNextStop) { c.failNextStop = false; throw new Error('boom'); } };
+    };
+    return { c, gate: leadershipLoopGate(start) };
+  }
+
+  it('starts nothing on standby, starts once across repeated active, stops once on demotion', async () => {
+    const { c, gate } = counters();
+    await gate.onState('standby');
+    expect(c.starts).toBe(0);
+    expect(gate.running).toBe(false);
+    await gate.onState('active');
+    await gate.onState('active');
+    expect(c.starts).toBe(1);
+    expect(gate.running).toBe(true);
+    await gate.onState('standby');
+    await gate.onState('standby');
+    expect(c.stops).toBe(1);
+    expect(gate.running).toBe(false);
+  });
+
+  it('restarts after re-promotion and close is idempotent', async () => {
+    const { c, gate } = counters();
+    await gate.onState('active');
+    await gate.onState('standby');
+    await gate.onState('active');
+    expect(c).toMatchObject({ starts: 2, stops: 1 });
+    await gate.close();
+    await gate.close();
+    expect(c.stops).toBe(2);
+    expect(gate.running).toBe(false);
+    await gate.onState('standby');
+    expect(c.stops).toBe(2);
+  });
+
+  it('a failing stop is not retried by close', async () => {
+    const { c, gate } = counters();
+    await gate.onState('active');
+    c.failNextStop = true;
+    await gate.onState('standby');
+    expect(c.stops).toBe(1);
+    await gate.close();
+    expect(c.stops).toBe(1);
+  });
 });
 
 describe.skipIf(!url)('ha process drill (postgres)', () => {

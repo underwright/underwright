@@ -428,6 +428,30 @@ function startControlPlaneLoops(store: IStore, deps: ServeDeps) {
   return async () => { await stopSchedule(); await stopSync(); stopLoopWatch(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
 }
 
+/** gh-266 — the loops belong to the lease holder. Repeated `active` events
+ *  must not start a second set, and demotion or shutdown stops them exactly
+ *  once even if both fire. */
+export function leadershipLoopGate(start: () => () => Promise<void>) {
+  let stop: (() => Promise<void>) | null = null;
+  const halt = async () => {
+    if (!stop) return;
+    const stopping = stop;
+    stop = null;
+    await stopping().catch(error => console.error("[underwright] loop stop failed:", error));
+  };
+  return {
+    async onState(state: string) {
+      if (state === "active") {
+        if (!stop) stop = start();
+        return;
+      }
+      await halt();
+    },
+    close: halt,
+    get running() { return stop !== null; },
+  };
+}
+
 async function serveHttpStore(store: IStore, host: string, port: number, token: string | undefined, telemetryFile: string, deps: ServeDeps = {}, opts: ServeStoreOptions = {}) {
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
@@ -653,7 +677,7 @@ export async function serveHa(opts: ServeHaOptions) {
   if (!opts.advertiseUrl) opts = { ...opts, advertiseUrl: `http://${opts.host}:${opts.port}` };
   const store = opts.store ?? await PgStore.connect(roleUrl(opts.adminUrl, opts.domainId, opts.instanceId, opts.rolePassword));
   const deps = opts.deps ?? {};
-  let stopLoops: (() => Promise<void>) | null = null;
+  const loops = leadershipLoopGate(() => startControlPlaneLoops(store, deps));
   const controller = opts.controller ?? new HaController({
     domainId: opts.domainId,
     instanceId: opts.instanceId,
@@ -663,15 +687,7 @@ export async function serveHa(opts: ServeHaOptions) {
     ttlMs: opts.ttlMs,
     heartbeatMs: opts.heartbeatMs,
     admissionMarginMs: opts.admissionMarginMs,
-    onStateChange: state => {
-      if (state === "active" && !stopLoops) {
-        stopLoops = startControlPlaneLoops(store, deps);
-      } else if (state !== "active" && stopLoops) {
-        const stopping = stopLoops;
-        stopLoops = null;
-        void stopping().catch(error => console.error("[underwright] loop stop failed:", error));
-      }
-    },
+    onStateChange: state => { void loops.onState(state); },
   });
   const telemetryFile = `underwright-${opts.domainId}-${opts.instanceId}-telemetry.jsonl`;
   let http;
@@ -680,7 +696,7 @@ export async function serveHa(opts: ServeHaOptions) {
       loops: false,
       readiness: () => controller.readiness(),
       onClose: async () => {
-        if (stopLoops) await stopLoops();
+        await loops.close();
         await controller.stop();
       },
     });
