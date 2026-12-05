@@ -320,7 +320,7 @@ Drill coverage:
 - `proxy.test.ts` — proxy level: method/path/header/body forwarding with
   `x-forwarded-for`, no-leader `503` + `retry-after`, following a standby's
   `leader_url` hint, switching after promotion, chunked streaming without
-  buffering, and `/ha/state` health rows.
+  buffering, a held long-poll and a 3 MB body, and `/ha/state` health rows.
 
 ## Rollback
 

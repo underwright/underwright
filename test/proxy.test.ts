@@ -127,6 +127,36 @@ describe('leader-aware proxy', () => {
     } finally { await proxy.close(); await server.close(); }
   });
 
+  it('keeps a long-poll open until the upstream answers', async () => {
+    // The node poll holds 25 s; Node's default server.requestTimeout (300 s)
+    // is the only bound here. A 3 s hold catches any accidental short timeout.
+    const server = await listen(async (req, res) => {
+      if (req.url === '/ha/readiness') { res.writeHead(200).end(JSON.stringify({ ready: true })); return; }
+      await new Promise(r => setTimeout(r, 3000));
+      res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
+    });
+    const { proxy, base } = await proxyFor([{ id: 'a', url: server.url }]);
+    try {
+      const started = Date.now();
+      const res = await fetch(`${base}/nodes/v1/poll`, { method: 'POST', body: '{}' });
+      expect(await res.json()).toEqual({ ok: true });
+      expect(Date.now() - started).toBeGreaterThanOrEqual(2900);
+    } finally { await proxy.close(); await server.close(); }
+  }, 15000);
+
+  it('forwards a large response body intact', async () => {
+    const body = 'x'.repeat(3 * 1024 * 1024);
+    const server = await listen((req, res) => {
+      if (req.url === '/ha/readiness') { res.writeHead(200).end(JSON.stringify({ ready: true })); return; }
+      res.writeHead(200, { 'content-type': 'application/json' }).end(body);
+    });
+    const { proxy, base } = await proxyFor([{ id: 'a', url: server.url }]);
+    try {
+      const res = await fetch(`${base}/mcp`, { method: 'POST', body: '{}' });
+      expect((await res.text()).length).toBe(body.length);
+    } finally { await proxy.close(); await server.close(); }
+  }, 15000);
+
   it('prefers the highest election generation when two upstreams both claim ready', async () => {
     // During takeover the ex-leader still answers ready until its next
     // heartbeat; the promoted member reports the higher generation.
