@@ -214,6 +214,71 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
     }
   }, 60000);
 
+  it('init on a store owned by a third role: membership plus admin option suffices (Lakebase shape)', async () => {
+    // Production shape: the tables belong to a separate owner role (uw_owner),
+    // not to the admin running ha init. The admin is not a superuser; it holds
+    // membership in the owner role and ADMIN OPTION so it can re-grant it.
+    // migrateHa must grant member roles, build triggers as the owner, and move
+    // ownership to the domain group under those constraints.
+    const tag = Date.now().toString(36);
+    const domain = `own${tag}`;
+    const group = `uw_cp_${domain}_group`;
+    const ownerRole = `pop_owner_${tag}`;
+    const adminRole = `pop_admin_${tag}`;
+    const db = `drill_own_${tag}`;
+    const root = postgres(url!, { max: 1, onnotice: () => {} });
+    try {
+      await root.unsafe(`CREATE ROLE "${ownerRole}" LOGIN PASSWORD 'drillpw'`);
+      await root.unsafe(`CREATE ROLE "${adminRole}" LOGIN PASSWORD 'drillpw' CREATEROLE CREATEDB`);
+      await root`CREATE DATABASE ${root(db)} OWNER ${root(adminRole)}`;
+      await root.unsafe(`GRANT "${ownerRole}" TO "${adminRole}" WITH ADMIN OPTION`);
+    } finally { await root.end(); }
+    const adminUrl = new URL(url!);
+    adminUrl.username = adminRole; adminUrl.password = 'drillpw'; adminUrl.pathname = '/' + db;
+    try {
+      const core = await PgStore.connect(adminUrl.toString());
+      await core.close();
+      const adminSql = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+      try {
+        await adminSql.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO "${ownerRole}"`);
+        // Existing rows, then hand every table to the separate owner role.
+        await adminSql`INSERT INTO tasks (id, title, status, priority, created_by)
+          VALUES (${'own-' + tag}, 'owned before ha', 'open', 2, 'legacy')`;
+        const tables = await adminSql<{ relname: string }[]>`
+          SELECT relname FROM pg_class
+          WHERE relkind IN ('r','p') AND relnamespace = current_schema()::regnamespace
+            AND relname NOT LIKE 'uw\\_%'`;
+        for (const t of tables) await adminSql.unsafe(`ALTER TABLE "${t.relname}" OWNER TO "${ownerRole}"`);
+      } finally { await adminSql.end(); }
+
+      await migrateHa(adminUrl.toString(), { domainId: domain, instanceIds: ['a', 'b'], rolePassword: 'drillpw' });
+
+      const asLeader = postgres(roleUrl(adminUrl.toString(), domain, 'a', 'drillpw'), { max: 1, onnotice: () => {} });
+      const check = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+      try {
+        const owned = await check`SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE relname = 'tasks'`;
+        expect(owned[0].owner).toBe(group);
+        await check`UPDATE uw_cp_leader
+          SET holder_id = 'a', role_name = ${roleName(domain, 'a')}, generation = 1,
+              lease_expires_at = clock_timestamp() + interval '60 seconds'
+          WHERE domain_id = ${domain}`;
+        await check`UPDATE uw_cp_members SET epoch = 1 WHERE domain_id = ${domain} AND instance_id = 'a'`;
+        const seen = await asLeader`SELECT title FROM tasks WHERE id = ${'own-' + tag}`;
+        expect(seen[0]?.title).toBe('owned before ha');
+        await asLeader`UPDATE tasks SET title = 'fenced-write-ok' WHERE id = ${'own-' + tag}`;
+      } finally { await asLeader.end(); await check.end(); }
+    } finally {
+      const drop = postgres(url!, { max: 1, onnotice: () => {} });
+      try {
+        await drop`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${db}`;
+        await drop`DROP DATABASE IF EXISTS ${drop(db)}`;
+        for (const role of [roleName(domain, 'a'), roleName(domain, 'b'), group, ownerRole, adminRole]) {
+          await drop`DROP ROLE IF EXISTS ${drop(role)}`.catch(() => {});
+        }
+      } finally { await drop.end(); }
+    }
+  }, 60000);
+
   it('init works as a CREATEROLE-only admin, not just superuser', async () => {
     // Lakebase's admin can create roles but is not a superuser. Ownership
     // transfer inside ha init is checked against the new owner, so the group
