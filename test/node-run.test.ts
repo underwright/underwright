@@ -192,6 +192,23 @@ it("retries session establishment instead of exiting on session-denied (gh-110)"
   await running.catch(() => undefined);
 });
 
+it("retries instead of exiting when the control plane is unreachable (gh-380)", async () => {
+  const { dir } = fixture();
+  // Nothing listens on port 1 — session establishment fails at the socket.
+  saveNodeCredential({ version: 1, url: "http://127.0.0.1:1", node_id: "node-x", token: `uw_node_${"0".repeat(64)}`, expires_at: new Date(Date.now() + 86400000).toISOString(), insecure_transport: true }, dir);
+  const shutdown = new AbortController();
+  let settled = false;
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 30, capabilitiesMs: 60,
+    executor: async () => ({ status: "done" as const, result: "x" }),
+    probe: () => ({ protocol_version: 1, harnesses: [] }),
+  }).finally(() => { settled = true; });
+  await new Promise(resolve => setTimeout(resolve, 800));
+  expect(settled).toBe(false);
+  shutdown.abort();
+  await running.catch(() => undefined);
+});
+
 it("backs off exponentially with jitter after repeated session denials (gh-280)", async () => {
   const { dir } = fixture();
   const presentedNodeIds: unknown[] = [];
