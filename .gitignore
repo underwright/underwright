@@ -6,3 +6,7 @@ underwright.db*
 .claude/
 underwright-telemetry.jsonl
 .partyline/
+
+# machine-local MCP config (holds a bearer token; init/service write it)
+.mcp.json
+.mcp.json.bak-*
