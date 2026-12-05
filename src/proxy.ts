@@ -238,7 +238,10 @@ export function startProxy(options: ProxyOptions) {
     closed = true;
     if (timer) clearInterval(timer);
     if (probing) await probing.catch(() => undefined);
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    const drained = new Promise<void>(resolve => server.close(() => resolve()));
+    // Node polls and SSE streams stay open; don't make SIGTERM wait them out.
+    server.closeAllConnections();
+    await drained;
   }
 
   return { server, state, probeOnce, listen, close };

@@ -90,6 +90,9 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
       expect(leader[0].holder_id).toBe('b');
       expect(Number(leader[0].generation)).toBe(gens[gens.length - 1]);
       expect(ev[ev.length - 1].instance_id).toBe('b');
+      // Identity alone is not authority: holder b with lapsed lease is fenced.
+      await sql`UPDATE uw_cp_leader SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE domain_id = ${domain}`;
+      expect(await writeAs('b')).toMatch(/lease expired/);
     } finally { await sql.end(); }
     await a2.stop(); await b.stop();
   }, 60000);

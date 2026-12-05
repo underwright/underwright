@@ -97,9 +97,10 @@ DATABASE_URL=postgres://<admin>@<host>/underwright underwright ha init ...
 
 Every pool — election, migration, serving store — uses the same
 token-aware client factory, so a 45-minute token rollover reconnects all of
-them. Member-role URLs carry the explicit `UNDERWRIGHT_HA_PASSWORD`, which
-takes precedence over URL userinfo; that is what keeps a serving connection
-from silently authenticating as the admin.
+them. Member-role URLs embed the shared `UNDERWRIGHT_HA_PASSWORD`; a URL that
+already carries a password bypasses the OAuth provider (the bridge only fills
+in passwordless URLs), so a serving connection authenticates as its own
+instance role and never silently as the admin.
 
 On each member host:
 
