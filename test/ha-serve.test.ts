@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import postgres from 'postgres';
 import { serveHa, leadershipLoopGate } from '../src/server.js';
 import { SqliteStore } from '../src/store.js';
-import { migrateHa, roleUrl, type HaReadiness } from '../src/ha.js';
+import { migrateHa, roleUrl, roleName, type HaReadiness } from '../src/ha.js';
 import { saveNodeCredential } from '../src/node-client.js';
 import { runNode, harmlessExecutor } from '../src/node-run.js';
 import { PgStore } from '../src/pstore.js';
@@ -189,6 +189,15 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     return dir;
   };
+  const runCli = (args: string[], env: Record<string, string>) => new Promise<{ code: number | null; out: string; err: string }>(res => {
+    const child = spawn('node', [cli, ...args], {
+      cwd: tmpdir(), env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '', err = '';
+    child.stdout!.on('data', d => out += d);
+    child.stderr!.on('data', d => err += d);
+    child.on('close', code => res({ code, out, err }));
+  });
 
   it('two-host failover: kill -9 leader, standby promotes and serves, node keeps heartbeating, ex-leader rejoins as standby', async () => {
     // Fresh domain per run: the lease/event tables are shared in the scratch
@@ -326,5 +335,25 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
       const events = await admin`SELECT kind, instance_id FROM uw_ha_events WHERE domain_id = ${domain} ORDER BY id`;
       expect(events.map(e => `${e.kind}:${e.instance_id}`)).toEqual(['acquire:a', 'release:a', 'acquire:b']);
     } finally { await admin.end(); }
+  }, 60000);
+
+  it('CLI bootstrap: the documented ha init command provisions both members', async () => {
+    // Cutover step 4 runs exactly this command shape against Lakebase; a flag
+    // that silently drops --urls would only surface during the window.
+    const domain = `cli_${Date.now().toString(36)}`;
+    const r = await runCli(
+      ['ha', 'init', '--domain', domain, '--instances', 'alandennis,yoga',
+        '--urls', 'alandennis=http://100.100.250.70:8741,yoga=http://yoga.tailb707d5.ts.net:8741'],
+      { DATABASE_URL: url!, UNDERWRIGHT_HA_PASSWORD: 'drillpw' },
+    );
+    expect(r.code, r.err).toBe(0);
+    expect(r.out).toContain('ha init ok');
+    const sql = postgres(url!, { max: 1, onnotice: () => {} });
+    try {
+      const rows = await sql`SELECT instance_id, role_name, advertise_url FROM uw_cp_members WHERE domain_id = ${domain} ORDER BY instance_id`;
+      expect(rows.map(x => x.instance_id)).toEqual(['alandennis', 'yoga']);
+      expect(rows[0].role_name).toBe(roleName(domain, 'alandennis'));
+      expect(rows[1].advertise_url).toBe('http://yoga.tailb707d5.ts.net:8741');
+    } finally { await sql.end(); }
   }, 60000);
 });

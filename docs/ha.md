@@ -314,7 +314,9 @@ Drill coverage:
   brain; node traffic continues through the failover without re-enrollment.
   A second drill sends `SIGTERM` to the leader and asserts it exits `0`,
   logs `release`, and the standby takes the lease on its next heartbeat —
-  not at `ttl_ms`.
+  not at `ttl_ms`. A third runs the documented `underwright ha init`
+  command (bootstrap step above) against the scratch store and checks the
+  member rows and advertised URLs it writes.
 - `proxy.test.ts` — proxy level: method/path/header/body forwarding with
   `x-forwarded-for`, no-leader `503` + `retry-after`, following a standby's
   `leader_url` hint, switching after promotion, chunked streaming without
