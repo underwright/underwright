@@ -251,6 +251,14 @@ triggers fence it automatically when it loses leadership. Member roles share
 
 ## Operating the pair
 
+- **Policy is per host.** Loops read the policy on the leader from
+  `UNDERWRIGHT_POLICY` or `underwright.policy.json` in the working directory,
+  re-reading it per decision. Keep the two members' files identical, or a
+  failover silently changes behavior (an absent file means `DEFAULT_POLICY`,
+  everything off). Service sandboxes often hide `/root` (`ProtectHome=true`
+  is not undone by `ReadWritePaths=/root`), so store the file somewhere the
+  unit can read, e.g. `/etc/underwright/underwright.policy.json`, and point
+  `UNDERWRIGHT_POLICY` at it.
 - **Manual demote / graceful stop:** `systemctl stop underwright` (or
   `SIGTERM`) closes the listener and releases the lease in `onClose`, so the
   other member promotes on its next heartbeat without waiting out the TTL.
