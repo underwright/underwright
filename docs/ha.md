@@ -139,6 +139,43 @@ underwright service install serve --name underwright-standby \
   --http 0.0.0.0:8741 --environment-file /etc/underwright/standby.env
 ```
 
+### The standby needs its own dependency tree
+
+`serve` imports better-sqlite3 at startup even when the store is Postgres,
+so the native addon must match the **standby host's** Node ABI. Do not copy
+the leader's `node_modules`: the two hosts commonly run different Node
+majors, and Node 22 (ABI 127) rejects an addon built for Node 24 (ABI 137).
+
+Install on the standby host with its own Node, from the same commit/tag the
+leader runs:
+
+```bash
+npm pack                       # on the build host, after `npm run build`
+scp underwright-*.tgz standby:/tmp/
+# on the standby
+npm i -g /tmp/underwright-*.tgz
+node -e "require('better-sqlite3')"   # ABI check: must exit 0
+underwright --version
+```
+
+If the prebuilt binary is unavailable for that Node/architecture, `npm i -g`
+falls back to `node-gyp`; the host then needs `python3`, `make`, and a C++
+compiler before the window. Point the units at the installed CLI and give
+the service a writable working directory (system units get it via
+`ReadWritePaths`):
+
+```bash
+mkdir -p /var/lib/underwright
+CLI="$(npm root -g)/underwright/dist/cli.js"
+underwright service install serve --system --name underwright-standby \
+  --http 0.0.0.0:8741 --environment-file /etc/underwright/standby.env \
+  --entrypoint "$CLI" --cwd /var/lib/underwright
+underwright service install proxy --system \
+  --listen 0.0.0.0:8740 \
+  --upstream a=https://cp-a.example:8741 --upstream b=https://cp-b.example:8741 \
+  --entrypoint "$CLI" --cwd /var/lib/underwright
+```
+
 `DATABASE_URL` is used for provisioning and as the URL template (host,
 database) the member-role URLs are derived from; the runtime election and
 serving pools connect as this instance's `uw_cp_<domain>_<instance>` role,
