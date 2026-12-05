@@ -1,6 +1,6 @@
 # ADR-0015: Pro vs OSS build split — separate repo, feature-level gating, declared public surface
 
-Status: accepted · 2026-11-21 · gh-198
+Status: accepted · 2026-11-21 · gh-198 · amended 2026-12-05 (HA is core, see below)
 
 ## Context
 
@@ -74,3 +74,21 @@ a pro release never ships against an unpinned OSS version.
   the ratchet; the revisit trigger above is the escape hatch.
 - Anything that smells like license-gating in this repo should fail review:
   it belongs in `underwright-pro`.
+
+## Amendment 2026-12-05 (gh-266): HA/failover is core
+
+The HA/failover tier assignment above is superseded for the mechanism only.
+gh-266 lands `src/ha.ts` (lease election, identity+lease fence triggers,
+migration), `src/ha-client.ts`, and the leader-aware proxy in this package
+as Apache-2.0 core, with **no license gating, no entitlement checks, and no
+`underwright-pro` dependency**. Rationale: the fence is a Postgres lease and
+row triggers in the existing `PgStore` schema; it cannot be layered from a
+downstream package without deep imports, and the deployment topology (one
+writer, standby promotion, HaClient origin rotation) is the OSS port's own
+storage contract. `test/oss-boundary.test.ts` therefore permits `src/ha*`
+while still rejecting `license`/`entitlement`/`sso`/`rbac`/`tenant`/
+`org-analytics` modules.
+
+Pro tier still owns: hosted multi-repo control plane, org-wide agent
+coordination, SSO/RBAC, managed fleet runners, fleet analytics, and
+compliance/audit reporting.

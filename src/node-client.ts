@@ -3,6 +3,7 @@ import { homedir, platform, arch } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { nodeCredentialSchema, nodeHash, nodeSecret, type NodeCredential } from './node-protocol.js';
+import { HaClient } from './ha-client.js';
 
 export const nodeStateDirectory = () => join(homedir(), '.local', 'state', 'underwright', 'node');
 export function secureDirectory(dir: string) {
@@ -37,22 +38,40 @@ export function nodeOrigin(value: string, insecure = false) {
   if (url.protocol !== 'https:' && !insecure) throw new Error('HTTPS required; --allow-insecure explicitly enables local/tailnet development');
   return url.origin;
 }
-export async function nodeRequest(url: string, path: string, body: unknown, token?: string) {
-  const res = await fetch(url + path, { method: 'POST', redirect: 'error', headers: { 'content-type': 'application/json', ...(token ? { authorization: 'Bearer ' + token } : {}) }, body: JSON.stringify(body), signal: AbortSignal.timeout(35000) });
-  const result = await res.json() as any;
-  if (!res.ok || result.error) throw new Error(`node request denied (${res.status}); check approval/expiry; revoke and reenroll after a lost exchange`);
+/** gh-266: ordered failover origins for a credential — primary first, then
+ *  the alternates learned at enroll time or hand-configured. */
+export function nodeOrigins(credential: Pick<NodeCredential, 'url' | 'urls'>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const u of [credential.url, ...(credential.urls ?? [])]) {
+    try { const origin = new URL(u).origin; if (!seen.has(origin)) { seen.add(origin); out.push(origin); } } catch { /* credential schema already validates */ }
+  }
+  return out;
+}
+
+export async function nodeRequest(url: string | string[] | HaClient, path: string, body: unknown, token?: string) {
+  const client = url instanceof HaClient ? url : new HaClient({ origins: Array.isArray(url) ? url : [url], token });
+  const result = await client.call(path, body);
+  if (result.status >= 400 || result.error) throw new Error(`node request denied (${result.status}); check approval/expiry; revoke and reenroll after a lost exchange`);
   return result;
 }
-export async function enrollNode(url: string, name: string, insecure = false, dir?: string, display: (s: string) => void = console.log) {
-  url = nodeOrigin(url, insecure);
+export async function enrollNode(urls: string | string[], name: string, insecure = false, dir?: string, display: (s: string) => void = console.log) {
+  const list = (Array.isArray(urls) ? urls : [urls]).map(u => nodeOrigin(u, insecure));
+  if (!list.length) throw new Error('node enroll requires --url ORIGIN');
+  const url = list[0];
+  const alternates = list.slice(1);
+  const client = new HaClient({ origins: list });
   // Never print/persist the device proof; losing an exchange requires revoke + reenroll.
   const secret = nodeSecret();
-  const e = await nodeRequest(url, '/nodes/v1/enrollments', { version: 1, name, platform: platform(), arch: arch(), device_secret_hash: nodeHash(secret), insecure_transport: insecure });
+  const e = await nodeRequest(client, '/nodes/v1/enrollments', { version: 1, name, platform: platform(), arch: arch(), device_secret_hash: nodeHash(secret), insecure_transport: insecure });
   display(`Enrollment ${e.id}\nCompare code ${e.code} on the administrator board, then approve_node_enrollment. Expires ${e.expires_at}.`);
   while (Date.now() < Date.parse(e.expires_at)) {
-    const result = await nodeRequest(url, `/nodes/v1/enrollments/${e.id}/exchange`, { device_secret: secret });
+    const result = await nodeRequest(client, `/nodes/v1/enrollments/${e.id}/exchange`, { device_secret: secret });
     if (result.token) {
-      saveNodeCredential({ version: 1, url, node_id: result.node_id, token: result.token, expires_at: result.expires_at, insecure_transport: insecure }, dir);
+      // Persist every known member origin so the daemon survives a leader
+      // failover — credentials live in the shared store, only routing moves.
+      const urls = nodeOrigins({ url, urls: [...alternates, ...client.knownOrigins] });
+      saveNodeCredential({ version: 1, url, urls, node_id: result.node_id, token: result.token, expires_at: result.expires_at, insecure_transport: insecure }, dir);
       display(`Enrolled ${result.node_id}; credential expires ${result.expires_at}`); return;
     }
     await delay(Math.max(1, Math.min(30, result.retry_after ?? 3)) * 1000);

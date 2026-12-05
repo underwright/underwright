@@ -63,6 +63,21 @@ describe("renderUnit", () => {
     vi.unstubAllEnvs();
   });
 
+  it("renders the leader-aware proxy with listen and repeatable upstreams", () => {
+    const unit = renderUnit({
+      target: "proxy", listen: "0.0.0.0:8740", cwd: "/srv/uw",
+      upstreams: [
+        { id: "alandennis", url: "http://100.100.250.70:8741" },
+        { id: "yoga", url: "http://127.0.0.1:8741" },
+      ],
+    });
+    expect(unit).toContain("Description=Underwright leader-aware proxy (underwright-proxy)");
+    expect(unit).toMatch(/cli\.js proxy --listen 0\.0\.0\.0:8740 --upstream alandennis=http:\/\/100\.100\.250\.70:8741 --upstream yoga=http:\/\/127\.0\.0\.1:8741/);
+    expect(unit).toContain("Restart=on-failure");
+    expect(defaultServiceName("proxy")).toBe("underwright-proxy");
+    expect(() => renderUnit({ target: "proxy", cwd: "/srv/uw" })).toThrow(/--upstream/);
+  });
+
   it("requires --config for the node target and rejects bad names/vars", () => {
     expect(() => renderUnit({ target: "node" })).toThrow(/config/);
     expect(() => validateServiceName("uw;rm -rf")).toThrow(/invalid/);

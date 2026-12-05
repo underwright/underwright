@@ -49,6 +49,20 @@ function pgPasswordProvider(): (() => Promise<string>) | undefined {
   };
 }
 
+type PgClientOptions = NonNullable<Parameters<typeof postgres>[1]>;
+
+/** Shared Postgres client factory — every pool (store, election, migration)
+ *  must ride the Lakebase OAuth bridge or it dies when the 45-min token does.
+ *  A URL that already carries a password means role auth: postgres.js prefers
+ *  the explicit `password` option over URL userinfo, so attaching the bridge
+ *  would silently shadow `uw_cp_<instance>` with the admin token. */
+export function pgClient(url: string, opts: PgClientOptions = {}) {
+  let needsToken = true;
+  try { needsToken = !new URL(url).password; } catch { /* let postgres.js report it */ }
+  const pw = needsToken ? pgPasswordProvider() : undefined;
+  return postgres(url, { ...(pw ? { password: pw } : {}), ...opts });
+}
+
 const DDL = `
 CREATE TABLE IF NOT EXISTS tasks (
   id          TEXT PRIMARY KEY,
@@ -1264,13 +1278,11 @@ export class PgStore implements IStore {
   }
 
   static async connect(url: string) {
-    const pw = pgPasswordProvider();
     // Notices (IF NOT EXISTS DDL fires one per object per connection) must not
     // reach stdout: CLI commands print JSON there and consumers parse it.
-    const sql = postgres(url, {
+    const sql = pgClient(url, {
       max: 5,
       onnotice: (n) => console.error("pg notice:", n.message ?? n),
-      ...(pw ? { password: pw } : {}),
     });
     await sql.unsafe(DDL);
     await sql.unsafe(NODES_SCHEMA);

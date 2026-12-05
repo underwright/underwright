@@ -7,6 +7,7 @@
 - [Multi-harness](multi-harness.md)
 - [Security: scoped credentials](security.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
+- [Control-plane HA](ha.md)
 - [GitHub webhook](webhook.md)
 - [Glossary](glossary.md)
 - [Engineering standards](engineering-standards.md)

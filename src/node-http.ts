@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import type { IStore } from './istore.js';
+import { isFencedError } from './ha.js';
 import { nodeEnrollmentSchema, nodePollSchema, nodeRenewSchema, nodeFinishSchema, nodeHeartbeatSchema, nodeCapabilitiesSchema } from './node-protocol.js';
 
 function nodeBearer(req: IncomingMessage) {
@@ -34,7 +35,7 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
     const headers: Record<string, string> = { 'content-type': 'application/json', 'cache-control': 'no-store' };
     const retryAfter = value && typeof value === 'object' && 'retry_after' in value ? Number((value as { retry_after?: unknown }).retry_after) : 0;
     if (retryAfter > 0) headers['retry-after'] = String(Math.max(1, Math.ceil(retryAfter)));
-    else if (status === 429) headers['retry-after'] = '3';
+    else if (status === 429 || status === 503) headers['retry-after'] = '3';
     if (value === undefined) { res.writeHead(status, headers).end(); return; }
     res.writeHead(status, headers).end(JSON.stringify(value));
   };
@@ -104,6 +105,9 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       console.warn(`[underwright] node request schema rejection: ${req.method} ${req.url}`,
         error.issues.map(i => `${i.path.join('.')}: ${i.code} ${i.message}`.slice(0, 160)).slice(0, 8));
     }
+    // gh-266: a fenced write means this instance lost leadership mid-request —
+    // tell the client to retry so it lands on the new leader.
+    if (isFencedError(error)) { reply(503, { error: 'not leader', retry_after: 3 }); return; }
     reply(error instanceof z.ZodError || error instanceof SyntaxError ? 400 : 500, { error: 'node request failed' });
   } finally {
     clearTimeout(timeout);
