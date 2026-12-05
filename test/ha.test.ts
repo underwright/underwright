@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import postgres from 'postgres';
 import { HaController, isFenced, epochOf, roleName, roleUrl, migrateHa } from '../src/ha.js';
+import { PgStore } from '../src/pstore.js';
 
 describe('ha fencing helpers', () => {
   it('fences missing or mismatched epochs', () => {
@@ -19,7 +20,9 @@ describe('ha fencing helpers', () => {
   });
 });
 
-// Drills need an admin-capable dedicated test database.
+// Drills need an admin-capable dedicated test database. `ha init` re-owns
+// every table in the schema, so drill files must not share one database in
+// parallel (vitest runs files concurrently by default): `--no-file-parallelism`.
 const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL;
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function until(fn: () => boolean, ms = 15000) { const t = Date.now(); while (!fn()) { if (Date.now() - t > ms) throw new Error('timeout'); await sleep(100); } }
@@ -128,6 +131,88 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
       delete process.env.UW_PG_TOKEN_CMD;
     }
   }, 30000);
+
+  it('init on a populated store: rows survive, the leader writes through the fence, every pre-existing table is fenced', async () => {
+    // Production starts from a live, populated store whose tables belong to
+    // the admin; every other drill calls ha init on an empty database. This
+    // proves the migration path: ALTER DEFAULT PRIVILEGES only covers future
+    // tables, so existing ones must be granted explicitly, get triggers, and
+    // change hands all before the first fenced write.
+    const tag = Date.now().toString(36);
+    const domain = `pop${tag}`;
+    const group = `uw_cp_${domain}_group`;
+    const adminRole = `pop_admin_${tag}`;
+    const db = `drill_pop_${tag}`;
+    const root = postgres(url!, { max: 1, onnotice: () => {} });
+    try {
+      await root.unsafe(`CREATE ROLE "${adminRole}" LOGIN PASSWORD 'drillpw' CREATEROLE CREATEDB`);
+      await root`CREATE DATABASE ${root(db)} OWNER ${root(adminRole)}`;
+    } finally { await root.end(); }
+    const adminUrl = new URL(url!);
+    adminUrl.username = adminRole; adminUrl.password = 'drillpw'; adminUrl.pathname = '/' + db;
+    const cleanup = () => postgres(url!, { max: 1, onnotice: () => {} });
+    try {
+      // Deployed shape: schema exists, owned by the admin, already has rows.
+      const core = await PgStore.connect(adminUrl.toString());
+      await core.close();
+      const seedId = 'seed-' + tag;
+      const seed = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+      try {
+        await seed`INSERT INTO tasks (id, title, status, priority, created_by)
+          VALUES (${seedId}, 'pre-ha row', 'open', 2, 'admin')`;
+      } finally { await seed.end(); }
+
+      await migrateHa(adminUrl.toString(), { domainId: domain, instanceIds: ['a', 'b'], rolePassword: 'drillpw' });
+
+      const adminSql = postgres(adminUrl.toString(), { max: 1, onnotice: () => {} });
+      const asLeader = postgres(roleUrl(adminUrl.toString(), domain, 'a', 'drillpw'), { max: 1, onnotice: () => {} });
+      const asStandby = postgres(roleUrl(adminUrl.toString(), domain, 'b', 'drillpw'), { max: 1, onnotice: () => {} });
+      try {
+        // Every non-election table carries both fence triggers, none skipped.
+        const bare = await adminSql`
+          SELECT c.relname FROM pg_class c
+          WHERE c.relkind IN ('r','p') AND c.relnamespace = current_schema()::regnamespace
+            AND c.relname NOT LIKE 'uw\\_%'
+            AND (SELECT count(*) FROM pg_trigger g
+                 WHERE g.tgrelid = c.oid AND g.tgname IN ('uw_fence_write','uw_fence_delete')) <> 2`;
+        expect(bare).toEqual([]);
+        const owned = await adminSql`SELECT pg_get_userbyid(relowner) AS owner FROM pg_class WHERE relname = 'tasks'`;
+        expect(owned[0].owner).toBe(group);
+
+        // Make 'a' the current holder (lease well inside its window).
+        await adminSql`UPDATE uw_cp_leader
+          SET holder_id = 'a', role_name = ${roleName(domain, 'a')}, generation = 1,
+              lease_expires_at = clock_timestamp() + interval '60 seconds'
+          WHERE domain_id = ${domain}`;
+        await adminSql`UPDATE uw_cp_members SET epoch = 1 WHERE domain_id = ${domain} AND instance_id = 'a'`;
+
+        // Pre-existing data is readable by the leader; both reads and writes pass the fence.
+        const seen = await asLeader`SELECT title FROM tasks WHERE id = ${seedId}`;
+        expect(seen[0]?.title).toBe('pre-ha row');
+        await asLeader`UPDATE tasks SET title = 'ha-updated' WHERE id = ${seedId}`;
+        await asLeader`INSERT INTO tasks (id, title, status, priority, created_by)
+          VALUES (${'post-' + tag}, 'post', 'open', 2, 'a')`;
+
+        // The standby and the admin both fail the fence on the same tables.
+        const writes: Promise<unknown>[] = [
+          asStandby`INSERT INTO tasks (id, title, status, priority, created_by) VALUES (${'sb-' + tag}, 'x', 'open', 2, 'b')`,
+          adminSql`UPDATE tasks SET title = 'admin-write' WHERE id = ${seedId}`,
+        ];
+        for (const w of writes) await expect(w).rejects.toThrow(/fenced/);
+        const after = await adminSql`SELECT title FROM tasks WHERE id = ${seedId}`;
+        expect(after[0].title).toBe('ha-updated');
+      } finally { await asLeader.end(); await asStandby.end(); await adminSql.end(); }
+    } finally {
+      const drop = cleanup();
+      try {
+        await drop`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = ${db}`;
+        await drop`DROP DATABASE IF EXISTS ${drop(db)}`;
+        for (const role of [roleName(domain, 'a'), roleName(domain, 'b'), group, adminRole]) {
+          await drop`DROP ROLE IF EXISTS ${drop(role)}`.catch(() => {});
+        }
+      } finally { await drop.end(); }
+    }
+  }, 60000);
 
   it('init works as a CREATEROLE-only admin, not just superuser', async () => {
     // Lakebase's admin can create roles but is not a superuser. Ownership

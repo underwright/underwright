@@ -94,7 +94,10 @@ describe('serveHa readiness gate', () => {
 });
 
 // Process drill: two real `serve --http` HA processes over a scratch Postgres
-// database. Needs dist/ built and an admin-capable test database.
+// database. Needs dist/ built and an admin-capable test database. `ha init`
+// re-owns every table in the schema, so this file must not run against the
+// same database concurrently with another drill domain
+// (`--no-file-parallelism`).
 const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL;
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function until(fn: () => Promise<boolean> | boolean, ms = 15000, label = 'condition') {
