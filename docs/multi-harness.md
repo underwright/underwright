@@ -209,6 +209,11 @@ The `kimi` binary that only prints "kimi-cli is no longer maintained" is the
 old client. It does not load this file. Install Kimi Code CLI, then add the
 server.
 
+Underwright-created job worktrees are intentionally untrusted by the user's
+interactive Kimi config. The node daemon scopes
+`KIMI_CODE_TRUST_WORKSPACE=1` to the launched job process so Kimi loads the
+worker MCP there without trusting the workspace globally.
+
 ### Codex
 
 ```bash
@@ -462,7 +467,7 @@ Rules:
 - [ ] Client config has no `command` / stdio `serve` and no `UNDERWRIGHT_DB`
 - [ ] `agent_id` is `<harness>@<host>`, stable, one live worker per id
 - [ ] Code lives in a worktree or a separate clone on a `feat/<topic>` branch
-- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --single`, `cmdc -p --yolo`, `agy --print`)
+- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --permission-mode bypassPermissions --single`, `cmdc -t --yolo --print`, `agy --print`, `devin --permission-mode dangerous --respect-workspace-trust false --print -- <prompt>`)
 - [ ] `main` is not the branch being committed
 
 ## Cost tiers (dispatch guidance for #53)

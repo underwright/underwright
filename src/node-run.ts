@@ -1,15 +1,17 @@
 /** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
-import { createExecutorRegistry, redact, type ExecutorConfig } from './node-executors.js';
-import { NODE_MAX_CONCURRENCY } from './node-protocol.js';
+import { BUILD_INFO } from "./build-info.js";
+import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult } from './node-executors.js';
+import { applyNodeConfig } from './node-config.js';
+import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
-import { sleepSignal, type NodeCredential } from "./node-protocol.js";
+import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
-export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string }>;
+export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
 
 function acquireDaemonLock(dir: string) {
@@ -38,12 +40,26 @@ async function nodeCall(cred: NodeCredential, path: string, body: unknown, metho
   try {
   const res = await fetch(cred.url + path, {
     method, redirect: "error",
-    headers: { "content-type": "application/json", authorization: "Bearer " + cred.token },
+    headers: {
+      "content-type": "application/json",
+      authorization: "Bearer " + cred.token,
+      "user-agent": `underwright-node/${BUILD_INFO.version}`,
+      "x-underwright-node-id": cred.node_id,
+      "x-underwright-node-build": BUILD_INFO.build_time ?? "unstamped",
+    },
     body: JSON.stringify(body),
     signal: controller.signal,
   });
   if (res.status === 204) return { empty: true, status: 204 };
-  const result = await res.json() as any;
+  // gh-379: read retry-after before touching the body — the server's 429/503
+  // responses often have an empty body, and res.json() throwing meant the
+  // header (and the status itself) was lost to the caller.
+  const retryAfterHeader = Number(res.headers.get("retry-after") ?? 0);
+  const text = await res.text();
+  if (!text.trim()) return { status: res.status, retry_after: retryAfterHeader };
+  let result: any;
+  try { result = JSON.parse(text); }
+  catch { return { status: res.status, retry_after: retryAfterHeader, error: `unparseable response body (HTTP ${res.status})` }; }
   return { ...result, status: res.status, retry_after: Number(res.headers.get("retry-after") ?? result.retry_after ?? 0) };
   } finally { clearTimeout(timeout); signal?.removeEventListener('abort', onAbort); }
 }
@@ -55,13 +71,31 @@ export const harmlessExecutor: NodeExecutor = async (job) => ({
 
 export function defaultInventoryProbe(): Record<string, unknown> {
   return {
-    protocol_version: 1, daemon_version: "0.1.0", os: platform(), arch: arch(),
+    protocol_version: 1, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, os: platform(), arch: arch(),
     labels: [], supported_operation_kinds: ["run-script", "launch-agent", "provision", "install-harness"],
     approved_workspace_ids: [], max_concurrency: 1, current_slots: 0,
     harnesses: ["claude", "codex", "grok", "agy"].map((id) => ({
       id, version: "unknown", installed: false, auth_status: "unknown", quota: { state: "unknown" },
     })),
   };
+}
+
+/** Keep receipt metadata under the protocol's 4096-byte cap: a finish the
+ *  server rejects as too large would retry forever. Drop bulky arrays first,
+ *  then fall back to scalar fields only. */
+export function boundMetadata(meta: Record<string, unknown> | undefined, limit = 4000): Record<string, unknown> | undefined {
+  if (!meta || JSON.stringify(meta).length <= limit) return meta;
+  const trimmed: Record<string, unknown> = { ...meta, truncated: true };
+  for (const k of ["issues", "attestation"]) {
+    if (JSON.stringify(trimmed).length <= limit) break;
+    if (Array.isArray(trimmed[k])) trimmed[k] = (trimmed[k] as unknown[]).slice(0, 3);
+    else if (trimmed[k] && typeof trimmed[k] === "object") {
+      const { harnesses: _h, ...rest } = trimmed[k] as Record<string, unknown>;
+      trimmed[k] = rest;
+    }
+  }
+  if (JSON.stringify(trimmed).length <= limit) return trimmed;
+  return Object.fromEntries(Object.entries(trimmed).filter(([, v]) => v === null || typeof v !== "object").map(([k, v]) => [k, typeof v === "string" ? v.slice(0, 256) : v]));
 }
 
 function configSupportedKinds(config: ExecutorConfig): string[] {
@@ -78,6 +112,12 @@ export async function runNode(opts: {
   signal?: AbortSignal;
   executor?: NodeExecutor;
   config?: ExecutorConfig;
+  /** gh-151: where `config` lives on disk. When set, the daemon accepts
+   *  configure-node pushes: validated, written atomically here (previous file
+   *  kept as .bak), hot-reloaded and re-attested without a restart. */
+  configPath?: string;
+  /** PATH used to validate/attest pushed configs (tests). */
+  pathEnv?: string;
   renewMs?: number;
   probe?: NodeProbe;
   heartbeatMs?: number;
@@ -96,7 +136,10 @@ export async function runNode(opts: {
   const tel = initTelemetry({ backend: process.env.UNDERWRIGHT_TELEMETRY ?? "file", file: join(dir, "telemetry.jsonl"), resource: { node: cred.node_id } });
   // config.inventory attests harness readiness; the operational arrays are
   // derived from what the executor registry can actually run.
-  const probe = opts.probe ?? (() => ({ ...defaultInventoryProbe(), ...(opts.config?.inventory as object | undefined) }));
+  // gh-151: the live config is mutable — a configure-node push swaps it in
+  // place; every loop reads `config` rather than opts.config.
+  let config = opts.config;
+  const probe = opts.probe ?? (() => ({ ...defaultInventoryProbe(), ...(config?.inventory as object | undefined) }));
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const capabilitiesMs = opts.capabilitiesMs ?? 60_000;
   const abort = new AbortController();
@@ -118,6 +161,8 @@ export async function runNode(opts: {
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
     await sleep(wait * 1000, sig);
   };
+  let sessionFailures = 0;
+  const credentialFingerprint = nodeCredentialFingerprint(cred.token);
   try {
     // gh-110: re-session loop. A 401/409 means the server-side session died —
     // abort the current loop set, re-authenticate, and start fresh loops
@@ -130,17 +175,29 @@ export async function runNode(opts: {
       try {
         const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
         if (session.error || !session.session_id) {
-          console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying`);
-          await backoff(session, sessionAbort.signal).catch(() => undefined);
+          sessionFailures += 1;
+          const waitMs = nodeAuthBackoffMs(sessionFailures, Number(session.retry_after) || 0);
+          console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying in ${Math.ceil(waitMs / 1000)}s failure=${sessionFailures} node=${cred.node_id} credential=${credentialFingerprint}`);
+          tel.event("session.denied", {
+            node_id: cred.node_id,
+            credential_fingerprint: credentialFingerprint,
+            status: session.status ?? null,
+            failure_count: sessionFailures,
+            retry_after_seconds: Number(session.retry_after) || null,
+            wait_ms: waitMs,
+          });
+          await sleep(waitMs, sessionAbort.signal).catch(() => undefined);
           continue;
         }
+        sessionFailures = 0;
         session_id = session.session_id;
         const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
-          if (!opts.config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
+          if (!config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
-            ...opts.config,
-            timeoutMs: Math.min(opts.config.timeoutMs ?? 600000, (job.node_spec.timeout_seconds ?? 600) * 1000),
+            ...config,
+            timeoutMs: effectiveTimeoutMs(config.timeoutMs, job.node_spec.timeout_seconds),
             onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
+            applyConfig: opts.configPath ? applyPushedConfig : undefined,
           });
           let worker: Record<string, string> | undefined;
           if (job.node_spec.kind === 'launch-agent') {
@@ -148,42 +205,93 @@ export async function runNode(opts: {
             if (issued.error || !issued.token) return { status: 'failed' as const, result: 'worker credential denied' };
             // gh-191: a failovered launch returns its seat env (CODEX_HOME +
             // tried list) — merge it in so the child rotates accounts.
-            worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: cred.url + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
+            worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: cred.url + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(typeof issued.spec_ref === 'string' && issued.spec_ref ? { UNDERWRIGHT_SPEC_REF: issued.spec_ref.slice(0, 2048) } : {}), ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
           }
           return registry.execute({ id: job.id, type: job.node_spec.kind, params: job.node_spec.payload, worker }, childSignal);
         });
         const beat = async () => {
           while (!sessionAbort.signal.aborted) {
             try {
-              const active_job_id = [...activeJobs][0];
+              const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
-              const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_id, phase }, "POST", sessionAbort.signal);
+              const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
           }
         };
+        // One capabilities PUT. Serialized so a configure-node re-attest and
+        // the periodic loop never race versions against each other.
+        let attesting: Promise<unknown> = Promise.resolve();
+        const attestOnce = async (): Promise<{ version: number; status: number; error?: string; inventory: any }> => {
+          const probed: any = await Promise.race([
+            Promise.resolve(probe()),
+            sleep(5_000, sessionAbort.signal).then(() => { throw Object.assign(new Error("probe timeout"), { timeout: true }); }),
+          ]);
+          // Live numbers always win over whatever the probe advertises (gh-91).
+          if (config) {
+            probed.supported_operation_kinds = configSupportedKinds(config);
+            probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
+          }
+          const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
+          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
+          capabilities_version += 1;
+          let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
+          // gh-288 compat: servers predating the harness `smoke` field
+          // reject it (strict schema). attest already folded the smoke
+          // outcome into auth_status/quota, so re-send without it.
+          const hs = (inventory as { harnesses?: Array<Record<string, unknown>> }).harnesses;
+          if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
+            capabilities_version += 1;
+            const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
+            result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+          }
+          if ([401, 409].includes(result.status)) sessionAbort.abort();
+          // Surface silent attestation failures — a schema/policy rejection
+          // otherwise retries invisibly forever while heartbeats keep the
+          // node looking healthy (the 19h stale-capability incident).
+          else if (result.error || (result.status ?? 0) >= 400)
+            console.error(`[underwright-node] capabilities PUT v${capabilities_version} rejected (${result.status ?? "?"}): ${result.error ?? "unknown"}`);
+          return { version: capabilities_version, status: result.status ?? 200, error: result.error, inventory };
+        };
+        const attest = () => {
+          const run = attesting.then(attestOnce, attestOnce);
+          attesting = run.catch(() => undefined);
+          return run;
+        };
+        // gh-151: persist + hot-reload a pushed config, then re-attest now so
+        // the control plane routes to the new capabilities without a restart.
+        const applyPushedConfig = async (plan: ConfigurePlan): Promise<NodeResult> => {
+          const applied = applyNodeConfig(opts.configPath!, plan.config, opts.pathEnv);
+          const base = { pushed_hash: applied.pushed_hash, previous_hash: applied.previous_hash };
+          if (!applied.ok) {
+            const errors = applied.issues.filter(i => i.level === "error");
+            tel.event("config.push", { outcome: "rejected", pushed_hash: applied.pushed_hash, errors: errors.length });
+            return { status: "failed", result: `config rejected on host: ${JSON.stringify(errors)}`.slice(0, 8000), metadata: { config_applied: false, ...base, issues: errors.slice(0, 20) } };
+          }
+          const restart_required = (applied.config!.concurrency ?? 1) !== (config?.concurrency ?? 1) ? ["concurrency"] : [];
+          config = { ...applied.config!, onSpawn: undefined, applyConfig: undefined };
+          let attestation: Record<string, unknown>;
+          try {
+            const r = await attest();
+            attestation = { version: r.version, status: r.status, ...(r.error ? { error: String(r.error).slice(0, 200) } : {}),
+              supported_operation_kinds: r.inventory.supported_operation_kinds ?? [],
+              harnesses: (r.inventory.harnesses ?? []).map((h: any) => ({ id: h.id, installed: Boolean(h.installed), auth_status: h.auth_status ?? "unknown" })).slice(0, 16) };
+          } catch (error) { attestation = { status: 0, error: error instanceof Error ? error.message : String(error) }; }
+          tel.event("config.push", { outcome: "applied", config_hash: applied.config_hash, previous_hash: applied.previous_hash });
+          console.error(`[underwright-node] applied pushed config ${applied.config_hash!.slice(0, 12)} (was ${applied.previous_hash?.slice(0, 12) ?? "none"}); re-attested v${attestation.version ?? "?"}`);
+          const warnings = applied.issues.filter(i => i.level === "warning").length;
+          return {
+            status: "done",
+            result: `config applied ${applied.config_hash} (previous ${applied.previous_hash ?? "none"}); backup ${applied.backup_path ?? "none"}; re-attested v${attestation.version ?? "?"} status ${attestation.status}${warnings ? `; ${warnings} warning(s)` : ""}${restart_required.length ? `; restart required for ${restart_required.join(",")}` : ""}`,
+            metadata: { config_applied: true, config_hash: applied.config_hash, ...base, backup_path: applied.backup_path, restart_required, attestation },
+          };
+        };
         const caps = async () => {
           while (!sessionAbort.signal.aborted) {
             try {
-              const probed: any = await Promise.race([
-                Promise.resolve(probe()),
-                sleep(5_000, sessionAbort.signal).then(() => { throw Object.assign(new Error("probe timeout"), { timeout: true }); }),
-              ]);
-              // Live numbers always win over whatever the probe advertises (gh-91).
-              if (opts.config) {
-                probed.supported_operation_kinds = configSupportedKinds(opts.config);
-                probed.approved_workspace_ids = Object.keys(opts.config.workspaces ?? {});
-              }
-              const inventory = { ...probed, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features: ["launch-model-flag", "worktree-mcp"] };
-              capabilities_version += 1;
-              const result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
-              if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
-              // Surface silent attestation failures — a schema/policy rejection
-              // otherwise retries invisibly forever while heartbeats keep the
-              // node looking healthy (the 19h stale-capability incident).
-              if (result.error || (result.status ?? 0) >= 400)
-                console.error(`[underwright-node] capabilities PUT v${capabilities_version} rejected (${result.status ?? "?"}): ${result.error ?? "unknown"}`);
+              const r = await attest();
+              if ([401, 409].includes(r.status)) return;
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(capabilitiesMs, sessionAbort.signal).catch(() => undefined);
           }
@@ -191,12 +299,28 @@ export async function runNode(opts: {
         const work = async (slot: number) => {
           // Stagger slot starts so a fleet restart doesn't stampede the poll endpoint.
           if (slot) await sleep((slot * 250) + Math.floor(Math.random() * 250), sessionAbort.signal).catch(() => undefined);
+          // gh-379: consecutive HTTP-error polls back off exponentially
+          // (1s doubling, jittered, retry-after honoured). Reset on any
+          // healthy response — a held 204 empty re-polls with no added delay.
+          let pollFailures = 0;
           while (!sessionAbort.signal.aborted) {
             let job: any;
             let held = false;
             try {
               job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
               if ([401, 409].includes(job.status)) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
+              // Error responses (500 store stalls, 429 load-shedding, 400,
+              // 503) have no job id — treating them as empty polls hot-spun
+              // the fleet at ~10 polls/s/slot exactly when the plane was
+              // already failing (442k polls/day storms).
+              if ((job.status ?? 0) >= 400) {
+                pollFailures += 1;
+                const waitMs = nodeAuthBackoffMs(pollFailures, Number(job.retry_after) || 0);
+                tel.event("node.poll", { slot, outcome: "error", status: job.status, failures: pollFailures, wait_ms: waitMs });
+                await sleep(waitMs, sessionAbort.signal).catch(() => undefined);
+                continue;
+              }
+              pollFailures = 0;
               if (job.empty || job.status === 204 || !job.id) {
                 tel.event("node.poll", { slot, outcome: "empty", ...(job.match ?? {}) });
                 continue;
@@ -215,20 +339,38 @@ export async function runNode(opts: {
                 sessionAbort.signal.addEventListener('abort', stopChild, { once: true });
                 if (sessionAbort.signal.aborted) childAbort.abort();
                 let expires = Date.parse(job.lease_expires);
+                // gh-192: the deadline is a give-up valve past the LAST
+                // SERVER-CONFIRMED expiry, not the current one — a stalled
+                // server makes renews fail transiently, and the sweeper's
+                // live-claimed grace keeps the lease recoverable while the
+                // heartbeat keeps naming this job. Only silence longer than
+                // NODE_JOB_RENEW_GIVE_UP_MS means the lease is truly gone.
+                let renewSilentSince: number | undefined;
                 let renewing = false;
                 const timer = setInterval(() => {
-                  if (Date.now() >= expires) childAbort.abort();
+                  if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort();
                   if (renewing || childAbort.signal.aborted) return;
                   renewing = true;
-                  void nodeCall(cred, `/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1, Math.min(10000, expires - Date.now()))))
-                    .then(r => { if (r.error || !r.lease_expires) childAbort.abort(); else expires = Date.parse(r.lease_expires); })
-                    .catch(() => childAbort.abort()).finally(() => { renewing = false; });
+                  void nodeCall(cred, `/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
+                    .then(r => {
+                      // Definitive auth/ownership rejection (401/403/409) kills
+                      // the child — the lease is gone or ours no longer. Anything
+                      // else (5xx/429/empty) is transient server trouble; keep
+                      // running and retry on the next tick.
+                      if ([401, 403, 409].includes(r.status)) childAbort.abort();
+                      else if (!r.error && r.lease_expires) { expires = Date.parse(r.lease_expires); renewSilentSince = undefined; }
+                      else renewSilentSince ??= Date.now();
+                    })
+                    .catch(() => { renewSilentSince ??= Date.now(); })
+                    .finally(() => { renewing = false; });
                 }, opts.renewMs ?? 10000);
-                const expiryTimer = setInterval(() => { if (Date.now() >= expires) childAbort.abort(); }, 100);
+                const expiryTimer = setInterval(() => { if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort(); }, 100);
                 const execSpan = tel.span("job.execute", { job_id: job.id, task_id: job.task_id, attempt_id: job.attempt_id, slot });
                 try {
                   finished = await execute(job, childAbort.signal);
-                  finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000) };
+                  // gh-332: keep executor metadata (outcome_reason: timeout/…) — it
+                  // was dropped here, so timeout kills looked like crashes.
+                  finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000), ...(finished.metadata ? { metadata: finished.metadata } : {}) };
                   execSpan.end(finished.status === 'done' ? 'ok' : 'error', undefined, { outcome: finished.status });
                 } catch (error) { execSpan.end("error", error); finished = { status: 'failed', result: 'executor failed/outcome_unknown' }; }
                 finally { clearInterval(timer); clearInterval(expiryTimer); sessionAbort.signal.removeEventListener('abort', stopChild); }
@@ -237,6 +379,7 @@ export async function runNode(opts: {
               finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };
               const receipt = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/finish`, {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
+                result_metadata: boundMetadata(finished.metadata),
               });
               if (receipt.error) { if ([401, 409].includes(receipt.status)) sessionAbort.abort(); else throw new Error('finish failed'); }
             } catch (error) {

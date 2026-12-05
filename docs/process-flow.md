@@ -17,8 +17,8 @@ issue → sync → triage → [design] → ready → dispatch → work → verif
                                                           (indep. harness)  (CI+rubrics) (automerge)
 ```
 
-Groom (hygiene sweep) and watch (failure recovery) run *alongside* the
-pipeline, not inside it — see "Alongside loops" below.
+Groom is a pipeline phase whose work is produced on a cadence; watch
+(failure recovery) runs *alongside* the pipeline, not inside it — see "Alongside loops" below.
 
 ## Stage by stage
 
@@ -34,15 +34,45 @@ coordination state, never a second backlog.
 multi-board federation is gh-22/task-b7dac0d3). Webhook wiring:
 `docs/webhook.md`.
 
-### 2. Triage — DoR gate 🟡
+### 2. Groom — DoR gate is the phase exit ✅ (gh-84)
 
 Before a task can be claimed it must carry `type`, `estimate`, and
 `ac_ids` — enforced at `claim_task` (policy `dor`: `require_type`,
-`require_ac_ids`, `require_estimate`, `require_description`). Triage is
-manual today (`update_task`); auto-triage on import plus a groom phase that
-owns backlog hygiene is gh-84.
+`require_ac_ids`, `require_estimate`, `require_description`).
 
-*Customize:* `policy.dor` toggles which fields the gate requires.
+Grooming is a lifecycle phase worked as ordinary tasks (`src/groom.ts`).
+The cadence producer — a gh-64 `schedule` entry with action `groom` —
+enqueues a `type: groom` task (estimate S, so model routing picks the
+light tier) for each **untriaged** open task, each open task **untouched**
+`stale_days`, and each **blocked** task past `blocked_reeval_hours`. The
+groom task is added to its subject's `blocked_by`, so the subject is
+unclaimable while it is in groom. The groom task's description is the
+runbook: auto-triage (type/estimate/ac_ids from title, body, labels and the
+AC checklist), dedupe flagging, stale reclamation, blocked re-evaluation,
+split proposals, and a `review` decision artifact.
+
+A groom worker may `update_task` the DoR fields of its subjects (the tasks
+it blocks) without claiming them — audited as `subject_updated` (gh-154).
+`complete_task` on a groom task is refused while any subject still fails the
+DoR: that is the phase exit gate. Undecidable items are not rubber-stamped:
+the groomer posts a `blocked` artifact and releases; the next producer
+firing forwards it to `escalate_to` with lettered options (A ready / B close /
+C split / D leave blocked) and the subject stays unclaimable until a human
+decides.
+
+```json
+"lifecycle": {
+  "pipelines": { "docs": { "groom": false } },
+  "groom": { "stale_days": 14, "blocked_reeval_hours": 24, "max_per_run": 10, "escalate_to": "human" }
+},
+"schedule": [{ "name": "groom", "interval": "1h", "action": { "type": "groom", "to": "triage" } }]
+```
+
+*Customize:* `policy.dor` toggles which fields the gate requires (without a
+`dor` block the exit gate uses type + ac_ids + estimate);
+`lifecycle.pipelines.<type>.groom` turns the stage on/off per type (default
+on, off for review/groom/triage/retro); `lifecycle.enabled: false` turns the
+exit gate off; action `{"mode":"report"}` keeps the producer report-only.
 
 ### 3. Design — pipeline-required for heavy work ✅
 
@@ -157,6 +187,16 @@ task repo parsed from `spec_ref`), `default_workspace`, and `harness_order`
 preference. `submit_node_task`/`submit_job` remain valid producers —
 pre-queued jobs are always leased first.
 
+Workspace ids are logical fleet capabilities, not local directory names.
+Every `dispatch.workspaces` value must be present in at least one approved
+node's `policy.workspace_ids`, and that node's `node-executors.json` must
+resolve the same id to a clone of the project. Local paths may differ by
+machine, but the id and project meaning must not. When adding or renaming a
+workspace, align the central dispatch mapping, node policies, and executor
+configs together; otherwise pull-through dispatch skips otherwise ready work
+as `no_workspace`. Use empty-poll `match.skipped` metadata as the operational
+validation signal.
+
 ### 5. Work — claim, context, build ✅
 
 The agent claims (lease, not flag — renews, expires, gets reclaimed),
@@ -222,7 +262,7 @@ evidence-gate comment), post status comments + digests
 | watch (`uw-watch.mjs`) | 10 min | failure classification → budget gate → produce agent jobs → GitHub mirror |
 | sweeper (in `serve`) | 60 s | reclaim dead leases, reassign idle dispatch messages |
 | daily (`uw-daily.mjs`) | 09:00 | inbox digest to human + build/validation jobs |
-| groom (gh-84 📐) | cadence | triage, dedupe, stale reclamation, cluster proposals |
+| groom producer (gh-84) | `schedule[]` | enqueues `type: groom` tasks (triage, dedupe, stale, blocked re-eval, split proposals); escalates undecidable items |
 | monitor (task-b39fd401 📐) | cadence | blockage detection + graduated intervention |
 
 ## Runtime units
@@ -238,7 +278,7 @@ evidence-gate comment), post status comments + digests
 
 | Stage | Policy key | What it controls |
 |---|---|---|
-| Triage/DoR | `dor` | required fields before claimable |
+| Triage/DoR | `dor` | required fields before claimable; groom phase exit gate |
 | Design/verify | `lifecycle` | enabled, `design_estimates`, per-type `pipelines` |
 | Completion/DoD | `dod` + `enforcement` | evidence kinds per type; warn vs refuse |
 | Dispatch | `dispatcher` | enabled, agent caps, idle timeout, review independence |
@@ -246,10 +286,11 @@ evidence-gate comment), post status comments + digests
 | Harness pick | `harness_matrix` | agent→backend, omnigent coverage |
 | Budget | `watch` | inflight cap, daily job cap, USD cap, codex seats, unblock rules |
 | Merge | `automerge` | per-repo opt-in |
+| Intake labels | `github_labels` | per-repo label→field map (sp→estimate, P→priority, cluster:→cluster, type labels); `*` fallback, defaults cover the Aura conventions |
 | Status mirror | `github_status` | issue comments, digest cadence |
 | Ceremonies | `sdlc` | retro days, grooming interval/staleness |
 | Rubrics 📐 | `rubrics` (gh-89) | per-type quality criteria at PR stage |
-| Groom 📐 | `schedule[]` (gh-64/84) | declarative cadences |
+| Groom | `lifecycle.groom`, `lifecycle.pipelines.<type>.groom`, `schedule[]` action `groom` | staleness windows, per-type stage, cadence |
 | Nodes | node policy per device | op kinds, workspace_ids, repository_ids |
 
 ## Anti-patterns this flow assumes

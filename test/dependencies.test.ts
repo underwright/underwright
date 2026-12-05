@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -76,6 +76,7 @@ for (const backend of ["sqlite", "postgres"]) {
     it("gates claims even without DoR policy and allows them after all blockers finish", async () => {
       const a = await store.createTask({ title: "a" });
       const b = await store.createTask({ title: "b" });
+      await store.reportEvidence({ task_id: a.id, agent_id: "a", kind: "test_run", output: "ok" });
       await store.setTaskStatus(a.id, "in_review", "a");
       const c = await store.createTask({ title: "c", blocked_by: [a.id, b.id] });
       expect((await store.claimTask(c.id, "a")).error).toContain(a.id);
@@ -139,6 +140,89 @@ for (const backend of ["sqlite", "postgres"]) {
       const b = await store.createTask({ title: "b", blocked_by: [a.id] });
       expect(b).toMatchObject({ status: "open", blocked_by: [a.id], unfinished_blockers: [] });
       expect(await store.claimTask(b.id, "a")).not.toHaveProperty("error");
+    });
+
+    it("reopens explicit blocked tasks under watch.unblock policy and posts a blocker-resolved artifact (gh-324)", async () => {
+      const policyPath = join(dir, "unblock-policy.json");
+      writeFileSync(policyPath, JSON.stringify({
+        dod: {},
+        enforcement: "observe",
+        watch: { unblock: { enabled: true, rules: [{ dep_satisfied: true, action: "reopen" }] } },
+      }));
+      process.env.UNDERWRIGHT_POLICY = policyPath;
+
+      const blocker = await store.createTask({ title: "prereq fix", spec_ref: "https://github.com/org/repo/issues/10" });
+      const dep = await store.createTask({ title: "downstream work", blocked_by: [blocker.id] });
+      const blockedArt = await store.postArtifact({ task_id: dep.id, agent_id: "worker-1", kind: "blocked", content: "waiting on prereq" });
+      await store.setTaskStatus(dep.id, "blocked", "worker-1");
+      await store.watchTask("dep-watcher-reopen", dep.id);
+      await store.inbox("dep-watcher-reopen");
+
+      await finish(blocker.id);
+
+      const refreshed = await store.getTask(dep.id);
+      expect(refreshed).toMatchObject({ status: "open", unfinished_blockers: [] });
+      const mail = await store.inbox("dep-watcher-reopen");
+      expect(mail).toHaveLength(1);
+      expect(mail[0].body).toContain("unblocked");
+      expect(mail[0].body).toContain("reopened");
+      const resolution = (await store.listArtifacts(dep.id)).find((art: any) =>
+        art.kind === "note" && art.agent_id === "underwright" && String(art.title).startsWith("Blocker resolved:"));
+      expect(resolution).toBeTruthy();
+      expect(resolution.content).toContain(blocker.id);
+      expect(resolution.content).toContain(blockedArt.id);
+    });
+
+    it("notifies watchers and logs unblocked when updateTask clears blocked_by (gh-324)", async () => {
+      const a = await store.createTask({ title: "blocker" });
+      const b = await store.createTask({ title: "dependent", blocked_by: [a.id] });
+      await store.watchTask("clear-watcher", b.id);
+      await store.inbox("clear-watcher");
+
+      await store.updateTask(b.id, { blocked_by: [] }, "triage");
+
+      const mail = await store.inbox("clear-watcher");
+      expect(mail).toHaveLength(1);
+      expect(mail[0].body).toContain("unblocked");
+      expect(mail[0].body).toContain("dependencies cleared");
+      expect((await store.auditLog(100)).some(e => e.entity_id === b.id && e.action === "unblocked")).toBe(true);
+    });
+
+    it("notifies watchers when reportEvidence records ci_check, review, or deploy evidence (gh-324)", async () => {
+      const t = await store.createTask({ title: "watched task" });
+      await store.watchTask("ev-watcher", t.id);
+      await store.inbox("ev-watcher");
+
+      await store.reportEvidence({ task_id: t.id, agent_id: "runner", kind: "test_run", exit_code: 0, output: "unit tests ok" });
+      expect(await store.inbox("ev-watcher")).toEqual([]);
+
+      await store.reportEvidence({ task_id: t.id, agent_id: "github-webhook", kind: "ci_check", exit_code: 0, output: "check_run build: success\nhttps://ci/1" });
+      await store.reportEvidence({ task_id: t.id, agent_id: "github:alice", kind: "review", exit_code: 1, output: "pull_request_review changes_requested" });
+      await store.reportEvidence({ task_id: t.id, agent_id: "deployer", kind: "deploy", exit_code: 0, output: "deployed build.1352" });
+
+      const mail = await store.inbox("ev-watcher");
+      expect(mail).toHaveLength(3);
+      expect(mail[0].body).toContain("ci_check (pass)");
+      expect(mail[1].body).toContain("review (fail (exit 1))");
+      expect(mail[2].body).toContain("deploy (pass)");
+    });
+
+    it("unblocks linked code-review tasks on subject in_review without duplicate unblock on done (gh-324)", async () => {
+      const subject = await store.createTask({ title: "subject work" });
+      const review = await store.createTask({ title: "code review", type: "review", review_of: subject.id, review_kind: "code" });
+      await store.watchTask("rev-watcher", review.id);
+      await store.inbox("rev-watcher");
+
+      await store.reportEvidence({ task_id: subject.id, agent_id: "impl", kind: "test_run", exit_code: 0, output: "green", ac_ids: ["ac"] });
+      await store.setTaskStatus(subject.id, "in_review", "impl");
+
+      const first = await store.inbox("rev-watcher");
+      expect(first).toHaveLength(1);
+      expect(first[0].body).toContain("unblocked");
+
+      await store.completeTask(subject.id, "impl");
+      expect(await store.inbox("rev-watcher")).toEqual([]);
+      expect((await store.auditLog(100)).filter(e => e.entity_id === review.id && e.action === "unblocked")).toHaveLength(1);
     });
   });
 }

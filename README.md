@@ -2,10 +2,15 @@
 
 **Control plane for agentic software development.** Agents that underwrite their work.
 
-Underwright is not another coding agent — it's the layer that makes *any* coding
-agents (Claude Code, Copilot, Codex, Devin, or your own) follow a real SDLC:
-shared tasks instead of scattered prompts, claims instead of collisions,
-evidence instead of "looks done to me."
+Underwright is an [MCP](https://modelcontextprotocol.io) server — a control
+plane that makes *any* coding agents (Claude Code, Copilot, Codex, Devin, or
+your own) follow a real SDLC: shared tasks instead of scattered prompts,
+claims instead of collisions, evidence instead of "looks done to me." It is
+not another coding agent; it's the coordination layer above them.
+
+[Docs](https://underwright.github.io/underwright/) ·
+[npm](https://www.npmjs.com/package/underwright) ·
+[Docker](https://github.com/underwright/underwright/pkgs/container/underwright)
 
 ## The problem it solves
 
@@ -78,6 +83,7 @@ underwright serve --http H:P   # shared MCP over HTTP (/mcp) — multi-machine
 underwright run                # execute queued jobs locally
 underwright board              # print the task board
 underwright digest --since 24h # standup summary of board delta [--to AGENT] [--text]
+underwright digest --intake --repo o/n   # intake lanes: unsynced / untriaged / fossilized
 underwright create --template feature --title "Add search"   # create a task from a template
 underwright templates          # list builtin + policy-defined templates
 underwright speckit import --path .specify --task TASK_ID    # import Spec Kit docs & link ac_ids
@@ -98,6 +104,56 @@ mutations stay on `/mcp`. With `UNDERWRIGHT_TOKEN` set, pass the token via
 path so check runs, issue edits, and pull-request reviews update tasks and
 evidence without polling. Setup steps are in [docs/webhook.md](docs/webhook.md).
 The webhook authenticates with HMAC. The bearer token stays on `/mcp`.
+
+Repos without webhooks can still be imported on a schedule. Add a `github_sync`
+block to `underwright.policy.json` and the `serve` process runs the same
+idempotent issue sync at startup and every interval, with no manual command:
+
+```json
+"github_sync": {
+  "enabled": true,
+  "interval_minutes": 15,
+  "repos": ["owner/name"]
+}
+```
+
+Each run writes `sync_completed` or `sync_failed` to the audit log (and emits a
+`github_sync` telemetry event), so a repo that stops syncing is visible.
+Manual `underwright github sync --repo o/n` is unchanged.
+
+Recurring activities run from inside the HTTP `serve` process, not external
+timers. Declare them in the policy `schedule` list. Each entry has a unique
+`name`, exactly one cadence, and an `action`. The cadence is either `cron`
+(five fields, UTC) or `interval` (seconds, or `"90s"`, `"10m"`, `"2h"`, `"1d"`,
+minimum 60s):
+
+```json
+"schedule": [
+  { "name": "daily-digest", "cron": "0 9 * * 1-5", "action": { "type": "digest", "to": "human", "since": "24h" } },
+  { "name": "build-check", "interval": "1h", "action": { "type": "job", "job": { "type": "build", "command": "npm run build" } } },
+  { "name": "groom", "interval": "6h", "action": { "type": "groom", "to": "triage" } },
+  { "name": "nodes", "interval": "15m", "action": { "type": "node_health", "to": "human" } }
+]
+```
+
+These are the action types:
+
+- `digest` sends the board digest to a mailbox.
+- `job` submits a queue job.
+- `node_task` submits a node job, deduplicated per slot.
+- `groom` reports open, unclaimed tasks that lack `ac_ids` or an estimate. A
+  registered `groom` hook can replace it.
+- `node_health` reports approved nodes that are not healthy.
+- `hook` runs a named hook passed to `serveHttp` as `deps.scheduleHooks`.
+
+`loadPolicy` validates the schedule and fails with every problem listed, for
+example `schedule[2] "nightly": hour field "25": values must be within 0-23`.
+Before an action runs, serve claims its slot in the `schedule_firings` table:
+an epoch-aligned interval window, or a cron minute. The `(name, slot)` key is
+unique, so restarts, overlapping ticks, and several servers sharing a database
+cannot fire a slot twice. Each firing writes `schedule/<name>` audit events
+`fired`, then `completed` or `failed`. Failed slots are not retried, and missed
+slots are not caught up after an outage.
 
 Tasks can declare `blocked_by: [task_ids]` in `create_task` or `update_task`.
 Updating this field replaces the dependency list; `[]` clears it, while omitting
@@ -312,6 +368,25 @@ Summarize board activity since a timestamp (ISO8601 or relative shorthand like `
 underwright digest --since 24h --to lead@laptop --text
 ```
 
+### Intake digest
+
+The standup digest covers execution. `underwright digest --intake` (or the
+`intake_digest` MCP tool) covers intake: work that piles up where dispatch
+never looks. It reports three lanes, each with counts and ids:
+
+| Lane | Definition |
+|------|------------|
+| **unsynced** | An open GitHub issue in `--repo` with no task. A task matches by `gh-<n>` id, by `spec_ref` equal to the issue URL, or by a `uw:<task-id>` marker in the issue body. Only the CLI checks this lane, because it needs `gh`. |
+| **untriaged** | `status='open'` with no `estimate` or with `ac_ids='[]'`. These are the tasks the dispatcher's `estimate<>'' AND ac_ids<>'[]'` candidate filter skips. |
+| **fossilized** | `status IN ('claimed','in_review','blocked')`, no rows in `evidence`, no claim with an unexpired lease, and `updated_at` older than `--stale-hours` (default 24). |
+
+The command is read-only. Add `--text` for a one-screen summary that a
+watch cadence can post.
+
+```bash
+underwright digest --intake --repo underwright/underwright --stale-hours 24 --text
+```
+
 To push real-time notifications to Slack, Discord, or any generic webhook when tasks are completed or expired claims are reclaimed, configure `human_notify` (or `human-notify` / `notifications`) in `underwright.policy.json`:
 
 ```json
@@ -325,5 +400,25 @@ To push real-time notifications to Slack, Discord, or any generic webhook when t
 ```
 
 Each POST sends JSON containing `text` (Slack), `content` (Discord), and structured fields (`event`, `task_id`, `title`, `agent_id`, `timestamp`).
+
+### Fleet starvation alerting
+
+The server runs a starvation monitor (default every 10 minutes). If work is waiting (open or blocked tasks) and no job finished `done` within `window_hours`, it raises a critical alert. The alert lists the reasons: `no-eligible` (all demand is blocked), `no-capable-node` (no approved node is polling), `all-failing` (jobs finished but all failed), or `stalled` (none of the other reasons apply). The alert goes out-of-band to `starvation.webhook_url`, or to the `human_notify` webhook if that is unset. It also goes in-band to the `notify_agent` inbox. The monitor sends at most one alert per `cooldown_hours` and posts a `fleet_recovered` notice once jobs complete again. Alert state is stored in the events table, so it survives restarts. The monitor runs on the shared HTTP control plane (`serve --http`), not on per-agent stdio servers.
+
+`heartbeat_url` is a dead-man switch. Every check sends a GET to it, for example a healthchecks.io ping URL. If the control-plane host dies, the pings stop and the external service raises the alarm.
+
+```json
+{
+  "starvation": {
+    "enabled": true,
+    "window_hours": 6,
+    "cooldown_hours": 6,
+    "check_minutes": 10,
+    "webhook_url": "https://ntfy.sh/my-fleet-alerts",
+    "heartbeat_url": "https://hc-ping.com/<uuid>",
+    "notify_agent": "human"
+  }
+}
+```
 
 Remote machine setup and typed execution policy: [node executors](docs/node-executors.md).
