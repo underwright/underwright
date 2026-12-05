@@ -513,6 +513,8 @@ Usage:
                                  HA mode: --ha-domain D --ha-instance ID [--ha-advertise URL] (or UNDERWRIGHT_HA_*
                                  env) with DATABASE_URL + UNDERWRIGHT_HA_PASSWORD — see docs/ha.md.
   underwright ha init            One-time HA bootstrap: --domain D --instances a,b [--urls id=ORIGIN,...].
+  underwright proxy             Stateless leader-aware proxy: --listen H:P --upstream id=URL (repeatable).
+                                 Probes each member's /ha/readiness; forwards to the lease holder, GET /ha/state.
   underwright run                Execute queued jobs locally (including agent jobs).
   underwright node enroll        Enroll this machine with a scoped credential; --url ORIGIN --name NAME [--dir STATE_DIR].
                                  Repeat --url to seed HA failover origins.
