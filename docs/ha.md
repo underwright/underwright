@@ -109,6 +109,12 @@ already carries a password bypasses the OAuth provider (the bridge only fills
 in passwordless URLs), so a serving connection authenticates as its own
 instance role and never silently as the admin.
 
+The election pool connects with `DATABASE_URL`, so **every member host needs a
+working credential source** — the Databricks CLI plus profile, or a service
+principal. A standby that cannot mint the admin token cannot acquire the
+lease, and it cannot ride out a token rollover if the host that can is down;
+do not count it as a failover target.
+
 On each member host:
 
 ```bash
@@ -159,7 +165,8 @@ triggers fence it automatically when it loses leadership. Member roles share
   ```
 
   To run it as a unit on the proxy host (yoga, `--system` if it should
-  start before login; drop `--system` for a user unit on the leader host):
+  start before login; drop `--system` for a user unit on the leader host;
+  `--run-as` needs that account to exist — omit it on a root-only host):
 
   ```bash
   underwright service install proxy --system --run-as underwright \
