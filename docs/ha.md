@@ -296,8 +296,15 @@ error and back off; their credentials and in-flight claims are unchanged.
 npm run build
 npx vitest run test/proxy.test.ts test/ha-client.test.ts
 UNDERWRIGHT_TEST_DATABASE_URL=postgres://postgres@127.0.0.1/uw_ha_test \
-  npx vitest run test/ha.test.ts test/ha-serve.test.ts
+  npx vitest run --no-file-parallelism test/ha.test.ts test/ha-serve.test.ts
 ```
+
+`--no-file-parallelism` is required: `ha init` re-owns every table in the
+schema, so two drill files migrating one database at once deadlock
+(`tuple concurrently updated` / `deadlock detected`). Use a scratch database
+nobody else is running against — a second `ha init` for a different domain on
+the same database hits the same conflict, because both rewrite the same
+tables.
 
 Drill coverage:
 
@@ -399,4 +406,15 @@ DROP ROLE "<legacy>";
 ```
 
 `DROP OWNED` is what makes `DROP ROLE` succeed: default-privilege entries
-are dependencies on the role until revoked.
+are dependencies on the role until revoked. Two sharp edges, learned live
+on Lakebase:
+
+- An admin that holds the role with ADMIN OPTION but not INHERIT gets
+  `permission denied to drop objects` from `DROP OWNED`. Grant membership
+  inheritable first:
+  `GRANT "<legacy>" TO CURRENT_USER WITH INHERIT TRUE, SET TRUE`.
+- Once `ha init` has handed tables to `uw_cp_<domain>_group`, their grants
+  name the group as owner (`<legacy>=arwd/uw_cp_<domain>_group`). A
+  `REVOKE` issued as the admin is a silent no-op; run it as the owner:
+  `SET ROLE uw_cp_<domain>_group; REVOKE ALL ON <tables> FROM "<legacy>"; RESET ROLE;`
+  then `DROP OWNED BY "<legacy>"; DROP ROLE "<legacy>";`.
