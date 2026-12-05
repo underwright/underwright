@@ -24,6 +24,11 @@ export interface HaConfig {
   domainId: string;
   instanceId: string;
   adminUrl: string;
+  /** When set, election runs as this instance's uw_cp_<domain>_<instance>
+   *  role (password auth, no OAuth): adminUrl is then only a URL template.
+   *  A standby that can reach the store can contend without the admin
+   *  credential, so failover does not depend on an external token service. */
+  rolePassword?: string;
   /** Public base URL other members and node clients use to reach this
    *  instance — published to uw_cp_members so standbys can redirect. */
   advertiseUrl?: string;
@@ -203,7 +208,17 @@ export async function migrateHa(adminUrl: string, options: MigrateOptions): Prom
       await sql.unsafe(`GRANT USAGE, CREATE ON SCHEMA public TO "${role}"`);
       await sql.unsafe(`GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO "${role}"`);
       await sql.unsafe(`GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO "${role}"`);
+      // Election state sits in uw_% tables, outside the fence. Keep the
+      // broad domain-table grant from reaching them, then hand back only the
+      // scoped writes election needs: a standby contends with no admin
+      // credential, so the database stays the only authority and any host
+      // that can reach it can promote. Members share one password per
+      // domain, so this is no isolation boundary between them; non-members
+      // stay out. DELETE is never granted — the lease is updated or released.
       await sql.unsafe(`REVOKE INSERT, UPDATE, DELETE ON uw_cp_leader, uw_cp_members, uw_ha_events FROM "${role}"`);
+      await sql.unsafe(`GRANT SELECT, UPDATE ON uw_cp_leader TO "${role}"`);
+      await sql.unsafe(`GRANT SELECT, INSERT, UPDATE ON uw_cp_members TO "${role}"`);
+      await sql.unsafe(`GRANT INSERT ON uw_ha_events TO "${role}"`);
       await sql`
         INSERT INTO uw_cp_members (domain_id, instance_id, role_name, epoch, advertise_url)
         VALUES (${domain}, ${id}, ${role}, 0, ${options.advertiseUrls?.[id] ?? null})
@@ -285,7 +300,7 @@ export class HaController {
   private ticking: Promise<void> | null = null;
   private readonly domain: string;
   private readonly instance: string;
-  private readonly adminUrl: string;
+  private readonly electionUrl: string;
   private readonly advertiseUrl?: string;
   private readonly ttlMs: number;
   private readonly heartbeatMs: number;
@@ -295,8 +310,9 @@ export class HaController {
   constructor(config: HaConfig) {
     this.domain = checkName(config.domainId, "domain id");
     this.instance = checkName(config.instanceId, "instance id");
-    this.adminUrl = config.adminUrl;
-    this.advertiseUrl = config.advertiseUrl;
+    this.electionUrl = config.rolePassword
+      ? roleUrl(config.adminUrl, this.domain, this.instance, config.rolePassword)
+      : config.adminUrl;    this.advertiseUrl = config.advertiseUrl;
     this.ttlMs = config.ttlMs ?? 30_000;
     this.heartbeatMs = config.heartbeatMs ?? 5_000;
     // Default must scale with short test TTLs; 30s prod TTL keeps 5s.
@@ -315,7 +331,7 @@ export class HaController {
 
   async start(): Promise<void> {
     if (this.sql) return;
-    this.sql = pgClient(this.adminUrl, { max: 3, onnotice: () => {} });
+    this.sql = pgClient(this.electionUrl, { max: 3, onnotice: () => {} });
     if (this.advertiseUrl) {
       await this.sql`
         INSERT INTO uw_cp_members (domain_id, instance_id, role_name, epoch, advertise_url)
@@ -476,16 +492,6 @@ export class HaController {
         UPDATE uw_cp_members SET epoch = ${next}
         WHERE domain_id = ${this.domain} AND instance_id = ${this.instance}
       `;
-      // Drop the other members' serving connections so an ex-leader cannot
-      // finish a transaction. Never terminate our own role: those connections
-      // are valid the moment this transaction commits.
-      await tx`
-        SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-        WHERE usename IN (
-          SELECT role_name FROM uw_cp_members
-          WHERE domain_id = ${this.domain} AND instance_id <> ${this.instance}
-        ) AND pid <> pg_backend_pid()
-      `;
       await tx`
         INSERT INTO uw_ha_events (domain_id, kind, instance_id, generation, detail)
         VALUES (${this.domain}, 'acquire', ${this.instance}, ${next}, ${`ttl_ms=${this.ttlMs}`})
@@ -499,6 +505,17 @@ export class HaController {
     }
     this.currentGeneration = acquired;
     this.currentEpoch = acquired;
+    // Drop the ex-leader's backends so it cannot finish a transaction, but
+    // outside the promotion transaction and best effort: the fence already
+    // rejects its writes once this commit lands, and a member role may lack
+    // pg_signal_backend (only the admin can signal another role's backends).
+    await sql`
+      SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+      WHERE usename IN (
+        SELECT role_name FROM uw_cp_members
+        WHERE domain_id = ${this.domain} AND instance_id <> ${this.instance}
+      ) AND pid <> pg_backend_pid()
+    `.catch(() => {});
     await this.refreshLeader();
     this.transition("active");
   }

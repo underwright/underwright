@@ -26,7 +26,7 @@ async function until(fn: () => boolean, ms = 15000) { const t = Date.now(); whil
 
 describe.skipIf(!url)('ha drills (postgres)', () => {
   const domain = 'drill';
-  const cfg = (id: string) => ({ domainId: domain, instanceId: id, adminUrl: url!, ttlMs: 2000, heartbeatMs: 300, admissionMarginMs: 300 });
+  const cfg = (id: string) => ({ domainId: domain, instanceId: id, adminUrl: url!, rolePassword: 'drillpw', ttlMs: 2000, heartbeatMs: 300, admissionMarginMs: 300 });
   async function writeAs(id: string) {
     const sql = postgres(roleUrl(url!, domain, id, 'drillpw'), { max: 1, onnotice: () => {} });
     try { await sql`INSERT INTO tasks (id, title, status, priority, created_by) VALUES (${'t-' + id + '-' + Date.now()}, 'x', 'open', 2, ${id})`; return 'ok'; }
@@ -43,6 +43,13 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
     await a.start(); await until(() => a.state === 'active');
     await b.start();
     expect(b.state).toBe('standby');
+    // Election runs as the instance's member role, not the admin: a standby
+    // host needs no admin credential to contend.
+    const electionUser = admin();
+    try {
+      const c = await electionUser`SELECT count(*)::int AS n FROM pg_stat_activity WHERE usename = ${roleName(domain, 'a')}`;
+      expect(c[0].n).toBeGreaterThan(0);
+    } finally { await electionUser.end(); }
     preId = 'pre-' + Date.now();
     const asA = postgres(roleUrl(url!, domain, 'a', 'drillpw'), { max: 1, onnotice: () => {} });
     await asA`INSERT INTO tasks (id, title, status, priority, created_by) VALUES (${preId}, 'pre-failover', 'open', 2, 'a')`;
@@ -103,6 +110,25 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
     expect(await writeAs('b')).toMatch(/lease expired/);
   }, 60000);
 
+  it('election needs no admin token: passwordless adminUrl + broken bridge still elects', async () => {
+    // Production shape: DATABASE_URL carries no password (Lakebase OAuth),
+    // and a standby host has no token bridge at all. Election must connect as
+    // the instance's member role, so the bridge is never consulted.
+    await migrateHa(url!, { domainId: domain, instanceIds: ['a', 'b', 'x'], rolePassword: 'drillpw' });
+    const passwordless = new URL(url!);
+    passwordless.password = '';
+    process.env.UW_PG_TOKEN_CMD = 'false';
+    try {
+      const x = new HaController({ domainId: domain, instanceId: 'x', adminUrl: passwordless.toString(), rolePassword: 'drillpw', ttlMs: 2000, heartbeatMs: 300 });
+      await x.start();
+      await until(() => x.state === 'active');
+      expect(x.state).toBe('active');
+      await x.stop();
+    } finally {
+      delete process.env.UW_PG_TOKEN_CMD;
+    }
+  }, 30000);
+
   it('init works as a CREATEROLE-only admin, not just superuser', async () => {
     // Lakebase's admin can create roles but is not a superuser. Ownership
     // transfer inside ha init is checked against the new owner, so the group
@@ -133,6 +159,14 @@ describe.skipIf(!url)('ha drills (postgres)', () => {
           WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
             AND pg_get_userbyid(c.relowner) = ${group}`;
         expect(own[0].n).toBeGreaterThan(0);
+        // A standby elects with its own member role: lease UPDATE yes, DELETE no.
+        const member = roleName(domain, 'a');
+        const priv = await check`SELECT has_table_privilege(${member}, 'uw_cp_leader', 'UPDATE') AS upd,
+          has_table_privilege(${member}, 'uw_cp_leader', 'DELETE') AS del,
+          has_table_privilege(${member}, 'uw_ha_events', 'INSERT') AS ev`;
+        expect(priv[0].upd).toBe(true);
+        expect(priv[0].del).toBe(false);
+        expect(priv[0].ev).toBe(true);
       } finally { await check.end(); }
     } finally {
       const cleanup = postgres(url!, { max: 1, onnotice: () => {} });

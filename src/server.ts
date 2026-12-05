@@ -654,6 +654,7 @@ export async function serveHa(opts: ServeHaOptions) {
     domainId: opts.domainId,
     instanceId: opts.instanceId,
     adminUrl: opts.adminUrl,
+    rolePassword: opts.rolePassword,
     advertiseUrl: opts.advertiseUrl,
     ttlMs: opts.ttlMs,
     heartbeatMs: opts.heartbeatMs,

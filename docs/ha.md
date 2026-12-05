@@ -21,6 +21,12 @@ Design properties (gh-266, #223, #271):
   settings, no client-side state.
 - **Connection loss = leadership loss.** The heartbeat loop re-contends on
   every reconnect; leadership is never assumed retained.
+- **Election needs no admin credential.** Each member runs its election pool
+  as its own `uw_cp_<domain>_<instance>` role (password auth) with scoped
+  grants on `uw_cp_leader` / `uw_cp_members` / `uw_ha_events`. The admin
+  connection is provisioning only (`ha init`, migrations), so a standby can
+  contend on any host that can reach the store — failover does not depend on
+  an OAuth token service being reachable from the second host.
 - **Only the leader serves.** Standbys answer `/ha/readiness` (503) and
   `/health`, and refuse everything else — `/mcp`, `/worker/mcp`, `/nodes/*`,
   dashboard, webhook — with a retryable `503` carrying `leader_url` in the
@@ -37,8 +43,8 @@ Design properties (gh-266, #223, #271):
 ```
             postgres (shared store)
               ▲              ▲
-   admin conn │ election     │ admin conn │ election
-   role conn  │ fence check  │ role conn  │ fence check
+              │ election     │ election      (member-role connections;
+              │ fence check  │ fence check    admin only for ha init)
         ┌─────┴─────┐  ┌─────┴─────┐
         │ host A    │  │ host B    │      roles: uw_cp_prod_a, uw_cp_prod_b
         │ serve     │  │ serve     │      one shared password per domain
@@ -102,18 +108,13 @@ export UW_PG_TOKEN_CMD='uw-pg-token <project> <profile>'
 DATABASE_URL=postgres://<admin>@<host>/underwright underwright ha init ...
 ```
 
-Every pool — election, migration, serving store — uses the same
-token-aware client factory, so a 45-minute token rollover reconnects all of
-them. Member-role URLs embed the shared `UNDERWRIGHT_HA_PASSWORD`; a URL that
-already carries a password bypasses the OAuth provider (the bridge only fills
-in passwordless URLs), so a serving connection authenticates as its own
-instance role and never silently as the admin.
-
-The election pool connects with `DATABASE_URL`, so **every member host needs a
-working credential source** — the Databricks CLI plus profile, or a service
-principal. A standby that cannot mint the admin token cannot acquire the
-lease, and it cannot ride out a token rollover if the host that can is down;
-do not count it as a failover target.
+The OAuth bridge matters for provisioning connections only: `ha init` and
+migrations run as the admin. Runtime pools — election and serving — connect
+as the instance's own `uw_cp_<domain>_<instance>` role with the shared
+`UNDERWRIGHT_HA_PASSWORD`, and a URL that carries a password bypasses the
+bridge. A standby therefore needs no Databricks CLI, profile, or token
+refresh to contend; **only a host that runs `ha init` or migrations needs a
+working admin credential.**
 
 On each member host:
 
@@ -138,9 +139,10 @@ underwright service install serve --name underwright-standby \
   --http 0.0.0.0:8741 --environment-file /etc/underwright/standby.env
 ```
 
-`DATABASE_URL` stays the **admin** connection — election and migrations only.
-The serving store connects as this instance's `uw_cp_<domain>_<instance>`
-role, so the
+`DATABASE_URL` is used for provisioning and as the URL template (host,
+database) the member-role URLs are derived from; the runtime election and
+serving pools connect as this instance's `uw_cp_<domain>_<instance>` role,
+so the
 triggers fence it automatically when it loses leadership. Member roles share
 `UNDERWRIGHT_HA_PASSWORD`; keep it distinct from the admin credential.
 
