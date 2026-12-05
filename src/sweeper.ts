@@ -1,4 +1,43 @@
 import type { IStore } from "./istore.js";
+import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
+import { loadPolicy } from "./policy.js";
+
+/** gh-326: push outbox events to policy webhook subscribers on their own
+ *  timer, so a slow subscriber never delays lease/dispatch sweeps. Started
+ *  only by the shared HTTP control plane (serveHttp) — per-agent stdio
+ *  processes must not race each other on subscriber cursors. Runs outside
+ *  any Store transaction. */
+export function startOutboxDelivery(
+  store: OutboxStore,
+  intervalMs = 15_000,
+  onError: (error: unknown) => void = error => console.error("[underwright] webhook delivery failed:", error),
+) {
+  let stopped = false;
+  let running = false;
+  let pending = Promise.resolve();
+  const tick = () => {
+    if (stopped || running) return;
+    running = true;
+    pending = (async () => {
+      try {
+        const subscribers = getWebhookSubscribers(loadPolicy());
+        if (subscribers.length) await deliverWebhooks(store, subscribers, { budgetMs: Math.max(1_000, intervalMs * 2) });
+      } catch (error) {
+        onError(error);
+      } finally {
+        running = false;
+      }
+    })();
+  };
+  const timer = setInterval(tick, intervalMs);
+  timer.unref();
+  tick();
+  return async () => {
+    stopped = true;
+    clearInterval(timer);
+    await pending;
+  };
+}
 
 /** Close-out drain: in_review is the parking lot for delivered work (gh-224
  *  showed nothing exits it on its own). Each tick attempts completeTask on a
@@ -7,7 +46,14 @@ import type { IStore } from "./istore.js";
  *  next-task mail to a non-agent actor. */
 const IN_REVIEW_SWEEP_BATCH = 5;
 
-async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "completeTask">>, onError: (e: unknown) => void) {
+async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "completeTask" | "reconcileInReview">>, onError: (e: unknown) => void) {
+  // gh-286: undelivered tasks never stay parked — reclassify them to
+  // 'blocked' before trying to close what is left.
+  try {
+    await store.reconcileInReview?.("sweeper");
+  } catch (error) {
+    onError(error);
+  }
   if (!store.listTaskIds || !store.completeTask) return;
   const parked = (await store.listTaskIds("in_review")) ?? [];
   // Random slice: the stable-ordered head would retry the same unclosable
@@ -26,7 +72,7 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
 
 /** One sweep at startup, then every minute. Stop waits for in-flight work. */
 export function startLeaseSweeper(
-  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "listTaskIds" | "completeTask">>,
+  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "sweepClosedTaskJobs" | "listTaskIds" | "completeTask" | "reconcileInReview">>,
   intervalMs = 60_000,
   onError: (error: unknown) => void = error => console.error("[underwright] lease sweep failed:", error),
 ) {
@@ -53,6 +99,11 @@ export function startLeaseSweeper(
         }
         try {
           await store.sweepExpiredNodeJobs?.();
+        } catch (error) {
+          onError(error);
+        }
+        try {
+          await store.sweepClosedTaskJobs?.();
         } catch (error) {
           onError(error);
         }

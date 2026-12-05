@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { chmodSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -29,10 +30,13 @@ async function matrix(token) {
     const port = reservation.address().port;
     await new Promise((resolve, reject) => reservation.close(e => e ? reject(e) : resolve()));
     const base = `http://127.0.0.1:${port}`;
+    writeFileSync(join(dir, 'gh'), '#!/bin/sh\nif echo " $* " | grep -q -- " --json "; then echo "[]"; fi\n');
+    chmodSync(join(dir, 'gh'), 0o755);
     child = spawn(process.execPath, ['dist/cli.js', 'serve', '--http', `127.0.0.1:${port}`], {
       cwd: root,
       env: { ...process.env, DATABASE_URL: '', UNDERWRIGHT_DB: join(dir, 'scratch.db'),
-        UNDERWRIGHT_POLICY: join(dir, 'no-policy.json'), UNDERWRIGHT_TOKEN: token ?? '' },
+        UNDERWRIGHT_POLICY: join(dir, 'no-policy.json'), UNDERWRIGHT_TOKEN: token ?? '',
+        PATH: `${dir}:${process.env.PATH}` },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     exited = new Promise(resolve => {
@@ -53,7 +57,10 @@ async function matrix(token) {
     });
     const health = await request('/health');
     assert.equal(health.status, 200);
-    assert.deepEqual(await health.json(), { ok: true });
+    const healthJson = await health.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(typeof healthJson.version, 'string');
+    assert(Number.isFinite(Date.parse(healthJson.build_time)));
     assert.equal((await request('/missing')).status, 404);
 
     // Dashboard: interactive, server-rendered, auto-refreshing, token-consistent.
@@ -115,6 +122,15 @@ async function matrix(token) {
       exercised.add(name);
       return JSON.parse(result.content[0].text);
     }
+    const ghSync = await call('github_sync', { repo: 'acme/widgets' });
+    const ghPrSync = await call('github_sync_prs', { repo: 'acme/widgets' });
+    if (token) {
+      assert.equal(ghSync.imported, 0);
+      assert.equal(ghPrSync.imported, 0);
+    } else {
+      assert.match(ghSync.error, /UNDERWRIGHT_TOKEN/);
+      assert.match(ghPrSync.error, /UNDERWRIGHT_TOKEN/);
+    }
     // Node admin tools fail closed without configured administrator authentication.
     const nodePost = (path, body, bearer) => request(path, { method: 'POST', headers: {
       'content-type': 'application/json', ...(bearer ? { authorization: `Bearer ${bearer}` } : {}) }, body: JSON.stringify(body) });
@@ -124,6 +140,7 @@ async function matrix(token) {
         ['list_nodes', {}], ['list_node_enrollments', {}],
         ['approve_node_enrollment', { enrollment_id: 'fake', code: 'fake', policy: { allowed_task_types: [], workspace_ids: [] } }],
         ['reject_node_enrollment', { enrollment_id: 'fake' }], ['revoke_node', { node_id: 'fake' }],
+        ['set_node_policy', { node_id: 'fake', policy: { allowed_task_types: [], workspace_ids: [] } }],
         ['submit_node_task', { target_node_id: 'fake', node_spec: { version: 1, kind: 'run-script', payload: {} } }],
       ]) assert.match((await call(name, args)).error, /Configure UNDERWRIGHT_TOKEN/);
     } else {
@@ -147,6 +164,9 @@ async function matrix(token) {
       const queueApproved = await call('approve_node_enrollment', { enrollment_id: queueEnroll.id, code: queueEnroll.code,
         policy: { allowed_task_types: ['run-script'], workspace_ids: ['ws'] } });
       const queueIssued = await (await nodePost(`/nodes/v1/enrollments/${queueEnroll.id}/exchange`, { device_secret: queueProof })).json();
+      const updatedPolicy = await call('set_node_policy', { node_id: queueApproved.node_id,
+        policy: { allowed_task_types: ['run-script'], workspace_ids: ['ws'], allow_remote_config: true } });
+      assert.equal(updatedPolicy.policy.allow_remote_config, true);
       const queueSession = await (await nodePost('/nodes/v1/session', { version: 1 }, queueIssued.token)).json();
       const nodeTask = await call('submit_node_task', { target_node_id: queueApproved.node_id,
         node_spec: { version: 1, kind: 'run-script', workspace_id: 'ws', payload: { argv: ['true'] } } });
@@ -274,7 +294,8 @@ async function matrix(token) {
 
     async function runnerOnce() {
       const runner = spawn(process.execPath, ['dist/uw-runner.js', '--url', `${base}/mcp`, '--host', 'host-A',
-        '--agent-id', 'runner-A', '--once'], { cwd: root, env: { ...process.env, UNDERWRIGHT_TOKEN: token ?? '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+        '--agent-id', 'runner-A', '--once'], { cwd: root, env: { ...process.env, UNDERWRIGHT_TOKEN: token ?? '',
+        UNDERWRIGHT_POLICY: join(dir, 'no-policy.json') }, stdio: ['ignore', 'pipe', 'pipe'] });
       let output = '';
       runner.stdout.on('data', chunk => { output += chunk; });
       runner.stderr.on('data', chunk => { output += chunk; });
@@ -305,6 +326,7 @@ async function matrix(token) {
       command: 'HTTP matrix', exit_code: 0, output: 'verified', ac_ids: ['http-ac'] })).id, /^ev-/);
     assert.match((await call('complete_task', { task_id, agent_id: other })).error, /claimed by/);
     assert.equal((await call('complete_task', { task_id, agent_id: agent })).completed, task_id);
+    assert.equal((await call('task_usage', { task_id }, second)).jobs_with_usage, 0);
     assert.equal((await call('get_task', { task_id: dependent.id }, second)).status, 'open');
     const notifications = await call('inbox', { agent_id: other }, second);
     assert.equal(notifications.filter(m => m.task_id === dependent.id && m.body.includes('unblocked')).length, 1);
@@ -322,6 +344,11 @@ async function matrix(token) {
     assert.equal(digest.sent_to, other);
     assert(digest.counts.tasks_completed >= 1);
     assert.match(digest.summary, new RegExp(task_id));
+    const intake = await call('intake_digest', {});
+    assert.equal(intake.unsynced.checked, false);
+    assert.equal(intake.counts.unsynced, null);
+    assert.equal(typeof intake.counts.untriaged, 'number');
+    assert.equal(typeof intake.counts.fossilized, 'number');
     // The completed task only appears with an explicit non-active status filter.
     const dashAll = `${dashPath}${dashPath.includes('?') ? '&' : '?'}status=all`;
     const dashAfter = await (await request(dashAll)).text();

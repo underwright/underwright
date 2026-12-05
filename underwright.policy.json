@@ -46,6 +46,11 @@
         "review"
       ]
     },
+    "groom": {
+      "artifacts": [
+        "review"
+      ]
+    },
     "default": {
       "evidence": [
         "test_run"
@@ -58,7 +63,13 @@
     "design_estimates": [
       "L"
     ],
-    "pipelines": {}
+    "pipelines": {},
+    "groom": {
+      "stale_days": 14,
+      "blocked_reeval_hours": 24,
+      "max_per_run": 10,
+      "escalate_to": "human"
+    }
   },
   "sdlc": {
     "retro": {
@@ -259,9 +270,9 @@
         "heavy": "claude-opus-5"
       },
       "devin": {
-        "light": "adaptive",
-        "standard": "adaptive",
-        "heavy": "adaptive"
+        "light": "swe-2-high",
+        "standard": "swe-2-high",
+        "heavy": "swe-2-high"
       }
     },
     "flags": {
@@ -272,11 +283,18 @@
   },
   "dispatch": {
     "enabled": true,
+    "scoring": {
+      "priority_weight": 10,
+      "direct_dependents": 1,
+      "transitive_dependents": 0,
+      "age_per_day": 1,
+      "review_boost": 2
+    },
     "default_workspace": "underwright",
     "workspaces": {
       "underwright/underwright": "underwright",
       "alandennis1024/kraftina": "kraftina",
-      "covasant/Aura": "auraa_0"
+      "covasant/Aura": "aura4"
     },
     "harness_order": [
       "kimi",

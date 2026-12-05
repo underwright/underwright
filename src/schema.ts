@@ -77,6 +77,20 @@ export const JOBS_INDEXES = `
 CREATE INDEX IF NOT EXISTS jobs_target_node ON jobs(target_node_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dedupe ON jobs(target_node_id, dedupe_key)
   WHERE status IN ('queued','running') AND dedupe_key IS NOT NULL AND target_node_id IS NOT NULL;
+-- gh-348: pull-through dispatch is fleet-global per task, not per node. Keep
+-- the oldest live dispatch attempt and retire later duplicates before creating
+-- the partial unique index; the loser may already be running and will stop
+-- when its next lease renewal is refused.
+UPDATE jobs SET status='failed', finished_at=datetime('now'), outcome_reason='duplicate_dispatch',
+  result='superseded by an older live dispatch job for the same task'
+WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running')
+  AND EXISTS (
+    SELECT 1 FROM jobs older
+    WHERE older.task_id=jobs.task_id AND older.type='node' AND substr(older.dedupe_key,1,9)='dispatch:'
+      AND older.status IN ('queued','running') AND older.rowid < jobs.rowid
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dispatch_task ON jobs(task_id)
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS jobs_expired_leases ON jobs(type, status, lease_expires);
 CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action);
 CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at);
@@ -92,6 +106,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   type          TEXT NOT NULL DEFAULT 'feature',  -- drives Definition-of-Done rules
   severity      TEXT NOT NULL DEFAULT 'normal',   -- low|normal|high|critical
   estimate      TEXT NOT NULL DEFAULT '',          -- S|M|L (agent-sessions); empty = unestimated
+  cluster       TEXT NOT NULL DEFAULT '',          -- batching key for shared-branch clusters (gh-85)
   review_of     TEXT,                              -- subject task id when type is review
   review_kind   TEXT,                              -- code | design; set with review_of
   status        TEXT NOT NULL DEFAULT 'open'
@@ -242,6 +257,25 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS result_metadata TEXT;
 CREATE INDEX IF NOT EXISTS jobs_target_node ON jobs(target_node_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dedupe ON jobs(target_node_id, dedupe_key)
   WHERE status IN ('queued','running') AND dedupe_key IS NOT NULL AND target_node_id IS NOT NULL;
+-- gh-348: same fleet-global dispatch uniqueness migration for Postgres. Keep
+-- the oldest live attempt; later duplicates are failed so their next renewal
+-- stops the duplicate child instead of silently overwriting shared work.
+WITH ranked AS (
+  SELECT id, row_number() OVER (PARTITION BY task_id ORDER BY created_at ASC, id ASC) AS rn
+  FROM jobs
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running')
+)
+UPDATE jobs j SET status='failed', finished_at=now(), outcome_reason='duplicate_dispatch',
+  result='superseded by an older live dispatch job for the same task'
+FROM ranked r WHERE j.id=r.id AND r.rn > 1;
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dispatch_task ON jobs(task_id)
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS jobs_active_node_task ON jobs(task_id)
+  WHERE type='node' AND status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS jobs_node_dispatch_recent_failures ON jobs(target_node_id, finished_at)
+  WHERE type='node' AND status='failed' AND substr(dedupe_key,1,9)='dispatch:';
+CREATE INDEX IF NOT EXISTS jobs_node_task_finished ON jobs(task_id, finished_at)
+  WHERE type='node' AND status IN ('failed','done');
 UPDATE jobs SET status='queued' WHERE status='running' AND lease_expires IS NULL AND type <> 'node';
 `;
 
@@ -293,6 +327,13 @@ CREATE TABLE IF NOT EXISTS node_workers (
 CREATE TABLE IF NOT EXISTS node_rate_limits (
   bucket TEXT PRIMARY KEY, window_start TEXT NOT NULL, attempts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS node_auth_failures (
+  fingerprint TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  next_retry_at TEXT NOT NULL
+);
 /** Provider-level quota exhaustion observed from job results — keyed by
  *  provider (harness id), not node+harness, because subscription quota is
  *  per-account: claude exhausted on one node is exhausted fleet-wide. */
@@ -318,5 +359,83 @@ CREATE TABLE IF NOT EXISTS harness_health (
   source_job_id TEXT,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (node_id, harness)
+);
+`;
+
+/** gh-64: durable receipts for scheduled activities. One row per
+ *  (schedule name, cadence slot); the primary key is the no-double-fire
+ *  guarantee across serve restarts and concurrent servers. Portable DDL. */
+export const SCHEDULE_FIRINGS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS schedule_firings (
+  name        TEXT NOT NULL,
+  slot        TEXT NOT NULL,
+  fired_at    TEXT NOT NULL,
+  status      TEXT NOT NULL DEFAULT 'running',
+  detail      TEXT,
+  finished_at TEXT,
+  PRIMARY KEY (name, slot)
+);
+`;
+
+/** gh-326: durable event outbox. One row per canonical lifecycle transition,
+ *  written by Store.log() inside the same transaction as the state change.
+ *  `id` is the monotonic cursor consumers tail with GET /events?after=<id>;
+ *  `outbox_deliveries` holds each webhook subscriber's cursor + retry state. */
+export const OUTBOX_SCHEMA_SQLITE = `
+CREATE TABLE IF NOT EXISTS outbox_events (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  event_id     TEXT NOT NULL UNIQUE,
+  event_type   TEXT NOT NULL,
+  entity_type  TEXT NOT NULL,
+  entity_id    TEXT NOT NULL,
+  task_id      TEXT,
+  actor        TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_events_type ON outbox_events(event_type, id);
+CREATE TABLE IF NOT EXISTS outbox_deliveries (
+  subscriber      TEXT PRIMARY KEY,
+  cursor          INTEGER NOT NULL DEFAULT 0,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT,
+  last_status     INTEGER,
+  last_error      TEXT,
+  delivered       INTEGER NOT NULL DEFAULT 0,
+  dead_lettered   INTEGER NOT NULL DEFAULT 0,
+  updated_at      TEXT NOT NULL
+);
+`;
+
+/** Postgres sequences commit out of order across concurrent transactions, so
+ *  a tailing reader could skip a row whose id commits late. Rows land with
+ *  id NULL; PgStore.sequenceOutbox() assigns the cursor id after commit under
+ *  an advisory lock, so a visible id N implies every id < N is visible too. */
+export const OUTBOX_SCHEMA_PG = `
+CREATE TABLE IF NOT EXISTS outbox_events (
+  row_id       BIGSERIAL PRIMARY KEY,
+  id           BIGINT UNIQUE,
+  event_id     TEXT NOT NULL UNIQUE,
+  event_type   TEXT NOT NULL,
+  entity_type  TEXT NOT NULL,
+  entity_id    TEXT NOT NULL,
+  task_id      TEXT,
+  actor        TEXT NOT NULL,
+  payload_json TEXT NOT NULL DEFAULT '{}',
+  created_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS outbox_events_type ON outbox_events(event_type, id);
+CREATE INDEX IF NOT EXISTS outbox_events_unsequenced ON outbox_events(row_id) WHERE id IS NULL;
+CREATE TABLE IF NOT EXISTS outbox_deliveries (
+  subscriber      TEXT PRIMARY KEY,
+  cursor          BIGINT NOT NULL DEFAULT 0,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at TEXT,
+  last_status     INTEGER,
+  last_error      TEXT,
+  delivered       INTEGER NOT NULL DEFAULT 0,
+  dead_lettered   INTEGER NOT NULL DEFAULT 0,
+  updated_at      TEXT NOT NULL
+
 );
 `;

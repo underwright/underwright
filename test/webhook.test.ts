@@ -100,6 +100,50 @@ describe("event map", () => {
     expect(JSON.parse(ev.ac_ids)).toEqual(["checks-gate"]);
   });
 
+  it("notifies task watchers when check_run or pull_request_review webhooks report evidence (gh-324)", async () => {
+    store.createTask({
+      id: "pr-42",
+      title: "Watched PR task",
+      spec_ref: "https://github.com/org/repo/pull/42",
+    });
+    store.watchTask("agent-ci", "pr-42");
+
+    await dispatchGithubEvent(store, "check_run", {
+      action: "completed",
+      check_run: {
+        name: "ci-build",
+        status: "completed",
+        conclusion: "failure",
+        html_url: "https://github.com/org/repo/runs/42",
+        head_sha: "deadbeef",
+        pull_requests: [{ number: 42 }],
+      },
+      repository: { full_name: "org/repo" },
+    }, { delivery: "deliv-42" });
+
+    await dispatchGithubEvent(store, "pull_request_review", {
+      action: "submitted",
+      review: {
+        state: "approved",
+        body: "LGTM",
+        user: { login: "reviewer1" },
+        html_url: "https://github.com/org/repo/pull/42#pullrequestreview-1",
+      },
+      pull_request: {
+        number: 42,
+        html_url: "https://github.com/org/repo/pull/42",
+      },
+      repository: { full_name: "org/repo" },
+    }, { delivery: "deliv-rev-42" });
+
+    const mail = store.inbox("agent-ci");
+    expect(mail).toHaveLength(2);
+    expect(mail[0].body).toContain("ci_check (fail (exit 1))");
+    expect(mail[0].body).toContain("ci-build");
+    expect(mail[1].body).toContain("review (pass)");
+    expect(mail[1].body).toContain("approved");
+  });
+
   it("links a check_suite by spec_ref when the task id is not pr-<n>", async () => {
     store.createTask({
       id: "task-custom",
@@ -242,6 +286,48 @@ describe("event map", () => {
     });
     expect(closed.effects).toEqual([{ action: "synced", task_id: "gh-15" }]);
     expect(store.getTask("gh-15").status).toBe("done");
+  });
+
+  it("maps issue labels onto task fields on create and re-sync (gh-171)", async () => {
+    const opened = await dispatchGithubEvent(store, "issues", {
+      action: "opened",
+      issue: {
+        number: 77,
+        title: "Labelled issue",
+        body: "b",
+        state: "open",
+        html_url: "https://github.com/covasant/Aura/issues/77",
+        labels: [{ name: "sp-5" }, { name: "P1" }, { name: "cluster:auth" }, { name: "bug" }],
+      },
+      repository: { full_name: "covasant/Aura" },
+    });
+    expect(opened.effects).toEqual([{ action: "created", task_id: "gh-77" }]);
+    expect(store.getTask("gh-77")).toMatchObject({
+      estimate: "M",
+      priority: 1,
+      cluster: "auth",
+      type: "bug",
+    });
+
+    const relabelled = await dispatchGithubEvent(store, "issues", {
+      action: "labeled",
+      issue: {
+        number: 77,
+        title: "Labelled issue",
+        body: "b",
+        state: "open",
+        html_url: "https://github.com/covasant/Aura/issues/77",
+        labels: [{ name: "sp-13" }, { name: "P0" }, { name: "cluster:billing" }, { name: "bug" }],
+      },
+      repository: { full_name: "covasant/Aura" },
+    });
+    expect(relabelled.effects).toEqual([{ action: "synced", task_id: "gh-77" }]);
+    expect(store.getTask("gh-77")).toMatchObject({
+      estimate: "L",
+      priority: 0,
+      cluster: "billing",
+      type: "bug",
+    });
   });
 
   it("skips a closed issue that was never imported and reopens a done task", async () => {

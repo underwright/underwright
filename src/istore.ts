@@ -1,7 +1,8 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
-import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec } from "./node-protocol.js";
+import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
+import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -16,6 +17,7 @@ export interface CreateTaskArgs {
   type?: TaskType;
   severity?: "low" | "normal" | "high" | "critical";
   estimate?: "S" | "M" | "L" | "";
+  cluster?: string;    // batching key for shared-branch clustering (gh-85); usually from a cluster:<name> label
   template?: string;   // task template id — expands AC scaffold, type, DoR checklist
   review_of?: string;  // subject task; creates a review task linked to it
   review_kind?: "code" | "design";
@@ -49,6 +51,20 @@ export interface SubmitNodeTaskArgs {
   retry_of?: string;
 }
 
+/** Row shape for intake-lane visibility (gh-292). */
+export interface IntakeTaskRow {
+  id: string;
+  title: string;
+  status: string;
+  estimate: string;
+  ac_ids: string | string[];
+  spec_ref: string | null;
+  updated_at: string | Date;
+  claimed_by: string | null;
+  lease_expires: string | Date | null;
+  evidence_count: number;
+}
+
 export interface DigestArgs {
   since?: string;
   to_agent?: string;
@@ -80,10 +96,19 @@ export interface DigestResult {
   claims_reclaimed: { id: string; title: string; agent_id: string; reopened: boolean; created_at: string }[];
   tasks_unblocked: { id: string; title: string; actor: string; blocker_id?: string; created_at: string }[];
   active_claims: { task_id: string; title: string; agent_id: string; lease_expires: string }[];
-  board_totals: { open: number; claimed: number; in_review: number; blocked: number; done: number; total: number };
+  board_totals: { open: number; claimed: number; in_review: number; blocked: number; done: number; total: number; in_review_undelivered: number };
   events: any[];
   summary: string;
   sent_to: string | null;
+}
+
+/** gh-275: fleet activity facts the store can answer cheaply from the events table. */
+export interface FleetActivity {
+  jobs_done: number;
+  jobs_failed: number;
+  /** Most recent starvation_alert / starvation_recovered event, if any. */
+  last_action: "starvation_alert" | "starvation_recovered" | null;
+  last_at: string | null;
 }
 
 export interface IStore {
@@ -94,13 +119,16 @@ export interface IStore {
   exchangeNodeEnrollment(id: string, secret: string): Awaitable<any>;
   listNodes(): Awaitable<any[]>;
   revokeNode(id: string, actor: string): Awaitable<any>;
-  authenticateNode(token: string, sessionId?: string): Awaitable<NodePrincipal | NodeError>;
-  startNodeSession(token: string): Awaitable<any>;
+  setNodePolicy(id: string, policy: NodePolicy, actor: string): Awaitable<any>;
+  authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Awaitable<NodePrincipal | NodeError>;
+  startNodeSession(token: string, context?: NodeAuthContext): Awaitable<any>;
   submitNodeTask(a: SubmitNodeTaskArgs): Awaitable<any>;
   pollNodeJob(token: string, sessionId: string, waitSeconds?: number, signal?: AbortSignal, exclude?: string[]): Awaitable<any>;
   renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string): Awaitable<any>;
   finishNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, status: "done" | "failed", result: string, resultMetadata?: unknown): Awaitable<any>;
   sweepExpiredNodeJobs(): Awaitable<{ expired: string[]; retried?: string[]; graced?: string[] }>;
+  /** Fail queued jobs whose parent task has already closed; they can never produce useful work. */
+  sweepClosedTaskJobs(): Awaitable<{ reaped: string[] }>;
   nodeHeartbeat(token: string, sessionId: string, body?: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string }): Awaitable<any>;
   putNodeCapabilities(token: string, sessionId: string, version: number, inventory: unknown): Awaitable<any>;
 
@@ -116,6 +144,8 @@ export interface IStore {
   listTasks(status?: TaskStatus): Awaitable<any[]>;
   /** Cheap id-only listing for sweeps — skips the per-task dependency joins. */
   listTaskIds(status: TaskStatus): Awaitable<string[]>;
+  /** gh-286: move evidence-less in_review tasks to 'blocked'. */
+  reconcileInReview(actor?: string): Awaitable<{ reconciled: string[] }>;
   claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object): Awaitable<any>;
   updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string): Awaitable<any>;
   releaseTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
@@ -131,6 +161,12 @@ export interface IStore {
   watchTask(agentId: string, taskId: string): Awaitable<any>;
   notifyWatchers(taskId: string, body: string): Awaitable<void>;
   log(entityType: string, entityId: string, action: string, actor: string, data?: unknown): Awaitable<void>;
+  /** gh-326 pull cursor over the durable outbox: events with id > after, ascending. */
+  listOutboxEvents(q?: OutboxQuery): Awaitable<OutboxPage>;
+  /** Highest visible outbox id (0 when empty). */
+  outboxHead(): Awaitable<number>;
+  getOutboxDelivery(subscriber: string): Awaitable<OutboxDeliveryState | null>;
+  saveOutboxDelivery(state: OutboxDeliveryState): Awaitable<void>;
   postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }): Awaitable<any>;
   recordProgress(a: { task_id: string; agent_id: string; status: string; summary: string; details?: string; operation_id?: string; job_id?: string; attempt_id?: string }): Awaitable<any>;
   listLedger(taskId: string, limit?: number): Awaitable<any[]>;
@@ -157,7 +193,19 @@ export interface IStore {
   getJob(id: string): Awaitable<any>;
   board(): Awaitable<any>;
   digest(args?: string | DigestArgs): Awaitable<DigestResult>;
+  /** All tasks with claim + evidence counts, for the intake digest (gh-292). Read-only. */
+  intakeTasks(): Awaitable<IntakeTaskRow[]>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
+  /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
+  fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
+  /** gh-64: atomically claim one cadence slot for a scheduled activity.
+   *  Returns true only for the single caller that inserted the receipt (and
+   *  audit-logs `schedule/<name>/fired`); false when the slot already fired. */
+  claimScheduleSlot(name: string, slot: string, actor: string, data?: unknown): Awaitable<boolean>;
+  /** Record the outcome of a claimed slot and audit-log it. */
+  finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string): Awaitable<void>;
+  /** Most recent receipt for a schedule name, or null. */
+  lastScheduleFiring(name: string): Awaitable<{ name: string; slot: string; fired_at: string; status: string; detail: string | null } | null>;
   close(): Awaitable<void>;
 }

@@ -15,9 +15,22 @@ user-owned local configuration. It names the only commands the node may execute:
   "installers": {"codex": {"executable": "packaged-install-agents"}},
   "scripts": {"check": {"executable": "npm", "args": ["test"]}},
   "concurrency": 4,
-  "timeoutMs": 600000
+  "timeoutMs": 14400000
 }
 ```
+
+`timeoutMs` (gh-332) is the operator **ceiling** on any single job's runtime,
+not the per-job budget. Each job's budget is
+`min(timeoutMs, node_spec.timeout_seconds * 1000)`; with no `timeout_seconds`
+in the spec the job gets `timeoutMs` (or 600s when unset). Pull-through
+dispatch sets `timeout_seconds` from the task estimate — S 1800, M 3600,
+L 7200, XL 14400 (protocol max 14400) — overridable per tier in policy
+`dispatch.timeouts`, e.g. `{"L": 5400}`. A node whose config still says
+`600000` caps every launch at 10 minutes; raise it to let L tasks finish.
+A killed job finishes `failed` with `result_metadata.outcome_reason` of
+`timeout` (plus `timeout_ms`, `elapsed_ms`), `aborted`, `exit_nonzero`
+(plus `exit_code`), or `spawn_error`; the server copies it to
+`jobs.outcome_reason` so healing watches can tell a timeout from a crash.
 
 `concurrency` (gh-91) sets this node's worker slots: how many node jobs run in
 parallel. It is clamped to the protocol maximum of 8 (a warning is logged when
@@ -74,6 +87,134 @@ and shutdown abort the group with TERM followed by KILL. Server leases mark
 unacknowledged work `lease_lost/outcome_unknown`; this is not exactly-once
 execution of arbitrary external side effects.
 
+## Execution hooks (`pre_exec` / `post_exec`, gh-327)
+
+The local config can name hooks that run around a job. Hooks exist only in
+`node-executors.json`: `node_spec` payloads are strict and cannot add,
+select, or parameterize a hook, so workspace-local integrations (sprint
+context, cross-fleet locks, customer auth profiles) never cross to the
+control plane (ADR-0011).
+
+```json
+{
+  "hooks": {
+    "pre_exec":  [{"id": "partyline", "executable": "/home/user/bin/uw-partyline-hook", "args": ["pre"], "timeout_ms": 10000, "on_error": "fail_open"}],
+    "post_exec": [{"id": "partyline", "executable": "/home/user/bin/uw-partyline-hook", "args": ["post"]}]
+  }
+}
+```
+
+| field | default | meaning |
+|---|---|---|
+| `id` | — | `[A-Za-z0-9_.-]{1,64}`, unique per phase |
+| `executable`, `args` | — | literal argv, spawned with `shell: false` |
+| `task_types` | `["launch-agent"]` | task types the hook runs for |
+| `timeout_ms` | `10000` | clamped to [100, 120000]; the hook's process group is killed on expiry |
+| `on_error` | `"fail_open"` | `fail_open` records the failure and continues; `fail_closed` fails the job |
+
+A hook failure is a spawn error, timeout, non-zero exit, or malformed stdout
+(stdout that is not a JSON object, or does not match the contract below).
+Empty stdout is a no-op allow. `node config validate` checks the shape and
+that every hook executable resolves.
+
+**Environment.** Hooks get the same sanitized env as jobs (`PATH`, `HOME`,
+`LANG`, `TZ`, `TMPDIR`, plus `envAllow`) and the job's `UNDERWRIGHT_*`
+worker vars (`UNDERWRIGHT_TOKEN`, `UNDERWRIGHT_MCP_URL`, task/agent/job/attempt
+IDs, `UNDERWRIGHT_SPEC_REF`). The cwd is the job's launch dir.
+
+**`pre_exec`** runs after the launch dir/worktree is prepared and before the
+harness spawns, in config order. Stdin:
+
+```json
+{"event": "pre_exec", "job_id": "…", "attempt_id": "…", "task_id": "gh-327", "agent_id": "claude@host",
+ "task_type": "launch-agent", "workspace_id": "project", "cwd": "/…/.uw/wt/job-…", "branch": "uw/gh-327",
+ "harness": "claude", "spec_ref": "https://github.com/org/repo/issues/327"}
+```
+
+Stdout (all optional):
+
+```json
+{"decision": "allow", "reason": "…", "prompt_append": "…", "env": {"NAME": "value"}, "metadata": {}}
+```
+
+- `prompt_append` is appended to the launch prompt (blank-line separated;
+  multiple hooks append in order).
+- `env` merges extra vars into the harness env. Unsafe names are dropped and
+  listed under `hooks.pre_exec[].rejected_env`: `UNDERWRIGHT_*`, `LD_*`,
+  `DYLD_*`, `PATH`, `HOME`, `NODE_OPTIONS`, interpreter/git loader knobs.
+  Worker vars always win.
+- `decision: "block"` fails the job before the harness runs: result
+  `blocked by pre_exec hook <id>: <reason>`, `outcome_reason: hook_blocked`.
+- `decision: "skip"` declines the job cleanly: `outcome_reason: hook_skipped`.
+- A `fail_closed` hook failure fails the job with `outcome_reason: hook_failed`.
+- Hook-decided outcomes (`hook_*`) never quarantine the harness, never mark
+  provider quota, and never trigger the 15-minute per-harness dispatch
+  backoff: the control plane skips failure classification for them, whatever
+  text the hook's reason or stderr contains.
+
+**`post_exec`** runs after the harness exits and before the outcome is
+uploaded to `finishNodeJob`. Stdin is the pre_exec context plus:
+
+```json
+{"event": "post_exec", "status": "done", "outcome_reason": null, "exit_code": 0, "head_sha": "…",
+ "result_tail": "…last 4000 chars, redacted…",
+ "uw_result": {"branch": "uw/gh-327", "head": "abc123", "pr": "https://…", "tests": "…"}}
+```
+
+Stdout `{"metadata": {…}}` is merged into `result_metadata`. A `fail_closed`
+post_exec failure turns a `done` job `failed` (`hook_failed`).
+
+**Metadata and redaction.** Every string (keys and values) in hook metadata,
+reasons, and error tails goes through `redact()` before leaving the node.
+Scalar values under secret-named keys (`*token*`, `*secret*`, `password`,
+`api_key`, `auth*`, `credential*`, `cookie`, `session`, …) are replaced with
+`[redacted]` outright.
+
+**Config pushes.** Hooks are local-only: the remote `configure-node` push
+schema has no `hooks` key (a push naming one is refused), and applying a push
+carries the hooks already in the on-disk config forward unchanged.
+Executor keys (`outcome_reason`, `exit_code`, `timeout_ms`, …) always win over
+hook keys. A `hooks` summary (`{pre_exec: [{id, ok, decision|kind, error?,
+elapsed_ms}], post_exec: […]}`) is attached. `result_metadata` is capped at
+4096 bytes by the protocol; oversized hook metadata is dropped
+(`hook_metadata_dropped: true`) rather than stranding the job.
+
+### Example: PartyLine hook
+
+A single script handles both phases. It (a) pulls Sprint ledger context into
+`prompt_append`, (b) checks/acquires the cross-fleet issue lock with
+`partyline claim-issue`, and (c) records sprint events on start and finish.
+It reads `.partyline/config.json` from the workspace — that file never leaves
+the machine.
+
+```js
+#!/usr/bin/env node
+// /home/user/bin/uw-partyline-hook  (chmod +x)  — args: pre | post
+const { execFileSync } = require('node:child_process');
+const phase = process.argv[2];
+const pl = (...args) => execFileSync('partyline', args, { encoding: 'utf8', timeout: 4000 }).trim();
+let raw = '';
+process.stdin.on('data', d => (raw += d)).on('end', () => {
+  const job = JSON.parse(raw);
+  const issue = (job.spec_ref ?? '').match(/issues\/(\d+)/)?.[1];
+  const reply = (o) => process.stdout.write(JSON.stringify(o));
+  if (!issue) return reply({});                                    // not an issue-backed task
+  if (phase === 'pre') {
+    try { pl('claim-issue', issue, '--agent', job.agent_id); }
+    catch (e) { return reply({ decision: 'block', reason: `issue ${issue} is claimed elsewhere` }); }
+    pl('sprint', 'record-event', '--issue', issue, '--event', 'started', '--job', job.job_id);
+    const context = pl('sprint', 'context', '--issue', issue);
+    return reply({ prompt_append: `Sprint context:\n${context}`, metadata: { partyline_issue: issue } });
+  }
+  pl('sprint', 'record-event', '--issue', issue, '--event', job.status === 'done' ? 'finished' : 'failed',
+     '--job', job.job_id, ...(job.uw_result?.pr ? ['--pr', job.uw_result.pr] : []));
+  reply({ metadata: { partyline_event: 'recorded' } });
+});
+```
+
+Keep the pre_exec hook `fail_open` unless the lock is mandatory; a PartyLine
+outage then degrades to "no sprint context" instead of stopping the fleet.
+
 For a Linux user service, `underwright service install node --config
 /absolute/path/node-executors.json` writes and enables the unit below (user
 manager, lingering enabled). To install by hand instead, create
@@ -98,3 +239,33 @@ Run `systemctl --user daemon-reload` then
 private. On other platforms use a supervisor that kills the whole process tree.
 The fixture tests exercise harmless local children; they do not claim desktop
 or production repository validation.
+
+## Remote config push (`configure-node`, gh-151)
+
+A node can be configured from the control plane instead of editing
+`node-executors.json` on the box. Because the config controls workspace roots
+and the script allowlist — a malicious push is code execution on the node —
+the path is gated three ways:
+
+1. **Per-node opt-in.** The node policy must set `allow_remote_config: true`
+   (default `false`). Flip it with the admin-only `set_node_policy` MCP tool
+   (audited as `policy_updated`).
+2. **Admin scope, explicit target.** `submit_node_task` (admin-only) with
+   `{"version":1,"kind":"configure-node","payload":{"config":{...}}}` and a
+   `target_node_id`. configure-node is never auto-routed and never implied by
+   `allowed_task_types`. The config is checked against `executorConfigSchema`
+   at submit; failures return 400 with the zod issues.
+3. **Daemon support.** Only daemons started with a config file (`node run
+   --config FILE`) attest the `configure-node` feature and receive pushes.
+
+On the node the daemon re-validates the schema, then validates against the
+host (workspace roots exist, executables resolve). Any error yields a `failed`
+receipt with the issues and nothing is written. On success it copies the old
+file to `<config>.bak`, writes the new one via tmp + fsync + rename, swaps it in
+as the live config and re-attests capabilities immediately — no restart. The
+receipt metadata carries `config_hash`, `pushed_hash`, `previous_hash`,
+`backup_path`, `restart_required` (only `concurrency` needs a restart) and the
+`attestation` result (version, status, supported kinds, harnesses). Every push
+is audit-logged on the node: `config_push_submitted` (pushed hash),
+`config_push_applied` / `config_push_failed` (applied + previous hash, backup),
+and `config_push_denied`.

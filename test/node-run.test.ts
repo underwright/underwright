@@ -3,9 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { SqliteStore } from "../src/store.js";
 import { saveNodeCredential } from "../src/node-client.js";
 import { runNode } from "../src/node-run.js";
+import { BUILD_INFO } from "../src/build-info.js";
 import { NODE_ONLINE_MS, NODE_STALE_MS, nodeSecret } from "../src/node-protocol.js";
 import { renderDashboard } from "../src/dashboard.js";
 import { serveHttp } from "../src/server.js";
@@ -67,12 +69,14 @@ it("heartbeats independently while a job is running and redacts inventory secret
   const running = runNode({
     dir, signal: shutdown.signal, heartbeatMs: 30, capabilitiesMs: 40,
     executor: async () => blocked,
-    probe: () => ({ protocol_version: 1, harnesses: [{ id: "grok", version: "unknown", installed: false, auth_status: "unknown", quota: { state: "unknown" } }] }),
+    probe: () => ({ protocol_version: 1, daemon_version: "wrong-probe-version", build_time: "2000-01-01T00:00:00.000Z", harnesses: [{ id: "grok", version: "unknown", installed: false, auth_status: "unknown", quota: { state: "unknown" } }] }),
   });
   const finished = await blocked;
   expect(finished.result).toContain("harmless");
   expect(heartbeats).toBeGreaterThanOrEqual(2);
   await vi.waitFor(() => expect(store.listNodes()[0].capabilities_freshness).toBe("fresh"));
+  expect(store.listNodes()[0]).toMatchObject({ daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time });
+  expect(await (await fetch(`${url}/health`)).json()).toEqual({ ok: true, ...BUILD_INFO });
   expect(JSON.stringify(store.listNodes()[0])).not.toContain(node.token);
   expect(JSON.stringify(store.auditLog(200))).not.toContain(node.token);
   shutdown.abort();
@@ -188,6 +192,41 @@ it("retries session establishment instead of exiting on session-denied (gh-110)"
   await running.catch(() => undefined);
 });
 
+it("backs off exponentially with jitter after repeated session denials (gh-280)", async () => {
+  const { dir } = fixture();
+  const presentedNodeIds: unknown[] = [];
+  const userAgents: unknown[] = [];
+  const denied = createServer((req, res) => {
+    presentedNodeIds.push(req.headers["x-underwright-node-id"]);
+    userAgents.push(req.headers["user-agent"]);
+    res.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: "unauthorized" }));
+  });
+  await new Promise<void>(resolve => denied.listen(0, "127.0.0.1", resolve));
+  cleanup.push(() => new Promise<void>(resolve => { denied.close(() => resolve()); denied.closeAllConnections(); }));
+  const port = (denied.address() as any).port;
+  saveNodeCredential({ version: 1, url: `http://127.0.0.1:${port}`, node_id: "node-x", token: `uw_node_${"0".repeat(64)}`, expires_at: new Date(Date.now() + 86400000).toISOString(), insecure_transport: true }, dir);
+  const random = vi.spyOn(Math, "random").mockReturnValue(0);
+  cleanup.push(() => random.mockRestore());
+  vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const shutdown = new AbortController();
+  const waits: number[] = [];
+  const running = runNode({
+    dir,
+    signal: shutdown.signal,
+    executor: async () => ({ status: "done" as const, result: "x" }),
+    probe: () => ({ protocol_version: 1, harnesses: [] }),
+    sleep: async (ms: number) => {
+      waits.push(ms);
+      if (waits.length >= 7) shutdown.abort();
+    },
+  });
+  await running.catch(() => undefined);
+  expect(waits.slice(0, 7)).toEqual([1000, 2000, 4000, 8000, 16000, 32000, 60000]);
+  expect(presentedNodeIds.length).toBeGreaterThanOrEqual(7);
+  expect(presentedNodeIds).toContain("node-x");
+  expect(userAgents).toContain(`underwright-node/${BUILD_INFO.version}`);
+});
+
 it("escapes node names on the dashboard and refuses credential-bearing inventory", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
@@ -228,6 +267,40 @@ it("attests operation kinds and workspaces derived from config, not a partial in
     expect(caps.supported_operation_kinds).toEqual(["run-script", "launch-agent"]);
     expect(caps.approved_workspace_ids.sort()).toEqual(["home", "underwright"]);
     expect(caps.harnesses[0].auth_status).toBe("ready");
+  }, { timeout: 10_000 });
+  shutdown.abort();
+  await running.catch(() => undefined);
+});
+
+it("carries harness smoke results to the board and falls back for servers that reject the field (gh-288)", async () => {
+  const { store, path, dir } = fixture();
+  const http = await serveHttp(path, "127.0.0.1", 0, "admin-secret");
+  cleanup.push(() => new Promise<void>(resolve => { http.close(() => resolve()); http.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(http.address() as any).port}`;
+  const node = await enrolled(store);
+  saveNodeCredential({ version: 1, url, node_id: node.node_id, token: node.token, expires_at: node.expires_at, insecure_transport: true }, dir);
+  let smoke: any = { ok: false, at: "2026-11-29T01:00:00.000Z", kind: "config", detail: "exited 0 but did not write uw-smoke.txt" };
+  const shutdown = new AbortController();
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 40, capabilitiesMs: 60,
+    executor: async () => ({ status: "done" as const, result: "x" }),
+    config: { workspaces: {} },
+    probe: () => ({ protocol_version: 1, harnesses: [{ id: "claude", installed: true, auth_status: "ready", smoke }] }),
+  });
+  await vi.waitFor(() => {
+    const h = store.listNodes()[0]?.harnesses?.find((x: any) => x.id === "claude");
+    expect(h?.smoke).toMatchObject({ ok: false, kind: "config" });
+  }, { timeout: 10_000 });
+  const claude = store.board().providers.find((p: any) => p.id === "claude");
+  expect(claude).toMatchObject({ ready: 0, smoke_failed: 1 });
+  expect(claude.issues[0]).toMatchObject({ kind: "config" });
+  // A shape this server's strict schema rejects (stand-in for a pre-gh-288
+  // server) → the daemon re-sends without smoke rather than going stale.
+  smoke = { ok: true, at: "x", future_field: 1 };
+  await vi.waitFor(() => {
+    const h = store.listNodes()[0]?.harnesses?.find((x: any) => x.id === "claude");
+    expect(h).toBeDefined();
+    expect(h.smoke).toBeUndefined();
   }, { timeout: 10_000 });
   shutdown.abort();
   await running.catch(() => undefined);

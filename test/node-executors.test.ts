@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createExecutorRegistry, containedPath, redact, sanitizedEnv, type NodeTask, type NodeTransport } from '../src/node-executors.js';
+import { createExecutorRegistry, effectiveTimeoutMs, containedPath, redact, sanitizedEnv, type NodeTask, type NodeTransport } from '../src/node-executors.js';
 
 const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: true })));
@@ -86,6 +86,39 @@ describe('node executors', () => {
     cfg.timeoutMs = 60000;
     expect((await reg().execute(task('run-script', { workspace_id: 'w1', script: 'sleep' }), ac.signal)).result).toMatch(/aborted/);
   });
+  it('gh-332: spec timeout_seconds vs config timeoutMs (Math.min interaction)', () => {
+    // No spec budget: config, else the 600s default.
+    expect(effectiveTimeoutMs(undefined, undefined)).toBe(600_000);
+    expect(effectiveTimeoutMs(900_000, undefined)).toBe(900_000);
+    // Spec raises past 600s when the node ceiling allows it — the old bug:
+    // min(600000, 7200*1000) killed every L task at 600s.
+    expect(effectiveTimeoutMs(14_400_000, 7200)).toBe(7_200_000);
+    expect(effectiveTimeoutMs(undefined, 7200)).toBe(7_200_000);
+    // Config is a ceiling the spec cannot exceed.
+    expect(effectiveTimeoutMs(600_000, 7200)).toBe(600_000);
+    expect(effectiveTimeoutMs(1_000_000, 60)).toBe(60_000);
+    expect(effectiveTimeoutMs(0, 120)).toBe(120_000);            // non-positive config = unset
+  });
+  it('gh-332: a job outliving the old default survives when configured higher; timeouts are tagged', async () => {
+    const { reg, cfg } = setup();
+    cfg.scripts = { nap: { executable: node, args: ['-e', 'setTimeout(()=>console.log("finished"),1200)'] } } as any;
+    // Spec asks for 3s, node ceiling 5s → job running 1.2s completes.
+    cfg.timeoutMs = effectiveTimeoutMs(5000, 3);
+    const ok = await reg().execute(task('run-script', { workspace_id: 'w1', script: 'nap' }));
+    expect(ok.status).toBe('done'); expect(ok.result).toMatch(/finished/); expect(ok.metadata).toBeUndefined();
+    // Ceiling below the job's runtime → killed, and tagged as a timeout.
+    cfg.timeoutMs = effectiveTimeoutMs(400, 3);
+    const killed = await reg().execute(task('run-script', { workspace_id: 'w1', script: 'nap' }));
+    expect(killed.status).toBe('failed');
+    expect(killed.metadata?.outcome_reason).toBe('timeout');
+    expect(killed.metadata?.timeout_ms).toBe(400);
+    // A crash is distinguishable from a timeout.
+    cfg.scripts = { crash: { executable: node, args: ['-e', 'process.exit(3)'] } } as any;
+    cfg.timeoutMs = 5000;
+    const crashed = await reg().execute(task('run-script', { workspace_id: 'w1', script: 'crash' }));
+    expect(crashed.status).toBe('failed');
+    expect(crashed.metadata).toMatchObject({ outcome_reason: 'exit_nonzero', exit_code: 3 });
+  });
   it('runOnce drives a stub transport', async () => {
     const { reg } = setup();
     const finished: any[] = [];
@@ -135,6 +168,63 @@ it('model flag precedes config args so flag-value pairs stay adjacent to the pro
     task('launch-agent', { workspace_id: 'w1', harness: 'groklike', prompt: 'PROMPT-XYZ', model: 'grok-4.7', model_flag: '-m' }));
   expect(r.status).toBe('done');
   expect(r.result.trim()).toBe('-m grok-4.7 --single PROMPT-XYZ');
+});
+
+describe('gh-247 devin prompt separator', () => {
+  /** Stub CLI that echoes its argv, one per line, installed under a chosen name. */
+  const stubCli = (name: string) => {
+    const exe = join(tmp(), name);
+    writeFileSync(exe, '#!/bin/sh\nfor a in "$@"; do echo "$a"; done\n');
+    chmodSync(exe, 0o755);
+    return exe;
+  };
+  const echoArgv = async (harnesses: any, harness: string, extra: any = {}) => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = harnesses;
+    const r = await createExecutorRegistry(policy, cfg).execute(
+      task('launch-agent', { workspace_id: 'w1', harness, prompt: 'PROMPT-XYZ', ...extra }));
+    expect(r.status).toBe('done');
+    return r.result.trim().split('\n');
+  };
+
+  it('separates the prompt from PATH positionals when a native devin CLI has trailing config flags', async () => {
+    // Reproduces the failing argv from the issue: flags after --print leave the
+    // prompt to be parsed as devin's [PATH]... positional.
+    const argv = await echoArgv(
+      { 'my-devin': { executable: stubCli('devin'), args: ['--print', '--permission-mode', 'auto'] } },
+      'my-devin', { model: 'swe-2-high', model_flag: '--model' });
+    expect(argv).toEqual(['--model', 'swe-2-high', '--print', '--permission-mode', 'auto', '--', 'PROMPT-XYZ']);
+  });
+
+  it('does not touch omni-carried devin (executable omni)', async () => {
+    const argv = await echoArgv(
+      { devin: { executable: '/bin/echo', args: ['run', '--harness', 'devin-native', '-p'] } }, 'devin');
+    expect(argv.join(' ')).toBe('run --harness devin-native -p PROMPT-XYZ');
+  });
+
+  it('honors an explicit per-entry promptSep on any harness', async () => {
+    const argv = await echoArgv(
+      { odd: { executable: '/bin/echo', args: [], promptSep: '::' } }, 'odd');
+    expect(argv.join(' ')).toBe(':: PROMPT-XYZ');
+  });
+});
+
+describe('gh-447 workspace trust for unattended launches', () => {
+  it('sets Kimi workspace trust for only that job process while preserving worker env', async () => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = {
+      kimi: { executable: node, args: ['-e', 'console.log(JSON.stringify({trust:process.env.KIMI_CODE_TRUST_WORKSPACE??null,task:process.env.UNDERWRIGHT_TASK_ID??null}))'] },
+      other: { executable: node, args: ['-e', 'console.log(process.env.KIMI_CODE_TRUST_WORKSPACE??"")'] },
+    };
+    const reg = createExecutorRegistry(policy, cfg);
+    const kimiTask = task('launch-agent', { workspace_id: 'w1', harness: 'kimi', prompt: 'PROMPT-XYZ' });
+    kimiTask.worker = { UNDERWRIGHT_TASK_ID: 'gh-447', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) };
+    const r = await reg.execute(kimiTask);
+    expect(r.status).toBe('done');
+    expect(JSON.parse(r.result)).toEqual({ trust: '1', task: 'gh-447' });
+    const other = await reg.execute(task('launch-agent', { workspace_id: 'w1', harness: 'other', prompt: 'PROMPT-XYZ' }));
+    expect(other.result.trim()).toBe('');
+  });
 });
 
 describe('prepareLaunchDir', () => {
