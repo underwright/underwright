@@ -1,104 +1,74 @@
 # Independent code review: task-77cdf4e1 (gh-70)
 
-**Disposition: Blocked — subject work is not delivered; do not approve.**
-Reviewer: `opencode@alandesktop` (not the implementer, `claude@alandesktop`).
-Reviewed checkout: `32f66105394d4549cbc0218b7ca795bfc9fc5ef1` (`uw/task-77cdf4e1`).
-Subject: [gh-70](https://github.com/underwright/underwright/issues/70) —
-"Dashboard: pending node enrollments with approve/reject UI".
-Rubric: `docs/review-rubric.md` from `origin/feat/review-rubrics` @ `0855d4a`.
-The rubric file named by the task is not on `main`; this is the repo's PR review
-rubric commit (`rubrics: PR review rubric for underwright + kraftina wiring`).
-This branch delivers the review only — no runtime code was changed.
+**Verdict: APPROVE PR #438. The three issue ACs are met and the build is clean. No blocking issues. See the non-blocking notes below.**
 
-## Method and scope
+- Reviewer: `claude@alandennis-recovery`. The implementer was Devin via `alandennis1024`, not `claude@alandesktop`.
+- Subject: [gh-70](https://github.com/underwright/underwright/issues/70), "Dashboard: pending node enrollments with approve/reject UI".
+- Implementation: [PR #438](https://github.com/underwright/underwright/pull/438), branch `uw/gh-70` @ `6c738e745e2d4dae520cb279acafe706e8ade40d` (1 commit).
+- Rubric: `underwright.policy.json` → `rubrics["underwright/underwright"].review.checklist`.
+- Date: 2026-12-05.
 
-- Read the subject issue (#70) and its acceptance criteria via `gh issue view 70`.
-  The issue is **OPEN** and declares all three AC boxes unchecked:
-  dashboard lists pending enrollments with expiry countdown; approve + reject
-  form actions under admin-scope auth; compare-code input surfaced for pasting.
-- Searched for delivered work: `gh pr list`/`gh api pulls` found no PR referencing
-  `#70` (open or closed); issue #70's timeline has no cross-reference to a PR
-  (only issue #170, "Board UI: tabbed ops console", which is an issue, not a PR).
-  `git branch -a` (189 branches) has no `gh-70`/`70`/`enroll` branch, and
-  `git log --all -S 'enrollments/:id/approve' -S 'pendingEnrollments'` finds none.
-- Inspected the shipped dashboard (`src/dashboard.ts`, 609 lines): its only
-  routes are `/`, `/board`, `/tasks`, `/task/:id/*`, `/messages`, `/inbox/*`,
-  `/chat*`. There is no `/nodes` page, no enrollment listing, no
-  `POST /nodes/enrollments/:id/approve` / `:id/reject` form action, no compare-code
-  field and no expiry countdown. `grep -i 'enroll\|approve\|reject\|compare'`
-  against that file returns nothing.
-- Confirmed what *does* exist on `main`: the enrollment **backend** from `8beeb3d`
-  (`feat(node): add enrollment and scoped node credentials`) — MCP admin tools
-  `list_node_enrollments`, `approve_node_enrollment`, `reject_node_enrollment`
-  in `src/server.ts:47-53`, `Store` methods in `src/store.ts:216-280` and
-  `src/pstore.ts:163-227`, the `node_enrollments` table in `src/schema.ts:275`,
-  and the `underwright node approve` CLI. That is the "related" work the issue
-  calls out, not the dashboard UI the issue asks for.
-- Worker-MCP limits: `get_task(gh-70)` → `403 worker scope mismatch`;
-  `claim_task(task-77cdf4e1)` → `task ... is blocked by unfinished tasks: gh-70`
-  (task status `blocked`, `unfinished_blockers: ["gh-70"]`). `search_context`,
-  `submit_job` and `send_message` are not exposed by this worker endpoint, so
-  the GitHub issue plus the local checkout were used as the source of truth.
+This replaces the earlier review on this branch (`e9a3117`, opencode@alandesktop, 2026-11-20). That review found no implementation, because PR #438 did not exist yet.
 
-## Rubric criteria
+## What the PR does
 
-| # | Criterion | Result | Evidence (one line) |
-|---|-----------|--------|---------------------|
-| 1 | Aligned with underwright's architecture | N/A | No gh-70 change exists to evaluate; the existing enrollment backend on `main` does route mutations through `Store` (`src/store.ts:216-280`) with the P-store mirror. |
-| 2 | No inappropriate hardcoded values | N/A | No gh-70 change exists to evaluate. |
-| 3 | Tests present and passing — verified | FAIL | No test covers the requested UI because no UI exists; `test/dashboard.test.ts` exercises only the existing board routes (15 focused tests pass), and the full suite has 5 failures unrelated to enrollment (below). |
-| 4 | No serious issues | N/A | No subject code to inspect; cannot certify absence of correctness/security/contract defects in work that was never written. |
-| 5 | Actually delivered on a pushed branch with an open PR linked to the issue | **FAIL** | Issue #70 is open with no linked PR, no `gh-70` branch exists anywhere in `git branch -a`, and the dashboard contains none of the three AC features. |
+- `src/dashboard.ts`: adds a new `/nodes` page (`renderNodesPage`) with three sections:
+  - Pending enrollments: id, name, platform/arch, requested-at, and a server-rendered countdown that a small script ticks every second.
+  - Enrollment history.
+  - Enrolled nodes.
+- `POST /nodes/enrollments/:id/approve`:
+  - Reads the compare code and a policy from the form: `kinds` checkboxes (default `launch-agent`), comma-separated workspace and repository ids, and `allow_remote_config`.
+  - Validates them with `nodePolicySchema`, then calls `store.approveNodeEnrollment`.
+- `POST /nodes/enrollments/:id/reject` calls `store.rejectNodeEnrollment`.
+- Both POSTs are refused with 503 unless `opts.admin` is set. The server sets it to `Boolean(UNDERWRIGHT_TOKEN)`.
+- Each request already passes `dashboardAuth` (bearer header, `?token=`, or a `SameSite=Strict` session cookie) before it reaches the router.
+- `uw_node_`/`uw_worker_` credentials are refused at the edge (`src/server.ts`).
+- The node API dispatch prefix is narrowed from `/nodes/` to `/nodes/v1/`. Every node client route (`src/node-client.ts`, `src/node-run.ts`, `src/node-http.ts`) is already under `/nodes/v1/`, so this breaks nothing.
+- `node_enrollments.created_at` is added:
+  - `src/schema.ts`, the shared DDL.
+  - The SQLite migration, `user_version` 14. Main is at 13, so there is no collision.
+  - The Postgres side: `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`.
+  - Both stores' INSERT and `listNodeEnrollments` SELECT.
 
-## Finding
+## Issue ACs
 
-The three gh-70 acceptance criteria are unimplemented and undelivered. The
-review cannot approve: there is no diff, no PR, and no pushed branch to review,
-and the shipped dashboard does not list enrollments or offer approve/reject
-actions. The existing MCP-only approval flow is exactly the gap the issue was
-raised to close ("Node enrollment approval is MCP-admin only … There's no UI
-path; admins can't self-serve approvals and 10-minute windows keep expiring").
+| AC | Status | Evidence |
+|---|---|---|
+| Dashboard lists pending enrollments with expiry countdown | PASS | `renderNodesPage` pending section + `enrollmentCountdown` + `EXPIRY_TICK`. Covered by the tests in `test/dashboard.test.ts` |
+| Approve + reject form actions under admin-scope auth | PASS | The `nm` route in `handleDashboardRequest`, gated by `opts.admin` and `dashboardAuth`, with scoped credentials refused. Covered by `test/node-http.test.ts` (end-to-end auth and scoped-credential refusal) |
+| Compare-code input surfaced for pasting from device output | PASS | A required `code` input on each pending row. Approve tests cover both a wrong code and the right code |
 
-Signals checked and found absent:
+## Rubric
 
-- dashboard listing of pending/recent enrollments with id, device name,
-  requested-at and expiry countdown;
-- `POST /nodes/enrollments/:id/approve` and reject form actions, gated to
-  admin-scope bearer auth like the MCP admin tools (`adminConfigured` gate in
-  `src/server.ts`);
-- compare-code input on the form (the backend hashes the code in
-  `approveNodeEnrollment`, so the UI must collect it from device output).
+| # | Criterion | Result | Evidence |
+|---|---|---|---|
+| 1 | AGENTS.md conventions | PASS (caveat) | The issue was closed by the underwright evidence gate on 2026-12-04, so evidence was recorded on the board. My worker scope can't read the gh-70 claim history, so I can't confirm it |
+| 2 | Build + typecheck actually run | PASS | `npm run build` exit 0 on `6c738e7`, run by me. The PR's CI check `build-test` succeeded |
+| 3 | Store changes on BOTH SQLite and Postgres | PASS (caveat) | Changes are symmetric: shared DDL in `schema.ts`, an idempotent migration on each engine, and the same INSERT/SELECT in `store.ts` and `pstore.ts`. No engine-only SQL in shared code. PG tests skip here because no `UNDERWRIGHT_TEST_DATABASE_URL` is set, so the PG path was not executed |
+| 4 | ESM/Node16 hygiene | PASS | The new import is `./node-protocol.js`. No new deps, secrets or host-specific values |
+| 5 | Git hygiene | PASS (note) | Branch `uw/gh-70` is based on recent main, merges cleanly with current `main` (`git merge-tree`), and PR #438 is open with `Closes #70`. **Note:** issue #70 is already CLOSED (evidence gate) while PR #438 is **unmerged**. The issue reads as delivered when the code is not on `main` |
+| 6 | Mutations through store methods with audit events | PASS | Approve and reject delegate to the existing `approveNodeEnrollment`/`rejectNodeEnrollment` methods, which write `enrollment_approved` / `approval_denied` / `enrollment_rejected` / `rejection_denied` audit entries. The only new SQL is the `created_at` column inside the existing store INSERT |
 
-Everything else reported here is N/A precisely because there is no subject
-implementation — that is the finding, not a gap in review effort.
+## Tests (run by reviewer on `6c738e7`)
+
+```
+$ npm run build                                  -> exit 0
+$ npx vitest run test/dashboard.test.ts test/node-http.test.ts
+ Test Files  2 passed (2)
+      Tests  27 passed (27)
+$ npm test
+ Test Files  1 failed | 45 passed | 1 skipped (47)
+      Tests  2 failed | 507 passed | 43 skipped (552)
+```
+
+The 2 failures are both in `test/packaging.test.ts` (npm pack / installer). They fail the same way on an unmodified `main` (`f2d8b94`) in this environment (`TypeError: object is not iterable`), so the PR did not cause them. PR CI (`build-test`) is green.
+
+## Non-blocking findings
+
+1. **Meta refresh can wipe a half-filled approve form.** `/nodes` reloads every 15 s (`<meta http-equiv="refresh">`). An operator who is pasting the code and picking kinds and ids can lose the input mid-entry. Suggested fix: drop the meta refresh on `/nodes` when there are pending rows, since the JS countdown already ticks. Or pause it while a form has focus.
+2. **Issue closed before merge.** Merge PR #438 promptly, or reopen #70 until it lands.
+3. **No Postgres execution.** Run the suite once with `UNDERWRIGHT_TEST_DATABASE_URL` before release to exercise the `ALTER ... IF NOT EXISTS` path.
 
 ## Validation
 
-Run on `uw/task-77cdf4e1` at `32f6610`, Node `v22.23.4`, npm `10.9.9`:
-
-- `npm run build`: **exit 0** (`tsc`).
-- `npm test -- test/node-enrollment.test.ts test/dashboard.test.ts`:
-  **exit 0**; 2 files passed, 15 tests passed. These cover the pre-existing
-  enrollment backend and board UI, not gh-70's missing UI.
-- `npm test`: **exit 1**; 35 files: 3 failed, 31 passed, 1 skipped;
-  356 tests: 5 failed, 318 passed, 33 skipped. The 5 failures are outside the
-  subject area: `test/arch.test.ts` (2 failures — `depcruise` cannot resolve its
-  module: `node:internal/modules/cjs/loader` in this worktree),
-  `test/packaging.test.ts` (1 — extracted-package installer plan assertion),
-  `test/runner.test.ts` (2 — omnigent `--server` argument injected into the
-  expected `omni run` argv). None involves enrollment or the dashboard.
-
-No test run is represented as passing for gh-70; the feature has no tests.
-
-## Verdict and actions
-
-**Blocked / request changes — do not approve this subject.** Criterion 5 fails
-outright (nothing delivered), criterion 3 fails (no tests for a nonexistent
-change), and criteria 1, 2 and 4 are N/A for the same reason. Per the rubric's
-approval rule ("Approve only if all five PASS"), approval is withheld.
-
-Before an approvable review is possible, gh-70 needs a pushed branch with an
-open PR linked to issue #70 implementing the three ACs, including admin-scope
-authentication on the form actions, plus tests that are actually run. Completing
-this **review** task records the negative verdict; it does not approve or close
-gh-70, which remains open and unfinished.
+To re-check, run `npm run build && npx vitest run test/dashboard.test.ts test/node-http.test.ts` on the PR head. Positive cases: the pending list renders, and approve with the right code persists the policy. Negative cases: a wrong code is rejected, there is a 503 without an admin token, and scoped credentials get a 401.
