@@ -16,7 +16,7 @@ import { PgStore } from '../src/pstore.js';
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   for (const fn of cleanup.splice(0).reverse()) await fn();
-});
+}, 30_000);
 
 const readiness = (over: Partial<HaReadiness>): HaReadiness => ({
   ready: false, state: 'standby', domain_id: 'd', instance_id: 'b',
@@ -107,7 +107,9 @@ const freePort = () => new Promise<number>((res, rej) => {
 
 describe.skipIf(!url)('ha process drill (postgres)', () => {
   it('two-host failover: kill -9 leader, standby promotes and serves, node keeps heartbeating, ex-leader rejoins as standby', async () => {
-    const domain = 'procdrill';
+    // Fresh domain per run: the lease/event tables are shared in the scratch
+    // database, and role names are domain-scoped.
+    const domain = `procdrill_${Date.now().toString(36)}`;
     const adminUrl = url!;
     await migrateHa(adminUrl, { domainId: domain, instanceIds: ['a', 'b'], rolePassword: 'drillpw' });
     const portA = await freePort();
@@ -176,12 +178,13 @@ describe.skipIf(!url)('ha process drill (postgres)', () => {
       token: exchanged.token, expires_at: exchanged.expires_at, insecure_transport: true,
     }, nodeDir);
     const nodeAbort = new AbortController();
-    cleanup.push(async () => { nodeAbort.abort(); await sleep(50); });
     const nodeDone = runNode({
       dir: nodeDir, signal: nodeAbort.signal, executor: harmlessExecutor,
       heartbeatMs: 250, capabilitiesMs: 800,
     }).catch(e => e);
-    cleanup.push(async () => { await nodeDone; });
+    // Abort first, then await — a single entry so cleanup order cannot await
+    // a daemon that is still polling.
+    cleanup.push(async () => { nodeAbort.abort(); await nodeDone; });
 
     const admin = postgres(adminUrl, { max: 1, onnotice: () => {} });
     cleanup.push(async () => { await admin.end(); });
