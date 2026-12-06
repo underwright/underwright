@@ -192,7 +192,8 @@
       "pi": true,
       "grok": true,
       "cursor": true,
-      "cline": true
+      "cline": true,
+      "perplexity": false
     }
   },
   "github_status": {

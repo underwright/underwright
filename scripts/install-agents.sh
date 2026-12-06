@@ -27,7 +27,7 @@ OPEN_DASHBOARDS=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor perplexity)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -49,6 +49,8 @@ URL_GROK_DOCS="https://docs.x.ai/build/overview"
 URL_XAI_CONSOLE="https://console.x.ai/"
 URL_CURSOR_DOCS="https://cursor.com/docs/cli/overview"
 URL_CURSOR_DASHBOARD="https://cursor.com/dashboard"
+URL_PERPLEXITY_DOCS="https://github.com/NoQuli/perplexity-cli"
+URL_PERPLEXITY_USAGE="https://www.perplexity.ai/settings/api"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -85,7 +87,7 @@ Actions:
 Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
-                            command-code,cline,grok,cursor
+                            command-code,cline,grok,cursor,perplexity
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -129,6 +131,7 @@ agent_label() {
     cline) echo "Cline CLI" ;;
     grok) echo "Grok Build CLI" ;;
     cursor) echo "Cursor Agent" ;;
+    perplexity) echo "Perplexity CLI" ;;
     *) echo "$1" ;;
   esac
 }
@@ -196,6 +199,7 @@ resolve_bin() {
     cline) native_bin cline 2>/dev/null || true ;;
     grok) native_bin grok 2>/dev/null || true ;;
     cursor) native_bin agent 2>/dev/null || true ;;
+    perplexity) native_bin perplexity 2>/dev/null || true ;;
   esac
 }
 
@@ -308,6 +312,11 @@ install_agent() {
       ;;
     grok) run_official_installer "$label" "https://x.ai/cli/install.sh" ;;
     cursor) run_official_installer "$label" "https://cursor.com/install" ;;
+    perplexity)
+      require_npm_and_node 20 "$label" || return 1
+      require_writable_npm_prefix "$label" || return 1
+      npm install --global @perplexity-cli/perplexity-cli
+      ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -388,6 +397,10 @@ auth_agent() {
       say "Cursor opens its browser login. Set NO_OPEN_BROWSER=1 yourself for a printed URL in headless environments."
       "$bin" login || rc=$?
       ;;
+    perplexity)
+      say "Perplexity authenticates with a PERPLEXITY_API_KEY (perplexity.ai/settings/api); inside the TUI, /auth prompts for it."
+      launch_tui_instruction "$label" "$bin" "/auth (enter your Perplexity API key), then /stats to verify, then exit" || rc=$?
+      ;;
   esac
 
   if (( rc == 0 )); then ok "$label authentication flow completed or returned successfully."; else warn "$label authentication flow exited with status $rc."; fi
@@ -457,6 +470,10 @@ verify_auth_agent() {
     cursor)
       "$bin" status || rc=$?
       print_env_presence CURSOR_API_KEY
+      ;;
+    perplexity)
+      say "Perplexity has no documented non-interactive auth-status command; its TUI /auth panel is the check."
+      print_env_presence PERPLEXITY_API_KEY
       ;;
   esac
 
@@ -552,6 +569,12 @@ quota_agent() {
       say "Cursor account/usage dashboard: $URL_CURSOR_DASHBOARD"
       open_url "$URL_CURSOR_DASHBOARD" || true
       ;;
+    perplexity)
+      say "Perplexity /stats shows token and request usage for the session; plan billing lives on the web."
+      quota_tui "$agent" "/stats"
+      say "Perplexity API keys/usage: $URL_PERPLEXITY_USAGE"
+      open_url "$URL_PERPLEXITY_USAGE" || true
+      ;;
   esac
 }
 
@@ -567,6 +590,7 @@ Official references used by this script:
   Cline CLI:          $URL_CLINE_DOCS
   Grok Build CLI:     $URL_GROK_DOCS
   Cursor CLI:         $URL_CURSOR_DOCS
+  Perplexity CLI:     $URL_PERPLEXITY_DOCS
 EOF
 }
 

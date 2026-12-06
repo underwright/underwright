@@ -65,6 +65,7 @@ export const HARNESS_TIERS: Readonly<Record<string, number>> = {
   opencode: 0,
   codex: 1,
   grok: 1,
+  perplexity: 1,
   claude: 2,
   agy: 2,
   kimi: 2,
