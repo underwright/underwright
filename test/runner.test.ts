@@ -342,7 +342,7 @@ describe("omnigent backend", () => {
     writeFileSync(join(workDir, marker), "marker");
 
     const j = store.submitJob({ agent_id: "a", type: "agent", agent: {
-      executable: "ls", args: [], prompt: "", cwd: workDir
+      executable: "ls", args: [], prompt: ".", cwd: workDir
     } });
     await executeLeasedJob(store.nextJob("r", "A"), caller(store), { agentId: "r", host: "A" });
     const done = store.getJob(j.id);
