@@ -1,6 +1,7 @@
 import type { IStore } from "./istore.js";
 import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
 import { loadPolicy } from "./policy.js";
+import { runSmsDelivery } from "./notify.js";
 
 /** gh-326: push outbox events to policy webhook subscribers on their own
  *  timer, so a slow subscriber never delays lease/dispatch sweeps. Started
@@ -20,8 +21,11 @@ export function startOutboxDelivery(
     running = true;
     pending = (async () => {
       try {
-        const subscribers = getWebhookSubscribers(loadPolicy());
+        const policy = loadPolicy();
+        const subscribers = getWebhookSubscribers(policy);
         if (subscribers.length) await deliverWebhooks(store, subscribers, { budgetMs: Math.max(1_000, intervalMs * 2) });
+        // gh-59: SMS is another outbox consumer with its own durable cursor.
+        await runSmsDelivery(store, policy);
       } catch (error) {
         onError(error);
       } finally {

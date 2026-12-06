@@ -18,6 +18,7 @@ export const OUTBOX_EVENT_TYPES = [
   "task.blocked", "task.unblocked",
   "job.dispatched", "job.started", "job.finished",
   "evidence.reported", "artifact.posted", "wait.resolved",
+  "dispatch.idle",
 ] as const;
 export type OutboxEventType = typeof OUTBOX_EVENT_TYPES[number];
 
@@ -95,6 +96,8 @@ export function outboxEventType(entityType: string, action: string): OutboxEvent
     case "evidence": return action === "reported" ? "evidence.reported" : null;
     case "artifact": return action === "posted" || action === "blocked" ? "artifact.posted" : null;
     case "wait": return action === "resolved" ? "wait.resolved" : null;
+    // gh-59: a next-task assignment nobody picked up (sweepIdleDispatches).
+    case "message": return action === "dispatch_idle" ? "dispatch.idle" : null;
     default: return null;
   }
 }
