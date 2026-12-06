@@ -20,6 +20,7 @@ const HARNESS_BINARIES: Record<string, string[]> = {
   copilot: ["copilot"],
   opencode: ["opencode"],
   pi: ["pi"],
+  muse: ["muse"],
 };
 
 /** Args that put each native CLI in unattended single-prompt mode (prompt is
@@ -33,6 +34,11 @@ const HARNESS_BINARIES: Record<string, string[]> = {
  *  - grok: `--single` runs tools without confirmation; no extra flag.
  *  - devin: fleet worktrees are not interactively trusted; the probe ships its
  *    documented non-interactive trust/permission flags and smoke proves it.
+ *  - muse (1.4.x): `exec` runs headless; --trust-workspace is required or the
+ *    per-job dir's .mcp.json and rules are ignored (job dirs are never
+ *    pre-trusted); --disable-approval drops tool prompts while keeping the
+ *    OS sandbox on (unlike --yolo); --user-input-auto-resolve and
+ *    --disable-reminders keep unattended runs deterministic.
  *  Omni-routed harnesses inherit omnigent's own unattended policy. */
 export const NATIVE_ARGS: Record<string, string[]> = {
   claude: ["-p", "--dangerously-skip-permissions"],
@@ -41,6 +47,7 @@ export const NATIVE_ARGS: Record<string, string[]> = {
   cursor: ["-p", "--force", "--trust"],
   copilot: ["-p", "--allow-all-tools"],
   devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
+  muse: ["exec", "--trust-workspace", "--disable-approval", "--user-input-auto-resolve", "--disable-reminders"],
 };
 
 /** Per native harness: does this argv let the CLI use tools unattended? */
@@ -62,6 +69,12 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
     ok: (a) => a.includes("--respect-workspace-trust=false") || a.some((x, i) => x === "--respect-workspace-trust" && a[i + 1] === "false"),
     hint: "--respect-workspace-trust false",
   },
+  muse: {
+    // --yolo subsumes both halves (it disables approval AND trusts the
+    // workspace, but also drops the sandbox — not the fleet default).
+    ok: (a) => a.includes("--yolo") || (a.includes("--trust-workspace") && a.includes("--disable-approval")),
+    hint: "exec --trust-workspace --disable-approval",
+  },
 };
 
 /** True when the harness entry invokes the vendor CLI directly (not via omni). */
@@ -79,6 +92,9 @@ export function unattendedIssue(id: string, h: { executable?: string; args?: str
  *  the prompt binds to the prompt positional, never a PATH one (gh-247). */
 const PROMPT_SEP: Record<string, string> = {
   devin: "--",
+  // muse exec's [PROMPT] is its only positional; -- keeps a prompt that
+  // starts with a dash from being parsed as an option.
+  muse: "--",
 };
 
 /** Harness id → omnigent's harness name (verified against omnigent 0.22.0's

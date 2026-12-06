@@ -209,6 +209,47 @@ describe('gh-247 devin prompt separator', () => {
   });
 });
 
+describe('gh-360 muse harness', () => {
+  const stubCli = (name: string) => {
+    const exe = join(tmp(), name);
+    writeFileSync(exe, '#!/bin/sh\nfor a in "$@"; do echo "$a"; done\n');
+    chmodSync(exe, 0o755);
+    return exe;
+  };
+
+  it('plans the probed muse argv: exec, trust/approval flags, -- then the prompt', async () => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = {
+      muse: {
+        executable: stubCli('muse'),
+        args: ['exec', '--trust-workspace', '--disable-approval', '--user-input-auto-resolve', '--disable-reminders'],
+        promptSep: '--',
+      },
+    };
+    const r = await createExecutorRegistry(policy, cfg).execute(
+      task('launch-agent', { workspace_id: 'w1', harness: 'muse', prompt: 'PROMPT-XYZ' }));
+    expect(r.status).toBe('done');
+    expect(r.result.trim().split('\n')).toEqual([
+      'exec', '--trust-workspace', '--disable-approval', '--user-input-auto-resolve', '--disable-reminders', '--', 'PROMPT-XYZ',
+    ]);
+  });
+
+  it('writes the worker MCP config in muse dialect: streamable-http with env-forwarded bearer', async () => {
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    const t: NodeTask = { id: 'job-muse1', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-360', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'b'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.', 'muse');
+    const mcp = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
+    expect(mcp.mcpServers.underwright).toEqual({
+      type: 'streamable-http', url: 'http://x/worker/mcp',
+      headers: { Authorization: 'Bearer ${UNDERWRIGHT_TOKEN}' },
+    });
+    // no literal token lands on disk
+    expect(JSON.stringify(mcp)).not.toContain('uw_worker_');
+  });
+});
+
 describe('gh-447 workspace trust for unattended launches', () => {
   it('sets Kimi workspace trust for only that job process while preserving worker env', async () => {
     const { cfg, policy } = setup();

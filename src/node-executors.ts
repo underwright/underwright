@@ -181,11 +181,19 @@ const exclude = (cwd: string, ...lines: string[]) => {
 
 /** Project-level MCP client configs for the scoped worker credential. The
  *  token is task+lease-scoped and dies with the job; files are git-excluded so
- *  they cannot leak into a commit. */
-function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
+ *  they cannot leak into a commit. gh-360: muse gets its own dialect of
+ *  .mcp.json — `streamable-http` with the bearer forwarded by env name (what
+ *  `muse mcp add` emits; its CLI refuses to write literal secrets). It only
+ *  loads when the workspace is trusted, which the harness args supply via
+ *  --trust-workspace, and the forwarded name resolves because the worker env
+ *  is injected into the spawned process. */
+function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>, harness?: string) {
   const url = worker?.UNDERWRIGHT_MCP_URL, token = worker?.UNDERWRIGHT_TOKEN;
   if (!url || !token) return;
-  const servers = { mcpServers: { underwright: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } };
+  const underwright = harness === 'muse'
+    ? { type: 'streamable-http', url, headers: { Authorization: 'Bearer ${UNDERWRIGHT_TOKEN}' } }
+    : { type: 'http', url, headers: { Authorization: `Bearer ${token}` } };
+  const servers = { mcpServers: { underwright } };
   writeFileSync(join(dir, '.mcp.json'), JSON.stringify(servers, null, 2));
   mkdirSync(join(dir, '.claude'), { recursive: true });
   writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ enabledMcpjsonServers: ['underwright'] }, null, 2));
@@ -198,7 +206,7 @@ function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
  *  workspace is a repo (retries check out the existing branch, preserving the
  *  prior attempt's commits), else a plain per-job subdir. Returns the launch
  *  cwd after applying the spec's cwd subdir inside it. */
-export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): { cwd: string; branch?: string } {
+export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string, harness?: string): { cwd: string; branch?: string } {
   const jobKey = task.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   const taskId = task.worker?.UNDERWRIGHT_TASK_ID ?? jobKey;
   const branch = `uw/${taskId}`.replace(/[^\w/-]/g, '-');
@@ -211,7 +219,7 @@ export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): 
     onBranch = true;
     exclude(root, '.uw/');                                              // keep the parent checkout's status clean
   } catch { mkdirSync(dir, { recursive: true }); }
-  writeWorkerMcpConfigs(dir, task.worker);
+  writeWorkerMcpConfigs(dir, task.worker, harness);
   return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined };
 }
 
@@ -250,7 +258,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       // (executable `omni`) is left alone. Per-entry `promptSep` overrides.
       const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
       const tail = sep ? [sep, p.prompt] : [p.prompt];
-      const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
+      const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd, p.harness);
       const args = [...modelArgs, ...(h.args ?? []), ...tail];
       const env = p.harness === "kimi" ? { KIMI_CODE_TRUST_WORKSPACE: "1" } : undefined;
       return { executable: h.executable, args, cwd: prep.cwd, env, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
