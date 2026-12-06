@@ -2,7 +2,8 @@
 # install-ai-agents.sh
 # Install, authenticate, verify, and inspect quota/usage for:
 #   Codex CLI, Claude Code, Google Antigravity (agy), Kimi Code CLI,
-#   OpenCode, Command Code, Cline CLI, Grok Build CLI, and Cursor Agent.
+#   OpenCode, Command Code, Cline CLI, Grok Build CLI, Cursor Agent,
+#   Kilo Code CLI, and Awesomic (hosted/self-hosted AI workspace).
 #
 # Security model:
 #   - This script never asks for, reads, prints, writes, or copies API keys/tokens.
@@ -27,7 +28,7 @@ OPEN_DASHBOARDS=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo awesomic)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -49,6 +50,12 @@ URL_GROK_DOCS="https://docs.x.ai/build/overview"
 URL_XAI_CONSOLE="https://console.x.ai/"
 URL_CURSOR_DOCS="https://cursor.com/docs/cli/overview"
 URL_CURSOR_DASHBOARD="https://cursor.com/dashboard"
+URL_KILO_DOCS="https://kilo.ai/docs"
+URL_KILO_USAGE="https://app.kilo.ai/credits"
+URL_AWESOMIC_APP="https://studio.awesomic.com"
+URL_AWESOMIC_PRICING="https://www.awesomic.com/pricing"
+URL_AWESOMIC_SELFHOST="https://github.com/awesomic/awesomic"
+URL_AWESOMIC_INSTALL_SKILL="https://raw.githubusercontent.com/awesomic/awesomic/main/skills/install-awesomic/SKILL.md"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -85,7 +92,7 @@ Actions:
 Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
-                            command-code,cline,grok,cursor
+                            command-code,cline,grok,cursor,kilo,awesomic
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -129,6 +136,8 @@ agent_label() {
     cline) echo "Cline CLI" ;;
     grok) echo "Grok Build CLI" ;;
     cursor) echo "Cursor Agent" ;;
+    kilo) echo "Kilo Code CLI" ;;
+    awesomic) echo "Awesomic (AI workspace)" ;;
     *) echo "$1" ;;
   esac
 }
@@ -196,6 +205,14 @@ resolve_bin() {
     cline) native_bin cline 2>/dev/null || true ;;
     grok) native_bin grok 2>/dev/null || true ;;
     cursor) native_bin agent 2>/dev/null || true ;;
+    kilo) native_bin kilo 2>/dev/null || native_bin kilocode 2>/dev/null || true ;;
+    awesomic)
+      # No PATH binary: hosted use needs nothing; a self-host checkout keeps
+      # its `awesomic` launcher inside the clone (default ~/awesomic).
+      native_bin awesomic 2>/dev/null \
+        || { [[ -x $HOME/awesomic/awesomic ]] && printf '%s\n' "$HOME/awesomic/awesomic"; } \
+        || true
+      ;;
   esac
 }
 
@@ -308,12 +325,34 @@ install_agent() {
       ;;
     grok) run_official_installer "$label" "https://x.ai/cli/install.sh" ;;
     cursor) run_official_installer "$label" "https://cursor.com/install" ;;
+    kilo)
+      require_npm_and_node 18 "$label" || return 1
+      require_writable_npm_prefix "$label" || return 1
+      npm install --global @kilocode/cli
+      ;;
+    awesomic)
+      say "Awesomic is an AI workspace, not a terminal CLI — nothing is installed on PATH."
+      say "Hosted (no install): create your workspace at $URL_AWESOMIC_APP"
+      say "Plans/pricing: $URL_AWESOMIC_PRICING"
+      say "Self-host (needs Docker): ask your coding agent to follow the official install skill:"
+      say "  $URL_AWESOMIC_INSTALL_SKILL"
+      say "Manual self-host instructions live in $URL_AWESOMIC_SELFHOST (docs/self-hosting.md)."
+      if have docker && docker info >/dev/null 2>&1; then
+        ok "Docker is available if you choose to self-host."
+      else
+        warn "Docker is not running; self-hosting needs Docker Engine/Desktop (the hosted app does not)."
+      fi
+      ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
   if (( rc == 0 )); then
     ok "$label installer completed."
-    safe_version "$agent" || warn "$label installed, but its binary is not visible yet. Open a new shell or add ~/.local/bin to PATH."
+    if [[ $agent == awesomic ]]; then
+      info "Awesomic runs as a hosted app or Docker self-host; no CLI binary is expected on PATH."
+    else
+      safe_version "$agent" || warn "$label installed, but its binary is not visible yet. Open a new shell or add ~/.local/bin to PATH."
+    fi
   else
     err "$label installation failed (exit $rc)."
     return "$rc"
@@ -347,7 +386,13 @@ auth_agent() {
   local agent=$1 label bin rc=0
   label=$(agent_label "$agent")
   section "Authenticate: $label"
-  bin=$(installed_or_skip "$agent") || return 0
+  # Awesomic is a hosted/self-hosted workspace: no PATH binary is normal, so it
+  # reaches its own case instead of the generic not-installed skip.
+  bin=$(resolve_bin "$agent")
+  if [[ -z $bin && $agent != awesomic ]]; then
+    warn "$label is not installed; skipping this step."
+    return 0
+  fi
   say "Credentials remain inside $label's native secure login flow; this script does not capture them."
 
   case "$agent" in
@@ -388,6 +433,20 @@ auth_agent() {
       say "Cursor opens its browser login. Set NO_OPEN_BROWSER=1 yourself for a printed URL in headless environments."
       "$bin" login || rc=$?
       ;;
+    kilo)
+      say "Kilo manages providers and credentials with 'kilo auth' (Kilo account sign-in or your own provider keys via /connect in the TUI)."
+      "$bin" auth || rc=$?
+      ;;
+    awesomic)
+      if [[ -n $bin ]]; then
+        say "Self-host install found. 'awesomic open --no-open' prints a one-time owner sign-in link — keep it private."
+        "$bin" open --no-open || rc=$?
+      else
+        say "Hosted workspace: create or sign in to your account at $URL_AWESOMIC_APP."
+        say "Connect your AI subscription or API key inside the app on your first Send; never paste keys here."
+        open_url "$URL_AWESOMIC_APP" || true
+      fi
+      ;;
   esac
 
   if (( rc == 0 )); then ok "$label authentication flow completed or returned successfully."; else warn "$label authentication flow exited with status $rc."; fi
@@ -407,8 +466,12 @@ verify_auth_agent() {
   local agent=$1 label bin rc=0
   label=$(agent_label "$agent")
   section "Verify authentication: $label"
-  bin=$(installed_or_skip "$agent") || return 0
-  safe_version "$agent" || true
+  bin=$(resolve_bin "$agent")
+  if [[ -z $bin && $agent != awesomic ]]; then
+    warn "$label is not installed; skipping this step."
+    return 0
+  fi
+  [[ -n $bin ]] && { safe_version "$agent" || true; }
 
   case "$agent" in
     codex)
@@ -458,6 +521,22 @@ verify_auth_agent() {
       "$bin" status || rc=$?
       print_env_presence CURSOR_API_KEY
       ;;
+    kilo)
+      say "Kilo has no documented non-interactive auth-status command; 'kilo auth' lists configured providers interactively."
+      say "A successful run of 'kilo models' is the safe end-to-end check for a working provider."
+      ;;
+    awesomic)
+      if [[ -n $bin ]]; then
+        if curl -sf --max-time 5 http://localhost/api/health >/dev/null 2>&1; then
+          ok "Self-hosted Awesomic health endpoint responds on http://localhost."
+        else
+          say "Self-host install found at $bin; /api/health is not reachable on localhost (stopped or custom ports)."
+          say "Run: $bin open --no-open  # prints a one-time sign-in link"
+        fi
+      else
+        say "No local install found (expected for hosted use). Verify by signing in at $URL_AWESOMIC_APP."
+      fi
+      ;;
   esac
 
   if (( rc != 0 )); then warn "$label authentication verification did not succeed (exit $rc)."; fi
@@ -493,7 +572,10 @@ quota_agent() {
   label=$(agent_label "$agent")
   section "Quota/usage: $label"
   bin=$(resolve_bin "$agent")
-  [[ -n $bin ]] || { warn "$label is not installed; quota cannot be checked yet."; return 0; }
+  if [[ -z $bin && $agent != awesomic ]]; then
+    warn "$label is not installed; quota cannot be checked yet."
+    return 0
+  fi
 
   case "$agent" in
     codex)
@@ -552,6 +634,20 @@ quota_agent() {
       say "Cursor account/usage dashboard: $URL_CURSOR_DASHBOARD"
       open_url "$URL_CURSOR_DASHBOARD" || true
       ;;
+    kilo)
+      say "Kilo usage depends on the configured provider: Kilo Gateway credits, or your own provider keys (billed by that provider)."
+      say "Kilo credits balance, purchases, and usage: $URL_KILO_USAGE"
+      say "Kilo Gateway billing model: ${URL_KILO_DOCS}/gateway/usage-and-billing"
+      open_url "$URL_KILO_USAGE" || true
+      ;;
+    awesomic)
+      say "Awesomic usage is your plan's monthly AI budget, shown inside the app."
+      say "Hosted app: $URL_AWESOMIC_APP — plans/pricing: $URL_AWESOMIC_PRICING"
+      if [[ -n $bin ]]; then
+        say "Self-hosted: open your workspace UI for the usage view ($bin open)."
+      fi
+      open_url "$URL_AWESOMIC_PRICING" || true
+      ;;
   esac
 }
 
@@ -567,6 +663,8 @@ Official references used by this script:
   Cline CLI:          $URL_CLINE_DOCS
   Grok Build CLI:     $URL_GROK_DOCS
   Cursor CLI:         $URL_CURSOR_DOCS
+  Kilo Code CLI:      $URL_KILO_DOCS
+  Awesomic:           $URL_AWESOMIC_SELFHOST
 EOF
 }
 
@@ -586,8 +684,8 @@ doctor() {
   say "Shell: ${SHELL:-unknown}"
   say "PATH includes ~/.local/bin: $(case ":$PATH:" in *":$HOME/.local/bin:"*) echo yes;; *) echo no;; esac)"
   have curl && ok "curl: $(curl --version | head -n 1)" || warn "curl not found"
-  have node && ok "Node.js: $(node --version)" || warn "Node.js not found (needed by Command Code and Cline)"
-  have npm && ok "npm: $(npm --version)" || warn "npm not found (needed by Command Code and Cline)"
+  have node && ok "Node.js: $(node --version)" || warn "Node.js not found (needed by Command Code, Cline, and Kilo)"
+  have npm && ok "npm: $(npm --version)" || warn "npm not found (needed by Command Code, Cline, and Kilo)"
   run_for_agents safe_version
   run_for_agents verify_auth_agent
 }
