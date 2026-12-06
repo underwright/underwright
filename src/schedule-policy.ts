@@ -133,7 +133,9 @@ function actionProblems(action: Record<string, unknown>, hasHook: (name: string)
   };
   switch (action.type) {
     case "digest":
-      optString("to"); optString("since"); break;
+      optString("to"); optString("since");
+      if (action.sms !== undefined && typeof action.sms !== "boolean") p.push("action.sms must be a boolean");
+      break;
     case "groom":
     case "node_health":
       optString("to"); break;

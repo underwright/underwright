@@ -401,6 +401,36 @@ To push real-time notifications to Slack, Discord, or any generic webhook when t
 
 Each POST sends JSON containing `text` (Slack), `content` (Discord), and structured fields (`event`, `task_id`, `title`, `agent_id`, `timestamp`).
 
+### SMS notifications (Twilio)
+
+SMS is the last-resort push channel. The mailbox stays the canonical record. The shared control plane (`serve --http`) tails the event outbox and texts the human when these happen:
+
+- a `blocked` artifact is posted
+- a task completes
+- a lease expires
+- a next-task assignment goes idle (`dispatch_idle`)
+
+A scheduled `digest` action with `"sms": true` also texts its summary. Configure SMS in `underwright.policy.json`:
+
+```json
+{
+  "sms": {
+    "enabled": true,
+    "provider": "twilio",
+    "events": ["blocked", "completed", "lease_expired", "dispatch_idle", "digest"],
+    "rate_limit": { "max_per_hour": 10 },
+    "quiet_hours": { "start": "22:00", "end": "07:00", "timezone": "America/New_York" }
+  },
+  "schedule": [{ "name": "morning", "cron": "0 13 * * *", "action": { "type": "digest", "sms": true } }]
+}
+```
+
+Credentials and phone numbers come from the environment only: `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `UNDERWRIGHT_SMS_FROM`, and `UNDERWRIGHT_SMS_TO`. To use other variable names, set `account_sid_env`, `auth_token_env`, `from_env`, and `to_env`. If the policy carries a literal `auth_token`, `account_sid`, `to`, `from`, or similar key, it is refused and SMS stays off.
+
+During quiet hours, events are held and sent when the window ends. If more events are pending than the hourly budget allows, the last message in the budget summarizes the rest. Delivery cursors and rate windows are stored in `outbox_deliveries` under `sms:<id>` and `sms-rate:<id>`, so they survive restarts.
+
+To validate after deploy, run `node scripts/validate-gh-59.mjs`. Add `--deployed` to check the deployed policy and env, or `--live` to also send one real test SMS.
+
 ### Fleet starvation alerting
 
 The server runs a starvation monitor (default every 10 minutes). If work is waiting (open or blocked tasks) and no job finished `done` within `window_hours`, it raises a critical alert. The alert lists the reasons: `no-eligible` (all demand is blocked), `no-capable-node` (no approved node is polling), `all-failing` (jobs finished but all failed), or `stalled` (none of the other reasons apply). The alert goes out-of-band to `starvation.webhook_url`, or to the `human_notify` webhook if that is unset. It also goes in-band to the `notify_agent` inbox. The monitor sends at most one alert per `cooldown_hours` and posts a `fleet_recovered` notice once jobs complete again. Alert state is stored in the events table, so it survives restarts. The monitor runs on the shared HTTP control plane (`serve --http`), not on per-agent stdio servers.

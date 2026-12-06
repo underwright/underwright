@@ -340,6 +340,9 @@ export interface Policy {
   /** gh-326 outbox webhook subscribers (array or id-keyed map); see outbox.ts. */
   webhooks?: unknown;
   integrations?: { webhooks?: unknown; [k: string]: unknown };
+  /** gh-59 SMS notifier (or `notifiers.sms`); credentials env-only — see notify.ts. */
+  sms?: unknown;
+  notifiers?: { sms?: unknown; [k: string]: unknown };
   "human-notify"?: string | HumanNotifyRule;
   notifications?: string | HumanNotifyRule;
   notify?: string | HumanNotifyRule;

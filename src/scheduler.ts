@@ -21,6 +21,18 @@ import {
 } from "./groom.js";
 import { groomSubjects } from "./worker-scope.js";
 import { randomUUID } from "node:crypto";
+import { createSmsNotifier, getSmsConfig, sendSmsMessage } from "./notify.js";
+
+async function smsDigest(store: SchedulerStore, policy: Policy, d: any, now: Date) {
+  if (!store.getOutboxDelivery || !store.saveOutboxDelivery) return { sent: false, reason: "unsupported store" };
+  const cfg = getSmsConfig(policy);
+  const { notifier, reason } = createSmsNotifier(cfg);
+  if (!notifier) return { sent: false, reason };
+  const b = d.board_totals ?? {};
+  const c = d.counts ?? {};
+  const text = `[underwright] Digest: ${c.tasks_completed ?? 0} done, ${c.tasks_claimed ?? 0} claimed, ${c.tasks_created ?? 0} new, ${c.claims_reclaimed ?? 0} reclaimed. Board: ${b.open ?? 0} open, ${b.claimed ?? 0} claimed, ${b.blocked ?? 0} blocked, ${b.in_review ?? 0} in review.`;
+  return sendSmsMessage({ getOutboxDelivery: store.getOutboxDelivery.bind(store), saveOutboxDelivery: store.saveOutboxDelivery.bind(store) }, cfg, notifier, { kind: "digest", text }, now);
+}
 
 export const SCHEDULER_ACTOR = "scheduler";
 const DEFAULT_TICK_MS = 30_000;
@@ -28,7 +40,7 @@ const CRON_LOOKBACK_MINUTES = 10;
 const MINUTE_MS = 60_000;
 
 export type SchedulerStore = Pick<IStore, "claimScheduleSlot" | "finishScheduleSlot" | "log">
-  & Partial<Pick<IStore, "digest" | "submitJob" | "submitNodeTask" | "sendMessage" | "intakeTasks" | "listNodes"
+  & Partial<Pick<IStore, "getOutboxDelivery" | "saveOutboxDelivery" | "digest" | "submitJob" | "submitNodeTask" | "sendMessage" | "intakeTasks" | "listNodes"
     | "getTask" | "createTask" | "updateTask" | "listArtifacts" | "postArtifact">>;
 
 export interface ScheduleContext {
@@ -78,12 +90,15 @@ function defaultSince(entry: ScheduleEntry) {
 }
 
 const BUILTIN: Record<string, ScheduleHook> = {
-  async digest({ store, entry }) {
+  async digest({ store, entry, policy, now }) {
     if (!store.digest) throw new Error("store does not support digest");
     const a = entry.action;
     const to = str(a.to, "human");
     const d = await store.digest({ since: str(a.since, defaultSince(entry)), to_agent: to, from_agent: SCHEDULER_ACTOR });
-    return { sent_to: to, since: d.since, total_events: d.counts?.total_events };
+    const out: Record<string, unknown> = { sent_to: to, since: d.since, total_events: d.counts?.total_events };
+    // gh-59: `"sms": true` also texts the summary (mailbox stays canonical).
+    if (a.sms === true) out.sms = await smsDigest(store, policy, d, now);
+    return out;
   },
 
   async job({ store, entry, slot }) {
