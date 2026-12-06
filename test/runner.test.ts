@@ -318,4 +318,33 @@ describe("omnigent backend", () => {
       process.env.PATH = oldPath;
     }
   });
+
+  it("includes cwd in the agent invocation when the spec provides one", () => {
+    const withCwd = agentInvocation(jobWith({ ...spec, cwd: "/home/workspace/task-123" }), "codex@A", "A");
+    expect(withCwd.cwd).toBe("/home/workspace/task-123");
+
+    const withoutCwd = agentInvocation(jobWith(spec), "codex@A", "A");
+    expect(withoutCwd.cwd).toBeUndefined();
+  });
+
+  it("passes cwd to omnigent invocations", () => {
+    const inv = agentInvocation(jobWith({ ...spec, backend: "omnigent", harness: "codex", cwd: "/workspace/repo" }),
+      "codex@A", "A", { omniAvailable: true });
+    expect(inv.executable).toBe("omni");
+    expect(inv.cwd).toBe("/workspace/repo");
+  });
+
+  it("spawns jobs with cwd when specified in the agent spec", async () => {
+    const { store } = fixture();
+    const workDir = mkdtempSync(join(tmpdir(), "uw-cwd-"));
+    cleanups.push(() => rmSync(workDir, { recursive: true, force: true }));
+
+    const j = store.submitJob({ agent_id: "a", type: "agent", agent: {
+      executable: "pwd", args: [], prompt: "", cwd: workDir
+    } });
+    await executeLeasedJob(store.nextJob("r", "A"), caller(store), { agentId: "r", host: "A" });
+    const done = store.getJob(j.id);
+    expect(done.status).toBe("done");
+    expect(done.result).toContain(workDir);
+  });
 });
