@@ -208,6 +208,7 @@ git push origin main --follow-tags
 | `register_helper` | Publish a reusable util/pattern/config |
 | `report_evidence` | Attach test/CI/review proof citing acceptance criteria |
 | `complete_task` | Refuses unless every AC has cited evidence |
+| `unblock_task` | Reopen a `blocked` task once its `blocked_by` dependencies are done (`force` also resolves a blocked-artifact escalation) |
 | `submit_job` / `job_status` | Async job queue — wait on processes, not inference |
 | `audit_log` | Who did what, when |
 

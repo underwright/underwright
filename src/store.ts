@@ -14,6 +14,7 @@ import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./work
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
+import { BLOCKED_SWEEP_CANDIDATES_SQL, escalationOpen, eventData, sweepSlice } from "./unblock.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
@@ -1402,7 +1403,9 @@ export class SqliteStore implements IStore {
       // blocker is still unsatisfied for this dependent.
       if (remaining.includes(blockerId)) continue;
       let reopened = false;
-      if (t.status === "blocked" && remaining.length === 0 && reopenBlocked) {
+      // gh-125: an unresolved blocked-artifact escalation keeps the block.
+      const heldBy = t.status === "blocked" && remaining.length === 0 && reopenBlocked ? this.openEscalation(t.id) : null;
+      if (t.status === "blocked" && remaining.length === 0 && reopenBlocked && !heldBy) {
         this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(t.id);
         reopened = true;
       }
@@ -1411,10 +1414,13 @@ export class SqliteStore implements IStore {
         blocker_id: blockerId,
         unfinished_blockers: remaining,
         ...(reopened ? { reopened: true } : {}),
+        ...(heldBy ? { held_by_escalation: heldBy } : {}),
       });
       this.notifyWatchers(t.id, unblocked
         ? `task ${t.id} unblocked${reopened ? " (reopened → open)" : ""}: all blockers done (completed ${blockerId})`
-        : `task ${t.id}: blocker ${blockerId} completed; remaining blockers: ${remaining.join(", ") || "none"}`);
+        : heldBy
+          ? `task ${t.id}: all blockers done (completed ${blockerId}) but escalation ${heldBy} is unresolved — stays blocked; resolve it with unblock_task (force)`
+          : `task ${t.id}: blocker ${blockerId} completed; remaining blockers: ${remaining.join(", ") || "none"}`);
       if (unblocked) {
         const priorBlocked = this.db.prepare(
           "SELECT id FROM artifacts WHERE task_id=? AND kind='blocked' ORDER BY created_at DESC, rowid DESC LIMIT 1"
@@ -1431,6 +1437,76 @@ export class SqliteStore implements IStore {
         this.postArtifact({ task_id: t.id, agent_id: "underwright", kind: "note", title: note.title, content: note.content });
       }
     }
+  }
+
+  /** gh-125: id of the latest blocked artifact on the task when that
+   *  escalation is still unresolved (see unblock.ts), else null. */
+  private openEscalation(taskId: string): string | null {
+    const ev = this.db.prepare(
+      "SELECT id, data FROM events WHERE entity_type='task' AND entity_id=? AND action='blocked' ORDER BY id DESC LIMIT 1"
+    ).get(taskId) as { id: number; data: unknown } | undefined;
+    if (!ev) return null;
+    const artifactId = String(eventData(ev.data).artifact_id ?? "");
+    const art = this.db.prepare("SELECT content FROM artifacts WHERE id=?").get(artifactId) as { content?: string } | undefined;
+    const blockers = this.db.prepare(
+      "SELECT t.id, t.type FROM task_dependencies d JOIN tasks t ON t.id=d.blocker_id WHERE d.task_id=?"
+    ).all(taskId) as { id: string; type: string | null }[];
+    const laterEvents = this.db.prepare(`SELECT entity_id, action FROM events WHERE id > ? AND entity_type='task'
+      AND (entity_id=? OR entity_id IN (SELECT blocker_id FROM task_dependencies WHERE task_id=?))`
+    ).all(ev.id, taskId, taskId) as { entity_id: string; action: string }[];
+    return escalationOpen({ taskId, artifactContent: art?.content, blockers, laterEvents }) ? (artifactId || `event-${ev.id}`) : null;
+  }
+
+  /** Flip a blocked task to open with the unblocked audit trail. Caller holds the transaction. */
+  private reopenBlockedTask(id: string, actor: string, data: Record<string, unknown>, reason: string) {
+    const changed = this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(id).changes;
+    if (!changed) return false;
+    this.log("task", id, "unblocked", actor, { unfinished_blockers: [], reopened: true, ...data });
+    this.notifyWatchers(id, `task ${id} unblocked (reopened → open): ${reason}`);
+    const priorBlocked = this.db.prepare(
+      "SELECT id FROM artifacts WHERE task_id=? AND kind='blocked' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(id) as { id?: string } | undefined;
+    const note = formatBlockerResolvedArtifact({ blockerId: reason, actor, reopened: true, priorBlockedArtifactId: priorBlocked?.id ?? null });
+    this.postArtifact({ task_id: id, agent_id: "underwright", kind: "note", title: note.title, content: note.content });
+    return true;
+  }
+
+  /** gh-125: explicitly reopen a blocked task. Refuses while blocked_by
+   *  dependencies are unfinished; an unresolved blocked-artifact escalation
+   *  needs force (which records escalation_resolved). */
+  unblockTask(id: string, actor: string, force = false) {
+    return this.db.transaction(() => {
+      const t = this.getTask(id);
+      if (!t) return { error: `task ${id} not found` };
+      const raw = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as { status: TaskStatus };
+      if (raw.status !== "blocked") return { error: `task ${id} is ${raw.status}, not blocked` };
+      const remaining = t.unfinished_blockers as string[];
+      if (remaining.length) return { error: `task ${id} still has unfinished blockers: ${remaining.join(", ")} — finish them or update blocked_by` };
+      const heldBy = this.openEscalation(id);
+      if (heldBy && !force) return { error: `task ${id} has an unresolved blocked artifact ${heldBy}; pass force: true once the escalation is resolved` };
+      if (heldBy) this.log("task", id, "escalation_resolved", actor, { artifact_id: heldBy });
+      this.reopenBlockedTask(id, actor, { manual: true, ...(heldBy ? { resolved_escalation: heldBy } : {}) }, `unblocked by ${actor}`);
+      return { id, status: "open" as TaskStatus, ...(heldBy ? { resolved_escalation: heldBy } : {}) };
+    }).immediate();
+  }
+
+  /** gh-125 sweeper safety net: blocked tasks whose blocked_by dependencies
+   *  are all done (closed by any path) and that carry no unresolved
+   *  escalation go back to open. Gated by the same watch.unblock policy as
+   *  completion-time reopening. Bounded per tick. */
+  sweepBlockedDependents(actor = "sweeper") {
+    const reopened: string[] = [];
+    const held: string[] = [];
+    if (!shouldReopenOnDepSatisfied(loadPolicy())) return { reopened, held };
+    const rows = this.db.prepare(BLOCKED_SWEEP_CANDIDATES_SQL).all() as { id: string; type: string }[];
+    for (const r of sweepSlice(rows)) {
+      this.db.transaction(() => {
+        if (this.dependencies(r.id, "blocked", r.type).unfinished_blockers.length) return;
+        if (this.openEscalation(r.id)) { held.push(r.id); return; }
+        if (this.reopenBlockedTask(r.id, actor, { via: "sweep" }, "all dependencies done (sweep)")) reopened.push(r.id);
+      }).immediate();
+    }
+    return { reopened, held };
   }
 
   createTask(args: CreateTaskArgs) {
@@ -1550,7 +1626,7 @@ export class SqliteStore implements IStore {
       const remaining = this.dependencies(id, raw.status, updatedType).unfinished_blockers;
       if (remaining.length === 0) {
         let reopened = false;
-        if (raw.status === "blocked" && shouldReopenOnDepSatisfied(loadPolicy())) {
+        if (raw.status === "blocked" && shouldReopenOnDepSatisfied(loadPolicy()) && !this.openEscalation(id)) {
           this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(id);
           reopened = true;
         }

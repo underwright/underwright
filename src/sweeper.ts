@@ -72,7 +72,7 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
 
 /** One sweep at startup, then every minute. Stop waits for in-flight work. */
 export function startLeaseSweeper(
-  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "sweepClosedTaskJobs" | "listTaskIds" | "completeTask" | "reconcileInReview">>,
+  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "sweepClosedTaskJobs" | "sweepBlockedDependents" | "listTaskIds" | "completeTask" | "reconcileInReview">>,
   intervalMs = 60_000,
   onError: (error: unknown) => void = error => console.error("[underwright] lease sweep failed:", error),
 ) {
@@ -104,6 +104,13 @@ export function startLeaseSweeper(
         }
         try {
           await store.sweepClosedTaskJobs?.();
+        } catch (error) {
+          onError(error);
+        }
+        try {
+          // gh-125: safety net for blockers closed by paths that skipped
+          // completion-time reopening (sync, webhook, manual status edits).
+          await store.sweepBlockedDependents?.("sweeper");
         } catch (error) {
           onError(error);
         }
