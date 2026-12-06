@@ -1,6 +1,8 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
+import type { MessageKind } from "./schema.js";
+import type { DeliverMessageArgs, RegisterAgentArgs } from "./agents.js";
 import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
@@ -151,13 +153,22 @@ export interface IStore {
   releaseTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
   renewLease(taskId: string, agentId: string, ttlSeconds?: number): Awaitable<any>;
   sweepExpiredClaims(): Awaitable<{ reclaimed: string[] }>;
-  /** Reassign dispatcher "your next task" mail whose task is still unclaimed. */
+  /** Reassign dispatcher kind='next-task' mail whose task is still unclaimed. */
   sweepIdleDispatches(): Awaitable<{ reassigned: string[]; logged: string[] }>;
   claimResources(resources: string[], agentId: string, taskId?: string, ttlSeconds?: number): Awaitable<any>;
   releaseResources(resources: string[], agentId: string): Awaitable<any>;
   checkLocks(resources: string[]): Awaitable<any[]>;
-  sendMessage(to: string, from: string, body: string, taskId?: string): Awaitable<any>;
-  inbox(agentId: string, unreadOnly?: boolean): Awaitable<any[]>;
+  /** Trusted control-plane send — no recipient validation. */
+  sendMessage(to: string, from: string, body: string, taskId?: string, kind?: MessageKind): Awaitable<any>;
+  /** gh-113 agent-originated send: refuses unknown recipients with near-match
+   *  suggestions; success carries recipient_presence + delivery_warnings. */
+  deliverMessage(a: DeliverMessageArgs): Awaitable<any>;
+  /** Reads + marks read (optionally one kind); stamps the reader's last_inbox_at. */
+  inbox(agentId: string, unreadOnly?: boolean, kind?: string): Awaitable<any[]>;
+  /** gh-113 explicit registration with harness/host/model metadata. */
+  registerAgent(a: RegisterAgentArgs): Awaitable<any>;
+  /** Registry rows with derived presence (live/idle/stale), last_inbox_at, unread. */
+  listAgents(): Awaitable<any[]>;
   watchTask(agentId: string, taskId: string): Awaitable<any>;
   notifyWatchers(taskId: string, body: string): Awaitable<void>;
   log(entityType: string, entityId: string, action: string, actor: string, data?: unknown): Awaitable<void>;

@@ -23,7 +23,8 @@ agent working in this repo, follow these rules — they are not suggestions.
    anything slow. Don't block your context waiting on processes.
 7. **Work the board until idle.** The loop is: complete the task, read
    `inbox`, claim the assigned task, repeat until the board is empty.
-   A message `your next task: <id>` is the assignment. The dispatcher
+   A message with `kind: next-task` (body `your next task: <id>`) is the
+   assignment — filter with `inbox kind=next-task`. The dispatcher
    claims it for your `agent_id` when you are under the policy cap. If
    you do not hold that claim, `claim_task` it yourself. Stop when no
    next-task message arrives — you are idle.

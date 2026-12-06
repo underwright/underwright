@@ -1,6 +1,9 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, MESSAGE_KIND_SQL, MESSAGES_KIND_BACKFILL, isMessageKind, type MessageKind } from "./schema.js";
+/** server.ts reaches schema constants through the store (arch rule). */
+export { MESSAGE_KINDS } from "./schema.js";
+import { AGENT_ACTIVITY_ENTITIES, RESERVED_RECIPIENTS, agentView, deliveryWarnings, isRegistrableActor, nearMatches, parseAgentId, recipientPresence, reservedPresence, type AgentRow, type DeliverMessageArgs, type RegisterAgentArgs } from "./agents.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
@@ -1116,6 +1119,28 @@ export class SqliteStore implements IStore {
     this.db.exec(OUTBOX_SCHEMA_SQLITE);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
+    this.db.exec(MESSAGES_KIND_BACKFILL);
+    this.backfillAgents();
+  }
+
+  /** gh-113: seed an empty registry from past board activity so existing
+   *  correspondents stay deliverable after upgrade. Runs once — a non-empty
+   *  registry is left alone. */
+  private backfillAgents() {
+    if (this.db.prepare("SELECT 1 FROM agents LIMIT 1").get()) return;
+    const types = [...AGENT_ACTIVITY_ENTITIES];
+    const rows = this.db.prepare(`
+      SELECT actor AS agent_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at FROM events
+      WHERE entity_type IN (${types.map(() => "?").join(",")}) GROUP BY actor`).all(...types) as any[];
+    const iso = (v: string) => { const ms = Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : `${v.replace(" ", "T")}Z`); return Number.isFinite(ms) ? new Date(ms).toISOString() : new Date().toISOString(); };
+    const ins = this.db.prepare("INSERT INTO agents (agent_id, harness, host, registered_at, last_seen) VALUES (?,?,?,?,?) ON CONFLICT(agent_id) DO NOTHING");
+    this.db.transaction(() => {
+      for (const r of rows) {
+        if (!isRegistrableActor(r.agent_id)) continue;
+        const { harness, host } = parseAgentId(r.agent_id);
+        ins.run(r.agent_id, harness, host, iso(r.first_at), iso(r.last_at));
+      }
+    })();
   }
 
   /** Schema versioning via PRAGMA user_version. */
@@ -1262,11 +1287,21 @@ export class SqliteStore implements IStore {
       if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
       this.db.exec("PRAGMA user_version = 13;");
     }
+    if (v < 14) {
+      // v14 (gh-113): structured message kind; the agents registry table is
+      // created by SCHEMA (CREATE IF NOT EXISTS) on every open.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('messages')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("kind"))
+        this.db.exec(`ALTER TABLE messages ADD COLUMN kind TEXT NOT NULL DEFAULT 'info' CHECK (kind IN (${MESSAGE_KIND_SQL}));`);
+      this.db.exec("PRAGMA user_version = 14;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
     const watchers = this.db.prepare("SELECT agent_id FROM watches WHERE task_id=?").all(taskId) as any[];
-    const stmt = this.db.prepare("INSERT INTO messages (to_agent, from_agent, task_id, body) VALUES (?,?,?,?)");
+    const stmt = this.db.prepare("INSERT INTO messages (to_agent, from_agent, task_id, body, kind) VALUES (?,?,?,?,'status')");
     for (const w of watchers) stmt.run(w.agent_id, "underwright", taskId, body);
   }
 
@@ -1285,6 +1320,51 @@ export class SqliteStore implements IStore {
       this.db.prepare(`INSERT INTO outbox_events (event_id, event_type, entity_type, entity_id, task_id, actor, payload_json, created_at)
         VALUES (?,?,?,?,?,?,?,?)`).run(ev.event_id, ev.event_type, ev.entity_type, ev.entity_id, ev.task_id, ev.actor, ev.payload_json, ev.created_at);
     }
+    if (AGENT_ACTIVITY_ENTITIES.has(entityType)) this.touchAgent(actor, now, "activity");
+  }
+
+  /** gh-113: register on first interaction, else bump last_seen. A new row
+   *  is audited as agent/registered (entity 'agent' does not re-touch). */
+  private touchAgent(agentId: string, now: string, source: string, extra: { last_inbox_at?: string } = {}) {
+    if (!isRegistrableActor(agentId)) return;
+    const { harness, host } = parseAgentId(agentId);
+    const created = this.db.prepare(
+      "INSERT INTO agents (agent_id, harness, host, registered_at, last_seen, last_inbox_at) VALUES (?,?,?,?,?,?) ON CONFLICT(agent_id) DO NOTHING",
+    ).run(agentId, harness, host, now, now, extra.last_inbox_at ?? null).changes > 0;
+    if (created) { this.log("agent", agentId, "registered", agentId, { harness, host, source }); return; }
+    if (extra.last_inbox_at)
+      this.db.prepare("UPDATE agents SET last_seen=?, last_inbox_at=? WHERE agent_id=?").run(now, extra.last_inbox_at, agentId);
+    else this.db.prepare("UPDATE agents SET last_seen=? WHERE agent_id=?").run(now, agentId);
+  }
+
+  private agentRow(agentId: string): AgentRow | undefined {
+    return this.db.prepare("SELECT * FROM agents WHERE agent_id=?").get(agentId) as AgentRow | undefined;
+  }
+
+  /** Explicit registration: records harness/host/model metadata. */
+  registerAgent(a: RegisterAgentArgs) {
+    const id = String(a.agent_id ?? "").trim();
+    if (!isRegistrableActor(id)) return { error: `agent_id '${a.agent_id}' is reserved or invalid` };
+    const parsed = parseAgentId(id);
+    const harness = a.harness ?? parsed.harness, host = a.host ?? parsed.host, model = a.model ?? null;
+    const now = new Date().toISOString();
+    return this.db.transaction(() => {
+      this.db.prepare(`INSERT INTO agents (agent_id, harness, host, model, registered_at, last_seen) VALUES (?,?,?,?,?,?)
+        ON CONFLICT(agent_id) DO UPDATE SET harness=COALESCE(excluded.harness, agents.harness),
+          host=COALESCE(excluded.host, agents.host), model=COALESCE(excluded.model, agents.model), last_seen=excluded.last_seen`)
+        .run(id, harness, host, model, now, now);
+      this.log("agent", id, "registered", id, { harness, host, model, source: "register_agent" });
+      return agentView(this.agentRow(id)!);
+    })();
+  }
+
+  /** Registry with derived presence and unread counts, most recent first. */
+  listAgents() {
+    const unread = new Map((this.db.prepare("SELECT to_agent, COUNT(*) AS n FROM messages WHERE read=0 GROUP BY to_agent").all() as any[])
+      .map((r) => [r.to_agent as string, Number(r.n)]));
+    const rows = this.db.prepare("SELECT * FROM agents ORDER BY last_seen DESC, agent_id").all() as AgentRow[];
+    const now = Date.now();
+    return rows.map((r) => ({ ...agentView(r, now), unread: unread.get(r.agent_id) ?? 0 }));
   }
 
   /** gh-326 pull cursor: events with id > after, oldest first. */
@@ -1695,19 +1775,56 @@ export class SqliteStore implements IStore {
       .all(...resources, now);
   }
 
-  sendMessage(to: string, from: string, body: string, taskId?: string) {
-    this.db.prepare("INSERT INTO messages (to_agent, from_agent, task_id, body) VALUES (?,?,?,?)")
-      .run(to, from, taskId ?? null, body);
-    this.log("message", to, "sent", from, { task_id: taskId });
-    return { sent: to };
+  /** Trusted control-plane send: no recipient validation (configured
+   *  recipients like escalate_to need not be registered). Agent-originated
+   *  mail goes through deliverMessage. */
+  sendMessage(to: string, from: string, body: string, taskId?: string, kind: MessageKind = "info") {
+    if (!isMessageKind(kind)) throw new Error(`invalid message kind '${kind}'`);
+    const info = this.db.prepare("INSERT INTO messages (to_agent, from_agent, task_id, body, kind) VALUES (?,?,?,?,?)")
+      .run(to, from, taskId ?? null, body, kind);
+    this.log("message", to, "sent", from, { task_id: taskId, kind, message_id: Number(info.lastInsertRowid) });
+    return { sent: to, message_id: Number(info.lastInsertRowid), kind };
   }
 
-  inbox(agentId: string, unreadOnly = true) {
-    const rows = unreadOnly
-      ? this.db.prepare("SELECT * FROM messages WHERE to_agent=? AND read=0 ORDER BY id").all(agentId)
-      : this.db.prepare("SELECT * FROM messages WHERE to_agent=? ORDER BY id").all(agentId);
-    this.db.prepare("UPDATE messages SET read=1 WHERE to_agent=? AND read=0").run(agentId);
-    return rows;
+  /** gh-113 validated send: unknown recipients are refused with near-match
+   *  suggestions; success reports recipient presence and delivery warnings. */
+  deliverMessage(a: DeliverMessageArgs) {
+    const kind = a.kind ?? "info";
+    if (!isMessageKind(kind)) return { error: `invalid message kind '${kind}'` };
+    const to = String(a.to ?? "").trim();
+    if (!to) return { error: "recipient required" };
+    return this.db.transaction(() => {
+      const reserved = RESERVED_RECIPIENTS.has(to);
+      const row = reserved ? undefined : this.agentRow(to);
+      if (!reserved && !row) {
+        const ids = (this.db.prepare("SELECT agent_id FROM agents").all() as any[]).map((r) => r.agent_id as string);
+        const suggestions = nearMatches(to, [...ids, ...RESERVED_RECIPIENTS]);
+        return {
+          error: `unknown recipient '${to}': no such agent in the registry`,
+          suggestions,
+          hint: suggestions.length ? `did you mean ${suggestions.map((s) => `'${s}'`).join(" or ")}?` : "call list_agents to see registered agents",
+        };
+      }
+      const sent = this.sendMessage(to, a.from, a.body, a.task_id, kind);
+      const unread = Number((this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE to_agent=? AND read=0").get(to) as any).n);
+      const recipient_presence = reserved ? reservedPresence(to, unread) : recipientPresence(this.agentRow(to)!, unread);
+      return { ...sent, recipient_presence, delivery_warnings: deliveryWarnings(recipient_presence) };
+    })();
+  }
+
+  /** Reads (and marks read) the caller's mail, optionally one kind only, and
+   *  stamps last_inbox_at so senders see the read-presence signal. */
+  inbox(agentId: string, unreadOnly = true, kind?: string) {
+    if (kind !== undefined && !isMessageKind(kind)) throw new Error(`invalid message kind '${kind}'`);
+    return this.db.transaction(() => {
+      const kindSql = kind ? " AND kind=?" : "";
+      const params: unknown[] = kind ? [agentId, kind] : [agentId];
+      const rows = this.db.prepare(`SELECT * FROM messages WHERE to_agent=?${unreadOnly ? " AND read=0" : ""}${kindSql} ORDER BY id`).all(...params);
+      this.db.prepare(`UPDATE messages SET read=1 WHERE to_agent=? AND read=0${kindSql}`).run(...params);
+      const now = new Date().toISOString();
+      this.touchAgent(agentId, now, "inbox", { last_inbox_at: now });
+      return rows;
+    })();
   }
 
   conversation(a: string, b: string, limit = 200) {
@@ -1742,6 +1859,7 @@ export class SqliteStore implements IStore {
     if (!claim || claim.agent_id !== agentId) return { error: `task ${taskId} not claimed by ${agentId}` };
     const expires = new Date(Date.now() + ttlSeconds * 1000).toISOString();
     this.db.prepare("UPDATE claims SET lease_expires=? WHERE task_id=?").run(expires, taskId);
+    this.touchAgent(agentId, new Date().toISOString(), "renew_lease");   // gh-113 heartbeat
     return { task_id: taskId, lease_expires: expires };
   }
 
@@ -2013,7 +2131,7 @@ export class SqliteStore implements IStore {
       if (!reviewer || (self && reviewer === agentId)) continue;
       const claimed = this.claimTaskAtomic(taskId, reviewer) as { error?: string };
       if (claimed.error) continue;
-      this.sendMessage(reviewer, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
+      this.sendMessage(reviewer, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId, "next-task");
       this.log("task", taskId, "dispatched", DISPATCHER_AGENT, {
         agent_id: reviewer, trigger, from_task: excludeTaskId, review: true,
       });
@@ -2023,7 +2141,7 @@ export class SqliteStore implements IStore {
     for (const taskId of normals) {
       const claimed = this.claimTaskAtomic(taskId, agentId) as { error?: string };
       if (claimed.error) continue;
-      this.sendMessage(agentId, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
+      this.sendMessage(agentId, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId, "next-task");
       this.log("task", taskId, "dispatched", DISPATCHER_AGENT, { agent_id: agentId, trigger, from_task: excludeTaskId });
       return { task_id: taskId, agent_id: agentId };
     }
@@ -2060,7 +2178,7 @@ export class SqliteStore implements IStore {
     const rows = this.db.prepare(`
       SELECT id, to_agent, task_id, body FROM messages
       WHERE from_agent = ?
-        AND body LIKE 'your next task: %'
+        AND kind = 'next-task'
         AND created_at <= datetime('now', ?)
         AND NOT EXISTS (
           SELECT 1 FROM events e
@@ -2168,7 +2286,7 @@ export class SqliteStore implements IStore {
       if (!next) { mark("no_alternate_agent"); continue; }
       const claimed = this.claimTaskAtomic(row.taskId, next) as { error?: string };
       if (claimed.error) { mark("claim_failed", { error: claimed.error }); continue; }
-      this.sendMessage(next, DISPATCHER_AGENT, nextTaskMessage(row.taskId), row.taskId);
+      this.sendMessage(next, DISPATCHER_AGENT, nextTaskMessage(row.taskId), row.taskId, "next-task");
       this.log("message", row.messageId, "reassigned", DISPATCHER_AGENT, {
         task_id: row.taskId, from: row.assignee, to: next,
       });
