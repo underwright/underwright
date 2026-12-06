@@ -239,6 +239,14 @@ they are resolved by id alongside the builtins:
 The template body lands in the task description with a `## Definition of Ready`
 checklist for the triager to complete before the task is claimable.
 
+## Customizing prompts and workflow
+
+Prompts (the agent launch prompt, groom task and escalation text) are
+versioned files in `prompts/`, served through a `PromptProvider`. Workflow
+phases, gates and status transitions are policy data under
+`lifecycle.workflow`. Override either one without forking. See
+[docs/customizing.md](docs/customizing.md).
+
 ## Design principles
 
 - **Tools over inference.** Every "smart" behavior is a deterministic check:

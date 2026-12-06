@@ -55,6 +55,9 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
     expect(packedPaths).toContain("dist/uw-runner.js");
     expect(packedPaths).toContain("dist/server.js");
     expect(packedPaths).toContain("scripts/install-agents.sh");
+    // gh-117: the shipped prompt registry must travel with dist/.
+    expect(packedPaths).toContain("prompts/launch.md");
+    expect(packedPaths).toContain("prompts/groom-task.md");
     expect(packedPaths.some((p) => p.startsWith("src/"))).toBe(false);
     expect(packedPaths.some((p) => p.startsWith("test/"))).toBe(false);
     expect(packedPaths).not.toContain(".mcp.json");

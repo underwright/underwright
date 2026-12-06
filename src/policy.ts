@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseCoverage, checkCoverage, type CoverageRequirement, type CoverageSummary } from "./coverage.js";
 import { parseSchedule, ScheduleConfigError } from "./schedule-policy.js";
+import { parseWorkflow, WorkflowConfigError } from "./workflow.js";
 
 // Definition-of-Done policy: per task-type requirements evaluated at completion.
 // Enforcement is progressive: "observe" and "warn" annotate results; "block" refuses.
@@ -356,6 +357,18 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** gh-117: prompt override dirs searched before the shipped prompts/ (see prompts.ts). */
+  prompts?: { dir?: string | string[] };
+  /** gh-84/gh-117: lifecycle settings. `workflow` declares phases, gates and
+   *  status transitions as data (see workflow.ts). */
+  lifecycle?: {
+    enabled?: boolean;
+    design_estimates?: string[];
+    pipelines?: Record<string, { groom?: boolean; [k: string]: unknown }>;
+    groom?: Record<string, unknown>;
+    workflow?: unknown;
+    [k: string]: unknown;
+  };
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
@@ -537,6 +550,12 @@ export function loadPolicy(path?: string): Policy {
   try { parseSchedule(parsed?.schedule); }
   catch (error) {
     if (error instanceof ScheduleConfigError) throw new ScheduleConfigError(error.problems.map(m => `${p}: ${m}`));
+    throw error;
+  }
+  // gh-117: a bad workflow definition fails at load too.
+  try { parseWorkflow(parsed?.lifecycle?.workflow); }
+  catch (error) {
+    if (error instanceof WorkflowConfigError) throw new WorkflowConfigError(error.problems.map(m => `${p}: ${m}`));
     throw error;
   }
   return {

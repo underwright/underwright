@@ -13,6 +13,7 @@ import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-he
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
+import { getWorkflow, transitionAllowed, transitionError } from "./workflow.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
@@ -1536,6 +1537,10 @@ export class PgStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const [raw] = await this.sql`SELECT status FROM tasks WHERE id=${id}`;
     if (raw.status === status) return { id, status };
+    // gh-117: allowed status moves come from policy lifecycle.workflow.transitions (default: any).
+    if (!transitionAllowed(getWorkflow(loadPolicy()), raw.status, status)) {
+      return { error: transitionError(id, raw.status, status) };
+    }
     if (status === "in_review" && (await this.sql.unsafe(`SELECT ${undeliveredSql("pg")} AS u FROM tasks t WHERE t.id=$1`, [id]))[0]?.u) {
       return { error: UNDELIVERED_IN_REVIEW_ERROR(id) };
     }

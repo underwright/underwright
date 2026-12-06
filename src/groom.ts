@@ -27,6 +27,8 @@ import type { IntakeTaskRow } from "./istore.js";
 import { untriagedLane } from "./intake.js";
 import { normalizeTimestamp } from "./digest.js";
 import { GROOM_TASK_TYPES } from "./worker-scope.js";
+import { prompt as renderPrompt } from "./prompts.js";
+import { getWorkflow, phaseAppliesTo, phaseHasGate } from "./workflow.js";
 
 export const GROOM_TYPE = "groom";
 /** Producer-created groom task ids start with this prefix. */
@@ -89,7 +91,8 @@ export function groomSettings(policy: Policy): GroomSettings {
 }
 
 /** Does `type` pass through the groom stage? Policy
- *  `lifecycle.pipelines.<type>.groom` wins over the defaults. */
+ *  `lifecycle.pipelines.<type>.groom` wins, then the `groom` phase of
+ *  `lifecycle.workflow` (workflow.ts). */
 export function needsGroom(type: string | null | undefined, policy: Policy): boolean {
   const lc = (policy as any).lifecycle ?? {};
   if (lc.enabled === false) return false;
@@ -97,7 +100,9 @@ export function needsGroom(type: string | null | undefined, policy: Policy): boo
   const pipes = lc.pipelines && typeof lc.pipelines === "object" ? lc.pipelines : {};
   const over = pipes[t]?.groom ?? (t in DEFAULT_GROOM_PIPELINES ? undefined : pipes.default?.groom);
   if (typeof over === "boolean") return over;
-  return DEFAULT_GROOM_PIPELINES[t] ?? DEFAULT_GROOM_PIPELINES.default;
+  // gh-117: otherwise the workflow definition decides (default: groom phase
+  // skips review/groom/triage/retro, same as DEFAULT_GROOM_PIPELINES).
+  return phaseAppliesTo(getWorkflow(policy), "groom", t);
 }
 
 export const isGroomTask = (task: { type?: string | null } | null | undefined) =>
@@ -117,6 +122,8 @@ export function groomExitGate(
   if (groomTask.type !== GROOM_TYPE) return null;
   const s = groomSettings(policy);
   if (!s.enabled) return null;
+  // gh-117: the gate runs only while the workflow declares it on the groom phase.
+  if (!phaseHasGate(getWorkflow(policy), "groom", "dor")) return null;
   const notReady: string[] = [];
   for (const subject of subjects) {
     if (!subject || subject.status === "done") continue;
@@ -216,21 +223,16 @@ export function groomTaskSpec(
   const duties = groomDuties(reason);
   const suggested = parseAcChecklist(subject.description);
   const runbook = duties.map((d, i) => `${i + 1}. **${d.title}** (\`${d.id}\`) — ${d.steps}`).join("\n");
-  const description = [
-    `Groom \`${subject.id}\` — ${subject.title ?? ""}`.trim(),
-    "",
-    `Reason: **${reason}**. This task blocks \`${subject.id}\`; it stays unclaimable until this groom task is done.`,
-    `Current DoR fields: estimate=${subject.estimate || "(none)"}, ac_ids=${subject.ac_ids?.length ? subject.ac_ids.join(", ") : "(none)"}.`,
-    ...(suggested.length ? [`Suggested ac_ids parsed from the subject's AC checklist: ${suggested.join(", ")}.`] : []),
-    "",
-    "## Runbook",
+  // gh-117: the description text is the `groom-task` prompt in the registry.
+  const description = renderPrompt("groom-task", 1, {
+    subject_id: subject.id,
+    subject_title: subject.title ?? "",
+    reason,
+    estimate: subject.estimate || "(none)",
+    ac_ids: subject.ac_ids?.length ? subject.ac_ids.join(", ") : "(none)",
+    suggested: suggested.length ? `\nSuggested ac_ids parsed from the subject's AC checklist: ${suggested.join(", ")}.` : "",
     runbook,
-    "",
-    "## Escalation (undecidable items)",
-    "If you cannot decide, do not rubber-stamp. Post a `blocked` artifact on this task whose content lists lettered " +
-      "options (A) groom ready as proposed, (B) close / duplicate, (C) split as proposed, (D) leave blocked — the " +
-      "producer forwards it to the human mailbox — then release_task. The subject stays unclaimable meanwhile.",
-  ].join("\n");
+  }).split("\n").map(line => line.trimEnd()).join("\n");
   return {
     id,
     title: `Groom ${subject.id}: ${subject.title ?? ""}`.trim().slice(0, 200),
@@ -288,15 +290,11 @@ export function groomEscalation(args: {
 }): string {
   const subj = args.subjects.length ? args.subjects.map(s => `${s.id}${s.title ? ` "${s.title}"` : ""}`).join(", ") : "(no subject)";
   const reason = args.reason.trim().split(/\r?\n/).slice(0, 12).join("\n  ").slice(0, 1500);
-  return [
-    `${GROOM_ESCALATION_TITLE}: ${subj} could not be groomed automatically (groom task ${args.groomTask.id}).`,
-    `Groomer says:\n  ${reason || "(no reason recorded)"}`,
-    "Reply with a letter:",
-    `  A) Ready as proposed — set the DoR fields on ${args.subjects.map(s => s.id).join(", ") || "the subject"} and complete ${args.groomTask.id}`,
-    "  B) Close — duplicate or no longer wanted",
-    "  C) Split — accept the split proposal in the groom task's artifacts",
-    "  D) Leave blocked — revisit later",
-    `Until answered the subject stays unclaimable (blocked by ${args.groomTask.id}).`,
-  ].join("\n");
+  return renderPrompt("groom-escalation", 1, {
+    title: GROOM_ESCALATION_TITLE,
+    subjects: subj,
+    groom_task_id: args.groomTask.id,
+    reason: reason || "(no reason recorded)",
+    subject_ids: args.subjects.map(s => s.id).join(", ") || "the subject",
+  });
 }
-

@@ -26,6 +26,7 @@
   },
   "files": [
     "dist/",
+    "prompts/",
     "README.md",
     "LICENSE",
     "scripts/install-agents.sh"

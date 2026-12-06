@@ -11,6 +11,7 @@ WORKDIR /app
 RUN useradd -r -u 10001 underwright
 COPY --from=build /app/node_modules node_modules
 COPY --from=build /app/dist dist
+COPY prompts/ prompts/
 COPY package.json ./
 ENV UNDERWRIGHT_DB=/data/underwright.db
 VOLUME /data
