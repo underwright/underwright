@@ -3,7 +3,6 @@
 // dispatch; this module answers "allowed?" and "how preferred / how cheap?".
 
 import { harnessOf, isSystemActor, tierOf } from "./dispatcher.js";
-import type { Policy } from "./policy.js";
 
 /** Lifecycle phases a task belongs to, derived from its type. */
 export type WorkRole = "triage" | "design" | "develop" | "review" | "verify" | "groom";
@@ -93,8 +92,8 @@ function entryFrom(raw: CapabilityRule): CapabilityEntry {
 
 /** Parse policy `capabilities`: keys are agent_id, harness, or "*". Malformed
  *  entries are skipped rather than failing policy load. */
-export function getCapabilities(policy: Policy): Capabilities {
-  const raw = (policy as { capabilities?: unknown }).capabilities;
+export function getCapabilities(policy: { capabilities?: unknown }): Capabilities {
+  const raw = policy.capabilities;
   const entries: Record<string, CapabilityEntry> = {};
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
