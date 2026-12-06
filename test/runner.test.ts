@@ -338,13 +338,15 @@ describe("omnigent backend", () => {
     const { store } = fixture();
     const workDir = mkdtempSync(join(tmpdir(), "uw-cwd-"));
     cleanups.push(() => rmSync(workDir, { recursive: true, force: true }));
+    const marker = "test-cwd-" + Date.now();
+    writeFileSync(join(workDir, marker), "marker");
 
     const j = store.submitJob({ agent_id: "a", type: "agent", agent: {
-      executable: "pwd", args: [], prompt: "", cwd: workDir
+      executable: "ls", args: [], prompt: "", cwd: workDir
     } });
     await executeLeasedJob(store.nextJob("r", "A"), caller(store), { agentId: "r", host: "A" });
     const done = store.getJob(j.id);
     expect(done.status).toBe("done");
-    expect(done.result).toContain(workDir);
+    expect(done.result).toContain(marker);
   });
 });
