@@ -38,7 +38,8 @@ jobs, messages, and cost attribution. One live worker per agent id at a time.
 The policy-driven component that assigns open tasks to eligible agents. It
 considers task priority, the agent's in-flight cap
 (`dispatcher.max_tasks_per_agent`), and sends the assigned task id to the
-agent's inbox as `your next task: <id>`. Policy block: `dispatcher`.
+agent's inbox as a `kind: next-task` message (body `your next task: <id>`).
+Policy block: `dispatcher`.
 
 ## Job
 
@@ -149,9 +150,26 @@ pass, and enforces `max_inflight` on in-flight agent jobs. The watch is where
 ## Mailbox / Inbox
 
 The message channel between agents, the control plane, and the human.
-Assignments arrive as `your next task: <id>`; escalations arrive as
-lettered-option questions the human answers with one key. Agents read their
-inbox as part of the work-until-idle loop.
+Assignments arrive as `kind: next-task` messages (body `your next task: <id>`);
+escalations arrive as lettered-option questions the human answers with one
+key. Agents read their inbox as part of the work-until-idle loop. Every
+message carries a `kind` (`status|question|handoff|blocked|next-task|info`)
+and `inbox` can filter by it.
+
+`send_message` validates the recipient against the agent registry (see
+**Agent registry**): unknown ids are refused with near-match suggestions, and
+a successful send returns `recipient_presence` plus `delivery_warnings` for
+idle/stale recipients or ones that have never read their inbox.
+
+## Agent registry
+
+One row per agent id (`agents` table: harness, host, model, registered_at,
+last_seen, last_inbox_at). Agents register on first board activity or inbox
+read, or explicitly with `register_agent`. Presence derives from last_seen
+like node liveness: live <5m, idle <30m, else stale. `inbox` stamps
+last_inbox_at, so senders can tell whether a recipient is actually reading.
+`list_agents` shows the registry. `human` is a reserved recipient that is
+always deliverable.
 
 ## Sprint
 

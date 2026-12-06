@@ -1,6 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, AGENTS_SCHEMA, PG_MESSAGES_MIGRATION, isMessageKind, type MessageKind } from "./schema.js";
+import { AGENT_ACTIVITY_ENTITIES, RESERVED_RECIPIENTS, agentView, deliveryWarnings, isRegistrableActor, nearMatches, parseAgentId, recipientPresence, reservedPresence, type AgentRow, type DeliverMessageArgs, type RegisterAgentArgs } from "./agents.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -1289,7 +1290,26 @@ export class PgStore implements IStore {
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
-    return new PgStore(sql);
+    await sql.unsafe(AGENTS_SCHEMA);
+    await sql.unsafe(PG_MESSAGES_MIGRATION);
+    const store = new PgStore(sql);
+    await store.backfillAgents();
+    return store;
+  }
+
+  /** gh-113: seed an empty registry from past board activity, once. */
+  private async backfillAgents() {
+    if ((await this.sql`SELECT 1 FROM agents LIMIT 1`).length) return;
+    const rows = await this.sql<any[]>`
+      SELECT actor AS agent_id, MIN(created_at) AS first_at, MAX(created_at) AS last_at FROM events
+      WHERE entity_type IN ${this.sql([...AGENT_ACTIVITY_ENTITIES])} GROUP BY actor`;
+    const iso = (v: unknown) => { const d = v instanceof Date ? v : new Date(String(v)); return Number.isFinite(d.getTime()) ? d.toISOString() : new Date().toISOString(); };
+    for (const r of rows) {
+      if (!isRegistrableActor(r.agent_id)) continue;
+      const { harness, host } = parseAgentId(r.agent_id);
+      await this.sql`INSERT INTO agents (agent_id, harness, host, registered_at, last_seen)
+        VALUES (${r.agent_id},${harness},${host},${iso(r.first_at)},${iso(r.last_at)}) ON CONFLICT (agent_id) DO NOTHING`;
+    }
   }
 
   /** Audit write plus the gh-326 outbox row for canonical lifecycle actions.
@@ -1305,6 +1325,49 @@ export class PgStore implements IStore {
       await this.sql`INSERT INTO outbox_events (event_id, event_type, entity_type, entity_id, task_id, actor, payload_json, created_at)
         VALUES (${ev.event_id},${ev.event_type},${ev.entity_type},${ev.entity_id},${ev.task_id},${ev.actor},${ev.payload_json},${ev.created_at})`;
     }
+    if (AGENT_ACTIVITY_ENTITIES.has(entityType)) await this.touchAgent(actor, new Date().toISOString(), "activity");
+  }
+
+  /** gh-113: register on first interaction, else bump last_seen. */
+  private async touchAgent(agentId: string, now: string, source: string, extra: { last_inbox_at?: string } = {}) {
+    if (!isRegistrableActor(agentId)) return;
+    const { harness, host } = parseAgentId(agentId);
+    const created = await this.sql`
+      INSERT INTO agents (agent_id, harness, host, registered_at, last_seen, last_inbox_at)
+      VALUES (${agentId},${harness},${host},${now},${now},${extra.last_inbox_at ?? null})
+      ON CONFLICT (agent_id) DO NOTHING RETURNING agent_id`;
+    if (created.length) { await this.log("agent", agentId, "registered", agentId, { harness, host, source }); return; }
+    if (extra.last_inbox_at)
+      await this.sql`UPDATE agents SET last_seen=${now}, last_inbox_at=${extra.last_inbox_at} WHERE agent_id=${agentId}`;
+    else await this.sql`UPDATE agents SET last_seen=${now} WHERE agent_id=${agentId}`;
+  }
+
+  private async agentRow(agentId: string): Promise<AgentRow | undefined> {
+    return (await this.sql<AgentRow[]>`SELECT * FROM agents WHERE agent_id=${agentId}`)[0];
+  }
+
+  async registerAgent(a: RegisterAgentArgs) {
+    const id = String(a.agent_id ?? "").trim();
+    if (!isRegistrableActor(id)) return { error: `agent_id '${a.agent_id}' is reserved or invalid` };
+    const parsed = parseAgentId(id);
+    const harness = a.harness ?? parsed.harness, host = a.host ?? parsed.host, model = a.model ?? null;
+    const now = new Date().toISOString();
+    return this.atomic(async (s) => {
+      await s.sql`INSERT INTO agents (agent_id, harness, host, model, registered_at, last_seen)
+        VALUES (${id},${harness},${host},${model},${now},${now})
+        ON CONFLICT (agent_id) DO UPDATE SET harness=COALESCE(excluded.harness, agents.harness),
+          host=COALESCE(excluded.host, agents.host), model=COALESCE(excluded.model, agents.model), last_seen=excluded.last_seen`;
+      await s.log("agent", id, "registered", id, { harness, host, model, source: "register_agent" });
+      return agentView((await s.agentRow(id))!);
+    });
+  }
+
+  async listAgents() {
+    const unread = new Map((await this.sql<any[]>`SELECT to_agent, COUNT(*)::int AS n FROM messages WHERE NOT read GROUP BY to_agent`)
+      .map((r) => [r.to_agent as string, Number(r.n)]));
+    const rows = await this.sql<AgentRow[]>`SELECT * FROM agents ORDER BY last_seen DESC, agent_id`;
+    const now = Date.now();
+    return rows.map((r) => ({ ...agentView(r, now), unread: unread.get(r.agent_id) ?? 0 }));
   }
 
   /** Run `work` in a transaction, or inline when this store already wraps one
@@ -1730,6 +1793,7 @@ export class PgStore implements IStore {
     if (!claim || claim.agent_id !== agentId) return { error: `task ${taskId} not claimed by ${agentId}` };
     const expires = new Date(Date.now() + ttlSeconds * 1000);
     await this.sql`UPDATE claims SET lease_expires=${expires} WHERE task_id=${taskId}`;
+    await this.touchAgent(agentId, new Date().toISOString(), "renew_lease");   // gh-113 heartbeat
     return { task_id: taskId, lease_expires: expires.toISOString() };
   }
 
@@ -1748,8 +1812,8 @@ export class PgStore implements IStore {
           { agent_id: claim.agent_id, lease_expires: claim.lease_expires, reopened: reopened.length > 0 });
         const body = `task ${claim.task_id} lease expired (${claim.agent_id})${reopened.length ? " → open" : ""}`;
         await sql`
-          INSERT INTO messages (to_agent, from_agent, task_id, body)
-          SELECT agent_id, 'underwright', task_id, ${body} FROM watches WHERE task_id=${claim.task_id}`;
+          INSERT INTO messages (to_agent, from_agent, task_id, body, kind)
+          SELECT agent_id, 'underwright', task_id, ${body}, 'status' FROM watches WHERE task_id=${claim.task_id}`;
         notes.push({
           task_id: claim.task_id as string,
           title: taskRow?.title ?? "",
@@ -1995,7 +2059,7 @@ export class PgStore implements IStore {
       if (!reviewer || (self && reviewer === agentId)) continue;
       const claimed = await this.claimTaskAtomic(taskId, reviewer) as { error?: string };
       if (claimed.error) continue;
-      await this.sendMessage(reviewer, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
+      await this.sendMessage(reviewer, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId, "next-task");
       await this.log("task", taskId, "dispatched", DISPATCHER_AGENT, {
         agent_id: reviewer, trigger, from_task: excludeTaskId, review: true,
       });
@@ -2005,7 +2069,7 @@ export class PgStore implements IStore {
     for (const taskId of normals) {
       const claimed = await this.claimTaskAtomic(taskId, agentId) as { error?: string };
       if (claimed.error) continue;
-      await this.sendMessage(agentId, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
+      await this.sendMessage(agentId, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId, "next-task");
       await this.log("task", taskId, "dispatched", DISPATCHER_AGENT, { agent_id: agentId, trigger, from_task: excludeTaskId });
       return { task_id: taskId, agent_id: agentId };
     }
@@ -2043,7 +2107,7 @@ export class PgStore implements IStore {
     const rows = await this.sql<any[]>`
       SELECT m.id, m.to_agent, m.task_id, m.body FROM messages m
       WHERE m.from_agent = ${DISPATCHER_AGENT}
-        AND m.body LIKE 'your next task: %'
+        AND m.kind = 'next-task'
         AND m.created_at <= now() - make_interval(mins => ${idleMinutes}::int)
         AND NOT EXISTS (
           SELECT 1 FROM events e
@@ -2288,7 +2352,7 @@ export class PgStore implements IStore {
       if (!next) { await mark("no_alternate_agent"); continue; }
       const claimed = await this.claimTaskAtomic(row.taskId, next) as { error?: string };
       if (claimed.error) { await mark("claim_failed", { error: claimed.error }); continue; }
-      await this.sendMessage(next, DISPATCHER_AGENT, nextTaskMessage(row.taskId), row.taskId);
+      await this.sendMessage(next, DISPATCHER_AGENT, nextTaskMessage(row.taskId), row.taskId, "next-task");
       await this.log("message", row.messageId, "reassigned", DISPATCHER_AGENT, {
         task_id: row.taskId, from: row.assignee, to: next,
       });
@@ -2448,18 +2512,54 @@ export class PgStore implements IStore {
       FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at` as unknown as IntakeTaskRow[];
   }
 
-  async sendMessage(to: string, from: string, body: string, taskId?: string) {
-    await this.sql`INSERT INTO messages (to_agent, from_agent, task_id, body) VALUES (${to},${from},${taskId ?? null},${body})`;
-    await this.log("message", to, "sent", from, { task_id: taskId });
-    return { sent: to };
+  /** Trusted control-plane send (no recipient validation); agent mail goes
+   *  through deliverMessage. */
+  async sendMessage(to: string, from: string, body: string, taskId?: string, kind: MessageKind = "info") {
+    if (!isMessageKind(kind)) throw new Error(`invalid message kind '${kind}'`);
+    const [row] = await this.sql<{ id: string | number }[]>`
+      INSERT INTO messages (to_agent, from_agent, task_id, body, kind) VALUES (${to},${from},${taskId ?? null},${body},${kind}) RETURNING id`;
+    const message_id = Number(row?.id);
+    await this.log("message", to, "sent", from, { task_id: taskId, kind, message_id });
+    return { sent: to, message_id, kind };
   }
 
-  async inbox(agentId: string, unreadOnly = true) {
-    const rows = unreadOnly
-      ? await this.sql`SELECT * FROM messages WHERE to_agent=${agentId} AND NOT read ORDER BY id`
-      : await this.sql`SELECT * FROM messages WHERE to_agent=${agentId} ORDER BY id`;
-    await this.sql`UPDATE messages SET read=true WHERE to_agent=${agentId} AND NOT read`;
-    return rows;
+  /** gh-113 validated send — see SqliteStore.deliverMessage. */
+  async deliverMessage(a: DeliverMessageArgs) {
+    const kind = a.kind ?? "info";
+    if (!isMessageKind(kind)) return { error: `invalid message kind '${kind}'` };
+    const to = String(a.to ?? "").trim();
+    if (!to) return { error: "recipient required" };
+    return this.atomic(async (s) => {
+      const reserved = RESERVED_RECIPIENTS.has(to);
+      const row = reserved ? undefined : await s.agentRow(to);
+      if (!reserved && !row) {
+        const ids = (await s.sql<{ agent_id: string }[]>`SELECT agent_id FROM agents`).map((r) => r.agent_id);
+        const suggestions = nearMatches(to, [...ids, ...RESERVED_RECIPIENTS]);
+        return {
+          error: `unknown recipient '${to}': no such agent in the registry`,
+          suggestions,
+          hint: suggestions.length ? `did you mean ${suggestions.map((x) => `'${x}'`).join(" or ")}?` : "call list_agents to see registered agents",
+        };
+      }
+      const sent = await s.sendMessage(to, a.from, a.body, a.task_id, kind);
+      const [{ n }] = await s.sql<{ n: number }[]>`SELECT COUNT(*)::int AS n FROM messages WHERE to_agent=${to} AND NOT read`;
+      const recipient_presence = reserved ? reservedPresence(to, Number(n)) : recipientPresence((await s.agentRow(to))!, Number(n));
+      return { ...sent, recipient_presence, delivery_warnings: deliveryWarnings(recipient_presence) };
+    });
+  }
+
+  async inbox(agentId: string, unreadOnly = true, kind?: string) {
+    if (kind !== undefined && !isMessageKind(kind)) throw new Error(`invalid message kind '${kind}'`);
+    return this.atomic(async (s) => {
+      const k = kind ?? null;
+      const rows = unreadOnly
+        ? await s.sql`SELECT * FROM messages WHERE to_agent=${agentId} AND NOT read AND (${k}::text IS NULL OR kind=${k}) ORDER BY id`
+        : await s.sql`SELECT * FROM messages WHERE to_agent=${agentId} AND (${k}::text IS NULL OR kind=${k}) ORDER BY id`;
+      await s.sql`UPDATE messages SET read=true WHERE to_agent=${agentId} AND NOT read AND (${k}::text IS NULL OR kind=${k})`;
+      const now = new Date().toISOString();
+      await s.touchAgent(agentId, now, "inbox", { last_inbox_at: now });
+      return rows;
+    });
   }
 
   async watchTask(agentId: string, taskId: string) {
@@ -2471,7 +2571,7 @@ export class PgStore implements IStore {
   async notifyWatchers(taskId: string, body: string) {
     const watchers = await this.sql`SELECT agent_id FROM watches WHERE task_id=${taskId}`;
     for (const w of watchers as any[]) {
-      await this.sql`INSERT INTO messages (to_agent, from_agent, task_id, body) VALUES (${w.agent_id},'underwright',${taskId},${body})`;
+      await this.sql`INSERT INTO messages (to_agent, from_agent, task_id, body, kind) VALUES (${w.agent_id},'underwright',${taskId},${body},'status')`;
     }
   }
 

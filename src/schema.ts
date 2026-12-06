@@ -10,6 +10,48 @@ export function isArtifactKind(kind: string): boolean {
   return (ARTIFACT_KINDS as readonly string[]).includes(kind);
 }
 
+/** Mailbox message kinds (gh-113). `next-task` is the dispatcher's
+ *  structured assignment — consumers key on the kind, never the body text. */
+export const MESSAGE_KINDS = ["status", "question", "handoff", "blocked", "next-task", "info"] as const;
+export type MessageKind = typeof MESSAGE_KINDS[number];
+
+export const MESSAGE_KIND_SQL = MESSAGE_KINDS.map((kind) => `'${kind}'`).join(",");
+
+export function isMessageKind(kind: string): kind is MessageKind {
+  return (MESSAGE_KINDS as readonly string[]).includes(kind);
+}
+
+/** gh-113 agent registry. One row per agent id; presence derives from
+ *  last_seen (live/idle/stale), read-presence from last_inbox_at. ISO text
+ *  timestamps so the DDL is portable across SQLite and Postgres. */
+export const AGENTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS agents (
+  agent_id      TEXT PRIMARY KEY,
+  harness       TEXT,
+  host          TEXT,
+  model         TEXT,
+  registered_at TEXT NOT NULL,
+  last_seen     TEXT NOT NULL,
+  last_inbox_at TEXT
+);
+`;
+
+/** Portable post-migration step: tag legacy dispatcher assignments with the
+ *  structured kind so the idle sweeper (which keys on kind) still sees them. */
+export const MESSAGES_KIND_BACKFILL = `
+UPDATE messages SET kind='next-task'
+WHERE kind='info' AND from_agent='dispatcher' AND body LIKE 'your next task: %';
+CREATE INDEX IF NOT EXISTS messages_to_kind ON messages(to_agent, kind);
+`;
+
+/** Postgres: add messages.kind on databases created before gh-113. */
+export const PG_MESSAGES_MIGRATION = `
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'info';
+ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_kind_check;
+ALTER TABLE messages ADD CONSTRAINT messages_kind_check CHECK (kind IN (${MESSAGE_KIND_SQL}));
+${MESSAGES_KIND_BACKFILL}
+`;
+
 export const LEDGER_STATUSES = ["started", "progress", "blocked", "done", "cancelled"] as const;
 
 /** Append-only per-task progress ledger (gh-112). operation_id is the
@@ -180,8 +222,10 @@ CREATE TABLE IF NOT EXISTS messages (
   task_id     TEXT,
   body        TEXT NOT NULL,
   read        INTEGER NOT NULL DEFAULT 0,
-  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+  kind        TEXT NOT NULL DEFAULT 'info' CHECK (kind IN (${MESSAGE_KIND_SQL}))
 );
+${AGENTS_SCHEMA}
 CREATE TABLE IF NOT EXISTS watches (
   agent_id    TEXT NOT NULL,
   task_id     TEXT NOT NULL,
