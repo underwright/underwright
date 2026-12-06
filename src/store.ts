@@ -19,6 +19,7 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
+import { latestForkSession, nodeHasFeature, NODE_FEATURE_FORK_SESSION, parseMetadata, sessionChain, withOmnigentSession } from "./omnigent-session.js";
 import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
@@ -907,6 +908,7 @@ export class SqliteStore implements IStore {
         promptExtra: rubric?.prompt,
         resumeContext: resumeRow?.content,
         timeoutSeconds: launchTimeoutSeconds(task.estimate),
+        forkSession: nodeHasFeature(capabilitiesJson, NODE_FEATURE_FORK_SESSION) ? this.forkSessionFor(s, task.id) : null,
       });
       try {
         s.nodeQuery(
@@ -997,7 +999,7 @@ export class SqliteStore implements IStore {
         return nodeError("job lease not owned or expired", 409);
       }
       const metaObj = resultMetadata != null && typeof resultMetadata === "object" ? resultMetadata as Record<string, unknown> : undefined;
-      const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
+      const mergedMeta = withOmnigentSession(withUsage(metaObj, metaObj, parseResultJson(bounded)), bounded);
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const reportedReason = nodeOutcomeReason(status, metaObj);
       const outcomeReason = !isHookOutcome(reportedReason) && ["rate_limit", "billing"].includes(classifyFailure(bounded))
@@ -1481,7 +1483,22 @@ export class SqliteStore implements IStore {
       ledger: this.listLedger(id),
       reviews: this.reviewIds(id),
       usage: this.taskUsage(id),
+      sessions: this.taskSessions(id),
     };
+  }
+
+  /** gh-116: task → job → omnigent session chain, oldest first. */
+  taskSessions(id: string) {
+    return sessionChain(this.db.prepare(
+      `SELECT id, agent_id, type, status, retry_of, finished_at, node_spec, agent_spec, result_metadata
+       FROM jobs WHERE task_id=? AND result_metadata IS NOT NULL ORDER BY created_at, finished_at, id`).all(id) as any[]);
+  }
+
+  /** gh-116: session the next attempt on this task forks from (newest first). */
+  private forkSessionFor(s: SqliteStore, taskId: string) {
+    return latestForkSession(s.nodeQuery(
+      `SELECT result_metadata FROM jobs WHERE task_id=? AND status IN ('done','failed') AND result_metadata IS NOT NULL
+       ORDER BY finished_at DESC, created_at DESC LIMIT 10`, [taskId]));
   }
 
   taskUsage(id: string) {
@@ -2359,6 +2376,12 @@ export class SqliteStore implements IStore {
       if (!updated.changes) return { error: "job lease not owned or expired" };
       this.log("job", jobId, status, agentId, { result: result.slice(0, 500) });
       const job = this.getJob(jobId) as any;
+      // gh-116: link the job to its omnigent transcript.
+      const prior = parseMetadata(job?.result_metadata);
+      const meta = withOmnigentSession(prior, result.slice(-64000));
+      if (meta && meta !== prior) {
+        this.db.prepare("UPDATE jobs SET result_metadata=? WHERE id=?").run(JSON.stringify(meta), jobId);
+      }
       this.observeProviderOutcome(jobId, job?.agent_id ?? agentId, status, result.slice(-64000));
       if (job?.task_id) this.notifyWatchers(job.task_id, `job ${jobId} (${job.type}) → ${status}`);
       return { id: jobId, status };

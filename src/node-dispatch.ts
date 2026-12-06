@@ -225,6 +225,10 @@ export interface LaunchSpecInput {
   /** gh-332: wall-clock budget for the harness (estimate-scaled; see
    *  launchTimeoutSeconds). Omitted → executor default (600s). */
   timeoutSeconds?: number;
+  /** gh-116: omnigent session of the task's prior attempt. The executor
+   *  forks it (`omni … --fork <id>`) when the harness runs through omni.
+   *  Only set for daemons attesting launch-fork-session. */
+  forkSession?: string | null;
 }
 
 /** Build the launch-agent node spec the executor consumes. */
@@ -248,6 +252,7 @@ export function buildLaunchSpec(input: LaunchSpecInput) {
       prompt,
       ...(input.model ? { model: input.model } : {}),
       ...(input.model_flag ? { model_flag: input.model_flag } : {}),
+      ...(input.forkSession ? { fork_session: input.forkSession } : {}),
     },
   };
 }

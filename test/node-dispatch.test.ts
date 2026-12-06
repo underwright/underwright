@@ -820,3 +820,54 @@ it("poll injects blocker-resolution resume context into launch prompt on re-disp
   expect(prompt).toContain(blocker.id);
   expect(prompt).toContain(blockedArt.id);
 });
+
+// gh-116: capture the omnigent session on node finish and fork it on re-dispatch.
+it("gh-116: finishNodeJob captures the session; the re-dispatch forks it when the daemon attests launch-fork-session", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node, READY_CAPS([{ id: "codex" }], { features: ["launch-model-flag", "launch-fork-session"] }));
+  const t = await store.createTask(task());
+
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.node_spec.payload.fork_session).toBeUndefined();      // first attempt: nothing to fork
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed",
+    "harness output\nomnigent session: sess-first-1\n", { outcome_reason: "exit_nonzero", exit_code: 1 });
+  expect(JSON.parse(store.nodeQuery("SELECT result_metadata FROM jobs WHERE id=?", [j1.id])[0].result_metadata))
+    .toMatchObject({ omnigent_session: "sess-first-1", exit_code: 1 });
+
+  store.db.prepare("UPDATE jobs SET finished_at=? WHERE id=?").run(new Date(Date.now() - 20 * 60_000).toISOString(), j1.id);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(t.id);
+  expect(j2.node_spec.payload.fork_session).toBe("sess-first-1");
+  // executor-stamped metadata wins over the result text
+  await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "failed",
+    "omnigent session: from-text", { omnigent_session: "sess-second-2" });
+
+  const chain = (await store.getTask(t.id)).sessions;
+  expect(chain.map((c: any) => [c.job_id, c.harness, c.omnigent_session, c.forked_from])).toEqual([
+    [j1.id, "codex", "sess-first-1", null],
+    [j2.id, "codex", "sess-second-2", "sess-first-1"],
+  ]);
+});
+
+it("gh-116 negative: no fork_session for daemons without launch-fork-session, or for unsafe ids", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node, READY_CAPS([{ id: "codex" }]));      // features: launch-model-flag only
+  await store.createTask(task());
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", "omnigent session: sess-a");
+  store.db.prepare("UPDATE jobs SET finished_at=? WHERE id=?").run(new Date(Date.now() - 20 * 60_000).toISOString(), j1.id);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.node_spec.payload.fork_session).toBeUndefined();     // legacy strict daemon would reject the key
+
+  const fresh = fixture().store;
+  const n2 = await enrolled(fresh);
+  await attest(fresh, n2, READY_CAPS([{ id: "codex" }], { features: ["launch-fork-session"] }));
+  await fresh.createTask(task());
+  const k1 = await fresh.pollNodeJob(n2.token, n2.session.session_id, 0);
+  await fresh.finishNodeJob(n2.token, n2.session.session_id, k1.id, k1.lease_token, "failed", "omnigent session: --rm-everything");
+  fresh.db.prepare("UPDATE jobs SET finished_at=? WHERE id=?").run(new Date(Date.now() - 20 * 60_000).toISOString(), k1.id);
+  const k2 = await fresh.pollNodeJob(n2.token, n2.session.session_id, 0);
+  expect(k2.node_spec.payload.fork_session).toBeUndefined();     // flag-like id never reaches argv
+});

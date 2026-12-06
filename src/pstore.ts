@@ -20,6 +20,7 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
+import { latestForkSession, nodeHasFeature, NODE_FEATURE_FORK_SESSION, parseMetadata, sessionChain, withOmnigentSession } from "./omnigent-session.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
@@ -985,6 +986,7 @@ export class PgStore implements IStore {
         promptExtra: rubric?.prompt,
         resumeContext: resumeRow?.content,
         timeoutSeconds: launchTimeoutSeconds(task.estimate),
+        forkSession: nodeHasFeature(capsJson, NODE_FEATURE_FORK_SESSION) ? await this.forkSessionFor(task.id) : null,
       });
       // A selected candidate is not a formed job until the locked insertion
       // commits. Report selection here; lease marks meta.formed after insert.
@@ -1143,7 +1145,7 @@ export class PgStore implements IStore {
         return nodeError("job lease not owned or expired", 409);
       }
       const metaObj = resultMetadata != null && typeof resultMetadata === "object" ? resultMetadata as Record<string, unknown> : undefined;
-      const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
+      const mergedMeta = withOmnigentSession(withUsage(metaObj, metaObj, parseResultJson(bounded)), bounded);
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const reportedReason = nodeOutcomeReason(status, metaObj);
       const outcomeReason = !isHookOutcome(reportedReason) && ["rate_limit", "billing"].includes(classifyFailure(bounded))
@@ -1508,8 +1510,22 @@ export class PgStore implements IStore {
     return {
       ...t, ac_ids: jsonbArray(t.ac_ids), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
       artifacts: await this.listArtifacts(id), ledger: await this.listLedger(id), reviews: await this.reviewIds(id),
-      usage: await this.taskUsage(id),
+      usage: await this.taskUsage(id), sessions: await this.taskSessions(id),
     };
+  }
+
+  /** gh-116: task → job → omnigent session chain, oldest first. */
+  async taskSessions(id: string) {
+    return sessionChain(await this.nodeQuery(
+      `SELECT id, agent_id, type, status, retry_of, finished_at, node_spec, agent_spec, result_metadata
+       FROM jobs WHERE task_id=? AND result_metadata IS NOT NULL ORDER BY created_at, finished_at, id`, [id]) as any[]);
+  }
+
+  /** gh-116: session the next attempt on this task forks from (newest first). */
+  private async forkSessionFor(taskId: string) {
+    return latestForkSession(await this.nodeQuery(
+      `SELECT result_metadata FROM jobs WHERE task_id=? AND status IN ('done','failed') AND result_metadata IS NOT NULL
+       ORDER BY finished_at DESC, created_at DESC LIMIT 10`, [taskId]) as any[]);
   }
 
   async taskUsage(id: string) {
@@ -2389,6 +2405,12 @@ export class PgStore implements IStore {
       AND runner_id=${agentId} AND lease_token=${token} AND lease_expires>now() RETURNING *`;
     if (!job) return { error: "job lease not owned or expired" };
     await this.log("job", jobId, status, agentId, { result: result.slice(0, 500) });
+    // gh-116: link the job to its omnigent transcript.
+    const prior = parseMetadata(job.result_metadata);
+    const meta = withOmnigentSession(prior, result.slice(-64000));
+    if (meta && meta !== prior) {
+      await this.nodeQuery("UPDATE jobs SET result_metadata=? WHERE id=?", [JSON.stringify(meta), jobId]);
+    }
     await this.observeProviderOutcome(jobId, job.agent_id ?? agentId, status, result.slice(-64000));
     if (job.task_id) await this.notifyWatchers(job.task_id, `job ${jobId} (${job.type}) → ${status}`);
     return { id: jobId, status };

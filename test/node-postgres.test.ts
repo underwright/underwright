@@ -209,3 +209,27 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres quota finish: re
     expect(row.outcome_reason).toBe('quota_exhausted');
   } finally { if (nodeId) await store.revokeNode(nodeId, 'test-cleanup'); await store.close(); }
 }, 30000);
+
+// gh-116: session capture + task → job → session chain on the PG backend.
+it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres gh-116: finishNodeJob captures omnigent_session and getTask surfaces the chain', async () => {
+  const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
+  const store = await PgStore.connect(url);
+  let nodeId: string | undefined;
+  try {
+    const secret = nodeSecret();
+    const enrollment: any = await store.createNodeEnrollment({ version: 1, name: 'gh116', platform: 'test', arch: 'test', device_secret_hash: nodeHash(secret) });
+    const approved: any = await store.approveNodeEnrollment(enrollment.id, enrollment.code, { allowed_task_types: ['run-script'], workspace_ids: [] }, 'test');
+    nodeId = approved.node_id;
+    const issued: any = await store.exchangeNodeEnrollment(enrollment.id, secret);
+    const session: any = await store.startNodeSession(issued.token);
+    const t: any = await store.createTask({ title: 'gh116 pg' });
+    const queued: any = await store.submitNodeTask({ target_node_id: nodeId, task_id: t.id, node_spec: { version: 1, kind: 'run-script', payload: { argv: ['true'] } } } as any);
+    const leased: any = await store.pollNodeJob(issued.token, session.session_id, 0);
+    expect(leased.id).toBe(queued.id);
+    await store.finishNodeJob(issued.token, session.session_id, leased.id, leased.lease_token, 'done', 'out\nomnigent session: pg-sess-1\n', { exit_code: 0 });
+    const row = (await (store as any).nodeQuery('SELECT result_metadata FROM jobs WHERE id=?', [leased.id]))[0];
+    expect(JSON.parse(row.result_metadata)).toMatchObject({ omnigent_session: 'pg-sess-1', exit_code: 0 });
+    const chain = (await store.getTask(t.id) as any).sessions;
+    expect(chain).toEqual([expect.objectContaining({ job_id: leased.id, omnigent_session: 'pg-sess-1' })]);
+  } finally { if (nodeId) await store.revokeNode(nodeId, 'test-cleanup'); await store.close(); }
+}, 30000);
