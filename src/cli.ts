@@ -28,6 +28,7 @@ import {
   listOpenIssues,
 } from "./github.js";
 import { intakeDigest } from "./intake.js";
+import { ApiError, callTool, listTools, toolFailed } from "./api-client.js";
 
 const [cmd, ...args] = process.argv.slice(2);
 const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
@@ -64,6 +65,43 @@ switch (cmd) {
       console.log(formatInitResult(result));
     } finally {
       await store.close();
+    }
+    break;
+  }
+
+  case "api": {
+    // gh-60: underwright api <tool> ['<json>'|-] [--url URL] [--token T] — no MCP client needed.
+    const usage = "usage: underwright api <tool> ['<json args>' | -] [--url http://host:8741] [--token T]\n       underwright api --list [--url ...]\nEnv: UNDERWRIGHT_URL (or UNDERWRIGHT_MCP_URL), UNDERWRIGHT_TOKEN. See docs/agent-api.md.";
+    const valued = new Set(["--url", "--token", "--timeout"]);
+    const positional: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (valued.has(args[i])) { i++; continue; }
+      if (args[i] === "--list") continue;
+      positional.push(args[i]);
+    }
+    const url = flag("url") ?? process.env.UNDERWRIGHT_URL ?? process.env.UNDERWRIGHT_MCP_URL;
+    const opts = { url: url ?? "", token: flag("token") ?? process.env.UNDERWRIGHT_TOKEN, timeoutMs: flag("timeout") ? Number(flag("timeout")) : undefined };
+    const list = args.includes("--list");
+    if (!url || (!list && positional.length === 0) || positional.length > 2) {
+      console.error(usage);
+      process.exit(2);
+    }
+    try {
+      if (list) {
+        for (const t of await listTools(opts)) console.log(`${t.name}\t${(t.description ?? "").split("\n")[0]}`);
+        break;
+      }
+      const [tool, raw] = positional;
+      const input = raw === "-" ? readFileSync(0, "utf8") : raw ?? "{}";
+      let toolArgs: unknown;
+      try { toolArgs = JSON.parse(input); } catch (e: any) { console.error(`api: arguments are not valid JSON: ${e.message}`); process.exit(2); }
+      if (typeof toolArgs !== "object" || toolArgs === null || Array.isArray(toolArgs)) { console.error("api: arguments must be a JSON object"); process.exit(2); }
+      const result = await callTool(opts, tool, toolArgs as Record<string, unknown>);
+      console.log(result.json !== undefined ? JSON.stringify(result.json, null, 2) : result.text);
+      if (toolFailed(result)) process.exitCode = 1;
+    } catch (e: any) {
+      console.error(`api: ${e instanceof ApiError ? e.message : e?.message ?? e}`);
+      process.exit(2);
     }
     break;
   }
@@ -428,6 +466,8 @@ switch (cmd) {
 Usage:
   underwright init               Scaffold AGENTS.md, .mcp.json, policy, .gitignore and the triage task.
                                  [--remote http://host:8741] writes the http client variant; [--force] overwrites.
+  underwright api <tool> [JSON]  Call a board tool over HTTP without an MCP client (--url, --token; --list).
+                                 Exit 0 ok, 1 tool error, 2 usage/transport. See docs/agent-api.md.
   underwright serve              MCP server over stdio (local agent config).
   underwright serve --http H:P   MCP over HTTP at host:port (/mcp, POST /github/webhook, GET /board) — shared across machines.
   underwright run                Execute queued jobs locally (including agent jobs).
