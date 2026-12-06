@@ -69,17 +69,10 @@ export function agentInvocation(job: any, agentId: string, host: string, context
   return { executable: spec.executable, args, backend: "raw", harness };
 }
 
-const SESSION_MARKER = /omnigent session[:\s]+(\S+)/i;
-const SESSION_URL = /https?:\/\/\S*omni\S*/i;
-
-/** Omnigent transcript locator from process output: the last `omnigent session: X`
- *  marker, else the last URL that looks like an omnigent transcript. */
-export function extractOmnigentSession(output: string): string | null {
-  const markers = [...output.matchAll(new RegExp(SESSION_MARKER.source, "gi"))].map(m => m[1]);
-  if (markers.length) return markers[markers.length - 1];
-  const urls = [...output.matchAll(new RegExp(SESSION_URL.source, "gi"))].map(m => m[0]);
-  return urls.length ? urls[urls.length - 1] : null;
-}
+// gh-116: session extraction lives in omnigent-session.ts (shared with the stores
+// and the node executor); re-exported here for existing callers.
+export { extractOmnigentSession } from "./omnigent-session.js";
+import { extractOmnigentSession } from "./omnigent-session.js";
 
 /** Execute one lease, publish stdout/stderr snapshots, and stop the process group on lease loss. */
 export async function executeLeasedJob(job: any, call: JobCall, options: {

@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
 import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
+import { NODE_FEATURE_FORK_SESSION } from "./omnigent-session.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
@@ -233,7 +234,7 @@ export async function runNode(opts: {
             probed.supported_operation_kinds = configSupportedKinds(config);
             probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
           }
-          const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
+          const features = ["launch-model-flag", "worktree-mcp", NODE_FEATURE_FORK_SESSION, ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
           const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
           capabilities_version += 1;
           let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);

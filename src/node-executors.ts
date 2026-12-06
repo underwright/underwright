@@ -12,6 +12,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
+import { FORK_SESSION_ID, withForkArgs, withOmnigentSession } from './omnigent-session.js';
 
 export type { ExecutorHooks, HookSpec } from './node-hooks.js';
 
@@ -125,7 +126,7 @@ const id = z.string().min(1).max(128);
 const argv = z.array(z.string().max(4096)).max(64).default([]);
 const subdir = z.string().max(512).default('.');
 const schemas = {
-  'launch-agent': z.object({ workspace_id: id, harness: id, prompt: z.string().min(1).max(32768), cwd: subdir, model: id.optional(), model_flag: z.string().max(16).optional() }).strict(),
+  'launch-agent': z.object({ workspace_id: id, harness: id, prompt: z.string().min(1).max(32768), cwd: subdir, model: id.optional(), model_flag: z.string().max(16).optional(), fork_session: z.string().regex(FORK_SESSION_ID).optional() }).strict(),
   provision: z.object({ workspace_id: id, repository_id: id, dest: z.string().min(1).max(512) }).strict(),
   'install-harness': z.object({ harness: id }).strict(),
   'run-script': z.object({ workspace_id: id, script: id, args: argv, cwd: subdir }).strict(),
@@ -251,7 +252,14 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
       const tail = sep ? [sep, p.prompt] : [p.prompt];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
-      const args = [...modelArgs, ...(h.args ?? []), ...tail];
+      // gh-116: a re-dispatched attempt forks the prior omnigent session —
+      // always fork, never resume, so the failed attempt's transcript stays
+      // immutable; cross-harness forks ride omnigent's carry-history. Only an
+      // omni-launched harness understands --fork; native CLIs ignore the hint
+      // and fall back to the ledger preamble in the prompt.
+      const isOmni = h.executable.split('/').pop() === 'omni';
+      const configArgs = p.fork_session && isOmni ? withForkArgs(h.args ?? [], p.fork_session) : (h.args ?? []);
+      const args = [...modelArgs, ...configArgs, ...tail];
       const env = p.harness === "kimi" ? { KIMI_CODE_TRUST_WORKSPACE: "1" } : undefined;
       return { executable: h.executable, args, cwd: prep.cwd, env, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
     }
@@ -425,6 +433,14 @@ async function executeWithHooks(task: NodeTask, plan: Plan, cfg: ExecutorConfig,
   return withHooks(result);
 }
 
+/** gh-116: stamp the child's `omnigent session: <id>` marker into the
+ *  result metadata so finishNodeJob links the job to its transcript. */
+function stampSession(r: NodeResult): NodeResult {
+  const metadata = withOmnigentSession(r.metadata, r.result);
+  if (!metadata || metadata === r.metadata || JSON.stringify(metadata).length > METADATA_BUDGET) return r;
+  return { ...r, metadata };
+}
+
 export interface ExecutorRegistry {
   execute(task: NodeTask, signal?: AbortSignal): Promise<NodeResult>;
   /** Poll once, execute, finish. Returns false when idle. */
@@ -447,8 +463,8 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = { ...(plan.env ?? {}), ...(task.worker ?? {}) };
-    if (!cfg.hooks) return runPlan(plan, cfg, signal);
-    return executeWithHooks(task, plan, cfg, signal);
+    const r = cfg.hooks ? await executeWithHooks(task, plan, cfg, signal) : await runPlan(plan, cfg, signal);
+    return task.type === 'launch-agent' ? stampSession(r) : r;
   };
   return {
     execute,
