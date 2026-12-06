@@ -12,6 +12,7 @@ import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-he
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
+import { getWorkflow, transitionAllowed, transitionError } from "./workflow.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
@@ -1509,6 +1510,10 @@ export class SqliteStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const raw = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as any;
     if (raw.status === status) return { id, status };
+    // gh-117: allowed status moves come from policy lifecycle.workflow.transitions (default: any).
+    if (!transitionAllowed(getWorkflow(loadPolicy()), raw.status, status)) {
+      return { error: transitionError(id, raw.status, status) };
+    }
     if (status === "in_review" && (this.db.prepare(`SELECT ${undeliveredSql("sqlite")} AS u FROM tasks t WHERE t.id=?`).get(id) as any).u) {
       return { error: UNDELIVERED_IN_REVIEW_ERROR(id) };
     }

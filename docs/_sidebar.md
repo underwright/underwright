@@ -2,6 +2,7 @@
 - [Vision (PRD)](prd.md)
 - [Whitepaper](underwright-whitepaper.md)
 - [Process flow](process-flow.md)
+- [Customizing prompts & workflow](customizing.md)
 - [Node daemon](node-daemon.md)
 - [Node executors](node-executors.md)
 - [Multi-harness](multi-harness.md)

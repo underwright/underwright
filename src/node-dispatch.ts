@@ -2,7 +2,8 @@
 // PgStore. When a node polls and has no queued job, the control plane evaluates
 // eligible board tasks against that node's live capabilities and forms a
 // launch-agent job. Nodes stay dumb pullers; routing stays centralized here.
-import { LAUNCH_PROMPT } from "./dispatcher.js";
+import { renderLaunchPrompt } from "./dispatcher.js";
+import { prompt as renderNamedPrompt } from "./prompts.js";
 import {
   getDispatchPolicy,
   getModelRouting,
@@ -230,13 +231,12 @@ export interface LaunchSpecInput {
 /** Build the launch-agent node spec the executor consumes. */
 export function buildLaunchSpec(input: LaunchSpecInput) {
   const resume = input.resumeContext?.trim().slice(0, 1000);
-  const prompt = LAUNCH_PROMPT
-    .replaceAll("{{agent_id}}", input.agentId)
-    .replaceAll("{{host}}", input.host)
-    .replaceAll("{{task_id}}", input.taskId)
-    .replaceAll("{{job_id}}", input.jobId)
+  // gh-117: prompt text comes from the registry (prompts/launch.md, prompts/launch-resume.md).
+  const prompt = renderLaunchPrompt({
+    agent_id: input.agentId, host: input.host, task_id: input.taskId, job_id: input.jobId,
+  })
     + (input.promptExtra ? ` ${input.promptExtra}` : "")
-    + (resume ? ` RESUMING AFTER BLOCKER RESOLVED: ${resume}` : "");
+    + (resume ? ` ${renderNamedPrompt("launch-resume", 1, { resume })}` : "");
   return {
     version: 1 as const,
     kind: "launch-agent" as const,
