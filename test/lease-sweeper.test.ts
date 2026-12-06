@@ -191,6 +191,25 @@ describe("background lease sweeper", () => {
     await stop();
   });
 
+  it("gh-125: sweeps blocked dependents after closed-task jobs, and survives its failure", async () => {
+    vi.useFakeTimers();
+    const sweepExpiredClaims = vi.fn().mockResolvedValue({ reclaimed: [] });
+    const sweepClosedTaskJobs = vi.fn().mockResolvedValue({ reaped: [] });
+    const sweepBlockedDependents = vi.fn()
+      .mockRejectedValueOnce(new Error("blocked sweep failed"))
+      .mockResolvedValue({ reopened: ["t-1"], held: [] });
+    const onError = vi.fn();
+    const stop = startLeaseSweeper({ sweepExpiredClaims, sweepClosedTaskJobs, sweepBlockedDependents }, 60_000, onError);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sweepBlockedDependents).toHaveBeenCalledWith("sweeper");
+    expect(sweepClosedTaskJobs.mock.invocationCallOrder[0]).toBeLessThan(sweepBlockedDependents.mock.invocationCallOrder[0]);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "blocked sweep failed" }));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sweepBlockedDependents).toHaveBeenCalledTimes(2);
+    expect(sweepExpiredClaims).toHaveBeenCalledTimes(2);
+    await stop();
+  });
+
   it("reports lease and idle sweep failures separately", async () => {
     vi.useFakeTimers();
     const sweepExpiredClaims = vi.fn().mockRejectedValue(new Error("lease down"));
