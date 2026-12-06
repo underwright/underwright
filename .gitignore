@@ -8,3 +8,4 @@ underwright-telemetry.jsonl
 .partyline/
 .neon
 .env.local
+.mcp.json

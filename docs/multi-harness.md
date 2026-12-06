@@ -33,7 +33,7 @@ underwright serve
 
 The client spawns that process and speaks MCP on stdin/stdout. The process
 opens `UNDERWRIGHT_DB`, default `./underwright.db` relative to the client's
-working directory (`src/cli.ts`). The committed `.mcp.json` is this shape:
+working directory (`src/cli.ts`). A local `.mcp.json` for this shape looks like:
 
 ```json
 {
@@ -50,7 +50,9 @@ working directory (`src/cli.ts`). The committed `.mcp.json` is this shape:
 That config is valid for a single local agent whose current directory is
 this checkout and whose `underwright.db` is the real board. It is the wrong
 config for every other machine, and the wrong config for a second checkout
-on this machine. See [the trap](#dont-run-a-local-stdio-database-on-a-remote-machine).
+on this machine. Keep this file local (it is gitignored); `underwright init`
+scaffolds `.mcp.json` from `.mcp.json.example` for your machine. See
+[the trap](#dont-run-a-local-stdio-database-on-a-remote-machine).
 
 **HTTP** is the shared plane. One host runs the server against an absolute
 database path and binds an address other machines can reach (the Tailscale
@@ -96,7 +98,7 @@ claude mcp add --transport http --scope user \
   underwright http://100.120.201.70:8741/mcp
 ```
 
-A checked-in `.mcp.json` is loaded by every clone. Prefer `--scope user`
+A machine-specific `.mcp.json` should not be committed. Prefer `--scope user`
 (or a gitignored local override) so a fresh clone does not silently switch
 this repo back to stdio. The file in git today is the stdio example above.
 
