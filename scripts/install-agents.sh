@@ -28,7 +28,7 @@ OPEN_DASHBOARDS=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo awesomic)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo awesomic perplexity)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -56,6 +56,9 @@ URL_AWESOMIC_APP="https://studio.awesomic.com"
 URL_AWESOMIC_PRICING="https://www.awesomic.com/pricing"
 URL_AWESOMIC_SELFHOST="https://github.com/awesomic/awesomic"
 URL_AWESOMIC_INSTALL_SKILL="https://raw.githubusercontent.com/awesomic/awesomic/main/skills/install-awesomic/SKILL.md"
+URL_PPLX_DOCS="https://docs.perplexity.ai/docs/cli/overview"
+URL_PPLX_INSTALL="https://github.com/perplexityai/perplexity-cli/releases/latest/download/install.sh"
+URL_PPLX_API_ACCOUNT="https://www.perplexity.ai/account/api"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -92,7 +95,8 @@ Actions:
 Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
-                            command-code,cline,grok,cursor,kilo,awesomic
+                            command-code,cline,grok,cursor,kilo,awesomic,
+                            perplexity
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -138,6 +142,7 @@ agent_label() {
     cursor) echo "Cursor Agent" ;;
     kilo) echo "Kilo Code CLI" ;;
     awesomic) echo "Awesomic (AI workspace)" ;;
+    perplexity) echo "Perplexity pplx CLI" ;;
     *) echo "$1" ;;
   esac
 }
@@ -213,6 +218,7 @@ resolve_bin() {
         || { [[ -x $HOME/awesomic/awesomic ]] && printf '%s\n' "$HOME/awesomic/awesomic"; } \
         || true
       ;;
+    perplexity) native_bin pplx 2>/dev/null || true ;;
   esac
 }
 
@@ -265,9 +271,13 @@ run_official_installer() {
   chmod 700 "$installer"
   info "Running downloaded installer in a temporary directory (credentials are not involved)."
   # Feed blank lines so vendor post-install prompts (e.g. "Start now? [y/N]")
-  # take their defaults instead of hijacking this script's terminal.
+  # take their defaults instead of hijacking this script's terminal. pipefail
+  # is suspended so a non-reading installer (pplx) doesn't surface `yes`'s
+  # SIGPIPE as a false failure — the installer's own status is what matters.
+  set +o pipefail
   yes '' | bash "$installer"
   rc=$?
+  set -o pipefail
   rm -rf "$tmpdir"
   return "$rc"
 }
@@ -330,6 +340,7 @@ install_agent() {
       require_writable_npm_prefix "$label" || return 1
       npm install --global @kilocode/cli
       ;;
+    perplexity) run_official_installer "$label" "$URL_PPLX_INSTALL" ;;
     awesomic)
       say "Awesomic is an AI workspace, not a terminal CLI — nothing is installed on PATH."
       say "Hosted (no install): create your workspace at $URL_AWESOMIC_APP"
@@ -437,6 +448,11 @@ auth_agent() {
       say "Kilo manages providers and credentials with 'kilo auth' (Kilo account sign-in or your own provider keys via /connect in the TUI)."
       "$bin" auth || rc=$?
       ;;
+    perplexity)
+      say "pplx 'auth login' stores a Perplexity API key interactively (rejects piped input)."
+      say "Keys: $URL_PPLX_API_ACCOUNT — non-interactive alternative: export PERPLEXITY_API_KEY."
+      "$bin" auth login || rc=$?
+      ;;
     awesomic)
       if [[ -n $bin ]]; then
         say "Self-host install found. 'awesomic open --no-open' prints a one-time owner sign-in link — keep it private."
@@ -522,8 +538,18 @@ verify_auth_agent() {
       print_env_presence CURSOR_API_KEY
       ;;
     kilo)
-      say "Kilo has no documented non-interactive auth-status command; 'kilo auth' lists configured providers interactively."
+      "$bin" auth list || rc=$?
       say "A successful run of 'kilo models' is the safe end-to-end check for a working provider."
+      ;;
+    perplexity)
+      # pplx reports failures as JSON on stdout at exit 0, so check the
+      # credential surface instead of probing `search` (it bills API calls).
+      if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/perplexity/credentials.json ]]; then
+        ok "Stored API key found in the Perplexity config dir (\$XDG_CONFIG_HOME or ~/.config)."
+      else
+        say "No stored key under the Perplexity config dir (\$XDG_CONFIG_HOME or ~/.config)."
+      fi
+      print_env_presence PERPLEXITY_API_KEY
       ;;
     awesomic)
       if [[ -n $bin ]]; then
@@ -640,6 +666,11 @@ quota_agent() {
       say "Kilo Gateway billing model: ${URL_KILO_DOCS}/gateway/usage-and-billing"
       open_url "$URL_KILO_USAGE" || true
       ;;
+    perplexity)
+      say "pplx calls the Perplexity Search API on a per-request API key — there is no plan quota panel."
+      say "API key usage/billing: $URL_PPLX_API_ACCOUNT"
+      open_url "$URL_PPLX_API_ACCOUNT" || true
+      ;;
     awesomic)
       say "Awesomic usage is your plan's monthly AI budget, shown inside the app."
       say "Hosted app: $URL_AWESOMIC_APP — plans/pricing: $URL_AWESOMIC_PRICING"
@@ -665,6 +696,7 @@ Official references used by this script:
   Cursor CLI:         $URL_CURSOR_DOCS
   Kilo Code CLI:      $URL_KILO_DOCS
   Awesomic:           $URL_AWESOMIC_SELFHOST
+  Perplexity pplx:    $URL_PPLX_DOCS
 EOF
 }
 
