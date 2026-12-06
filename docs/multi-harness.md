@@ -418,6 +418,26 @@ When omnigent drives the job, the runner captures the session it prints
 (`omnigent session: <url-or-id>`, or an omnigent transcript URL) into the
 job result, so `job_status` links the task to the session transcript.
 
+The id is also stored as structured data (gh-116). Both `finishJob` and
+`finishNodeJob` copy the last `omnigent session: <id>` marker into
+`jobs.result_metadata.omnigent_session`. A value the node executor stamped
+into the finish metadata takes precedence. `get_task` returns the chain as
+`sessions: [{job_id, harness, agent_id, status, omnigent_session, forked_from,
+retry_of, finished_at}]`, oldest first.
+
+When dispatch re-forms a launch-agent job for a task, it forks the prior
+attempt instead of starting fresh. It adds `fork_session` to the payload,
+taken from the newest finished job on the task that has a session. This only
+happens when the daemon attests the `launch-fork-session` feature, because
+older strict daemons reject the key. The executor puts `--fork <id>` right
+after `run` when the harness executable is `omni`. Native harnesses ignore
+the hint and rely on the ledger preamble in the prompt.
+
+The retry always forks and never resumes, so the failed attempt's transcript
+stays immutable. A fork across harnesses relies on omnigent's carry-history.
+Ids that could be read as a flag (a leading `-`, spaces, URLs) are never
+forked. Validate a deploy with `node scripts/validate-gh-116.mjs --since <deploy-time>`.
+
 ## Don't run a local stdio database on a remote machine
 
 This is the failure that looks like a working control plane.
