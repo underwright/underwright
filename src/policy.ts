@@ -285,12 +285,15 @@ export interface GithubSyncRule {
   enabled?: boolean;
   interval_minutes?: number;
   repos?: string[];
+  /** gh-321: repo that owns bare `gh-N` task ids; other repos get gh-<slug>-N. */
+  primary_repo?: string;
 }
 
 export interface GithubSyncPolicy {
   enabled: boolean;
   interval_minutes: number;
   repos: string[];
+  primary_repo: string | null;
 }
 
 export interface ModelRoutingRule {
@@ -418,7 +421,7 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
 export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPolicy {
   const raw = policy.github_sync;
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, interval_minutes: 60, repos: [] };
+    return { enabled: false, interval_minutes: 60, repos: [], primary_repo: null };
   }
   const repos = Array.isArray(raw.repos)
     ? [...new Set(raw.repos
@@ -427,10 +430,13 @@ export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPo
         .filter(repo => /^[\w.-]+\/[\w.-]+$/.test(repo)))]
     : [];
   const minutes = Number(raw.interval_minutes);
+  const primary = typeof raw.primary_repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(raw.primary_repo.trim())
+    ? raw.primary_repo.trim() : null;
   return {
     enabled: raw.enabled === true && repos.length > 0,
     interval_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 60,
     repos,
+    primary_repo: primary,
   };
 }
 
