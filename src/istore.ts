@@ -128,6 +128,12 @@ export interface IStore {
   renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string): Awaitable<any>;
   finishNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, status: "done" | "failed", result: string, resultMetadata?: unknown): Awaitable<any>;
   sweepExpiredNodeJobs(): Awaitable<{ expired: string[]; retried?: string[]; graced?: string[] }>;
+  /** gh-487: upsert one seat's observed state; a real transition logs the
+   *  matching seat.* outbox event exactly once — steady state emits nothing. */
+  recordSeatState(input: import("./seat-states.js").SeatStateInput): Awaitable<import("./seat-states.js").SeatStateResult>;
+  /** gh-487: accept one metewright.observation-batch.v1 payload; dedups by
+   *  idempotency_key, routes seat_state signals through recordSeatState. */
+  ingestObservations(batch: { node?: string | null; observations?: any[]; actor?: string }): Awaitable<{ accepted: number; duplicates: number; seat_events: number }>;
   /** Fail queued jobs whose parent task has already closed; they can never produce useful work. */
   sweepClosedTaskJobs(): Awaitable<{ reaped: string[] }>;
   nodeHeartbeat(token: string, sessionId: string, body?: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string }): Awaitable<any>;

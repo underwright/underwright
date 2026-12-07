@@ -2,9 +2,10 @@ import { copyFileSync, existsSync, fsyncSync, closeSync, mkdirSync, mkdtempSync,
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, isAbsolute, delimiter } from "node:path";
 import { configHash, runPlan, type ExecutorConfig, type ExecutorConfigDoc, type NodeResult } from "./node-executors.js";
-import { classifyFailure, parseResetAt, type IssueKind } from "./provider-health.js";
+import { classifyFailure, parseResetAt, type IssueKind, type SmokeResult } from "./provider-health.js";
 import { executorHooksSchema } from "./node-hooks.js";
 import { governedWhich } from "./probe-cache.js";
+import { smokeHarnessMcp } from "./node-smoke-mcp.js";
 
 export const DEFAULT_NODE_CONFIG_PATH = join(homedir(), ".config", "underwright", "node-executors.json");
 
@@ -269,15 +270,6 @@ export function initConfig(opts: { workspaces?: Record<string, string>; concurre
   };
 }
 
-/** Outcome of a per-harness smoke job (gh-288): attestation means proven. */
-export interface SmokeResult {
-  ok: boolean;
-  at: string;
-  kind?: IssueKind;
-  detail?: string;
-  duration_ms?: number;
-}
-
 export const SMOKE_MARKER = "UW-SMOKE-OK";
 export const SMOKE_FILE = "uw-smoke.txt";
 /** Exercises the path that breaks in production: an unattended file write. A
@@ -312,6 +304,11 @@ export async function smokeHarness(
     rmSync(cwd, { recursive: true, force: true });
   }
 }
+
+/** gh-489: harnesses that bill per request (no plan window to observe).
+ *  Attestation stamps billing:"per_request" so dispatch can apply
+ *  dispatcher.billing_daily_caps against the billing_usage counter. */
+export const PER_REQUEST_BILLING_HARNESSES = new Set(["perplexity-agent", "perplexity", "pplx"]);
 
 /** Refresh inventory.harnesses from what actually resolves on this host.
  *  `smoke` carries fresh smoke results by harness id: a pass is what flips a
@@ -348,6 +345,9 @@ export function attestHarnesses(config: ExecutorConfig, pathEnv = process.env.PA
       installed,
       auth_status,
       quota,
+      ...(keep?.billing ?? (PER_REQUEST_BILLING_HARNESSES.has(id) ? "per_request" : undefined)
+        ? { billing: keep?.billing ?? "per_request" }
+        : {}),
       ...(result ? { smoke: result } : {}),
     };
   });
@@ -357,7 +357,7 @@ export function attestHarnesses(config: ExecutorConfig, pathEnv = process.env.PA
 /** Smoke every installed harness (or `only`), then attest with the results. */
 export async function attestWithSmoke(
   config: ExecutorConfig,
-  opts: { pathEnv?: string; only?: string[]; timeoutMs?: number; run?: NonNullable<Parameters<typeof smokeHarness>[1]>["run"]; onResult?: (id: string, r: SmokeResult) => void } = {},
+  opts: { pathEnv?: string; only?: string[]; timeoutMs?: number; run?: NonNullable<Parameters<typeof smokeHarness>[1]>["run"]; runMcp?: NonNullable<Parameters<typeof smokeHarnessMcp>[1]>["run"]; onResult?: (id: string, r: SmokeResult) => void } = {},
 ): Promise<ExecutorConfig> {
   const pathEnv = opts.pathEnv ?? process.env.PATH ?? "";
   const results: Record<string, SmokeResult> = {};
@@ -365,6 +365,13 @@ export async function attestWithSmoke(
     if (opts.only?.length && !opts.only.includes(id)) continue;
     if (!h?.executable || !which(h.executable, pathEnv)) continue;
     results[id] = await smokeHarness(h, { envAllow: config.envAllow, timeoutMs: opts.timeoutMs, run: opts.run });
+    // gh-453: a file-write pass alone doesn't prove the scoped worker MCP
+    // loads. Only harnesses that can write files advance to the MCP check —
+    // its result replaces the recorded smoke so a skipped/untrusted MCP
+    // blocks "ready" with a classified reason.
+    if (results[id].ok) {
+      results[id] = await smokeHarnessMcp(h, { envAllow: config.envAllow, timeoutMs: opts.timeoutMs, run: opts.runMcp ?? opts.run });
+    }
     opts.onResult?.(id, results[id]);
   }
   return attestHarnesses(config, pathEnv, results);

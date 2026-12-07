@@ -18,6 +18,7 @@ export const OUTBOX_EVENT_TYPES = [
   "task.blocked", "task.unblocked",
   "job.dispatched", "job.started", "job.finished",
   "evidence.reported", "artifact.posted", "wait.resolved",
+  "seat.exhausted", "seat.constrained", "seat.expired", "seat.disabled", "seat.recovered",
 ] as const;
 export type OutboxEventType = typeof OUTBOX_EVENT_TYPES[number];
 
@@ -86,6 +87,11 @@ const JOB_ACTIONS: Record<string, OutboxEventType> = {
   cancelled: "job.finished",
 };
 
+const SEAT_ACTIONS: Record<string, OutboxEventType> = {
+  constrained: "seat.constrained", exhausted: "seat.exhausted",
+  expired: "seat.expired", disabled: "seat.disabled", recovered: "seat.recovered",
+};
+
 /** Canonical event type for an audit (entity_type, action), or null when the
  *  action is bookkeeping (renewals, heartbeats, ledger, locks, …). */
 export function outboxEventType(entityType: string, action: string): OutboxEventType | null {
@@ -95,6 +101,7 @@ export function outboxEventType(entityType: string, action: string): OutboxEvent
     case "evidence": return action === "reported" ? "evidence.reported" : null;
     case "artifact": return action === "posted" || action === "blocked" ? "artifact.posted" : null;
     case "wait": return action === "resolved" ? "wait.resolved" : null;
+    case "seat": return SEAT_ACTIONS[action] ?? null;
     default: return null;
   }
 }

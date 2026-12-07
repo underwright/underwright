@@ -415,6 +415,7 @@ which may override these defaults):
 | claude-sdk | yes | yes |
 | cmdc | pending the new support landing | yes (`cmdc -p --yolo`) |
 | perplexity-agent | not yet | yes (`perplexity -p --yolo`) |
+| copilot | not yet | yes (`copilot -p --allow-all-tools`) |
 | grok, agy, kimi, cline, opencode, cursor | not yet | yes |
 
 When omnigent drives the job, the runner captures the session it prints
@@ -482,7 +483,7 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 |---|---|---|
 | free | devin (swe-2), cmdc (command-code), opencode (free models) | devin@swe-2 has no marginal cost; cmdc/opencode have usable free tiers |
 | low | codex, grok | subscription/quota-bound |
-| high | claude, agy (Gemini), kimi | reserve for design/epics/review |
+| high | claude, agy (Gemini), kimi, copilot | reserve for design/epics/review |
 
 Free tier does not mean unreviewed: free/low-tier implementations still
 need independent review evidence before merge (peer-review policy).

@@ -6,8 +6,9 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
+import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
@@ -82,6 +83,136 @@ export class SqliteStore implements IStore {
 
   private nodeAudit(id: string, action: string, actor = 'node-protocol', data: unknown = {}) {
     this.log('node', id, action, actor, data);
+  }
+
+  /** gh-487: upsert one seat's observed state; a real transition logs the
+   *  matching seat.* outbox event exactly once — steady-state writes emit
+   *  nothing, and a first sighting establishes the baseline silently. */
+  recordSeatState(input: SeatStateInput): SeatStateResult {
+    const account = input.account ?? "";
+    const node = input.node ?? "";
+    const now = new Date().toISOString();
+    const observedAt = input.observed_at ?? now;
+    const prior = (
+      this.nodeQuery(
+        "SELECT state FROM seat_states WHERE provider=? AND account_key=? AND seat=? AND node=?",
+        [input.provider, account, input.seat, node],
+      ) as { state: string }[]
+    )[0]?.state ?? null;
+    this.nodeQuery(
+      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at) VALUES (?,?,?,?,?,?,?,?)
+       ON CONFLICT(provider,account_key,seat,node) DO UPDATE SET state=excluded.state,
+         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at`,
+      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now],
+    );
+    const action = seatTransitionAction(prior, input.state);
+    if (action) {
+      this.log("seat", `${input.provider}:${account}:${input.seat}:${node}`, action, input.actor ?? "metewright-ship", {
+        provider: input.provider, account: input.account ?? null, seat: input.seat, node: input.node ?? null,
+        from_state: prior, to_state: input.state, observed_at: observedAt, detail: input.detail ?? null,
+      });
+    }
+    this.syncSeatRemediation(input, account, node, observedAt);
+    return { prior, state: input.state, event: action ? `seat.${action}` : null };
+  }
+
+  /** gh-488: an expired seat is a fixable human task — keep exactly one open
+   *  seat-auth task per seat identity while it reports expired, and close it
+   *  with an evidence artifact when the seat reports anything else. A manual
+   *  close while still expired reopens on the next report, which is the point:
+   *  the seat still needs re-auth. */
+  private syncSeatRemediation(input: SeatStateInput, account: string, node: string, observedAt: string) {
+    const identity = `${input.provider}:${account}:${input.seat}:${node}`;
+    const title = `seat-auth: ${input.provider}/${account || "-"}/${input.seat}${node ? ` @ ${node}` : ""}`;
+    const open = this.nodeQuery(
+      "SELECT id FROM tasks WHERE title=? AND status IN ('open','claimed','in_review','blocked')", [title],
+    ) as { id: string }[];
+    const actor = input.actor ?? "metewright-ship";
+    if (input.state === "expired") {
+      if (open.length) return;
+      this.createTask({
+        title, type: "ops", severity: "normal", estimate: "S", created_by: actor,
+        description:
+          `Seat \`${identity}\` reports \`expired\` auth (observed ${observedAt}` +
+          `${input.detail ? `, reason: ${input.detail}` : ""}). ` +
+          `Remediation: ${seatRemediationHint(input.provider)}. ` +
+          `This task auto-closes when the seat reports a non-expired state.`,
+      });
+      return;
+    }
+    for (const t of open) {
+      this.setTaskStatus(t.id, "done", actor);
+      this.postArtifact({
+        task_id: t.id, agent_id: actor, kind: "note", title: "seat recovered",
+        content: `Seat \`${identity}\` now reports \`${input.state}\` (observed ${observedAt}); closing remediation task.`,
+      });
+    }
+  }
+
+  /** gh-487: accept one metewright.observation-batch.v1 payload. Dedups by
+   *  idempotency_key so a retried ship lands each observation once; seat_state
+   *  signals flow through recordSeatState for transition events. */
+  ingestObservations(batch: { node?: string | null; observations?: any[]; actor?: string }): {
+    accepted: number; duplicates: number; seat_events: number;
+  } {
+    let accepted = 0, duplicates = 0, seat_events = 0;
+    const now = new Date().toISOString();
+    for (const obs of batch.observations ?? []) {
+      const key = obs?.idempotency_key;
+      if (typeof key === "string" && key) {
+        const seen = this.nodeQuery("SELECT 1 AS x FROM observation_keys WHERE idempotency_key=?", [key]).length > 0;
+        if (seen) { duplicates++; continue; }
+        this.nodeQuery("INSERT INTO observation_keys(idempotency_key, received_at) VALUES (?,?)", [key, now]);
+      }
+      accepted++;
+      const identity = obs?.identity ?? {};
+      const node = identity?.observer?.node ?? batch.node ?? null;
+      if (obs?.signal?.type === "quota_usage") {
+        const facts = obs.signal?.facts ?? {};
+        const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
+        this.nodeQuery(
+          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at) VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(provider,account_key,seat,node,window_key) DO UPDATE SET percent_used=excluded.percent_used,
+             reset_at=excluded.reset_at, observed_at=excluded.observed_at`,
+          [identity.provider, identity.account ?? "", identity.seat, node ?? "", windowKey,
+           typeof facts.used === "number" ? facts.used : null, facts.reset_at ?? null, obs.observed_at ?? now],
+        );
+        continue;
+      }
+      if (obs?.signal?.type !== "seat_state") continue;
+      const state = obs?.signal?.facts?.state;
+      if (!isSeatState(state)) continue;
+      const result = this.recordSeatState({
+        provider: identity.provider, account: identity.account ?? null, seat: identity.seat,
+        node,
+        state, observed_at: obs.observed_at, detail: obs?.signal?.facts?.reason ?? null,
+        actor: batch.actor ?? "metewright-ship",
+      });
+      if (result.event) seat_events++;
+    }
+    return { accepted, duplicates, seat_events };
+  }
+
+  /** gh-489: today's invocation count for a billing-classed harness (UTC). */
+  billingUsedToday(provider: string, now = Date.now()): number {
+    const day = new Date(now).toISOString().slice(0, 10);
+    return (this.nodeQuery("SELECT invocations FROM billing_usage WHERE provider=? AND day=?", [provider, day])[0] as { invocations: number } | undefined)?.invocations ?? 0;
+  }
+
+  /** gh-489: charge one invocation against today's counter; a crossing into
+   *  the policy cap logs one billing_cap audit row. Returns the new count. */
+  billingCharge(provider: string, now = Date.now()): number {
+    const day = new Date(now).toISOString().slice(0, 10);
+    this.nodeQuery(
+      `INSERT INTO billing_usage(provider,day,invocations) VALUES (?,?,1)
+       ON CONFLICT(provider,day) DO UPDATE SET invocations=invocations+1`,
+      [provider, day],
+    );
+    const used = this.billingUsedToday(provider, now);
+    const cap = getDispatcherPolicy().billing_daily_caps[provider];
+    if (cap !== undefined && used === cap)
+      this.log("harness", provider, "billing_cap", "dispatch", { cap, used, day });
+    return used;
   }
 
   /** Write (or refresh) one provider_quota exhaustion row. */
@@ -206,6 +337,12 @@ export class SqliteStore implements IStore {
       if (!roster.length || marks.length < roster.length) continue;
       const resets = marks.map(x => x.resets_at).filter((x): x is string => !!x).sort();
       m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null });
+    }
+    // gh-489: billing-capped harnesses read as exhausted until the UTC day
+    // rolls — quotaAllows then gates them like any other exhausted window.
+    const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
+    for (const [harness, cap] of Object.entries(getDispatcherPolicy().billing_daily_caps)) {
+      if (this.billingUsedToday(harness, now) >= cap) m.set(harness, { state: "exhausted", resets_at: new Date(midnight).toISOString() });
     }
     return m;
   }
@@ -508,7 +645,9 @@ export class SqliteStore implements IStore {
       const policy = JSON.parse(node.policy_json) as NodePolicy;
       if (!s.nodePolicyAllows(policy, spec, node.capabilities_json, node.capabilities_observed_at)) return nodeError(spec.kind === "launch-agent" ? "launch requires fresh ready capability and approved policy" : "operation not permitted", 403);
       if (spec.kind === 'launch-agent') {
-        const inventory = JSON.parse(node.capabilities_json || '{}');
+        // gh-489: observed exhaustion (provider_quota + billing_daily_caps)
+        // overlays attested caps for direct submits the same as dispatch.
+        const inventory = JSON.parse(mergeObservedQuota(node.capabilities_json || '{}', s.observedExhaustedProviders()));
         const harness = inventory.harnesses?.find((h: any) => h.id === spec.payload.harness);
         if (!args.task_id || !args.agent_id || !spec.workspace_id || spec.payload.workspace_id !== spec.workspace_id ||
             !node.capabilities_observed_at || Date.now() - Date.parse(String(node.capabilities_observed_at)) > 120000 ||
@@ -551,6 +690,11 @@ export class SqliteStore implements IStore {
         throw new Error("node task insert failed");
       }
       s.log("job", id, "submitted", args.agent_id ?? "admin", { type: "node", target_node_id: targetId, kind: spec.kind, retry_of: args.retry_of ?? null });
+      if (spec.kind === 'launch-agent') {
+        const hId = spec.payload?.harness as string | undefined;
+        const caps = getDispatcherPolicy().billing_daily_caps;
+        if (hId && (caps[hId] !== undefined || (nodeInventoryBillingClass(node.capabilities_json, hId) === 'per_request'))) s.billingCharge(hId);
+      }
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
@@ -873,6 +1017,11 @@ export class SqliteStore implements IStore {
     const observed = this.observedExhaustedProviders();
     for (const [h, st] of this.observedBrokenHarnesses(nodeId)) observed.set(h, st);
     const capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
+    const billingHarnesses = new Set<string>(Object.keys(getDispatcherPolicy().billing_daily_caps));
+    try {
+      for (const h of JSON.parse(node.capabilities_json || "{}")?.harnesses ?? [])
+        if (h?.billing === "per_request" && h?.id) billingHarnesses.add(h.id);
+    } catch { /* malformed caps json falls through to match's own parse */ }
     // Per-(node,harness) backoff: dispatch-formed failures in the last 15 min
     // (excluding gh-327 hook-decided outcomes) park that harness — attested
     // quota/readiness can lie (out-of-credits, bad node-local config) and only
@@ -901,6 +1050,14 @@ export class SqliteStore implements IStore {
       // still open means the agent couldn't complete it via the board —
       // re-dispatching instantly just reruns the same dead-end session.
       if ((s.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND datetime(finished_at) > datetime('now','-5 minutes') LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
+      // gh-490: parked until a constrained seat's reset passes — a timed
+      // deferral, not a drop. Expired rows clear and the task dispatches.
+      const parked = (s.nodeQuery("SELECT defer_until FROM dispatch_deferrals WHERE task_id=?", [task.id]))[0] as { defer_until: string } | undefined;
+      if (parked) {
+        if (Date.parse(parked.defer_until) > Date.parse(now)) { skip("deferred_reset"); continue; }
+        s.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
+        s.log("task", task.id, "deferral_expired", "dispatch", { defer_until: parked.defer_until });
+      }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness. Unconstrained,
       // harness_order picks claude first and the claim check then rejects the
@@ -921,6 +1078,25 @@ export class SqliteStore implements IStore {
       // the worker's claim_task only renews its own claim, so a different
       // harness would be denied and burn the attempt.
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
+      // gh-490: a deferrable task routed to a near-spent seat whose window
+      // resets soon gets parked until just-after reset — urgent priorities
+      // (below urgent_below_priority) and seats with headroom dispatch now.
+      const rd = dispatch.reset_deferral;
+      const rdThreshold = rd?.threshold ?? 0;
+      if (rdThreshold > 0 && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
+        const win = pickResetDeferral(
+          s.nodeQuery("SELECT percent_used, reset_at FROM seat_quota_windows WHERE provider=?", [m.harness]) as { percent_used: number | null; reset_at: string | null }[],
+          rdThreshold, (rd?.horizon_minutes ?? 360) * 60_000, Date.parse(now));
+        if (win) {
+          s.nodeQuery(
+            `INSERT INTO dispatch_deferrals(task_id,harness,defer_until,reason,created_at) VALUES (?,?,?,?,?)
+             ON CONFLICT(task_id) DO UPDATE SET defer_until=excluded.defer_until, reason=excluded.reason`,
+            [task.id, m.harness, win.reset_at, `${m.harness} at ${win.percent_used}% used`, now],
+          );
+          s.log("task", task.id, "deferred_reset", "dispatch", { harness: m.harness, defer_until: win.reset_at, percent_used: win.percent_used });
+          skip("deferred_reset"); continue;
+        }
+      }
       const id = `job-${randomUUID().slice(0, 8)}`;
       const rubric = getRubric(repoFromSpecRef(task.spec_ref));
       const resumeRow = (s.nodeQuery(
@@ -948,6 +1124,7 @@ export class SqliteStore implements IStore {
         type: "node", via: "pull-through", target_node_id: nodeId, task_id: task.id,
         harness: m.harness, tier: m.tier, model: m.model ?? null, workspace: m.workspace,
       });
+      if (billingHarnesses.has(m.harness)) s.billingCharge(m.harness);
       meta.formed = true;
       span.end("ok", undefined, { ...matchAttrs(meta), task_id: task.id, harness: m.harness, tier: m.tier, model: m.model ?? null, job_id: id });
       return meta;

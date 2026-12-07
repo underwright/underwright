@@ -16,16 +16,16 @@ describe("dispatcher policy", () => {
   const retryOff = { kinds: [], max_attempts: 0 };
   it("stays off when the block is absent and reads on/off, cap, and idle minutes", () => {
     expect(getDispatcherPolicy({ dod: {}, enforcement: "observe" })).toEqual({
-      enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: retryOff,
+      enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: retryOff, billing_daily_caps: {},
     });
     expect(getDispatcherPolicy({
       dod: {}, enforcement: "warn",
       dispatcher: { enabled: true, max_tasks_per_agent: 4, idle_minutes: 0 },
-    })).toEqual({ enabled: true, max_tasks_per_agent: 4, idle_minutes: 0, review, node_retry: retryOff });
+    })).toEqual({ enabled: true, max_tasks_per_agent: 4, idle_minutes: 0, review, node_retry: retryOff, billing_daily_caps: {} });
     expect(getDispatcherPolicy({
       dod: {}, enforcement: "warn",
       dispatcher: { enabled: false, max_tasks_per_agent: -3, idle_minutes: -1 },
-    })).toEqual({ enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: retryOff });
+    })).toEqual({ enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: retryOff, billing_daily_caps: {} });
     expect(getDispatcherPolicy({
       dod: {}, enforcement: "warn",
       dispatcher: { enabled: true, review: { require_different_harness: false, prefer_stronger: false } },
