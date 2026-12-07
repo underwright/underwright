@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
@@ -316,7 +316,7 @@ export class SqliteStore implements IStore {
       const node = (s.nodeQuery("SELECT id FROM nodes WHERE id=? AND state='approved'", [e.node_id]))[0];
       if (!node) return nodeError();
       const token = 'uw_node_' + nodeSecret();
-      const expires_at = nodeExpiry(30 * 86400);
+      const expires_at = nodeExpiry(NODE_CREDENTIAL_TTL_SECONDS);
       const token_id = 'nt-' + randomUUID();
       s.nodeQuery('INSERT INTO node_tokens(id,node_id,secret_hash,scopes_json,expires_at) VALUES (?,?,?,?,?)',
         [token_id, e.node_id, nodeHash(token), JSON.stringify(NODE_SCOPES), expires_at]);
@@ -326,10 +326,35 @@ export class SqliteStore implements IStore {
     });
   }
 
+  /** gh-470: swap a live credential for a fresh 30-day token. Approved nodes
+   *  only — draining/rejected cannot extend their fleet access; the old token
+   *  is revoked in the same transaction so there is no dual-credential window. */
+  rotateNodeCredential(token: string, context?: NodeAuthContext): any {
+    return this.nodeTransaction(s => {
+      if (!s.nodeRate('credential-rotate', 60)) return nodeError('rotate limit reached', 429);
+      const principal = s.authenticateNode(token, undefined, context);
+      if ('error' in principal) return principal;
+      const node = (s.nodeQuery('SELECT id,state FROM nodes WHERE id=?', [principal.node_id]))[0];
+      if (!node || node.state !== 'approved') {
+        s.nodeAudit(principal.node_id, 'credential_rotation_denied');
+        return nodeError();
+      }
+      const next = 'uw_node_' + nodeSecret();
+      const expires_at = nodeExpiry(NODE_CREDENTIAL_TTL_SECONDS);
+      const token_id = 'nt-' + randomUUID();
+      s.nodeQuery('INSERT INTO node_tokens(id,node_id,secret_hash,scopes_json,expires_at) VALUES (?,?,?,?,?)',
+        [token_id, principal.node_id, nodeHash(next), JSON.stringify(NODE_SCOPES), expires_at]);
+      s.nodeQuery('UPDATE node_tokens SET revoked_at=? WHERE id=?', [new Date().toISOString(), principal.token_id]);
+      s.nodeAudit(principal.node_id, 'credential_rotated');
+      return { node_id: principal.node_id, token: next, token_id, expires_at };
+    });
+  }
+
   listNodes(): any[] {
     const now = Date.now();
     const rows = this.nodeQuery(`SELECT n.id,n.name,n.state,n.policy_json,n.created_at,n.last_seen_at,n.last_poll_at,n.session_expires_at,
       n.capabilities_json,n.capabilities_version,n.capabilities_observed_at,
+      (SELECT MIN(t.expires_at) FROM node_tokens t WHERE t.node_id=n.id AND t.revoked_at IS NULL) AS credential_expires_at,
       (SELECT id FROM jobs j WHERE j.type='node' AND j.target_node_id=n.id AND j.status='running' LIMIT 1) AS current_job_id
       FROM nodes n ORDER BY n.created_at DESC LIMIT 1000`);
     return rows.map(row => projectNode(row, now));
