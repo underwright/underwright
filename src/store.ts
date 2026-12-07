@@ -5,7 +5,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, resolvePlatformSettings, type DispatcherPolicy, type RubricRule, type PlatformSettings } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -661,11 +661,26 @@ export class SqliteStore implements IStore {
     return this.nodeTransaction(s => {
       const expired = s.nodeQuery(
         `SELECT * FROM jobs WHERE type='node' AND status='running' AND lease_expires<=?`, [now]) as any[];
+      // gh-121: also check for claims held by nodes that have gone silent > grace period.
+      // These can be released early even if the lease hasn't expired yet.
+      const settings = resolvePlatformSettings(undefined, loadPolicy());
+      const graceMs = settings.claim_grace_after_node_loss_s * 1000;
+      const silenceThresholdMs = settings.node_grace_s * 1000;
+      const silenceCutoff = new Date(Date.now() - silenceThresholdMs).toISOString();
+      const earlyExpired = s.nodeQuery(
+        `SELECT j.* FROM jobs j
+         JOIN nodes n ON n.id=j.target_node_id
+         WHERE j.type='node' AND j.status='running' AND j.lease_expires>?
+         AND (n.last_seen_at IS NULL OR n.last_seen_at<=?)`,
+        [now, silenceCutoff]
+      ) as any[];
+
+      const allExpired = [...expired, ...earlyExpired];
       // Opt-in requeue for retryable kinds; outcome_unknown stays deliberate by default.
       const retry = getDispatcherPolicy().node_retry;
       const retried: string[] = [];
       const graced: string[] = [];
-      for (const job of expired) {
+      for (const job of allExpired) {
         // A runner still heartbeating this job as active is alive — its renew
         // was blocked, not lost. Extend and let it recover (gh-192).
         if (s.nodeJobLiveClaimed(s, job)) {
@@ -1072,6 +1087,21 @@ export class SqliteStore implements IStore {
     if (body.active_job_ids !== undefined || body.active_job_id !== undefined) {
       const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : []);
       this.nodeQuery("UPDATE nodes SET active_job_ids=? WHERE id=?", [JSON.stringify(claimed.slice(0, 32)), principal.node_id]);
+      // gh-121: heartbeat renews leases for all named claims implicitly.
+      // A heartbeating node's proof-of-life keeps its jobs alive without separate renew calls.
+      const leaseExpires = nodeExpiry(NODE_LEASE_SECONDS);
+      for (const jobId of claimed) {
+        const job = (this.nodeQuery(
+          "SELECT * FROM jobs WHERE id=? AND type='node' AND status='running' AND target_node_id=? AND session_id=?",
+          [jobId, principal.node_id, sessionId]
+        ))[0];
+        if (job && job.lease_expires) {
+          this.nodeQuery(
+            "UPDATE jobs SET lease_expires=? WHERE id=?",
+            [leaseExpires, jobId]
+          );
+        }
+      }
     }
     // Liveness doubles as attestation freshness: nodes re-PUT capabilities
     // only when the inventory changes, so a quiet node's observed_at ages past
@@ -1085,7 +1115,10 @@ export class SqliteStore implements IStore {
       );
     this.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
     const [row] = this.nodeQuery("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
-    return { node_id: principal.node_id, server_time: now, ...projectNode(row) };
+    // gh-121: include effective platform settings in heartbeat response
+    const nodeSettingsJson = row?.settings_json;
+    const settings = resolvePlatformSettings(nodeSettingsJson, loadPolicy());
+    return { node_id: principal.node_id, server_time: now, settings, ...projectNode(row) };
   }
 
   putNodeCapabilities(token: string, sessionId: string, version: number, inventory: unknown) {
