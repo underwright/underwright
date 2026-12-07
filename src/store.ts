@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
+import { isSeatState, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
@@ -82,6 +83,66 @@ export class SqliteStore implements IStore {
 
   private nodeAudit(id: string, action: string, actor = 'node-protocol', data: unknown = {}) {
     this.log('node', id, action, actor, data);
+  }
+
+  /** gh-487: upsert one seat's observed state; a real transition logs the
+   *  matching seat.* outbox event exactly once — steady-state writes emit
+   *  nothing, and a first sighting establishes the baseline silently. */
+  recordSeatState(input: SeatStateInput): SeatStateResult {
+    const account = input.account ?? "";
+    const node = input.node ?? "";
+    const now = new Date().toISOString();
+    const observedAt = input.observed_at ?? now;
+    const prior = (
+      this.nodeQuery(
+        "SELECT state FROM seat_states WHERE provider=? AND account_key=? AND seat=? AND node=?",
+        [input.provider, account, input.seat, node],
+      ) as { state: string }[]
+    )[0]?.state ?? null;
+    this.nodeQuery(
+      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at) VALUES (?,?,?,?,?,?,?,?)
+       ON CONFLICT(provider,account_key,seat,node) DO UPDATE SET state=excluded.state,
+         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at`,
+      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now],
+    );
+    const action = seatTransitionAction(prior, input.state);
+    if (action) {
+      this.log("seat", `${input.provider}:${account}:${input.seat}:${node}`, action, input.actor ?? "metewright-ship", {
+        provider: input.provider, account: input.account ?? null, seat: input.seat, node: input.node ?? null,
+        from_state: prior, to_state: input.state, observed_at: observedAt, detail: input.detail ?? null,
+      });
+    }
+    return { prior, state: input.state, event: action ? `seat.${action}` : null };
+  }
+
+  /** gh-487: accept one metewright.observation-batch.v1 payload. Dedups by
+   *  idempotency_key so a retried ship lands each observation once; seat_state
+   *  signals flow through recordSeatState for transition events. */
+  ingestObservations(batch: { node?: string | null; observations?: any[]; actor?: string }): {
+    accepted: number; duplicates: number; seat_events: number;
+  } {
+    let accepted = 0, duplicates = 0, seat_events = 0;
+    for (const obs of batch.observations ?? []) {
+      const key = obs?.idempotency_key;
+      if (typeof key === "string" && key) {
+        const seen = this.nodeQuery("SELECT 1 AS x FROM observation_keys WHERE idempotency_key=?", [key]).length > 0;
+        if (seen) { duplicates++; continue; }
+        this.nodeQuery("INSERT INTO observation_keys(idempotency_key, received_at) VALUES (?,?)", [key, new Date().toISOString()]);
+      }
+      accepted++;
+      if (obs?.signal?.type !== "seat_state") continue;
+      const state = obs?.signal?.facts?.state;
+      if (!isSeatState(state)) continue;
+      const identity = obs?.identity ?? {};
+      const result = this.recordSeatState({
+        provider: identity.provider, account: identity.account ?? null, seat: identity.seat,
+        node: identity?.observer?.node ?? batch.node ?? null,
+        state, observed_at: obs.observed_at, detail: obs?.signal?.facts?.reason ?? null,
+        actor: batch.actor ?? "metewright-ship",
+      });
+      if (result.event) seat_events++;
+    }
+    return { accepted, duplicates, seat_events };
   }
 
   /** Write (or refresh) one provider_quota exhaustion row. */
