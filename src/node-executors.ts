@@ -6,9 +6,9 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
@@ -170,12 +170,20 @@ const git = (cwd: string, args: string[]) =>
   execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
 /** Append entries to <gitdir>/info/exclude so worker-injected config files can
- *  never be staged by an agent's `git add -A` (they carry the scoped token). */
+ *  never be staged by an agent's `git add -A` (they carry the scoped token).
+ *  `--git-path` resolves the shared file for linked worktrees — the per-worktree
+ *  gitdir is NOT consulted by git for info/exclude. */
 const exclude = (cwd: string, ...lines: string[]) => {
   try {
-    const dir = join(resolve(cwd, git(cwd, ['rev-parse', '--git-dir'])), 'info');
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, 'exclude'), lines.join('\n') + '\n');
+    const file = resolve(cwd, git(cwd, ['rev-parse', '--git-path', 'info/exclude']));
+    let current = '';
+    try { current = readFileSync(file, 'utf8'); } catch { /* not created yet */ }
+    const present = new Set(current.split('\n').map((l) => l.trim()));
+    const missing = lines.filter((l) => !present.has(l.trim()));
+    if (missing.length === 0) return;
+    mkdirSync(dirname(file), { recursive: true });
+    const sep = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
+    appendFileSync(file, sep + missing.join('\n') + '\n');
   } catch { /* non-repo or odd gitdir — nothing to exclude */ }
 };
 

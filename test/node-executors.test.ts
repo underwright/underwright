@@ -279,9 +279,9 @@ describe('prepareLaunchDir', () => {
     expect(existsSync(join(r.cwd, '.mcp.json'))).toBe(true);
     const mcp = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
     expect(mcp.mcpServers.underwright.url).toBe('http://x/worker/mcp');
-    // worktree gitdir excludes the secret-bearing config files
-    const gd = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-dir'], { encoding: 'utf8' }).trim();
-    const excl = (await import('node:fs')).readFileSync(join(resolve(r.cwd, gd), 'info', 'exclude'), 'utf8');
+    // shared gitdir excludes the secret-bearing config files
+    const exclPath = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-path', 'info/exclude'], { encoding: 'utf8' }).trim();
+    const excl = (await import('node:fs')).readFileSync(resolve(r.cwd, exclPath), 'utf8');
     expect(excl).toContain('.mcp.json');
     // perplexity loads workspace MCP servers from .perplexity/settings.json
     const pplx = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8'));
