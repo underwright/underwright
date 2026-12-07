@@ -287,5 +287,10 @@ describe('prepareLaunchDir', () => {
     const gd = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-dir'], { encoding: 'utf8' }).trim();
     const excl = (await import('node:fs')).readFileSync(join(resolve(r.cwd, gd), 'info', 'exclude'), 'utf8');
     expect(excl).toContain('.mcp.json');
+    // perplexity loads workspace MCP servers from .perplexity/settings.json
+    const pplx = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8'));
+    expect(pplx.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(pplx.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    expect(excl).toContain('.perplexity/');
   });
 });

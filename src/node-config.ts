@@ -21,6 +21,7 @@ const HARNESS_BINARIES: Record<string, string[]> = {
   opencode: ["opencode"],
   pi: ["pi"],
   muse: ["muse"],
+  "perplexity-agent": ["perplexity"],
 };
 
 /** Args that put each native CLI in unattended single-prompt mode (prompt is
@@ -32,6 +33,8 @@ const HARNESS_BINARIES: Record<string, string[]> = {
  *  - cursor (`agent`): `-p` without `--force` proposes edits but never applies them.
  *  - copilot: `-p` without `--allow-all-tools` refuses tool calls.
  *  - grok: `--single` runs tools without confirmation; no extra flag.
+ *  - perplexity-agent (Gemini-CLI-derived `perplexity` binary): `-p` is print mode; `--yolo`
+ *    (alias for `--approval-mode yolo`) auto-approves every tool call.
  *  - devin: fleet worktrees are not interactively trusted; the probe ships its
  *    documented non-interactive trust/permission flags and smoke proves it.
  *  - muse (1.4.x): `exec` runs headless; --trust-workspace is required or the
@@ -48,6 +51,7 @@ export const NATIVE_ARGS: Record<string, string[]> = {
   copilot: ["-p", "--allow-all-tools"],
   devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
   muse: ["exec", "--trust-workspace", "--disable-approval", "--user-input-auto-resolve", "--disable-reminders"],
+  "perplexity-agent": ["-p", "--yolo"],
 };
 
 /** Per native harness: does this argv let the CLI use tools unattended? */
@@ -74,6 +78,11 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
     // workspace, but also drops the sandbox — not the fleet default).
     ok: (a) => a.includes("--yolo") || (a.includes("--trust-workspace") && a.includes("--disable-approval")),
     hint: "exec --trust-workspace --disable-approval",
+  },
+  "perplexity-agent": {
+    ok: (a) => a.includes("--yolo") || a.includes("-y") || a.includes("--approval-mode=yolo")
+      || a.some((x, i) => x === "--approval-mode" && a[i + 1] === "yolo"),
+    hint: "--yolo",
   },
 };
 

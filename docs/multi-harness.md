@@ -2,7 +2,7 @@
 
 One board, many harnesses. Underwright's store is a single SQLite file
 opened by one server process. Claude Code, Cursor, Cline, OpenCode, Codex,
-Kimi Code, Grok, Command Code (`cmdc`), and agy all talk to that process.
+Kimi Code, Grok, Command Code (`cmdc`), Perplexity (`perplexity-agent`), and agy all talk to that process.
 They do not each open the database.
 
 The shared server for this workspace is already running:
@@ -419,6 +419,8 @@ cmdc -p --yolo "You are cmdc@winbox. Read AGENTS.md and follow it. Work the boar
 agy --print "You are agy@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
 
 muse exec --trust-workspace --disable-approval --user-input-auto-resolve --disable-reminders -- "You are muse@metewright-wsl2. Read AGENTS.md and follow it. Work the board until idle."
+
+perplexity -p --yolo "You are perplexity-agent@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
 ```
 
 `claude -p` is Claude Code's non-interactive print mode.
@@ -467,6 +469,7 @@ which may override these defaults):
 | codex | yes | yes |
 | claude-sdk | yes | yes |
 | cmdc | pending the new support landing | yes (`cmdc -p --yolo`) |
+| perplexity-agent | not yet | yes (`perplexity -p --yolo`) |
 | grok, agy, kimi, cline, opencode, cursor, muse | not yet | yes |
 
 When omnigent drives the job, the runner captures the session it prints
