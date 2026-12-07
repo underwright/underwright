@@ -10,6 +10,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { IStore } from "./istore.js";
 import { getGithubLabelRule, labelsToTaskFields, loadPolicy } from "./policy.js";
+import { githubPrimaryRepo, githubTaskId } from "./github-ids.js";
 
 export const WEBHOOK_PATH = "/github/webhook";
 export const WEBHOOK_SECRET_ENV = "UNDERWRIGHT_GITHUB_WEBHOOK_SECRET";
@@ -216,7 +217,8 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
   if (!existing) {
     if (closed) return [{ action: "skipped", reason: "closed issue has no task" }];
     const created = await store.createTask({
-      id: `gh-${number}`,
+      // gh-321: non-primary repos get namespaced ids, same as syncIssues.
+      id: repo ? githubTaskId(repo, number, await githubPrimaryRepo(store, repo, loadPolicy())) : `gh-${number}`,
       title: issueTitle(number, issue.title),
       description: typeof issue.body === "string" ? issue.body : "",
       spec_ref: issueUrl(payload, issue) || undefined,
@@ -355,7 +357,10 @@ async function taskForIssue(store: IStore, issue: any, payload: any): Promise<an
   }
   const number = asNumber(issue.number);
   if (number == null) return null;
-  const byId = await store.getTask(`gh-${number}`);
+  const repo = typeof payload?.repository?.full_name === "string" ? payload.repository.full_name : null;
+  // gh-321: look up the namespaced id for non-primary repos — a bare gh-N
+  // belongs to the primary repo and must not be hit by a foreign issue.
+  const byId = await store.getTask(repo ? githubTaskId(repo, number, await githubPrimaryRepo(store, repo, loadPolicy())) : `gh-${number}`);
   if (byId) return byId;
   const hint: LinkHint = {
     kind: "issue",

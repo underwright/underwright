@@ -143,6 +143,7 @@ export interface IStore {
   setTaskStatus(id: string, status: TaskStatus, actor: string): Awaitable<any>;
   linkTask(id: string, spec_ref: string): Awaitable<any>;
   listTasks(status?: TaskStatus): Awaitable<any[]>;
+  renameTask(oldId: string, newId: string, actor: string): Awaitable<any>;
   /** Cheap id-only listing for sweeps — skips the per-task dependency joins. */
   listTaskIds(status: TaskStatus): Awaitable<string[]>;
   /** gh-286: move evidence-less in_review tasks to 'blocked'. */
