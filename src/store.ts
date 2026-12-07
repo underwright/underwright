@@ -1610,6 +1610,40 @@ export class SqliteStore implements IStore {
     return { id, spec_ref };
   }
 
+  /** gh-321: re-key a task, preserving history — clone the row under the new
+   *  id, reparent every task-scoped table, then drop the old key. Multi-repo
+   *  sync uses this to free a collided gh-N back to the primary repo. */
+  renameTask(oldId: string, newId: string, actor: string): any {
+    if (oldId === newId) return { error: 'same task id' };
+    return this.db.transaction(() => {
+      if (!this.db.prepare('SELECT id FROM tasks WHERE id=?').get(oldId)) return { error: `task ${oldId} not found` };
+      if (this.db.prepare('SELECT id FROM tasks WHERE id=?').get(newId)) return { error: `task ${newId} already exists` };
+      this.db.prepare(`INSERT INTO tasks (id,title,description,spec_ref,ac_ids,type,severity,estimate,cluster,review_of,review_kind,status,priority,ownership,created_by,created_at,updated_at)
+        SELECT ?,title,description,spec_ref,ac_ids,type,severity,estimate,cluster,review_of,review_kind,status,priority,ownership,created_by,created_at,updated_at FROM tasks WHERE id=?`).run(newId, oldId);
+      for (const sql of [
+        'UPDATE task_ledger SET task_id=? WHERE task_id=?',
+        'UPDATE task_dependencies SET task_id=? WHERE task_id=?',
+        'UPDATE task_dependencies SET blocker_id=? WHERE blocker_id=?',
+        'UPDATE jobs SET task_id=? WHERE task_id=?',
+        'UPDATE claims SET task_id=? WHERE task_id=?',
+        'UPDATE artifacts SET task_id=? WHERE task_id=?',
+        'UPDATE evidence SET task_id=? WHERE task_id=?',
+        'UPDATE locks SET task_id=? WHERE task_id=?',
+        'UPDATE locks SET resource=? WHERE resource=?',
+        'UPDATE messages SET task_id=? WHERE task_id=?',
+        'UPDATE watches SET task_id=? WHERE task_id=?',
+        'UPDATE node_workers SET task_id=? WHERE task_id=?',
+        'UPDATE outbox_events SET task_id=? WHERE task_id=?',
+        'UPDATE tasks SET review_of=? WHERE review_of=?',
+        "UPDATE events SET entity_id=? WHERE entity_type='task' AND entity_id=?",
+      ]) this.db.prepare(sql).run(newId, oldId);
+      this.db.prepare('DELETE FROM tasks WHERE id=?').run(oldId);
+      this.log('task', newId, 'renamed', actor, { from: oldId });
+      return { id: newId, from: oldId };
+    }).immediate();
+  }
+
+
   /** gh-286 reconciliation: in_review tasks without completion evidence (or
    *  blocked after it) are fossils — move them to 'blocked'. Unclaimed only:
    *  a live claim means someone is working it. Idempotent; runs each sweep. */
