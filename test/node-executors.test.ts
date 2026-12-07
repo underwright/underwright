@@ -119,6 +119,43 @@ describe('node executors', () => {
     expect(crashed.status).toBe('failed');
     expect(crashed.metadata).toMatchObject({ outcome_reason: 'exit_nonzero', exit_code: 3 });
   });
+  it('skips tracked worker MCP config paths instead of failing the job (gh-493)', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, '.mcp.json'), '{ "mcpServers": { "mine": {} } }\n');
+    execFileSync('git', ['-C', ws, 'add', '.mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked mcp']);
+    const t: NodeTask = { id: 'job-tracked', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-1', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'c'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.');
+    // job proceeds; tracked file untouched; untracked siblings still written
+    expect(readFileSync(join(r.cwd, '.mcp.json'), 'utf8')).toBe('{ "mcpServers": { "mine": {} } }\n');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.cursor', 'mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8')).mcpServers.underwright.headers.Authorization).toContain('uw_worker_');
+    const excl = readFileSync(execFileSync('git', ['-C', ws, 'rev-parse', '--git-path', 'info/exclude'], { encoding: 'utf8' }).trim(), 'utf8');
+    expect(excl).toContain('.cursor/');
+  });
+
+  it('still writes .mcp.json when only other config paths are tracked', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    mkdirSync(join(ws, '.cursor'), { recursive: true });
+    writeFileSync(join(ws, '.cursor', 'mcp.json'), '{}\n');
+    execFileSync('git', ['-C', ws, 'add', '.cursor/mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked cursor']);
+    const t: NodeTask = { id: 'job-t2', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-2', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'd'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.');
+    expect(readFileSync(join(r.cwd, '.cursor', 'mcp.json'), 'utf8')).toBe('{}\n');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
+  });
+
   it('runOnce drives a stub transport', async () => {
     const { reg } = setup();
     const finished: any[] = [];

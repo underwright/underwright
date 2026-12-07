@@ -179,22 +179,42 @@ const exclude = (cwd: string, ...lines: string[]) => {
   } catch { /* non-repo or odd gitdir — nothing to exclude */ }
 };
 
+/** Project-level MCP client configs the worker token may be written into. */
+const WORKER_CONFIG_PATHS = ['.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json', '.perplexity/settings.json'] as const;
+
+const isTracked = (cwd: string, path: string): boolean => {
+  try { git(cwd, ['ls-files', '--error-unmatch', '--', path]); return true; }
+  catch { return false; }
+};
+
 /** Project-level MCP client configs for the scoped worker credential. The
  *  token is task+lease-scoped and dies with the job; files are git-excluded so
- *  they cannot leak into a commit. */
+ *  they cannot leak into a commit. A tracked path is skipped rather than
+ *  overwritten — the repo's own config stays intact, the token never enters a
+ *  versioned file, and the worker still gets the endpoint + token via the
+ *  UNDERWRIGHT_MCP_URL / UNDERWRIGHT_TOKEN env vars (gh-493). */
 function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
   const url = worker?.UNDERWRIGHT_MCP_URL, token = worker?.UNDERWRIGHT_TOKEN;
   if (!url || !token) return;
+  const tracked = new Set(WORKER_CONFIG_PATHS.filter(p => isTracked(dir, p)));
   const servers = { mcpServers: { underwright: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } };
-  writeFileSync(join(dir, '.mcp.json'), JSON.stringify(servers, null, 2));
-  mkdirSync(join(dir, '.claude'), { recursive: true });
-  writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ enabledMcpjsonServers: ['underwright'] }, null, 2));
-  mkdirSync(join(dir, '.cursor'), { recursive: true });
-  writeFileSync(join(dir, '.cursor', 'mcp.json'), JSON.stringify(servers, null, 2));
+  if (!tracked.has('.mcp.json')) {
+    writeFileSync(join(dir, '.mcp.json'), JSON.stringify(servers, null, 2));
+  }
+  if (!tracked.has('.claude/settings.local.json')) {
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ enabledMcpjsonServers: ['underwright'] }, null, 2));
+  }
+  if (!tracked.has('.cursor/mcp.json')) {
+    mkdirSync(join(dir, '.cursor'), { recursive: true });
+    writeFileSync(join(dir, '.cursor', 'mcp.json'), JSON.stringify(servers, null, 2));
+  }
   // Perplexity reads workspace MCP servers from .perplexity/settings.json; its
   // folder-trust gate is off by default, so the file loads unattended.
-  mkdirSync(join(dir, '.perplexity'), { recursive: true });
-  writeFileSync(join(dir, '.perplexity', 'settings.json'), JSON.stringify({ mcpServers: { underwright: { url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2));
+  if (!tracked.has('.perplexity/settings.json')) {
+    mkdirSync(join(dir, '.perplexity'), { recursive: true });
+    writeFileSync(join(dir, '.perplexity', 'settings.json'), JSON.stringify({ mcpServers: { underwright: { url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2));
+  }
   exclude(dir, '.mcp.json', '.claude/', '.cursor/', '.perplexity/');
 }
 
