@@ -251,5 +251,102 @@ describe('prepareLaunchDir', () => {
     expect(pplx.mcpServers.underwright.url).toBe('http://x/worker/mcp');
     expect(pplx.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
     expect(excl).toContain('.perplexity/');
+    // git must actually ignore the token-bearing configs in this worktree
+    const ignored = execFileSync('git', ['-C', r.cwd, 'check-ignore', '.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json'], { encoding: 'utf8' });
+    expect(ignored).toContain('.mcp.json');
+    expect(ignored).toContain('.claude/settings.local.json');
+    expect(ignored).toContain('.cursor/mcp.json');
+  });
+
+  it('refuses to overwrite a tracked worker MCP config with the scoped token', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { writeFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, '.mcp.json'), '{}\n');
+    execFileSync('git', ['-C', ws, 'add', '.mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked mcp']);
+    const t: NodeTask = { id: 'job-tracked', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-1', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'c'.repeat(64) } };
+    expect(() => prepareLaunchDir(ws, t, '.')).toThrow(/tracked/);
+  });
+
+  it('rejects a job whose branch changes contain a scoped credential, without echoing it', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { writeFileSync } = await import('node:fs');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, 'notes.txt'), 'clean\n');
+    execFileSync('git', ['-C', ws, 'add', 'notes.txt']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init']);
+    const secret = 'uw_worker_' + 'd'.repeat(64);
+    const leak = `require('node:fs').writeFileSync('notes.txt', ${JSON.stringify(secret)})`;
+    const { cfg, policy } = setup({ harnesses: { leaky: { executable: process.execPath, args: ['-e', leak] } } });
+    cfg.workspaces = { w1: ws };
+    const r = await createExecutorRegistry(policy, cfg).execute(task('launch-agent', { workspace_id: 'w1', harness: 'leaky', prompt: 'go' }));
+    expect(r.status).toBe('failed');
+    expect(r.result).toMatch(/credential pattern detected/);
+    expect(r.result).toContain('notes.txt');
+    expect(r.result).not.toContain(secret);
+  });
+
+  it('detects a token in an earlier job commit even when a later commit removes it', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { writeFileSync } = await import('node:fs');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, 'notes.txt'), 'clean\n');
+    execFileSync('git', ['-C', ws, 'add', 'notes.txt']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init']);
+    // Commit the job's own worker token, then revert it: the final tree is clean
+    // but the branch history still ships the secret.
+    const script = `
+      const cp = require('node:child_process');
+      const fs = require('node:fs');
+      const git = (...a) => cp.execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...a]);
+      fs.writeFileSync('notes.txt', process.env.UNDERWRIGHT_TOKEN);
+      git('commit', '-qam', 'leak');
+      fs.writeFileSync('notes.txt', 'clean\\n');
+      git('commit', '-qam', 'revert');
+    `;
+    const { cfg, policy } = setup({ harnesses: { leaky: { executable: process.execPath, args: ['-e', script] } } });
+    cfg.workspaces = { w1: ws };
+    const token = 'uw_worker_' + 'e'.repeat(64);
+    const t: NodeTask = { id: 'job-history', type: 'launch-agent',
+      params: { workspace_id: 'w1', harness: 'leaky', prompt: 'go' },
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-2', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: token } };
+    const r = await createExecutorRegistry(policy, cfg).execute(t);
+    expect(r.status).toBe('failed');
+    expect(r.result).toMatch(/credential pattern detected/);
+    expect(r.result).not.toContain(token);
+  });
+
+  it('scans a token introduced only by a merge conflict resolution', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { writeFileSync } = await import('node:fs');
+    const { scanWorktree } = await import('../src/node-executors.js');
+    const ws = tmp();
+    const g = (...a: string[]) => execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8' });
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, 'a.txt'), 'base\n');
+    g('add', 'a.txt'); g('commit', '-qm', 'base');
+    const base = g('rev-parse', 'HEAD').trim();
+    g('checkout', '-qb', 'side');
+    writeFileSync(join(ws, 'a.txt'), 'side\n'); g('commit', '-qam', 'side');
+    g('checkout', '-q', '-');
+    writeFileSync(join(ws, 'a.txt'), 'main\n'); g('commit', '-qam', 'main');
+    try { g('merge', 'side'); } catch { /* expected conflict */ }
+    // The token exists in neither parent — only the merge resolution.
+    writeFileSync(join(ws, 'a.txt'), 'uw_worker_' + 'f'.repeat(64) + '\n');
+    g('add', 'a.txt'); g('commit', '-qm', 'merge');
+    // A later commit removes it, so only the merge snapshot carries it.
+    writeFileSync(join(ws, 'a.txt'), 'clean\n'); g('commit', '-qam', 'revert');
+    const hits = scanWorktree(ws, base);
+    expect(hits.some((h) => h.path === 'a.txt' && h.kind === 'worker')).toBe(true);
+    // Neither parent of the merge contains the token.
+    expect(g('show', 'HEAD~1^1:a.txt')).not.toContain('uw_worker_');
+    expect(g('show', 'HEAD~1^2:a.txt')).not.toContain('uw_worker_');
+>>>>>>> origin/feat/ha-leader-proxy
   });
 });

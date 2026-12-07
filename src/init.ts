@@ -142,7 +142,7 @@ export const DEFAULT_POLICY = {
   },
 };
 
-export const GITIGNORE_ENTRIES = ["underwright.db*"];
+export const GITIGNORE_ENTRIES = ["underwright.db*", ".mcp.json", ".mcp.json.bak-*", ".claude/settings.local.json", ".cursor/mcp.json"];
 
 export interface McpConfig {
   mcpServers: Record<string, Record<string, unknown>>;

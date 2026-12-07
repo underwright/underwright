@@ -17,7 +17,9 @@ import {
 import { runNode } from "./node-run.js";
 import { hostname } from "node:os";
 import { executeLeasedJob } from "./runner.js";
-import { openStore, serve, serveHttp } from "./server.js";
+import { openStore, serve, serveHttp, serveHa } from "./server.js";
+import { migrateHa } from "./ha.js";
+import { startProxy } from "./proxy.js";
 import { formatInitResult, initWorkspace } from "./init.js";
 import {
   syncIssues,
@@ -36,6 +38,13 @@ const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
 const flag = (name: string) => {
   const i = args.indexOf(`--${name}`);
   return i === -1 ? undefined : args[i + 1];
+};
+
+/** Every occurrence of `--name value` — for repeatable flags like --url. */
+const flagAll = (name: string) => {
+  const out: string[] = [];
+  args.forEach((a, i) => { if (a === `--${name}` && args[i + 1] !== undefined) out.push(args[i + 1]); });
+  return out;
 };
 
 switch (cmd) {
@@ -72,10 +81,81 @@ switch (cmd) {
     const httpIdx = args.indexOf("--http");
     if (httpIdx !== -1) {
       const [host, port] = (args[httpIdx + 1] ?? "127.0.0.1:8741").split(":");
-      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs } });
+      const deps = { githubSync: { issues: syncIssues, prs: syncPRs } };
+      // gh-266: HA mode — fenced active/passive over the shared Postgres
+      // store. Enabled by UNDERWRIGHT_HA_DOMAIN + UNDERWRIGHT_HA_INSTANCE
+      // (or the matching --ha-* flags).
+      const haDomain = flag("ha-domain") ?? process.env.UNDERWRIGHT_HA_DOMAIN;
+      const haInstance = flag("ha-instance") ?? process.env.UNDERWRIGHT_HA_INSTANCE;
+      if (haDomain || haInstance) {
+        if (!haDomain || !haInstance) throw new Error("HA mode requires both --ha-domain and --ha-instance");
+        const adminUrl = process.env.DATABASE_URL;
+        if (!adminUrl) throw new Error("HA mode requires DATABASE_URL (admin Postgres URL)");
+        const rolePassword = process.env.UNDERWRIGHT_HA_PASSWORD;
+        if (!rolePassword) throw new Error("HA mode requires UNDERWRIGHT_HA_PASSWORD (shared member role password)");
+        const http = await serveHa({
+          domainId: haDomain, instanceId: haInstance, adminUrl, rolePassword,
+          host, port: Number(port), token: process.env.UNDERWRIGHT_TOKEN, deps,
+          advertiseUrl: flag("ha-advertise") ?? process.env.UNDERWRIGHT_HA_ADVERTISE_URL,
+          ttlMs: Number(flag("ha-ttl-ms") ?? process.env.UNDERWRIGHT_HA_TTL_MS) || undefined,
+          heartbeatMs: Number(flag("ha-heartbeat-ms") ?? process.env.UNDERWRIGHT_HA_HEARTBEAT_MS) || undefined,
+        });
+        // Close the listener on SIGTERM so onClose → controller.stop() →
+        // release() fences this instance immediately, without waiting a TTL.
+        // Node polls hold 25 s; server.close() alone would stall past the unit's
+        // TimeoutStopSec and get SIGKILLed before the release runs.
+        const shutdown = () => { http.close(); http.closeAllConnections(); };
+        process.once("SIGTERM", shutdown);
+        process.once("SIGINT", shutdown);
+      } else {
+        await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, deps);
+      }
     } else {
       await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs } });
     }
+    break;
+  }
+
+  case "proxy": {
+    // underwright proxy --listen 0.0.0.0:8740 \
+    //   --upstream alandennis=http://100.100.250.70:8741 --upstream yoga=http://127.0.0.1:8741
+    const listen = flag("listen") ?? "127.0.0.1:8740";
+    const upstreams = flagAll("upstream").map(pair => {
+      const at = pair.indexOf("=");
+      if (at <= 0) { console.error(`bad --upstream entry: ${pair} (want id=URL)`); process.exit(1); }
+      return { id: pair.slice(0, at), url: pair.slice(at + 1) };
+    });
+    if (!upstreams.length) { console.error("proxy requires at least one --upstream id=URL"); process.exit(1); }
+    const proxy = startProxy({ listen, upstreams });
+    await proxy.listen();
+    const shutdown = () => { void proxy.close().then(() => process.exit(0)); };
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
+    break;
+  }
+
+  case "ha": {
+    // underwright ha init --domain D --instances a,b [--urls a=http://h1:8741,b=http://h2:8741]
+    // DATABASE_URL = admin connection; UNDERWRIGHT_HA_PASSWORD = member role password.
+    if (args[0] !== "init") {
+      console.error("usage: underwright ha init --domain D --instances a,b [--urls id=ORIGIN,...]");
+      process.exit(1);
+    }
+    const adminUrl = process.env.DATABASE_URL;
+    if (!adminUrl) { console.error("ha init requires DATABASE_URL (admin Postgres URL)"); process.exit(1); }
+    const rolePassword = process.env.UNDERWRIGHT_HA_PASSWORD;
+    if (!rolePassword) { console.error("ha init requires UNDERWRIGHT_HA_PASSWORD (shared member role password)"); process.exit(1); }
+    const domainId = flag("domain");
+    const instanceIds = (flag("instances") ?? "").split(",").map(s => s.trim()).filter(Boolean);
+    if (!domainId || !instanceIds.length) { console.error("ha init requires --domain D --instances a,b"); process.exit(1); }
+    const advertiseUrls: Record<string, string> = {};
+    for (const pair of (flag("urls") ?? "").split(",").filter(Boolean)) {
+      const [id, ...rest] = pair.split("=");
+      if (!id || !rest.length) { console.error(`bad --urls entry: ${pair}`); process.exit(1); }
+      advertiseUrls[id] = rest.join("=");
+    }
+    await migrateHa(adminUrl!, { domainId: domainId!, instanceIds, rolePassword: rolePassword!, advertiseUrls });
+    console.log(`ha init ok: domain=${domainId} members=${instanceIds.join(",")}`);
     break;
   }
 
@@ -83,7 +163,9 @@ switch (cmd) {
     try {
       const nodeDir = flag("dir") ?? process.env.UNDERWRIGHT_NODE_DIR;
       if (args[0] === "enroll") {
-        await enrollNode(flag("url") ?? "", flag("name") ?? hostname(), args.includes("--allow-insecure"), nodeDir);
+        // Repeatable --url: first is primary, the rest are HA failover origins.
+        const urls = flagAll("url");
+        await enrollNode(urls.length ? urls : "", flag("name") ?? hostname(), args.includes("--allow-insecure"), nodeDir);
       } else if (args[0] === "status") console.log(JSON.stringify(nodeStatus(nodeDir), null, 2));
       else if (args[0] === "run") {
         const shutdown = new AbortController();
@@ -224,14 +306,14 @@ switch (cmd) {
   }
 
   case "service": {
-    // underwright service install [serve|node|run|runner] [--http H:P] [--config FILE]
-    //   [--url URL] [--host NAME] [--agent-id ID]
-    //   [--name N] [--system] [--run-as USER] [--env-file PATH] [--no-start]
+    // underwright service install [serve|node|run|runner|proxy] [--http H:P] [--config FILE]
+    //   [--url URL] [--host NAME] [--agent-id ID] [--listen H:P] [--upstream id=URL]...
+    //   [--name N] [--system] [--run-as USER] [--environment-file PATH] [--no-start]
     // underwright service status|uninstall|print [target] [--name N] [--system]
     const sub = args[0];
     const target = (args[1] && !args[1].startsWith("--") ? args[1] : "serve") as ServiceTarget;
-    if (!["install", "uninstall", "status", "print"].includes(sub ?? "") || !["serve", "node", "run", "runner"].includes(target)) {
-      console.error("usage: underwright service install [serve|node|run|runner] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--name N] [--system] [--run-as USER] [--env-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner] [--name N] [--system]");
+    if (!["install", "uninstall", "status", "print"].includes(sub ?? "") || !["serve", "node", "run", "runner", "proxy"].includes(target)) {
+      console.error("usage: underwright service install [serve|node|run|runner|proxy] [--http H:P] [--config FILE] [--url URL] [--host NAME] [--agent-id ID] [--listen H:P] [--upstream id=URL]... [--name N] [--system] [--run-as USER] [--environment-file PATH] [--entrypoint CLI_JS] [--no-start]\n       underwright service status|uninstall|print [serve|node|run|runner|proxy] [--name N] [--system]");
       process.exit(1);
     }
     const report = (r: ServiceResult) => {
@@ -246,20 +328,31 @@ switch (cmd) {
       else {
         const config = flag("config");
         const entrypoint = flag("entrypoint");
+        // Node itself parses --env-file (and --env-file=...) even after the
+        // script path, so the CLI flag cannot use that name.
+        const envFile = flag("environment-file") ?? flag("env-file");
         if (target === "node" && config && !existsSync(config)) throw new Error(`node config not found: ${config}`);
         if (entrypoint && !existsSync(entrypoint)) throw new Error(`entrypoint not found: ${entrypoint}`);
         const opts: ServiceOptions = {
           ...base,
           http: flag("http"),
+          listen: flag("listen"),
+          upstreams: flagAll("upstream").map(pair => {
+            const eq = pair.indexOf("=");
+            if (eq <= 0) throw new Error(`bad --upstream entry "${pair}" (want id=URL)`);
+            return { id: pair.slice(0, eq), url: pair.slice(eq + 1) };
+          }),
           config: config ? resolve(config) : undefined,
           url: flag("url"),
           host: flag("host"),
           agentId: flag("agent-id"),
           runAs: flag("run-as"),
-          envFile: flag("env-file"),
+          envFile,
           entrypoint,
           start: !args.includes("--no-start"),
-          environment: target === "node" || target === "runner" ? undefined : { UNDERWRIGHT_DB: resolve(dbPath) },
+          // An explicit env file owns the whole environment; the default
+          // SQLite path would otherwise lurk beside DATABASE_URL.
+          environment: target === "node" || target === "runner" || target === "proxy" || envFile ? undefined : { UNDERWRIGHT_DB: resolve(dbPath) },
         };
         if (sub === "print") process.stdout.write(renderUnit(opts));
         else report(installService(opts));
@@ -430,16 +523,23 @@ Usage:
                                  [--remote http://host:8741] writes the http client variant; [--force] overwrites.
   underwright serve              MCP server over stdio (local agent config).
   underwright serve --http H:P   MCP over HTTP at host:port (/mcp, POST /github/webhook, GET /board) — shared across machines.
+                                 HA mode: --ha-domain D --ha-instance ID [--ha-advertise URL] (or UNDERWRIGHT_HA_*
+                                 env) with DATABASE_URL + UNDERWRIGHT_HA_PASSWORD — see docs/ha.md.
+  underwright ha init            One-time HA bootstrap: --domain D --instances a,b [--urls id=ORIGIN,...].
+  underwright proxy             Stateless leader-aware proxy: --listen H:P --upstream id=URL (repeatable).
+                                 Probes each member's /ha/readiness; forwards to the lease holder, GET /ha/state.
   underwright run                Execute queued jobs locally (including agent jobs).
   underwright node enroll        Enroll this machine with a scoped credential; --url ORIGIN --name NAME [--dir STATE_DIR].
+                                 Repeat --url to seed HA failover origins.
   underwright node status        Show local credential identity/expiry without secrets. --dir selects the state dir.
   underwright node run           Outbound daemon: session, poll, heartbeat and capability inventory. --dir selects the state dir.
                                    (UNDERWRIGHT_NODE_DIR also selects the state dir — one daemon per board per host.)
   underwright node config        Manage node-executors.json: validate|init|set|add|remove|attest [--smoke]|set-auth
                                  [--config FILE] (default ~/.config/underwright/node-executors.json).
   underwright service install    Install a systemd unit for autostart on reboot:
-                                 [serve|node|run|runner] [--http H:P] [--config FILE]
-                                 [--url URL] [--system] [--no-start].
+                                 [serve|node|run|runner|proxy] [--http H:P] [--config FILE]
+                                 [--url URL] [--listen H:P] [--upstream id=URL]...
+                                 [--system] [--no-start].
                                  status/uninstall/print too.
   underwright board              Print the task board.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
