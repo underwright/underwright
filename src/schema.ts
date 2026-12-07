@@ -334,6 +334,24 @@ CREATE TABLE IF NOT EXISTS node_auth_failures (
   last_seen_at TEXT NOT NULL,
   next_retry_at TEXT NOT NULL
 );
+/** gh-487: last-observed subscription-seat state per (provider, account, seat,
+ *  node), fed by Metewright ship batches; transitions emit seat.* outbox events.
+ *  observation_keys dedups shipped batches by metewright idempotency key. */
+CREATE TABLE IF NOT EXISTS seat_states (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  detail TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, account_key, seat, node)
+);
+CREATE TABLE IF NOT EXISTS observation_keys (
+  idempotency_key TEXT PRIMARY KEY,
+  received_at TEXT NOT NULL
+);
 /** Provider-level quota exhaustion observed from job results — keyed by
  *  provider (harness id), not node+harness, because subscription quota is
  *  per-account: claude exhausted on one node is exhausted fleet-wide. */
