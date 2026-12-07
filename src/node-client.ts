@@ -2,7 +2,7 @@ import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFi
 import { homedir, platform, arch } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { nodeCredentialSchema, nodeHash, nodeSecret, type NodeCredential } from './node-protocol.js';
+import { nodeCredentialSchema, nodeHash, nodeSecret, NODE_CREDENTIAL_RENEW_SECONDS, type NodeCredential } from './node-protocol.js';
 import { HaClient } from './ha-client.js';
 
 export const nodeStateDirectory = () => join(homedir(), '.local', 'state', 'underwright', 'node');
@@ -80,5 +80,8 @@ export async function enrollNode(urls: string | string[], name: string, insecure
 }
 export function nodeStatus(dir?: string) {
   const { token: _token, ...status } = readNodeCredential(dir);
-  return { ...status, expired: Date.now() >= Date.parse(status.expires_at) };
+  // gh-470: surface the expiry clock — the daemon auto-rotates inside the
+  // renewal window, but an operator should see it coming.
+  const remaining_ms = Date.parse(status.expires_at) - Date.now();
+  return { ...status, expired: remaining_ms <= 0, expires_in_days: Math.round(remaining_ms / 86400) / 1000, renewal_due: remaining_ms < NODE_CREDENTIAL_RENEW_SECONDS * 1000 };
 }

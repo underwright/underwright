@@ -46,7 +46,7 @@ const MAX_ORIGINS = 8;
 export class HaClient {
   private origins: string[];
   private index = 0;
-  private readonly token?: string;
+  private token?: string;
   private readonly headers: Record<string, string>;
   private readonly impl: typeof fetch;
   private readonly timeoutMs: number;
@@ -67,6 +67,12 @@ export class HaClient {
     this.timeoutMs = opts.timeoutMs ?? 35_000;
     this.maxAttempts = opts.maxAttempts ?? this.origins.length * 2;
     this.onOrigin = opts.onOrigin;
+  }
+
+  /** gh-470: swap the bearer token after a credential rotation without
+   *  rebuilding the client (origins, headers and failover state survive). */
+  setToken(token: string): void {
+    this.token = token;
   }
 
   /** The origin currently being served — for MCP URLs handed to workers. */

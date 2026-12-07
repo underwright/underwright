@@ -209,3 +209,29 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres quota finish: re
     expect(row.outcome_reason).toBe('quota_exhausted');
   } finally { if (nodeId) await store.revokeNode(nodeId, 'test-cleanup'); await store.close(); }
 }, 30000);
+
+// gh-470 parity: credential rotation issues a fresh 30-day token, revokes the
+// old one atomically, and refuses non-approved/expired credentials.
+it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres credential rotation parity', async () => {
+  const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
+  const store = await PgStore.connect(url);
+  let nodeId: string | undefined;
+  try {
+    const secret = nodeSecret();
+    const e: any = await store.createNodeEnrollment({ version: 1, name: 'rotate-parity', platform: 'test', arch: 'test', device_secret_hash: nodeHash(secret) });
+    const approved: any = await store.approveNodeEnrollment(e.id, e.code, { allowed_task_types: ['run-script'], workspace_ids: [] }, 'test');
+    nodeId = approved.node_id;
+    const issued: any = await store.exchangeNodeEnrollment(e.id, secret);
+    const rotated: any = await store.rotateNodeCredential(issued.token);
+    expect(rotated.error).toBeUndefined();
+    expect(rotated.token).toMatch(/^uw_node_/);
+    expect(rotated.token).not.toBe(issued.token);
+    expect(Date.parse(rotated.expires_at)).toBeGreaterThan(Date.now() + 29 * 86400 * 1000);
+    expect((await store.authenticateNode(issued.token) as any).error).toBeTruthy();
+    expect((await store.startNodeSession(rotated.token)).session_id).toBeTruthy();
+    const audit = JSON.stringify(await store.auditLog(1000));
+    expect(audit).toContain('credential_rotated');
+    expect(audit).not.toContain(rotated.token);
+    expect((await store.rotateNodeCredential('uw_node_' + '0'.repeat(64)) as any).error).toBeTruthy();
+  } finally { if (nodeId) await store.revokeNode(nodeId, 'test-cleanup'); await store.close(); }
+}, 30000);
