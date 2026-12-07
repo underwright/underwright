@@ -115,6 +115,51 @@ describe.each(backends)("seat events ($name)", (backend) => {
     expect(r).toEqual({ accepted: 1, duplicates: 0, seat_events: 0 });
     expect(await seatEvents(store)).toHaveLength(0);
   });
+
+  it("gh-488: expired seats open exactly one seat-auth task; recovery auto-closes it", async () => {
+    const authTasks = async () =>
+      (await store.listTasks()).filter((t: any) => t.title === "seat-auth: codex/acct-1/main @ minipc");
+
+    // First-sighting expired (no prior baseline) still opens the task.
+    await store.recordSeatState({ provider: "codex", account: "acct-1", seat: "main", node: "minipc", state: "expired" });
+    const opened = await authTasks();
+    expect(opened).toHaveLength(1);
+    expect(opened[0].status).toBe("open");
+    const openedDetail = await store.getTask(opened[0].id);
+    expect(openedDetail.description).toContain("codex login");
+    expect(openedDetail.description).toContain("codex:acct-1:main:minipc");
+
+    // Re-reporting expired never duplicates.
+    await store.recordSeatState({ provider: "codex", account: "acct-1", seat: "main", node: "minipc", state: "expired" });
+    await store.recordSeatState({ provider: "codex", account: "acct-1", seat: "main", node: "minipc", state: "expired" });
+    expect(await authTasks()).toHaveLength(1);
+
+    // Recovery closes it with an evidence artifact.
+    await store.recordSeatState({ provider: "codex", account: "acct-1", seat: "main", node: "minipc", state: "available" });
+    const closed = await authTasks();
+    expect(closed[0].status).toBe("done");
+    const artifacts = await store.listArtifacts(closed[0].id);
+    expect(JSON.stringify(artifacts)).toContain("seat recovered");
+
+    // Expired again → a new task opens (manual close does not latch).
+    await store.recordSeatState({ provider: "codex", account: "acct-1", seat: "main", node: "minipc", state: "expired" });
+    const reopened = await authTasks();
+    expect(reopened).toHaveLength(2);
+    expect(reopened.filter((t: any) => t.status === "done")).toHaveLength(1);
+    expect(reopened.filter((t: any) => t.status !== "done")).toHaveLength(1);
+  });
+
+  it("gh-488: remediation tasks are per-identity — different seat, different task", async () => {
+    await store.recordSeatState({ provider: "kilo", seat: "a", state: "expired" });
+    await store.recordSeatState({ provider: "kilo", seat: "b", state: "expired" });
+    const titles = (await store.listTasks()).map((t: any) => t.title);
+    expect(titles).toContain("seat-auth: kilo/-/a");
+    expect(titles).toContain("seat-auth: kilo/-/b");
+    // Closing one leaves the other open.
+    await store.recordSeatState({ provider: "kilo", seat: "a", state: "available" });
+    const b = (await store.listTasks()).find((t: any) => t.title === "seat-auth: kilo/-/b");
+    expect(b.status).toBe("open");
+  });
 });
 
 describe("seat transition classifier", () => {
