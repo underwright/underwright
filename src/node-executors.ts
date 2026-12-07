@@ -188,7 +188,7 @@ const exclude = (cwd: string, ...lines: string[]) => {
 };
 
 /** Project-level MCP client configs the worker token may be written into. */
-const WORKER_CONFIG_PATHS = ['.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json', '.perplexity/settings.json'] as const;
+const WORKER_CONFIG_PATHS = ['.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json', '.perplexity/settings.json', '.copilot/mcp-config.json'] as const;
 
 const isTracked = (cwd: string, path: string): boolean => {
   try { git(cwd, ['ls-files', '--error-unmatch', '--', path]); return true; }
@@ -223,7 +223,13 @@ function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
     mkdirSync(join(dir, '.perplexity'), { recursive: true });
     writeFileSync(join(dir, '.perplexity', 'settings.json'), JSON.stringify({ mcpServers: { underwright: { url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2));
   }
-  exclude(dir, '.mcp.json', '.claude/', '.cursor/', '.perplexity/');
+  // gh-491: copilot loads repo-scoped MCP servers from .copilot/mcp-config.json;
+  // its schema requires a per-server tools allowlist — ["*"] enables all.
+  if (!tracked.has('.copilot/mcp-config.json')) {
+    mkdirSync(join(dir, '.copilot'), { recursive: true });
+    writeFileSync(join(dir, '.copilot', 'mcp-config.json'), JSON.stringify({ mcpServers: { underwright: { type: 'http', url, headers: { Authorization: `Bearer ${token}` }, tools: ['*'] } } }, null, 2));
+  }
+  exclude(dir, '.mcp.json', '.claude/', '.cursor/', '.perplexity/', '.copilot/');
 }
 
 /** Isolated launch dir per job: a git worktree on branch `uw/<task>` when the

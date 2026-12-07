@@ -285,5 +285,12 @@ describe('prepareLaunchDir', () => {
     expect(pplx.mcpServers.underwright.url).toBe('http://x/worker/mcp');
     expect(pplx.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
     execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.perplexity/settings.json']);
+    // gh-491: copilot loads repo-scoped MCP from .copilot/mcp-config.json and
+    // requires a tools allowlist — ["*"] exposes the task-scoped server fully.
+    const cop = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.copilot', 'mcp-config.json'), 'utf8'));
+    expect(cop.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(cop.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    expect(cop.mcpServers.underwright.tools).toEqual(['*']);
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.copilot/mcp-config.json']);
   });
 });

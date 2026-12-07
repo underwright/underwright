@@ -14,6 +14,7 @@ export const OMNIGENT_HARNESS_SUPPORT: Record<string, boolean> = {
   "claude-sdk": true,
   cmdc: false, // pending the new omnigent support landing
   "perplexity-agent": false, // no omnigent driver; always the raw `perplexity` CLI
+  copilot: false, // no omnigent driver; always the raw `copilot` CLI
 };
 
 /** True when the `omni` CLI resolves on PATH. gh-300: runs through the probe
