@@ -369,6 +369,9 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** Optional capacity-advisory integrations. `capacity.metewright` is parsed
+   *  by metewright.ts; unknown consumers may define sibling blocks. */
+  capacity?: unknown;
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
