@@ -134,7 +134,7 @@ export function workspaceForTask(task: DispatchTask, workspaces: Record<string, 
  *  one node's job blocks it on every node until resets_at or a success. */
 export function mergeObservedQuota(
   capabilitiesJson: string,
-  observed: ReadonlyMap<string, { state?: string; resets_at?: string | null }>,
+  observed: ReadonlyMap<string, { state?: string; resets_at?: string | null; observed_at?: string | null }>,
 ): string {
   if (!observed.size) return capabilitiesJson;
   try {
@@ -143,7 +143,7 @@ export function mergeObservedQuota(
     let changed = false;
     for (const h of caps.harnesses) {
       const o = h?.id ? observed.get(h.id) : undefined;
-      if (o?.state === "exhausted") { h.quota = { state: "exhausted", ...(o.resets_at ? { resets_at: o.resets_at } : {}) }; changed = true; }
+      if (o?.state === "exhausted") { h.quota = { state: "exhausted", ...(o.resets_at ? { resets_at: o.resets_at } : {}), ...(o.observed_at ? { observed_at: o.observed_at } : {}) }; changed = true; }
     }
     return changed ? JSON.stringify(caps) : capabilitiesJson;
   } catch { return capabilitiesJson; }

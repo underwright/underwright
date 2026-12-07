@@ -6,6 +6,7 @@
 - [Node executors](node-executors.md)
 - [Multi-harness](multi-harness.md)
 - [Security: scoped credentials](security.md)
+- [Metewright capacity adapter](metewright-adapter.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [Control-plane HA](ha.md)
 - [GitHub webhook](webhook.md)

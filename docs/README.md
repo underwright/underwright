@@ -16,6 +16,7 @@ of "looks done to me."
 - [Node daemon](node-daemon.md)
 - [Node executors](node-executors.md)
 - [Multi-harness](multi-harness.md)
+- [Metewright capacity adapter](metewright-adapter.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [Control-plane HA](ha.md)
 - [GitHub webhook](webhook.md)

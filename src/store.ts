@@ -6,10 +6,12 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { buildFailureObservation, seatGate } from "./metewright-adapter.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
+import { getMetewrightCapacityConfig, isoTimestampOrUndefined, mergeMetewrightQuota, reportMetewrightFailureAsync } from "./metewright.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
@@ -167,6 +169,14 @@ export class SqliteStore implements IStore {
       accepted++;
       const identity = obs?.identity ?? {};
       const node = identity?.observer?.node ?? batch.node ?? null;
+      // gh-436: journal every accepted observation — the failure stream is
+      // auditable and replayable by downstream consumers.
+      const jid = (typeof obs?.observation_id === "string" && obs.observation_id) ? obs.observation_id
+        : (typeof key === "string" && key) ? key : nodeHash(JSON.stringify(obs));
+      this.nodeQuery(
+        "INSERT INTO observation_journal(id,signal_type,provider,seat,observed_at,received_at,doc) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        [jid, obs?.signal?.type ?? null, identity?.provider ?? null, identity?.seat ?? null, obs?.observed_at ?? null, now, JSON.stringify(obs)],
+      );
       if (obs?.signal?.type === "quota_usage") {
         const facts = obs.signal?.facts ?? {};
         const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
@@ -271,7 +281,7 @@ export class SqliteStore implements IStore {
     // The spec's harness id is the provider identity — agent_id is whoever
     // claimed the job (a dispatcher id like `uw-watch` for legacy-runner jobs),
     // which is not a provider.
-    const job = (this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command FROM jobs WHERE id=?", [jobId]) as any[])[0];
+    const job = (this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command,attempt_id,finished_at FROM jobs WHERE id=?", [jobId]) as any[])[0];
     let spec: any = null;
     try { spec = JSON.parse(job?.agent_spec || job?.node_spec || "null"); } catch { /* non-JSON spec */ }
     const provider = spec?.harness ?? spec?.payload?.harness ?? agentId?.split("@")[0];
@@ -283,6 +293,35 @@ export class SqliteStore implements IStore {
     }
     if (status !== "failed") return;
     const kind = classifyFailure(result);
+    if (kind) {
+      const env = (spec?.env ?? {}) as Record<string, unknown>;
+      reportMetewrightFailureAsync({
+        provider,
+        seat: seatKeyOfEnv(env),
+        node: nodeId ?? job?.target_node_id ?? null,
+        result,
+        kind,
+        reset_at: parseResetAt(result ?? ""),
+        job_id: jobId,
+        attempt_id: typeof job?.attempt_id === "string" ? job.attempt_id : null,
+        observed_at: isoTimestampOrUndefined(job?.finished_at),
+      });
+      // gh-516: also journal the classification through the ingest path —
+      // a durable local copy when no metewright endpoint is configured,
+      // deduped per job+class on its idempotency key.
+      if (getMetewrightCapacityConfig()) {
+        this.ingestObservations({
+          node: nodeId ?? null, actor: "underwright-adapter",
+          observations: [buildFailureObservation({
+            provider, kind, jobId,
+            seat: seatKeyOfEnv(env) ?? "default",
+            node: nodeId ?? null,
+            resetsAt: parseResetAt(result ?? ""),
+            excerpt: boundNodeResult(result ?? ""),
+          })],
+        });
+      }
+    }
     if (kind === "rate_limit" || kind === "billing") {
       const resetsAt = parseResetAt(result ?? "")
         ?? new Date(Date.now() + (kind === "billing" ? 24 : 1.5) * 3_600_000).toISOString();
@@ -318,17 +357,17 @@ export class SqliteStore implements IStore {
   /** Providers currently observed-exhausted (reset window not yet passed).
    *  gh-191: a provider whose whole seat roster is marked dead reads as
    *  provider-exhausted even without a provider-level row. */
-  private observedExhaustedProviders(now = Date.now()): Map<string, { state: string; resets_at: string | null }> {
-    const rows = this.nodeQuery("SELECT provider, resets_at FROM provider_quota WHERE state='exhausted'", []) as { provider: string; resets_at: string | null }[];
-    const m = new Map<string, { state: string; resets_at: string | null }>();
-    const seatMarks = new Map<string, Array<{ state: string; resets_at: string | null }>>();
+  private observedExhaustedProviders(now = Date.now()): Map<string, { state: string; resets_at: string | null; observed_at?: string | null }> {
+    const rows = this.nodeQuery("SELECT provider, resets_at, observed_at FROM provider_quota WHERE state='exhausted'", []) as { provider: string; resets_at: string | null; observed_at: string | null }[];
+    const m = new Map<string, { state: string; resets_at: string | null; observed_at?: string | null }>();
+    const seatMarks = new Map<string, Array<{ state: string; resets_at: string | null; observed_at?: string | null }>>();
     for (const r of rows) {
       if (r.resets_at && Date.parse(r.resets_at) <= now) continue;
-      m.set(r.provider, { state: "exhausted", resets_at: r.resets_at });
+      m.set(r.provider, { state: "exhausted", resets_at: r.resets_at, observed_at: r.observed_at });
       const seat = r.provider.match(/^(.+):([^:]+)$/);
       if (seat && !m.has(seat[1])) {
         const list = seatMarks.get(seat[1]) ?? [];
-        list.push({ state: "exhausted", resets_at: r.resets_at });
+        list.push({ state: "exhausted", resets_at: r.resets_at, observed_at: r.observed_at });
         seatMarks.set(seat[1], list);
       }
     }
@@ -336,13 +375,24 @@ export class SqliteStore implements IStore {
       const roster = seatRosterFor(provider, loadPolicy());
       if (!roster.length || marks.length < roster.length) continue;
       const resets = marks.map(x => x.resets_at).filter((x): x is string => !!x).sort();
-      m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null });
+      const observedAt = marks.map(x => x.observed_at).filter((x): x is string => !!x).sort().at(-1) ?? null;
+      m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null, observed_at: observedAt });
     }
     // gh-489: billing-capped harnesses read as exhausted until the UTC day
     // rolls — quotaAllows then gates them like any other exhausted window.
     const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
     for (const [harness, cap] of Object.entries(getDispatcherPolicy().billing_daily_caps)) {
       if (this.billingUsedToday(harness, now) >= cap) m.set(harness, { state: "exhausted", resets_at: new Date(midnight).toISOString() });
+    }
+    // gh-436: fresh metewright seat states gate providers through the same
+    // map — only additive (job-result marks stay authoritative for their
+    // channel); stale evidence is degraded mode and never gates.
+    const mw = getMetewrightCapacityConfig();
+    if (mw) {
+      const seats = this.nodeQuery("SELECT provider, state, observed_at FROM seat_states", []) as { provider: string; state: string; observed_at: string }[];
+      const resets = this.nodeQuery("SELECT provider, reset_at FROM seat_quota_windows", []) as { provider: string; reset_at: string | null }[];
+      for (const [p, g] of seatGate(seats, resets, mw.stale_after_minutes * 60_000, now))
+        if (!m.has(p)) m.set(p, g);
     }
     return m;
   }
@@ -1015,8 +1065,9 @@ export class SqliteStore implements IStore {
     // dispatch.free_fallback promotes zero-cost harnesses while quota is scarce.
     // Node-local harness breakage (harness_health) overlays the same way.
     const observed = this.observedExhaustedProviders();
-    for (const [h, st] of this.observedBrokenHarnesses(nodeId)) observed.set(h, st);
-    const capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
+    let capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
+    capabilitiesJson = mergeMetewrightQuota(capabilitiesJson);
+    capabilitiesJson = mergeObservedQuota(capabilitiesJson, this.observedBrokenHarnesses(nodeId));
     const billingHarnesses = new Set<string>(Object.keys(getDispatcherPolicy().billing_daily_caps));
     try {
       for (const h of JSON.parse(node.capabilities_json || "{}")?.harnesses ?? [])

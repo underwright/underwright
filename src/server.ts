@@ -20,6 +20,7 @@ import { startScheduler, type ScheduleHook } from "./scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
+import { startMetewrightAdapter } from "./metewright.js";
 import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
@@ -462,7 +463,8 @@ function startControlPlaneLoops(store: IStore, deps: ServeDeps) {
   // gh-64: declarative policy `schedule` cadences fire from inside the shared
   // control plane (like starvation, not per-agent stdio servers).
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
-  return async () => { await stopSchedule(); await stopSync(); stopLoopWatch(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  const stopMetewright = startMetewrightAdapter();
+  return async () => { await stopMetewright(); await stopSchedule(); await stopSync(); stopLoopWatch(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
 }
 
 /** gh-266 — the loops belong to the lease holder. Repeated `active` events

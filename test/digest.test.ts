@@ -270,26 +270,32 @@ for (const backend of ["sqlite", "postgres"] as const) {
         await flushNotifications();
 
         expect(received).toHaveLength(2);
-        expect(received[0].method).toBe("POST");
-        expect(received[0].headers["content-type"]).toContain("application/json");
-        expect(received[0].body).toMatchObject({
+        expect(received.every(r => r.method === "POST")).toBe(true);
+        expect(received.every(r => r.headers["content-type"]?.includes("application/json"))).toBe(true);
+        // Delivery is fire-and-forget fetch I/O: ordering is not part of the
+        // notification contract, only delivery of both event payloads is.
+        const completed = received.find(r => r.body.event === "task_completed");
+        const reclaimed = received.find(r => r.body.event === "claim_reclaimed");
+        expect(completed).toBeTruthy();
+        expect(reclaimed).toBeTruthy();
+        expect(completed.body).toMatchObject({
           event: "task_completed",
           task_id: t1.id,
           title: "Notify on complete",
           agent_id: "agent-complete",
         });
-        expect(received[0].body.text).toContain(t1.id);
-        expect(received[0].body.content).toBe(received[0].body.text);
+        expect(completed.body.text).toContain(t1.id);
+        expect(completed.body.content).toBe(completed.body.text);
 
-        expect(received[1].body).toMatchObject({
+        expect(reclaimed.body).toMatchObject({
           event: "claim_reclaimed",
           task_id: t2.id,
           title: "Notify on reclaim",
           agent_id: "agent-expired",
           reopened: true,
         });
-        expect(received[1].body.text).toContain(t2.id);
-        expect(received[1].body.content).toBe(received[1].body.text);
+        expect(reclaimed.body.text).toContain(t2.id);
+        expect(reclaimed.body.content).toBe(reclaimed.body.text);
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }

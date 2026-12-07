@@ -369,6 +369,9 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** Optional capacity-advisory integrations. `capacity.metewright` is parsed
+   *  by metewright.ts; unknown consumers may define sibling blocks. */
+  capacity?: unknown;
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
@@ -798,6 +801,9 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
     error: undefined,
   };
 }
+
+/** gh-436 Metewright adapter policy. Disabled when the block is absent —
+ *  capacity observations are ingested but never gate dispatch. */
 
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
 const RESET_DEFERRAL_DISABLED = { threshold: 0, horizon_minutes: 0, urgent_below_priority: 2 };
