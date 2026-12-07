@@ -15,12 +15,17 @@ export interface MetewrightSeatRule {
 
 export interface MetewrightCapacityConfig {
   enabled: boolean;
-  url: string;
+  /** Fleet status/observation endpoint. Null when unconfigured: the push
+   *  path (ingested seat_states rows) can still gate dispatch. */
+  url: string | null;
   read_token_env: string;
   write_token_env: string;
   timeout_ms: number;
   refresh_seconds: number;
   cache_max_age_ms: number;
+  /** Freshness budget for pushed seat_state evidence: rows older than this
+   *  never gate (explicit degraded mode). */
+  stale_after_minutes: number;
   seats: Record<string, MetewrightSeatRule[]>;
 }
 
@@ -80,8 +85,8 @@ export function getMetewrightCapacityConfig(policy: Policy = loadPolicy()): Mete
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const value = raw as Record<string, unknown>;
   if (value.enabled !== true) return null;
-  const url = typeof value.url === "string" ? value.url.trim().replace(/\/+$/, "") : "";
-  if (!/^https?:\/\//.test(url)) return null;
+  const urlRaw = typeof value.url === "string" ? value.url.trim().replace(/\/+$/, "") : "";
+  const url = /^https?:\/\//.test(urlRaw) ? urlRaw : null;
   const seats: Record<string, MetewrightSeatRule[]> = {};
   const rawSeats = value.seats;
   if (rawSeats && typeof rawSeats === "object" && !Array.isArray(rawSeats)) {
@@ -94,6 +99,7 @@ export function getMetewrightCapacityConfig(policy: Policy = loadPolicy()): Mete
   const timeout = Number(value.timeout_ms);
   const refresh = Number(value.refresh_seconds);
   const cacheAge = Number(value.cache_max_age_ms);
+  const staleAfter = Number(value.stale_after_minutes);
   return {
     enabled: true,
     url,
@@ -102,6 +108,7 @@ export function getMetewrightCapacityConfig(policy: Policy = loadPolicy()): Mete
     timeout_ms: Number.isFinite(timeout) && timeout >= 100 ? Math.min(Math.floor(timeout), 10_000) : 750,
     refresh_seconds: Number.isFinite(refresh) && refresh >= 5 ? Math.min(Math.floor(refresh), 3600) : 30,
     cache_max_age_ms: Number.isFinite(cacheAge) && cacheAge >= 5_000 ? Math.min(Math.floor(cacheAge), 3_600_000) : 90_000,
+    stale_after_minutes: Number.isFinite(staleAfter) && staleAfter > 0 ? Math.min(Math.floor(staleAfter), 1_440) : 30,
     seats,
   };
 }
@@ -170,7 +177,7 @@ export async function pollMetewrightOnce(
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: FetchLike = fetch,
 ): Promise<MetewrightAdapterState> {
-  if (!config) return metewrightAdapterState();
+  if (!config || !config.url) return metewrightAdapterState();
   const before = adapterState;
   try {
     const response = await fetchImpl(`${config.url}/v1/status`, {
@@ -193,7 +200,7 @@ export async function pollMetewrightOnce(
 /** Start the control-plane polling loop. The timer is unref'd and errors stay
  *  in adapter state: Metewright is never allowed to become a dispatch hard-stop. */
 export function startMetewrightAdapter(config: MetewrightCapacityConfig | null = getMetewrightCapacityConfig()) {
-  if (!config) return async () => {};
+  if (!config || !config.url) return async () => {};
   let stopped = false;
   let inFlight: Promise<unknown> = Promise.resolve();
   const poll = () => {
@@ -440,7 +447,7 @@ export async function postMetewrightFailure(
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: FetchLike = fetch,
 ): Promise<{ posted: boolean; status?: number; error?: string }> {
-  if (!config) return { posted: false, error: "not_configured" };
+  if (!config || !config.url) return { posted: false, error: "not_configured" };
   // `other` is the local wastebasket for ordinary task/executor failures.
   // Without a provider/capacity classification there is no useful capacity
   // fact to export, and an unknown observation could otherwise mask fresher
