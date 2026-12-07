@@ -267,6 +267,55 @@ HTTP block will not satisfy both. Keep HTTP config in each harness's user
 scope, and leave the repo `.mcp.json` as a local-stdio illustration rather
 than the shared-plane config.
 
+### Muse Code
+
+Muse reads the project `.mcp.json` (`mcpServers`) like Claude, but two
+details differ (verified on Muse Code 1.4.25):
+
+- **Workspace trust gates the file.** `.mcp.json` in an untrusted folder is
+  saved but never loaded — `muse mcp list` reports it disabled. Trust is
+  recorded per-folder in `~/.config/muse/trust.json` and can only be granted
+  interactively, or per-run with `--trust-workspace`. Underwright job dirs
+  are always fresh, so the harness args carry `--trust-workspace`.
+- **Its own dialect avoids literal secrets.** `muse mcp add` refuses to
+  write a literal bearer into a project file; it forwards the token by
+  environment-variable name instead, and spells the transport
+  `streamable-http`:
+
+```json
+{
+  "mcpServers": {
+    "underwright": {
+      "type": "streamable-http",
+      "url": "http://100.120.201.70:8741/mcp",
+      "headers": { "Authorization": "Bearer ${UNDERWRIGHT_TOKEN}" }
+    }
+  }
+}
+```
+
+```bash
+muse mcp add underwright --url http://100.120.201.70:8741/mcp \
+  --bearer-token-env-var UNDERWRIGHT_TOKEN --project
+```
+
+The node daemon writes exactly this shape into each muse job dir (the
+scoped worker token is already in the job's environment, so nothing
+secret lands on disk). Headless runs go through `exec`:
+
+```bash
+muse exec --trust-workspace --disable-approval \
+  --user-input-auto-resolve --disable-reminders -- "your prompt"
+```
+
+`--disable-approval` skips tool prompts but keeps the OS sandbox on —
+`--yolo` also works but additionally drops the sandbox and is not the
+fleet default. Provider auth is `muse auth set --api-key-stdin` (CI) or
+`muse login` (interactive device flow); `muse usage` shows the
+subscription window. Muse is distributed by Meta rather than a public
+package registry, so provision it on the node outside the packaged
+installer (`install-harness` does not cover it).
+
 ## `agent_id`: harness at host
 
 `claim_task` takes a stable `agent_id` of the form `<harness>@<host>`.
@@ -369,6 +418,8 @@ cmdc -p --yolo "You are cmdc@winbox. Read AGENTS.md and follow it. Work the boar
 
 agy --print "You are agy@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
 
+muse exec --trust-workspace --disable-approval --user-input-auto-resolve --disable-reminders -- "You are muse@metewright-wsl2. Read AGENTS.md and follow it. Work the board until idle."
+
 perplexity -p --yolo "You are perplexity-agent@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
 ```
 
@@ -380,6 +431,10 @@ perplexity -p --yolo "You are perplexity-agent@alandesktop. Read AGENTS.md and f
 shell commands unless the process is also started with `--yolo` (permission
 bypass for that run). A headless Command Code worker that must edit the
 tree uses both flags: `cmdc -p --yolo`.
+`muse exec` is Muse Code's headless one-prompt mode; `--trust-workspace`
+loads the job dir's `.mcp.json` and rules, `--disable-approval` removes
+tool prompts while keeping the sandbox on, and `--` pins the prompt
+positional.
 
 ## Omnigent backend (uw-runner)
 
@@ -415,7 +470,7 @@ which may override these defaults):
 | claude-sdk | yes | yes |
 | cmdc | pending the new support landing | yes (`cmdc -p --yolo`) |
 | perplexity-agent | not yet | yes (`perplexity -p --yolo`) |
-| grok, agy, kimi, cline, opencode, cursor | not yet | yes |
+| grok, agy, kimi, cline, opencode, cursor, muse | not yet | yes |
 
 When omnigent drives the job, the runner captures the session it prints
 (`omnigent session: <url-or-id>`, or an omnigent transcript URL) into the
@@ -470,7 +525,7 @@ Rules:
 - [ ] Client config has no `command` / stdio `serve` and no `UNDERWRIGHT_DB`
 - [ ] `agent_id` is `<harness>@<host>`, stable, one live worker per id
 - [ ] Code lives in a worktree or a separate clone on a `feat/<topic>` branch
-- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --permission-mode bypassPermissions --single`, `cmdc -t --yolo --print`, `agy --print`, `devin --permission-mode dangerous --respect-workspace-trust false --print -- <prompt>`)
+- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --permission-mode bypassPermissions --single`, `cmdc -t --yolo --print`, `agy --print`, `devin --permission-mode dangerous --respect-workspace-trust false --print -- <prompt>`, `muse exec --trust-workspace --disable-approval --user-input-auto-resolve --disable-reminders -- <prompt>`)
 - [ ] `main` is not the branch being committed
 
 ## Cost tiers (dispatch guidance for #53)
@@ -481,7 +536,7 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 | Tier | Harnesses | Notes |
 |---|---|---|
 | free | devin (swe-2), cmdc (command-code), opencode (free models) | devin@swe-2 has no marginal cost; cmdc/opencode have usable free tiers |
-| low | codex, grok | subscription/quota-bound |
+| low | codex, grok, muse | subscription/quota-bound; `muse usage` windows reset on a schedule and a smoke failure classifies as rate_limit/exhausted |
 | high | claude, agy (Gemini), kimi | reserve for design/epics/review |
 
 Free tier does not mean unreviewed: free/low-tier implementations still

@@ -195,6 +195,32 @@ describe("gh-288 probe defaults", () => {
       args: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
     })).toBeNull();
   });
+
+  it("gh-360 probes native muse in unattended exec mode with a -- prompt separator", () => {
+    const bin = fakeBin(["muse"]);
+    const found = probeHarnesses(bin);
+    expect(found.muse).toEqual({
+      executable: join(bin, "muse"),
+      args: ["exec", "--trust-workspace", "--disable-approval", "--user-input-auto-resolve", "--disable-reminders"],
+      promptSep: "--",
+    });
+  });
+
+  it("gh-360 warns when native muse lacks trust or approval bypass for the fresh job dir", () => {
+    const bin = fakeBin(["muse"]);
+    // No flags at all: prompts for approval and ignores the dir's .mcp.json.
+    expect(unattendedIssue("muse", { executable: join(bin, "muse"), args: ["exec"] })).toContain("--disable-approval");
+    // Trust without approval bypass still blocks tool calls.
+    expect(unattendedIssue("muse", { executable: join(bin, "muse"), args: ["exec", "--trust-workspace"] })).toContain("--disable-approval");
+    // Approval bypass without trust leaves the job dir's MCP config unread.
+    expect(unattendedIssue("muse", { executable: join(bin, "muse"), args: ["exec", "--disable-approval"] })).toContain("--disable-approval");
+    expect(unattendedIssue("muse", {
+      executable: join(bin, "muse"),
+      args: ["exec", "--trust-workspace", "--disable-approval", "--user-input-auto-resolve", "--disable-reminders"],
+    })).toBeNull();
+    // --yolo also satisfies the check (operator override; not the default).
+    expect(unattendedIssue("muse", { executable: join(bin, "muse"), args: ["exec", "--yolo"] })).toBeNull();
+  });
 });
 
 describe("gh-288 smoke attestation", () => {
