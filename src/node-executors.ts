@@ -171,7 +171,7 @@ interface Plan {
 const git = (cwd: string, args: string[]) =>
   execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trim();
 
-/** Append entries to git's exclude file so worker-injected config files can
+/** Append entries to <gitdir>/info/exclude so worker-injected config files can
  *  never be staged by an agent's `git add -A` (they carry the scoped token).
  *  `--git-path` resolves the shared file for linked worktrees — the per-worktree
  *  gitdir is NOT consulted by git for info/exclude. */
@@ -190,7 +190,7 @@ const exclude = (cwd: string, ...lines: string[]) => {
 };
 
 /** Project-level MCP client configs the worker token may be written into. */
-const WORKER_CONFIG_PATHS = ['.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json'] as const;
+const WORKER_CONFIG_PATHS = ['.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json', '.perplexity/settings.json'] as const;
 
 const isTracked = (cwd: string, path: string): boolean => {
   try { git(cwd, ['ls-files', '--error-unmatch', '--', path]); return true; }
@@ -199,25 +199,32 @@ const isTracked = (cwd: string, path: string): boolean => {
 
 /** Project-level MCP client configs for the scoped worker credential. The
  *  token is task+lease-scoped and dies with the job; files are git-excluded so
- *  they cannot leak into a commit. A versioned config path is refused rather
- *  than overwritten — otherwise an agent commit would carry the token. */
+ *  they cannot leak into a commit. A tracked path is skipped rather than
+ *  overwritten — the repo's own config stays intact, the token never enters a
+ *  versioned file, and the worker still gets the endpoint + token via the
+ *  UNDERWRIGHT_MCP_URL / UNDERWRIGHT_TOKEN env vars (gh-493). */
 function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
   const url = worker?.UNDERWRIGHT_MCP_URL, token = worker?.UNDERWRIGHT_TOKEN;
   if (!url || !token) return;
-  const tracked = WORKER_CONFIG_PATHS.filter(p => isTracked(dir, p));
-  if (tracked.length > 0) {
-    throw new PolicyError(`refusing to overwrite tracked file(s) with the scoped worker token: ${tracked.join(', ')} — untrack them and gitignore .mcp.json (docs/security.md)`);
-  }
+  const tracked = new Set(WORKER_CONFIG_PATHS.filter(p => isTracked(dir, p)));
   const servers = { mcpServers: { underwright: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } };
-  writeFileSync(join(dir, '.mcp.json'), JSON.stringify(servers, null, 2));
-  mkdirSync(join(dir, '.claude'), { recursive: true });
-  writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ enabledMcpjsonServers: ['underwright'] }, null, 2));
-  mkdirSync(join(dir, '.cursor'), { recursive: true });
-  writeFileSync(join(dir, '.cursor', 'mcp.json'), JSON.stringify(servers, null, 2));
+  if (!tracked.has('.mcp.json')) {
+    writeFileSync(join(dir, '.mcp.json'), JSON.stringify(servers, null, 2));
+  }
+  if (!tracked.has('.claude/settings.local.json')) {
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ enabledMcpjsonServers: ['underwright'] }, null, 2));
+  }
+  if (!tracked.has('.cursor/mcp.json')) {
+    mkdirSync(join(dir, '.cursor'), { recursive: true });
+    writeFileSync(join(dir, '.cursor', 'mcp.json'), JSON.stringify(servers, null, 2));
+  }
   // Perplexity reads workspace MCP servers from .perplexity/settings.json; its
   // folder-trust gate is off by default, so the file loads unattended.
-  mkdirSync(join(dir, '.perplexity'), { recursive: true });
-  writeFileSync(join(dir, '.perplexity', 'settings.json'), JSON.stringify({ mcpServers: { underwright: { url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2));
+  if (!tracked.has('.perplexity/settings.json')) {
+    mkdirSync(join(dir, '.perplexity'), { recursive: true });
+    writeFileSync(join(dir, '.perplexity', 'settings.json'), JSON.stringify({ mcpServers: { underwright: { url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2));
+  }
   exclude(dir, '.mcp.json', '.claude/', '.cursor/', '.perplexity/');
 }
 
@@ -331,7 +338,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
     case 'install-harness': {
       const i = approved(cfg.installers, p.harness, 'installer');
       if (i.executable === 'packaged-install-agents') {
-        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'kilo', 'perplexity-agent'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
+        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'kilo', 'perplexity-agent', 'copilot'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
         return { executable: 'bash', args: [fileURLToPath(new URL('../scripts/install-agents.sh', import.meta.url)), 'install', '--agents', p.harness, '--yes', '--no-open'] };
       }
       return { executable: i.executable, args: [...(i.args ?? [])] };
