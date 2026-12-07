@@ -69,6 +69,7 @@ export const HARNESS_TIERS: Readonly<Record<string, number>> = {
   claude: 2,
   agy: 2,
   kimi: 2,
+  copilot: 2, // premium-request quota — aligned with PR #213's retiering
 };
 
 const HIGH_TIER = 2;
