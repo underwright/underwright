@@ -148,7 +148,7 @@ describe("gh-288 probe defaults", () => {
     expect(found["command-code"].args).toEqual(["-t", "--yolo", "--print"]);
     expect(found.grok.args).toEqual(["--permission-mode", "bypassPermissions", "--single"]);
     expect(found.devin.args).toEqual(["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"]);
-    expect(found.perplexity.args).toEqual(["-p", "--yolo"]);
+    expect(found["perplexity-agent"].args).toEqual(["-p", "--yolo"]);
     const report = validateConfig({ workspaces: { home: tmp() }, harnesses: found }, bin);
     expect(report.issues.filter((i) => i.section === "harnesses")).toEqual([]);
   });
@@ -180,11 +180,11 @@ describe("gh-288 probe defaults", () => {
     expect(unattendedIssue("cursor", { executable: join(bin, "agent"), args: ["-p", "--force", "--trust"] })).toBeNull();
   });
 
-  it("warns when perplexity lacks --yolo (auto-approve), accepts --approval-mode yolo", () => {
+  it("warns when perplexity-agent lacks --yolo (auto-approve), accepts --approval-mode yolo", () => {
     const bin = fakeBin(["perplexity"]);
-    expect(unattendedIssue("perplexity", { executable: join(bin, "perplexity"), args: ["-p"] })).toContain("--yolo");
-    expect(unattendedIssue("perplexity", { executable: join(bin, "perplexity"), args: ["-p", "--yolo"] })).toBeNull();
-    expect(unattendedIssue("perplexity", { executable: join(bin, "perplexity"), args: ["-p", "--approval-mode", "yolo"] })).toBeNull();
+    expect(unattendedIssue("perplexity-agent", { executable: join(bin, "perplexity"), args: ["-p"] })).toContain("--yolo");
+    expect(unattendedIssue("perplexity-agent", { executable: join(bin, "perplexity"), args: ["-p", "--yolo"] })).toBeNull();
+    expect(unattendedIssue("perplexity-agent", { executable: join(bin, "perplexity"), args: ["-p", "--approval-mode", "yolo"] })).toBeNull();
   });
 
   it("gh-447 warns when native devin lacks the non-interactive workspace-trust bypass", () => {

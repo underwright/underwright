@@ -12,7 +12,7 @@ export const OMNIGENT_HARNESS_SUPPORT: Record<string, boolean> = {
   codex: true,
   "claude-sdk": true,
   cmdc: false, // pending the new omnigent support landing
-  perplexity: false, // no omnigent driver; always the raw `perplexity` CLI
+  "perplexity-agent": false, // no omnigent driver; always the raw `perplexity` CLI
 };
 
 /** True when the `omni` CLI resolves on PATH. Probed per call: one spawn against a

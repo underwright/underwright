@@ -2,7 +2,8 @@
 # install-ai-agents.sh
 # Install, authenticate, verify, and inspect quota/usage for:
 #   Codex CLI, Claude Code, Google Antigravity (agy), Kimi Code CLI,
-#   OpenCode, Command Code, Cline CLI, Grok Build CLI, and Cursor Agent.
+#   OpenCode, Command Code, Cline CLI, Grok Build CLI, Cursor Agent,
+#   Kilo Code CLI, and Awesomic (hosted/self-hosted AI workspace).
 #
 # Security model:
 #   - This script never asks for, reads, prints, writes, or copies API keys/tokens.
@@ -27,7 +28,7 @@ OPEN_DASHBOARDS=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor perplexity)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -49,8 +50,13 @@ URL_GROK_DOCS="https://docs.x.ai/build/overview"
 URL_XAI_CONSOLE="https://console.x.ai/"
 URL_CURSOR_DOCS="https://cursor.com/docs/cli/overview"
 URL_CURSOR_DASHBOARD="https://cursor.com/dashboard"
-URL_PERPLEXITY_DOCS="https://github.com/NoQuli/perplexity-cli"
-URL_PERPLEXITY_USAGE="https://www.perplexity.ai/settings/api"
+URL_KILO_DOCS="https://kilo.ai/docs"
+URL_KILO_USAGE="https://app.kilo.ai/credits"
+URL_PPLX_DOCS="https://docs.perplexity.ai/docs/cli/overview"
+URL_PPLX_INSTALL="https://github.com/perplexityai/perplexity-cli/releases/latest/download/install.sh"
+URL_PPLX_API_ACCOUNT="https://www.perplexity.ai/account/api"
+URL_PERPLEXITY_AGENT_DOCS="https://github.com/NoQuli/perplexity-cli"
+URL_PERPLEXITY_AGENT_USAGE="https://www.perplexity.ai/settings/api"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -87,7 +93,8 @@ Actions:
 Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
-                            command-code,cline,grok,cursor,perplexity
+                            command-code,cline,grok,cursor,kilo,
+                            perplexity,perplexity-agent
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -131,7 +138,9 @@ agent_label() {
     cline) echo "Cline CLI" ;;
     grok) echo "Grok Build CLI" ;;
     cursor) echo "Cursor Agent" ;;
-    perplexity) echo "Perplexity CLI" ;;
+    kilo) echo "Kilo Code CLI" ;;
+    perplexity) echo "Perplexity pplx CLI" ;;
+    perplexity-agent) echo "Perplexity CLI" ;;
     *) echo "$1" ;;
   esac
 }
@@ -199,7 +208,9 @@ resolve_bin() {
     cline) native_bin cline 2>/dev/null || true ;;
     grok) native_bin grok 2>/dev/null || true ;;
     cursor) native_bin agent 2>/dev/null || true ;;
-    perplexity) native_bin perplexity 2>/dev/null || true ;;
+    kilo) native_bin kilo 2>/dev/null || native_bin kilocode 2>/dev/null || true ;;
+    perplexity) native_bin pplx 2>/dev/null || true ;;
+    perplexity-agent) native_bin perplexity 2>/dev/null || true ;;
   esac
 }
 
@@ -252,9 +263,13 @@ run_official_installer() {
   chmod 700 "$installer"
   info "Running downloaded installer in a temporary directory (credentials are not involved)."
   # Feed blank lines so vendor post-install prompts (e.g. "Start now? [y/N]")
-  # take their defaults instead of hijacking this script's terminal.
+  # take their defaults instead of hijacking this script's terminal. pipefail
+  # is suspended so a non-reading installer (pplx) doesn't surface `yes`'s
+  # SIGPIPE as a false failure — the installer's own status is what matters.
+  set +o pipefail
   yes '' | bash "$installer"
   rc=$?
+  set -o pipefail
   rm -rf "$tmpdir"
   return "$rc"
 }
@@ -312,7 +327,13 @@ install_agent() {
       ;;
     grok) run_official_installer "$label" "https://x.ai/cli/install.sh" ;;
     cursor) run_official_installer "$label" "https://cursor.com/install" ;;
-    perplexity)
+    kilo)
+      require_npm_and_node 18 "$label" || return 1
+      require_writable_npm_prefix "$label" || return 1
+      npm install --global @kilocode/cli
+      ;;
+    perplexity) run_official_installer "$label" "$URL_PPLX_INSTALL" ;;
+    perplexity-agent)
       require_npm_and_node 20 "$label" || return 1
       require_writable_npm_prefix "$label" || return 1
       npm install --global @perplexity-cli/perplexity-cli
@@ -356,7 +377,11 @@ auth_agent() {
   local agent=$1 label bin rc=0
   label=$(agent_label "$agent")
   section "Authenticate: $label"
-  bin=$(installed_or_skip "$agent") || return 0
+  bin=$(resolve_bin "$agent")
+  if [[ -z $bin ]]; then
+    warn "$label is not installed; skipping this step."
+    return 0
+  fi
   say "Credentials remain inside $label's native secure login flow; this script does not capture them."
 
   case "$agent" in
@@ -397,7 +422,16 @@ auth_agent() {
       say "Cursor opens its browser login. Set NO_OPEN_BROWSER=1 yourself for a printed URL in headless environments."
       "$bin" login || rc=$?
       ;;
+    kilo)
+      say "Kilo manages providers and credentials with 'kilo auth' (Kilo account sign-in or your own provider keys via /connect in the TUI)."
+      "$bin" auth || rc=$?
+      ;;
     perplexity)
+      say "pplx 'auth login' stores a Perplexity API key interactively (rejects piped input)."
+      say "Keys: $URL_PPLX_API_ACCOUNT — non-interactive alternative: export PERPLEXITY_API_KEY."
+      "$bin" auth login || rc=$?
+      ;;
+    perplexity-agent)
       say "Perplexity authenticates with a PERPLEXITY_API_KEY (perplexity.ai/settings/api); inside the TUI, /auth prompts for it."
       launch_tui_instruction "$label" "$bin" "/auth (enter your Perplexity API key), then /stats to verify, then exit" || rc=$?
       ;;
@@ -420,7 +454,11 @@ verify_auth_agent() {
   local agent=$1 label bin rc=0
   label=$(agent_label "$agent")
   section "Verify authentication: $label"
-  bin=$(installed_or_skip "$agent") || return 0
+  bin=$(resolve_bin "$agent")
+  if [[ -z $bin ]]; then
+    warn "$label is not installed; skipping this step."
+    return 0
+  fi
   safe_version "$agent" || true
 
   case "$agent" in
@@ -471,7 +509,20 @@ verify_auth_agent() {
       "$bin" status || rc=$?
       print_env_presence CURSOR_API_KEY
       ;;
+    kilo)
+      "$bin" auth list || rc=$?
+      say "A successful run of 'kilo models' is the safe end-to-end check for a working provider."
+      ;;
     perplexity)
+      # pplx reports failures as JSON on stdout at exit 0, so check the
+      # credential surface instead of probing `search` (it bills API calls).
+      if [[ -f ${XDG_CONFIG_HOME:-$HOME/.config}/perplexity/credentials.json ]]; then
+        ok "Stored API key found in the Perplexity config dir (\$XDG_CONFIG_HOME or ~/.config)."
+      else
+        say "No stored key under the Perplexity config dir (\$XDG_CONFIG_HOME or ~/.config)."
+      fi
+      ;;
+    perplexity-agent)
       say "Perplexity has no documented non-interactive auth-status command; its TUI /auth panel is the check."
       print_env_presence PERPLEXITY_API_KEY
       ;;
@@ -510,7 +561,10 @@ quota_agent() {
   label=$(agent_label "$agent")
   section "Quota/usage: $label"
   bin=$(resolve_bin "$agent")
-  [[ -n $bin ]] || { warn "$label is not installed; quota cannot be checked yet."; return 0; }
+  if [[ -z $bin ]]; then
+    warn "$label is not installed; quota cannot be checked yet."
+    return 0
+  fi
 
   case "$agent" in
     codex)
@@ -569,11 +623,22 @@ quota_agent() {
       say "Cursor account/usage dashboard: $URL_CURSOR_DASHBOARD"
       open_url "$URL_CURSOR_DASHBOARD" || true
       ;;
+    kilo)
+      say "Kilo usage depends on the configured provider: Kilo Gateway credits, or your own provider keys (billed by that provider)."
+      say "Kilo credits balance, purchases, and usage: $URL_KILO_USAGE"
+      say "Kilo Gateway billing model: ${URL_KILO_DOCS}/gateway/usage-and-billing"
+      open_url "$URL_KILO_USAGE" || true
+      ;;
     perplexity)
+      say "pplx calls the Perplexity Search API on a per-request API key — there is no plan quota panel."
+      say "API key usage/billing: $URL_PPLX_API_ACCOUNT"
+      open_url "$URL_PPLX_API_ACCOUNT" || true
+      ;;
+    perplexity-agent)
       say "Perplexity /stats shows token and request usage for the session; plan billing lives on the web."
       quota_tui "$agent" "/stats"
-      say "Perplexity API keys/usage: $URL_PERPLEXITY_USAGE"
-      open_url "$URL_PERPLEXITY_USAGE" || true
+      say "Perplexity API keys/usage: $URL_PERPLEXITY_AGENT_USAGE"
+      open_url "$URL_PERPLEXITY_AGENT_USAGE" || true
       ;;
   esac
 }
@@ -590,7 +655,9 @@ Official references used by this script:
   Cline CLI:          $URL_CLINE_DOCS
   Grok Build CLI:     $URL_GROK_DOCS
   Cursor CLI:         $URL_CURSOR_DOCS
-  Perplexity CLI:     $URL_PERPLEXITY_DOCS
+  Kilo Code CLI:      $URL_KILO_DOCS
+  Perplexity pplx:    $URL_PPLX_DOCS
+  Perplexity CLI:     $URL_PERPLEXITY_AGENT_DOCS
 EOF
 }
 
@@ -610,8 +677,8 @@ doctor() {
   say "Shell: ${SHELL:-unknown}"
   say "PATH includes ~/.local/bin: $(case ":$PATH:" in *":$HOME/.local/bin:"*) echo yes;; *) echo no;; esac)"
   have curl && ok "curl: $(curl --version | head -n 1)" || warn "curl not found"
-  have node && ok "Node.js: $(node --version)" || warn "Node.js not found (needed by Command Code and Cline)"
-  have npm && ok "npm: $(npm --version)" || warn "npm not found (needed by Command Code and Cline)"
+  have node && ok "Node.js: $(node --version)" || warn "Node.js not found (needed by Command Code, Cline, and Kilo)"
+  have npm && ok "npm: $(npm --version)" || warn "npm not found (needed by Command Code, Cline, and Kilo)"
   run_for_agents safe_version
   run_for_agents verify_auth_agent
 }

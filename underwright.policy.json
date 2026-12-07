@@ -193,7 +193,7 @@
       "grok": true,
       "cursor": true,
       "cline": true,
-      "perplexity": false
+      "perplexity-agent": false
     }
   },
   "github_status": {
