@@ -175,7 +175,11 @@ export async function runNode(opts: {
       try {
         // gh-470: rotate the credential inside the renewal window — a 30-day
         // hard expiry with no renewal path would drop the node off the fleet.
-        if (Date.parse(cred.expires_at) - Date.now() < NODE_CREDENTIAL_RENEW_SECONDS * 1000) {
+        // Fires at session start AND on the capabilities tick: sessions are
+        // sliding and can outlive the credential, so session-start alone
+        // would never run inside the window on a long-lived session.
+        const maybeRotate = async () => {
+          if (Date.parse(cred.expires_at) - Date.now() >= NODE_CREDENTIAL_RENEW_SECONDS * 1000) return;
           try {
             const rotated = await nodeCall(cred, "/nodes/v1/credential/rotate", { version: 1 }, "POST", sessionAbort.signal);
             if (!rotated.error && rotated.token) {
@@ -187,7 +191,8 @@ export async function runNode(opts: {
               tel.event("credential.rotated", { expires_at: rotated.expires_at });
             }
           } catch { /* best-effort — the session attempt below still runs */ }
-        }
+        };
+        await maybeRotate();
         const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
         if (session.error || !session.session_id) {
           sessionFailures += 1;
@@ -307,6 +312,7 @@ export async function runNode(opts: {
             try {
               const r = await attest();
               if ([401, 409].includes(r.status)) return;
+              await maybeRotate();
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(capabilitiesMs, sessionAbort.signal).catch(() => undefined);
           }
