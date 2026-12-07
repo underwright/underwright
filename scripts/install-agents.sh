@@ -2,7 +2,8 @@
 # install-ai-agents.sh
 # Install, authenticate, verify, and inspect quota/usage for:
 #   Codex CLI, Claude Code, Google Antigravity (agy), Kimi Code CLI,
-#   OpenCode, Command Code, Cline CLI, Grok Build CLI, and Cursor Agent.
+#   OpenCode, Command Code, Cline CLI, Grok Build CLI, Cursor Agent, and
+#   Qoder CLI (qodercli).
 #
 # Security model:
 #   - This script never asks for, reads, prints, writes, or copies API keys/tokens.
@@ -27,7 +28,7 @@ OPEN_DASHBOARDS=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor qoder)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -49,6 +50,7 @@ URL_GROK_DOCS="https://docs.x.ai/build/overview"
 URL_XAI_CONSOLE="https://console.x.ai/"
 URL_CURSOR_DOCS="https://cursor.com/docs/cli/overview"
 URL_CURSOR_DASHBOARD="https://cursor.com/dashboard"
+URL_QODER_DOCS="https://docs.qoder.com/cli/installation"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -85,7 +87,7 @@ Actions:
 Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
-                            command-code,cline,grok,cursor
+                            command-code,cline,grok,cursor,qoder
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -129,6 +131,7 @@ agent_label() {
     cline) echo "Cline CLI" ;;
     grok) echo "Grok Build CLI" ;;
     cursor) echo "Cursor Agent" ;;
+    qoder) echo "Qoder CLI" ;;
     *) echo "$1" ;;
   esac
 }
@@ -196,6 +199,7 @@ resolve_bin() {
     cline) native_bin cline 2>/dev/null || true ;;
     grok) native_bin grok 2>/dev/null || true ;;
     cursor) native_bin agent 2>/dev/null || true ;;
+    qoder) native_bin qodercli 2>/dev/null || true ;;
   esac
 }
 
@@ -282,6 +286,7 @@ install_agent() {
     case "$agent" in
       command-code) windows_shim_exists command-code || windows_shim_exists cmdc || windows_shim_exists cmd || shim_note=0 ;;
       cursor) windows_shim_exists agent || shim_note=0 ;;
+      qoder) windows_shim_exists qodercli || shim_note=0 ;;
       *) windows_shim_exists "$agent" || shim_note=0 ;;
     esac
     if (( shim_note )); then
@@ -308,6 +313,7 @@ install_agent() {
       ;;
     grok) run_official_installer "$label" "https://x.ai/cli/install.sh" ;;
     cursor) run_official_installer "$label" "https://cursor.com/install" ;;
+    qoder) run_official_installer "$label" "https://qoder.com/install" ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -388,6 +394,10 @@ auth_agent() {
       say "Cursor opens its browser login. Set NO_OPEN_BROWSER=1 yourself for a printed URL in headless environments."
       "$bin" login || rc=$?
       ;;
+    qoder)
+      say "Qoder CLI opens a browser sign-in; in a headless session it prints a device URL/code."
+      "$bin" login || rc=$?
+      ;;
   esac
 
   if (( rc == 0 )); then ok "$label authentication flow completed or returned successfully."; else warn "$label authentication flow exited with status $rc."; fi
@@ -457,6 +467,15 @@ verify_auth_agent() {
     cursor)
       "$bin" status || rc=$?
       print_env_presence CURSOR_API_KEY
+      ;;
+    qoder)
+      if "$bin" --list-models >/dev/null 2>&1; then
+        "$bin" --list-models | head -n 30
+        ok "Qoder returned the available model list (account is signed in)."
+      else
+        rc=$?
+        warn "Qoder could not list models; run 'qodercli login' and retry."
+      fi
       ;;
   esac
 
@@ -552,6 +571,11 @@ quota_agent() {
       say "Cursor account/usage dashboard: $URL_CURSOR_DASHBOARD"
       open_url "$URL_CURSOR_DASHBOARD" || true
       ;;
+    qoder)
+      say "Qoder CLI has no documented standalone remaining-quota command; --list-models proves the account is reachable."
+      "$bin" --list-models >/dev/null 2>&1 && ok "Qoder model list is reachable." || warn "Run 'qodercli login' to sign in."
+      say "Qoder CLI docs: $URL_QODER_DOCS"
+      ;;
   esac
 }
 
@@ -567,6 +591,7 @@ Official references used by this script:
   Cline CLI:          $URL_CLINE_DOCS
   Grok Build CLI:     $URL_GROK_DOCS
   Cursor CLI:         $URL_CURSOR_DOCS
+  Qoder CLI:          $URL_QODER_DOCS
 EOF
 }
 
