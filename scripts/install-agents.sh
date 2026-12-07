@@ -3,7 +3,7 @@
 # Install, authenticate, verify, and inspect quota/usage for:
 #   Codex CLI, Claude Code, Google Antigravity (agy), Kimi Code CLI,
 #   OpenCode, Command Code, Cline CLI, Grok Build CLI, Cursor Agent,
-#   Kilo Code CLI, and Awesomic (hosted/self-hosted AI workspace).
+#   Kilo Code CLI, Perplexity (pplx + CLI), and GitHub Copilot CLI.
 #
 # Security model:
 #   - This script never asks for, reads, prints, writes, or copies API keys/tokens.
@@ -28,7 +28,7 @@ OPEN_DASHBOARDS=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -57,6 +57,8 @@ URL_PPLX_INSTALL="https://github.com/perplexityai/perplexity-cli/releases/latest
 URL_PPLX_API_ACCOUNT="https://www.perplexity.ai/account/api"
 URL_PERPLEXITY_AGENT_DOCS="https://github.com/NoQuli/perplexity-cli"
 URL_PERPLEXITY_AGENT_USAGE="https://www.perplexity.ai/settings/api"
+URL_COPILOT_DOCS="https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-in-the-cli"
+URL_COPILOT_USAGE="https://github.com/settings/copilot"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -94,7 +96,7 @@ Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
                             command-code,cline,grok,cursor,kilo,
-                            perplexity,perplexity-agent
+                            perplexity,perplexity-agent,copilot
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -141,6 +143,7 @@ agent_label() {
     kilo) echo "Kilo Code CLI" ;;
     perplexity) echo "Perplexity pplx CLI" ;;
     perplexity-agent) echo "Perplexity CLI" ;;
+    copilot) echo "GitHub Copilot CLI" ;;
     *) echo "$1" ;;
   esac
 }
@@ -211,6 +214,7 @@ resolve_bin() {
     kilo) native_bin kilo 2>/dev/null || native_bin kilocode 2>/dev/null || true ;;
     perplexity) native_bin pplx 2>/dev/null || true ;;
     perplexity-agent) native_bin perplexity 2>/dev/null || true ;;
+    copilot) native_bin copilot 2>/dev/null || true ;;
   esac
 }
 
@@ -338,6 +342,11 @@ install_agent() {
       require_writable_npm_prefix "$label" || return 1
       npm install --global @perplexity-cli/perplexity-cli
       ;;
+    copilot)
+      require_npm_and_node 22 "$label" || return 1
+      require_writable_npm_prefix "$label" || return 1
+      npm install --global @github/copilot
+      ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -435,6 +444,11 @@ auth_agent() {
       say "Perplexity authenticates with a PERPLEXITY_API_KEY (perplexity.ai/settings/api); inside the TUI, /auth prompts for it."
       launch_tui_instruction "$label" "$bin" "/auth (enter your Perplexity API key), then /stats to verify, then exit" || rc=$?
       ;;
+    copilot)
+      say "Copilot uses GitHub OAuth — browser flow on a desktop, device-code flow automatically on SSH/CI."
+      say "Headless alternative: export COPILOT_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN (checked in that order)."
+      "$bin" login || rc=$?
+      ;;
   esac
 
   if (( rc == 0 )); then ok "$label authentication flow completed or returned successfully."; else warn "$label authentication flow exited with status $rc."; fi
@@ -525,6 +539,17 @@ verify_auth_agent() {
     perplexity-agent)
       say "Perplexity has no documented non-interactive auth-status command; its TUI /auth panel is the check."
       print_env_presence PERPLEXITY_API_KEY
+      ;;
+    copilot)
+      # No non-interactive auth-status command; check the credential surface.
+      if [[ -f $HOME/.copilot/config.json ]]; then
+        ok "Copilot config found at ~/.copilot/config.json (stored login or credential-store fallback)."
+      else
+        say "No ~/.copilot/config.json — a credential-store login may still exist; 'copilot -p' is the live check."
+      fi
+      print_env_presence COPILOT_GITHUB_TOKEN
+      print_env_presence GH_TOKEN
+      print_env_presence GITHUB_TOKEN
       ;;
   esac
 
@@ -640,6 +665,12 @@ quota_agent() {
       say "Perplexity API keys/usage: $URL_PERPLEXITY_AGENT_USAGE"
       open_url "$URL_PERPLEXITY_AGENT_USAGE" || true
       ;;
+    copilot)
+      say "Copilot is plan-based — premium-request usage lives on GitHub, not in the CLI."
+      say "GitHub Copilot usage/features: $URL_COPILOT_USAGE"
+      say "metewright 'copilot-internal-user-probe' reads plan/quota from api.github.com/copilot_internal/user."
+      open_url "$URL_COPILOT_USAGE" || true
+      ;;
   esac
 }
 
@@ -658,6 +689,7 @@ Official references used by this script:
   Kilo Code CLI:      $URL_KILO_DOCS
   Perplexity pplx:    $URL_PPLX_DOCS
   Perplexity CLI:     $URL_PERPLEXITY_AGENT_DOCS
+  GitHub Copilot CLI: $URL_COPILOT_DOCS
 EOF
 }
 
