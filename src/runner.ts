@@ -1,7 +1,8 @@
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentBackend, AgentJobSpec } from "./istore.js";
 import { getHarnessBackend, getHarnessMatrix, type Policy } from "./policy.js";
+import { governedSpawnOk } from "./probe-cache.js";
 
 export type JobCall = (name: string, args: Record<string, unknown>) => Promise<any>;
 
@@ -15,14 +16,11 @@ export const OMNIGENT_HARNESS_SUPPORT: Record<string, boolean> = {
   "perplexity-agent": false, // no omnigent driver; always the raw `perplexity` CLI
 };
 
-/** True when the `omni` CLI resolves on PATH. Probed per call: one spawn against a
- *  multi-minute job is noise, and it keeps tests hermetic through PATH. */
+/** True when the `omni` CLI resolves on PATH. gh-300: runs through the probe
+ *  governor — cached per PATH with a TTL, failure backoff, load-shed and a
+ *  spawn timeout — instead of spawning on every job formation. */
 export function omniAvailable(): boolean {
-  try {
-    return spawnSync("omni", ["--version"], { stdio: "ignore" }).status === 0;
-  } catch {
-    return false;
-  }
+  return governedSpawnOk("omni", ["--version"]);
 }
 
 export interface InvocationContext {
