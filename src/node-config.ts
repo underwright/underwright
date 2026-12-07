@@ -4,6 +4,7 @@ import { basename, dirname, join, isAbsolute, delimiter } from "node:path";
 import { configHash, runPlan, type ExecutorConfig, type ExecutorConfigDoc, type NodeResult } from "./node-executors.js";
 import { classifyFailure, parseResetAt, type IssueKind } from "./provider-health.js";
 import { executorHooksSchema } from "./node-hooks.js";
+import { governedWhich } from "./probe-cache.js";
 
 export const DEFAULT_NODE_CONFIG_PATH = join(homedir(), ".config", "underwright", "node-executors.json");
 
@@ -118,13 +119,9 @@ export interface ConfigReport {
 
 export const which = (executable: string, pathEnv = process.env.PATH ?? ""): string | null => {
   if (executable === "packaged-install-agents") return executable;
-  if (executable.includes("/")) return existsSync(executable) ? executable : null;
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue;
-    const full = join(dir, executable);
-    try { if (statSync(full).isFile()) return full; } catch { /* keep scanning */ }
-  }
-  return null;
+  // gh-300: resolutions are cached per (exe, PATH) under the probe governor —
+  // TTL, failure backoff, load-shed, and telemetry live in probe-cache.ts.
+  return governedWhich(executable, pathEnv);
 };
 
 /** Validate an ExecutorConfig against the host it would run on. */
