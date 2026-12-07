@@ -135,8 +135,7 @@ describe('node executors', () => {
     expect(readFileSync(join(r.cwd, '.mcp.json'), 'utf8')).toBe('{ "mcpServers": { "mine": {} } }\n');
     expect(JSON.parse(readFileSync(join(r.cwd, '.cursor', 'mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
     expect(JSON.parse(readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8')).mcpServers.underwright.headers.Authorization).toContain('uw_worker_');
-    const excl = readFileSync(execFileSync('git', ['-C', ws, 'rev-parse', '--git-path', 'info/exclude'], { encoding: 'utf8' }).trim(), 'utf8');
-    expect(excl).toContain('.cursor/');
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.cursor/mcp.json']); // exit 0 = excluded
   });
 
   it('still writes .mcp.json when only other config paths are tracked', async () => {
@@ -280,13 +279,11 @@ describe('prepareLaunchDir', () => {
     const mcp = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
     expect(mcp.mcpServers.underwright.url).toBe('http://x/worker/mcp');
     // shared gitdir excludes the secret-bearing config files
-    const exclPath = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-path', 'info/exclude'], { encoding: 'utf8' }).trim();
-    const excl = (await import('node:fs')).readFileSync(resolve(r.cwd, exclPath), 'utf8');
-    expect(excl).toContain('.mcp.json');
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.mcp.json']); // exit 0 = excluded
     // perplexity loads workspace MCP servers from .perplexity/settings.json
     const pplx = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8'));
     expect(pplx.mcpServers.underwright.url).toBe('http://x/worker/mcp');
     expect(pplx.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
-    expect(excl).toContain('.perplexity/');
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.perplexity/settings.json']);
   });
 });
