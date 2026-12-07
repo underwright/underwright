@@ -8,6 +8,8 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { createServer as createHttpServer } from "node:http";
 import { z } from "zod";
 import { openStore } from "./store.js";
+import { PgStore } from "./pstore.js";
+import { HaController, isFencedError, roleUrl, type HaReadiness } from "./ha.js";
 import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
 import { intakeDigest } from "./intake.js";
@@ -379,14 +381,38 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
   }
 }
 
+interface ServeStoreOptions {
+  /** HA mode: readiness probe gating every surface except /health and
+   *  /ha/readiness. Non-ready instances answer 503 with a leader hint. */
+  readiness?: () => HaReadiness;
+  /** Start the control-plane loops immediately (default). serveHa passes
+   *  false and ties them to leadership transitions instead. */
+  loops?: boolean;
+  /** Extra shutdown work before the store closes (stop election, loops). */
+  onClose?: () => Promise<void> | void;
+}
+
+function gatedReply(res: ServerResponse, ready: HaReadiness) {
+  const headers: Record<string, string> = {
+    "content-type": "application/json", "cache-control": "no-store", "retry-after": "3",
+  };
+  if (ready.leader_url) headers["x-underwright-leader"] = ready.leader_url;
+  res.writeHead(503, headers).end(JSON.stringify({ error: "not leader", retry_after: 3, ...ready }));
+}
+
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
 export async function serveHttp(dbPath: string, host: string, port: number, token?: string, deps: ServeDeps = {}) {
   const store = await openStore(dbPath);
-  // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
-  // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
-  initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
+  const telemetryFile = dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl";
+  return serveHttpStore(store, host, port, token, telemetryFile, deps, { loops: true });
+}
+
+/** Every control-plane background loop. serveHttp runs them for the life of
+ *  the process; serveHa starts and stops them with leadership so a standby
+ *  never double-delivers webhooks, schedules or sweeps. */
+function startControlPlaneLoops(store: IStore, deps: ServeDeps) {
   const stopSweeper = startLeaseSweeper(store);
   // gh-275: starvation alerting runs only on the shared control plane, not
   // per-agent stdio servers.
@@ -394,14 +420,70 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-326: outbox webhook delivery is likewise control-plane only, so
   // stdio processes never race on subscriber cursors.
   const stopOutbox = startOutboxDelivery(store);
-  startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000), Number(process.env.UNDERWRIGHT_LOOP_CHECK_MS ?? 5000));
+  const stopLoopWatch = startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000), Number(process.env.UNDERWRIGHT_LOOP_CHECK_MS ?? 5000));
   const stopSync = deps.githubSync?.issues ? startGithubSyncScheduler(store, deps.githubSync.issues) : async () => {};
   // gh-64: declarative policy `schedule` cadences fire from inside the shared
   // control plane (like starvation, not per-agent stdio servers).
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
-  const stopAll = async () => { await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  return async () => { await stopSchedule(); await stopSync(); stopLoopWatch(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+}
+
+/** gh-266 — the loops belong to the lease holder. Repeated `active` events
+ *  must not start a second set, and demotion or shutdown stops them exactly
+ *  once even if both fire. */
+export function leadershipLoopGate(start: () => () => Promise<void>) {
+  let stop: (() => Promise<void>) | null = null;
+  const halt = async () => {
+    if (!stop) return;
+    const stopping = stop;
+    stop = null;
+    await stopping().catch(error => console.error("[underwright] loop stop failed:", error));
+  };
+  return {
+    async onState(state: string) {
+      if (state === "active") {
+        if (!stop) stop = start();
+        return;
+      }
+      await halt();
+    },
+    close: halt,
+    get running() { return stop !== null; },
+  };
+}
+
+async function serveHttpStore(store: IStore, host: string, port: number, token: string | undefined, telemetryFile: string, deps: ServeDeps = {}, opts: ServeStoreOptions = {}) {
+  // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
+  // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
+  initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? telemetryFile });
+  const stopLoops = opts.loops === false ? null : startControlPlaneLoops(store, deps);
+  const readiness = opts.readiness;
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
+    // HA gate: only the elected leader serves the fleet. Standbys answer
+    // /ha/readiness and /health, and refuse everything else with a
+    // retryable 503 carrying the leader's advertised URL.
+    const ready = readiness?.();
+    if (ready && !ready.ready) {
+      if (req.url === "/health") {
+        res.writeHead(200, { "content-type": "application/json" }).end('{"ok":true}');
+        return;
+      }
+      if (req.url === "/ha/readiness") {
+        const headers: Record<string, string> = {
+          "content-type": "application/json", "cache-control": "no-store", "retry-after": "3",
+        };
+        if (ready.leader_url) headers["x-underwright-leader"] = ready.leader_url;
+        res.writeHead(503, headers).end(JSON.stringify(ready));
+        return;
+      }
+      gatedReply(res, ready);
+      return;
+    }
+    if (req.url === "/ha/readiness" && ready) {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(ready));
+      return;
+    }
     const reqStart = Date.now();
     res.on("finish", () => {
       const ms = Date.now() - reqStart;
@@ -411,6 +493,12 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       if (nodeRequests >= 32) { res.writeHead(429, { "retry-after": "3" }).end(); return; }
       nodeRequests++;
       try { await handleNodeHttp(store, req, res, Boolean(token)); }
+      catch (error) {
+        if (isFencedError(error) && !res.headersSent) {
+          res.writeHead(503, { "content-type": "application/json", "retry-after": "3" })
+            .end(JSON.stringify({ error: "not leader", retry_after: 3 }));
+        } else if (!res.headersSent) res.writeHead(500).end('{"error":"node request failed"}');
+      }
       finally { nodeRequests--; }
       return;
     }
@@ -527,9 +615,14 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   http.requestTimeout = 40000;
   http.headersTimeout = 10000;
   http.maxConnections = 128;
-  http.once("close", () => {
-    void stopAll().then(() => store.close()).catch(error => console.error("[underwright] shutdown failed:", error));
-  });
+  const shutdown = async () => {
+    try {
+      if (stopLoops) await stopLoops();
+      if (opts.onClose) await opts.onClose();
+      await store.close();
+    } catch (error) { console.error("[underwright] shutdown failed:", error); }
+  };
+  http.once("close", () => void shutdown());
   try {
     await new Promise<void>((resolve, reject) => {
       http.once("error", reject);
@@ -539,12 +632,84 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       });
     });
   } catch (error) {
-    await stopAll();
-    await store.close();
+    await shutdown();
     throw error;
   }
   const bound = http.address();
   const boundPort = typeof bound === "object" && bound ? bound.port : port;
   console.error(`[underwright] MCP over HTTP at http://${host}:${boundPort}/mcp (stateless${token ? ", bearer-auth" : ", NO AUTH — set UNDERWRIGHT_TOKEN for shared use"}); GitHub webhook POST /github/webhook`);
+  return http;
+}
+
+export interface ServeHaOptions {
+  /** HA domain — one logical control plane. All members share it. */
+  domainId: string;
+  /** This instance's member id (matches `underwright ha init --instances`). */
+  instanceId: string;
+  /** Admin/superuser Postgres URL — used only for leader election. */
+  adminUrl: string;
+  /** Shared password of the per-instance uw_cp_<domain>_<instance> serving roles. */
+  rolePassword: string;
+  host: string;
+  port: number;
+  token?: string;
+  /** Public base URL of this instance — published for standby redirects. */
+  advertiseUrl?: string;
+  ttlMs?: number;
+  heartbeatMs?: number;
+  admissionMarginMs?: number;
+  /** Entrypoint adapters (github sync, schedule hooks) for the MCP surface. */
+  deps?: ServeDeps;
+  /** Test seam: inject a pre-built controller. */
+  controller?: HaController;
+  /** Test seam: inject a pre-connected store. */
+  store?: IStore;
+}
+
+/** gh-266 — HA control plane (Pro topology): fenced active/passive over the
+ *  shared Postgres store. Election runs through HaController; the serving
+ *  store connects as this instance's uw_cp_<domain>_<instance> role so the fencing
+ *  triggers reject writes the moment this instance is no longer the leader.
+ *  The lease sweeper runs only while active; /ha/readiness reports election
+ *  state (503 while standby) and advertises the leader's URL for client
+ *  failover. */
+export async function serveHa(opts: ServeHaOptions) {
+  if (!opts.advertiseUrl) opts = { ...opts, advertiseUrl: `http://${opts.host}:${opts.port}` };
+  const store = opts.store ?? await PgStore.connect(roleUrl(opts.adminUrl, opts.domainId, opts.instanceId, opts.rolePassword));
+  const deps = opts.deps ?? {};
+  const loops = leadershipLoopGate(() => startControlPlaneLoops(store, deps));
+  const controller = opts.controller ?? new HaController({
+    domainId: opts.domainId,
+    instanceId: opts.instanceId,
+    adminUrl: opts.adminUrl,
+    rolePassword: opts.rolePassword,
+    advertiseUrl: opts.advertiseUrl,
+    ttlMs: opts.ttlMs,
+    heartbeatMs: opts.heartbeatMs,
+    admissionMarginMs: opts.admissionMarginMs,
+    onStateChange: state => { void loops.onState(state); },
+  });
+  const telemetryFile = `underwright-${opts.domainId}-${opts.instanceId}-telemetry.jsonl`;
+  let http;
+  try {
+    http = await serveHttpStore(store, opts.host, opts.port, opts.token, telemetryFile, deps, {
+      loops: false,
+      readiness: () => controller.readiness(),
+      onClose: async () => {
+        await loops.close();
+        await controller.stop();
+      },
+    });
+  } catch (error) {
+    if (!opts.store) await store.close();
+    throw error;
+  }
+  try {
+    await controller.start();
+  } catch (error) {
+    http.close();
+    throw error;
+  }
+  console.error(`[underwright] HA domain=${opts.domainId} instance=${opts.instanceId} state=${controller.state} advertise=${opts.advertiseUrl}`);
   return http;
 }

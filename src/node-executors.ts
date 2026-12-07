@@ -6,12 +6,13 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
+import { findScopedTokens, isAllowlisted } from './scoped-tokens.js';
 
 export type { ExecutorHooks, HookSpec } from './node-hooks.js';
 
@@ -162,29 +163,51 @@ interface Plan {
   /** Launch context for hooks: where the prompt sits in args, and the job's
    *  workspace/harness/branch (launch-agent only). */
   launch?: { promptIndex: number; workspace_id: string; harness: string; branch?: string };
+  guard?: { dir: string; base: string };
 }
 
 /** Best-effort git plumbing: failures never block a job — the fallback is a
  *  per-job directory that still isolates the worker MCP configs. */
 const git = (cwd: string, args: string[]) =>
-  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024 }).trim();
 
-/** Append entries to <gitdir>/info/exclude so worker-injected config files can
- *  never be staged by an agent's `git add -A` (they carry the scoped token). */
+/** Append entries to git's exclude file so worker-injected config files can
+ *  never be staged by an agent's `git add -A` (they carry the scoped token).
+ *  `--git-path` resolves the shared file for linked worktrees — the per-worktree
+ *  gitdir is NOT consulted by git for info/exclude. */
 const exclude = (cwd: string, ...lines: string[]) => {
   try {
-    const dir = join(resolve(cwd, git(cwd, ['rev-parse', '--git-dir'])), 'info');
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, 'exclude'), lines.join('\n') + '\n');
+    const file = resolve(cwd, git(cwd, ['rev-parse', '--git-path', 'info/exclude']));
+    let current = '';
+    try { current = readFileSync(file, 'utf8'); } catch { /* not created yet */ }
+    const present = new Set(current.split('\n').map((l) => l.trim()));
+    const missing = lines.filter((l) => !present.has(l.trim()));
+    if (missing.length === 0) return;
+    mkdirSync(dirname(file), { recursive: true });
+    const sep = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
+    appendFileSync(file, sep + missing.join('\n') + '\n');
   } catch { /* non-repo or odd gitdir — nothing to exclude */ }
+};
+
+/** Project-level MCP client configs the worker token may be written into. */
+const WORKER_CONFIG_PATHS = ['.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json'] as const;
+
+const isTracked = (cwd: string, path: string): boolean => {
+  try { git(cwd, ['ls-files', '--error-unmatch', '--', path]); return true; }
+  catch { return false; }
 };
 
 /** Project-level MCP client configs for the scoped worker credential. The
  *  token is task+lease-scoped and dies with the job; files are git-excluded so
- *  they cannot leak into a commit. */
+ *  they cannot leak into a commit. A versioned config path is refused rather
+ *  than overwritten — otherwise an agent commit would carry the token. */
 function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
   const url = worker?.UNDERWRIGHT_MCP_URL, token = worker?.UNDERWRIGHT_TOKEN;
   if (!url || !token) return;
+  const tracked = WORKER_CONFIG_PATHS.filter(p => isTracked(dir, p));
+  if (tracked.length > 0) {
+    throw new PolicyError(`refusing to overwrite tracked file(s) with the scoped worker token: ${tracked.join(', ')} — untrack them and gitignore .mcp.json (docs/security.md)`);
+  }
   const servers = { mcpServers: { underwright: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } };
   writeFileSync(join(dir, '.mcp.json'), JSON.stringify(servers, null, 2));
   mkdirSync(join(dir, '.claude'), { recursive: true });
@@ -202,21 +225,61 @@ function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
  *  workspace is a repo (retries check out the existing branch, preserving the
  *  prior attempt's commits), else a plain per-job subdir. Returns the launch
  *  cwd after applying the spec's cwd subdir inside it. */
-export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): { cwd: string; branch?: string } {
+export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): { cwd: string; branch?: string; guard?: { dir: string; base: string } } {
   const jobKey = task.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   const taskId = task.worker?.UNDERWRIGHT_TASK_ID ?? jobKey;
   const branch = `uw/${taskId}`.replace(/[^\w/-]/g, '-');
   const dir = join(root, '.uw', 'wt', jobKey);
   mkdirSync(join(root, '.uw', 'wt'), { recursive: true });
   let onBranch = false;
+  let base: string | undefined;
   try {
+    base = git(root, ['rev-parse', 'HEAD']);
     try { git(root, ['worktree', 'add', '--force', dir, '-b', branch, 'HEAD']); }
     catch { git(root, ['worktree', 'add', '--force', dir, branch]); }   // retry: branch exists — resume it
     onBranch = true;
     exclude(root, '.uw/');                                              // keep the parent checkout's status clean
-  } catch { mkdirSync(dir, { recursive: true }); }
+  } catch { mkdirSync(dir, { recursive: true }); exclude(root, '.uw/'); }
   writeWorkerMcpConfigs(dir, task.worker);
-  return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined };
+  return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined, guard: onBranch && base ? { dir, base } : undefined };
+}
+
+/** Locate scoped credentials in a job branch's history and working tree
+ *  against its base commit. Scanning every commit catches a token that a later
+ *  commit removes — the final tree would look clean while history still ships
+ *  the secret. Paths and line numbers only — never values. */
+export function scanWorktree(dir: string, base: string): Array<{ path: string; line: number; kind: string }> {
+  const hits: Array<{ path: string; line: number; kind: string }> = [];
+  let commits: string[];
+  try { commits = git(dir, ['rev-list', `${base}..HEAD`]).split('\n').filter(Boolean); }
+  catch { return hits; }
+  for (const sha of commits) {
+    let names: string[];
+    // diff-tree with -m lists merge commits' files per parent; `git show`
+    // prints nothing for a merge, which would leave conflict resolutions
+    // unscanned.
+    try { names = git(dir, ['diff-tree', '-r', '-m', '--no-commit-id', '--name-only', '--no-renames', sha]).split('\n').filter(Boolean); }
+    catch { continue; }
+    for (const path of new Set(names)) {
+      let text: string;
+      try { text = git(dir, ['show', `${sha}:${path}`]); } catch { continue; }   // deleted in that commit
+      if (text.includes('\u0000')) continue;                                      // binary
+      if (isAllowlisted(path, text)) continue;
+      for (const hit of findScopedTokens(text)) hits.push({ path, ...hit });
+    }
+  }
+  let files: string[];
+  try { files = git(dir, ['diff', '--name-only', '--no-renames', base, '--']).split('\n').filter(Boolean); }
+  catch { return hits; }
+  for (const path of files) {
+    let buf: Buffer;
+    try { buf = readFileSync(join(dir, path)); } catch { continue; }   // deleted by the diff
+    if (buf.subarray(0, 8000).includes(0)) continue;                   // binary
+    const text = buf.toString('utf8');
+    if (isAllowlisted(path, text)) continue;
+    for (const hit of findScopedTokens(text)) hits.push({ path, ...hit });
+  }
+  return hits;
 }
 
 export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig): Plan {
@@ -257,7 +320,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
       const args = [...modelArgs, ...(h.args ?? []), ...tail];
       const env = p.harness === "kimi" ? { KIMI_CODE_TRUST_WORKSPACE: "1" } : undefined;
-      return { executable: h.executable, args, cwd: prep.cwd, env, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
+      return { executable: h.executable, args, cwd: prep.cwd, env, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch }, guard: prep.guard };
     }
     case 'provision': {
       if (!(policy.repository_ids ?? []).includes(p.repository_id)) throw new PolicyError(`repository ${p.repository_id} not approved`);
@@ -451,8 +514,15 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = { ...(plan.env ?? {}), ...(task.worker ?? {}) };
-    if (!cfg.hooks) return runPlan(plan, cfg, signal);
-    return executeWithHooks(task, plan, cfg, signal);
+    const result = cfg.hooks ? await executeWithHooks(task, plan, cfg, signal) : await runPlan(plan, cfg, signal);
+    if (plan.guard) {
+      const hits = scanWorktree(plan.guard.dir, plan.guard.base);
+      if (hits.length > 0) {
+        const where = redact([...new Set(hits.map((h) => h.path))].join(', '));
+        return { status: 'failed', result: `scoped credential pattern detected in worktree changes (${where}); job result rejected. If it could have been pushed, revoke the backing job/session and rotate the node token (docs/security.md).` };
+      }
+    }
+    return result;
   };
   return {
     execute,

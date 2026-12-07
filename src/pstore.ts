@@ -6,7 +6,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -47,6 +47,20 @@ function pgPasswordProvider(): (() => Promise<string>) | undefined {
     pgTokenCache = { v, at: Date.now() };
     return v;
   };
+}
+
+type PgClientOptions = NonNullable<Parameters<typeof postgres>[1]>;
+
+/** Shared Postgres client factory — every pool (store, election, migration)
+ *  must ride the Lakebase OAuth bridge or it dies when the 45-min token does.
+ *  A URL that already carries a password means role auth: postgres.js prefers
+ *  the explicit `password` option over URL userinfo, so attaching the bridge
+ *  would silently shadow `uw_cp_<instance>` with the admin token. */
+export function pgClient(url: string, opts: PgClientOptions = {}) {
+  let needsToken = true;
+  try { needsToken = !new URL(url).password; } catch { /* let postgres.js report it */ }
+  const pw = needsToken ? pgPasswordProvider() : undefined;
+  return postgres(url, { ...(pw ? { password: pw } : {}), ...opts });
 }
 
 const DDL = `
@@ -936,12 +950,12 @@ export class PgStore implements IStore {
       observed,
     );
     const now = new Date().toISOString();
-    const avoid = new Set(
-      ((await this.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
-        [nodeId],
-      )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
-    );
+    const failures = (await this.nodeQuery(
+      "SELECT agent_id,result FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
+      [nodeId],
+    )) as Array<{ agent_id: string; result: string | null }>;
+    const avoid = new Set(failures.map(r => r.agent_id.split("@")[0]));
+    const denied = deniedLocalWorkspaces(failures.map(r => r.result));
     for (const task of candidates) {
       meta.considered++;
       const claim = ((await this.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now])) as any[])[0];
@@ -967,6 +981,7 @@ export class PgStore implements IStore {
       }, matchDispatch, routing, Date.parse(now), avoid);
       if ("skip" in result) { skip(result.skip); continue; }
       const m = result.match;
+      if (m.workspace && denied.has(m.workspace)) { skip("workspace_denied"); continue; }
       // A task claimed to one of this node's agents must run AS that agent —
       // the worker's claim_task only renews its own claim.
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
@@ -1263,13 +1278,11 @@ export class PgStore implements IStore {
   }
 
   static async connect(url: string) {
-    const pw = pgPasswordProvider();
     // Notices (IF NOT EXISTS DDL fires one per object per connection) must not
     // reach stdout: CLI commands print JSON there and consumers parse it.
-    const sql = postgres(url, {
+    const sql = pgClient(url, {
       max: 5,
       onnotice: (n) => console.error("pg notice:", n.message ?? n),
-      ...(pw ? { password: pw } : {}),
     });
     await sql.unsafe(DDL);
     await sql.unsafe(NODES_SCHEMA);

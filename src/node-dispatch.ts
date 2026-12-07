@@ -86,7 +86,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "workspace_denied";
 
 export interface DispatchMeta {
   eligible: number;
@@ -107,6 +107,20 @@ export function repoFromSpecRef(specRef: string | null | undefined): string | nu
   if (!specRef) return null;
   const m = specRef.match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?(?:\/|$)/);
   return m ? m[1] : null;
+}
+
+/** Workspaces a node's executor refused locally, parsed from recent job results
+ *  (gh-380). Pull-through dispatch only forms launch-agent jobs, so the
+ *  workspace is the only refusal that can recur there; scripts are gated by
+ *  the advertised allowlist at submit. A local refusal is a lasting config
+ *  mismatch, not a transient failure, so dispatch must not re-form it. */
+export function deniedLocalWorkspaces(results: Array<string | null | undefined>): Set<string> {
+  const workspaces = new Set<string>();
+  for (const result of results) {
+    if (typeof result !== 'string') continue;
+    for (const m of result.matchAll(/denied: workspace (\S+) (?:not configured locally|not approved)/g)) workspaces.add(m[1]);
+  }
+  return workspaces;
 }
 
 /** Resolve the workspace_id a task should run in for this policy. */

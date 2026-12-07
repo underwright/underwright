@@ -1,0 +1,3 @@
+# Deliberately realistic dummy used to prove the scanner's allowlist works.
+# Never put a real credential here — real tokens are revoked, not versioned.
+uw_worker_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa

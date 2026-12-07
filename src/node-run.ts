@@ -7,8 +7,9 @@ import { AttemptJournal, processStart } from './node-journal.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { join } from "node:path";
-import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
-import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, type NodeCredential } from "./node-protocol.js";
+import { nodeOrigins, nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
+import { HaClient } from "./ha-client.js";
+import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
@@ -31,38 +32,7 @@ function acquireDaemonLock(dir: string) {
   return () => { try { unlinkSync(path); } catch { /* shutdown */ } };
 }
 
-async function nodeCall(cred: NodeCredential, path: string, body: unknown, method = "POST", signal?: AbortSignal) {
-  const controller = new AbortController();
-  const onAbort = () => controller.abort();
-  signal?.addEventListener('abort', onAbort, { once: true });
-  if (signal?.aborted) controller.abort();
-  const timeout = setTimeout(() => controller.abort(), 35000);
-  try {
-  const res = await fetch(cred.url + path, {
-    method, redirect: "error",
-    headers: {
-      "content-type": "application/json",
-      authorization: "Bearer " + cred.token,
-      "user-agent": `underwright-node/${BUILD_INFO.version}`,
-      "x-underwright-node-id": cred.node_id,
-      "x-underwright-node-build": BUILD_INFO.build_time ?? "unstamped",
-    },
-    body: JSON.stringify(body),
-    signal: controller.signal,
-  });
-  if (res.status === 204) return { empty: true, status: 204 };
-  // gh-379: read retry-after before touching the body — the server's 429/503
-  // responses often have an empty body, and res.json() throwing meant the
-  // header (and the status itself) was lost to the caller.
-  const retryAfterHeader = Number(res.headers.get("retry-after") ?? 0);
-  const text = await res.text();
-  if (!text.trim()) return { status: res.status, retry_after: retryAfterHeader };
-  let result: any;
-  try { result = JSON.parse(text); }
-  catch { return { status: res.status, retry_after: retryAfterHeader, error: `unparseable response body (HTTP ${res.status})` }; }
-  return { ...result, status: res.status, retry_after: Number(res.headers.get("retry-after") ?? result.retry_after ?? 0) };
-  } finally { clearTimeout(timeout); signal?.removeEventListener('abort', onAbort); }
-}
+
 
 export const harmlessExecutor: NodeExecutor = async (job) => ({
   status: "done",
@@ -73,7 +43,7 @@ export function defaultInventoryProbe(): Record<string, unknown> {
   return {
     protocol_version: 1, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, os: platform(), arch: arch(),
     labels: [], supported_operation_kinds: ["run-script", "launch-agent", "provision", "install-harness"],
-    approved_workspace_ids: [], max_concurrency: 1, current_slots: 0,
+    approved_workspace_ids: [], approved_script_ids: [], max_concurrency: 1, current_slots: 0,
     harnesses: ["claude", "codex", "grok", "agy"].map((id) => ({
       id, version: "unknown", installed: false, auth_status: "unknown", quota: { state: "unknown" },
     })),
@@ -126,6 +96,20 @@ export async function runNode(opts: {
 } = {}) {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
+  // gh-266: the credential carries every known member origin; HaClient
+  // rotates through them and honors leader hints so the daemon rides out a
+  // control-plane failover instead of crash-looping on a dead URL.
+  const client = new HaClient({
+    origins: nodeOrigins(cred), token: cred.token,
+    headers: {
+      "user-agent": `underwright-node/${BUILD_INFO.version}`,
+      "x-underwright-node-id": cred.node_id,
+      "x-underwright-node-build": BUILD_INFO.build_time ?? "unstamped",
+    },
+    onOrigin: origin => console.error(`[underwright-node] control-plane origin → ${origin}`),
+  });
+  const nodeCall = (path: string, body: unknown, method = "POST", signal?: AbortSignal) =>
+    client.call(path, body, { method, signal });
   const release = acquireDaemonLock(dir);
   const sleep = opts.sleep ?? sleepSignal;
   let journal: AttemptJournal;
@@ -149,6 +133,9 @@ export async function runNode(opts: {
   signal.addEventListener("abort", onAbort);
   let session_id = "";
   let capabilities_version = 0;
+  // Set after an old control plane rejects approved_script_ids; the rest of
+  // the session advertises inventories it accepts.
+  let legacyInventory = false;
   // gh-91: N parallel worker loops. The jobs themselves already run as child
   // processes via the executor registry — the serial part was only the
   // poll/execute/finish bookkeeping, which is now per-slot.
@@ -173,7 +160,21 @@ export async function runNode(opts: {
       const linkAbort = () => sessionAbort.abort();
       signal.addEventListener("abort", linkAbort);
       try {
-        const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
+        let session: Awaited<ReturnType<typeof nodeCall>>;
+        try {
+          session = await nodeCall("/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
+        } catch (error) {
+          // Unreachable controller (network error, timeout) is retried with the
+          // same backoff as a denied session — exiting here made an offline
+          // control plane crash-loop every node pointed at it.
+          if (sessionAbort.signal.aborted) continue;
+          sessionFailures += 1;
+          const detail = error instanceof Error ? error.message : String(error);
+          const waitMs = nodeAuthBackoffMs(sessionFailures, Number((error as any)?.retry_after) || 0);
+          console.error(`[underwright-node] session unreachable (${detail}); retrying in ${Math.ceil(waitMs / 1000)}s failure=${sessionFailures} node=${cred.node_id} credential=${credentialFingerprint}`);
+          await sleep(waitMs, sessionAbort.signal).catch(() => undefined);
+          continue;
+        }
         if (session.error || !session.session_id) {
           sessionFailures += 1;
           const waitMs = nodeAuthBackoffMs(sessionFailures, Number(session.retry_after) || 0);
@@ -201,11 +202,11 @@ export async function runNode(opts: {
           });
           let worker: Record<string, string> | undefined;
           if (job.node_spec.kind === 'launch-agent') {
-            const issued = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/worker`, { session_id, lease_token: job.lease_token });
+            const issued = await nodeCall(`/nodes/v1/jobs/${job.id}/worker`, { session_id, lease_token: job.lease_token });
             if (issued.error || !issued.token) return { status: 'failed' as const, result: 'worker credential denied' };
             // gh-191: a failovered launch returns its seat env (CODEX_HOME +
             // tried list) — merge it in so the child rotates accounts.
-            worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: cred.url + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(typeof issued.spec_ref === 'string' && issued.spec_ref ? { UNDERWRIGHT_SPEC_REF: issued.spec_ref.slice(0, 2048) } : {}), ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
+            worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: (process.env.UNDERWRIGHT_PROXY_URL || client.origin) + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(typeof issued.spec_ref === 'string' && issued.spec_ref ? { UNDERWRIGHT_SPEC_REF: issued.spec_ref.slice(0, 2048) } : {}), ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
           }
           return registry.execute({ id: job.id, type: job.node_spec.kind, params: job.node_spec.payload, worker }, childSignal);
         });
@@ -214,7 +215,7 @@ export async function runNode(opts: {
             try {
               const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
-              const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
+              const result = await nodeCall("/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
@@ -231,20 +232,34 @@ export async function runNode(opts: {
           // Live numbers always win over whatever the probe advertises (gh-91).
           if (config) {
             probed.supported_operation_kinds = configSupportedKinds(config);
-            probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
+            // Both lists are capped by nodeInventorySchema; over-long configs
+            // truncate instead of rejecting the whole attestation.
+            probed.approved_workspace_ids = Object.keys(config.workspaces ?? {}).slice(0, 32);
+            probed.approved_script_ids = Object.keys(config.scripts ?? {}).slice(0, 32);
           }
           const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
-          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
+          const buildInventory = (legacy: boolean) => {
+            const inventory: any = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
+            if (legacy) {
+              delete inventory.approved_script_ids;
+              if (Array.isArray(inventory.harnesses)) inventory.harnesses = inventory.harnesses.map(({ smoke: _smoke, ...h }: any) => h);
+            }
+            return inventory;
+          };
           capabilities_version += 1;
-          let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
-          // gh-288 compat: servers predating the harness `smoke` field
-          // reject it (strict schema). attest already folded the smoke
-          // outcome into auth_status/quota, so re-send without it.
+          let inventory = buildInventory(legacyInventory);
+          let result = await nodeCall("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
+          // gh-288/gh-380 compat: servers predating the harness `smoke` field or
+          // approved_script_ids reject them (strict schema). attest already
+          // folded the smoke outcome into auth_status/quota, so re-send without
+          // both and remember that for the rest of the session.
           const hs = (inventory as { harnesses?: Array<Record<string, unknown>> }).harnesses;
-          if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
+          if (result.status === 400 && !legacyInventory
+            && ((Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) || Object.hasOwn(inventory, "approved_script_ids"))) {
+            legacyInventory = true;
             capabilities_version += 1;
-            const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
-            result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+            inventory = buildInventory(true);
+            result = await nodeCall("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
           }
           if ([401, 409].includes(result.status)) sessionAbort.abort();
           // Surface silent attestation failures — a schema/policy rejection
@@ -307,7 +322,7 @@ export async function runNode(opts: {
             let job: any;
             let held = false;
             try {
-              job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
+              job = await nodeCall("/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
               if ([401, 409].includes(job.status)) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
               // Error responses (500 store stalls, 429 load-shedding, 400,
               // 503) have no job id — treating them as empty polls hot-spun
@@ -351,7 +366,7 @@ export async function runNode(opts: {
                   if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort();
                   if (renewing || childAbort.signal.aborted) return;
                   renewing = true;
-                  void nodeCall(cred, `/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
+                  void nodeCall(`/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
                     .then(r => {
                       // Definitive auth/ownership rejection (401/403/409) kills
                       // the child — the lease is gone or ours no longer. Anything
@@ -377,7 +392,7 @@ export async function runNode(opts: {
                 journal.write({ ...record, phase: 'finished', outcome: finished });
               }
               finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };
-              const receipt = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/finish`, {
+              const receipt = await nodeCall(`/nodes/v1/jobs/${job.id}/finish`, {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
                 result_metadata: boundMetadata(finished.metadata),
               });

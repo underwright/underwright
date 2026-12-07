@@ -16,7 +16,10 @@ it("does not bundle Pro packages or premium implementation modules", () => {
   expect(pkg.license).toBe("Apache-2.0");
   expect(Object.keys(pkg.dependencies)).not.toContain("underwright-pro");
   const files = readdirSync(new URL("src/", root));
-  expect(files.filter(name => /^(?:ha|serve-ha|license|entitlement|sso|rbac|tenant|org-analytics)(?:[.-]|$)/i.test(name))).toEqual([]);
+  // HA (src/ha.ts, src/ha-client.ts) is core as of the 2026-12-05 amendment to
+  // ADR-0015: the Postgres lease + fence is the OSS port's mechanism, with no
+  // license gating. Hosted multi-repo, SSO/RBAC and fleet analytics stay Pro.
+  expect(files.filter(name => /^(?:serve-ha|license|entitlement|sso|rbac|tenant|org-analytics)(?:[.-]|$)/i.test(name))).toEqual([]);
   for (const file of files.filter(name => name.endsWith(".ts"))) {
     const source = readFileSync(new URL(`src/${file}`, root), "utf8");
     expect(source, file).not.toMatch(/(?:from\s*|import\s*\(|require\s*\()\s*["']underwright-pro(?:[/'"])/);

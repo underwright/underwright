@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { SqliteStore } from "../src/store.js";
+import { deniedLocalWorkspaces } from "../src/node-dispatch.js";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -286,6 +287,47 @@ it("starves cleanly when every harness is exhausted", async () => {
   const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(res.empty).toBe(true);
   expect(res.match.skipped.no_harness).toBe(1);
+});
+
+it("parses local refusals from job results (gh-380)", () => {
+  const denied = deniedLocalWorkspaces([
+    "denied: workspace underwright not configured locally",
+    "boom",
+    null,
+    42 as unknown as string, // non-string column values are ignored, not fatal
+    "denied: workspace aura4 not approved",
+    "denied: script smoke not approved locally",
+  ]);
+  expect([...denied]).toEqual(["underwright", "aura4"]);
+});
+
+it("does not dispatch a workspace the node's fresh inventory excludes (gh-380)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node, READY_CAPS([{ id: "claude" }, { id: "codex" }], { approved_workspace_ids: ["omnigent"] }));
+  await store.createTask(task()); // maps to workspace "underwright"
+
+  const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(res.empty).toBe(true); // refused at match time, not leased then denied
+  expect(res.match.skipped.no_harness).toBe(1);
+});
+
+it("stops re-forming work after a local refusal (gh-380)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t1 = await store.createTask(task({ title: "first", priority: 0 }));
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.node_spec.payload.harness).toBe("claude");
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed",
+    "denied: workspace underwright not configured locally");
+
+  // A different task skips the per-task cooldown; the refused workspace must
+  // still park this node so dispatch does not re-lease work it will refuse.
+  await store.createTask(task({ title: "second", priority: 1 }));
+  const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(res.empty).toBe(true);
+  expect(res.match.skipped.workspace_denied).toBe(1);
 });
 
 it("cools down re-dispatch after a formed job fails", async () => {
