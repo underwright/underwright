@@ -38,6 +38,8 @@ export interface AgentInvocation {
   backend: AgentBackend;
   harness?: string;
   server?: string | null;
+  /** Working directory for the agent job. Defaults to the task repo root. */
+  cwd?: string;
 }
 
 const executableBase = (path: string) => path.split(/[\\/]/).pop() ?? path;
@@ -58,16 +60,17 @@ export function agentInvocation(job: any, agentId: string, host: string, context
   const coverage = { ...OMNIGENT_HARNESS_SUPPORT, ...matrix.coverage };
   const backend = spec.backend ?? pref.backend ?? (coverage[harness] === true ? "omnigent" : "raw");
   const server = spec.server ?? pref.server;
+  const cwd = spec.cwd;
   if (backend === "omnigent" && (context.omniAvailable ?? omniAvailable()) && coverage[harness] === true) {
     const args = ["run", "--harness", harness];
     if (server) args.push("--server", server);
     args.push("-p", prompt);
-    return { executable: "omni", args, backend: "omnigent", harness, server: server ?? null };
+    return { executable: "omni", args, backend: "omnigent", harness, server: server ?? null, cwd };
   }
   // An explicit {{prompt}} argv slot is optional; by default append the prompt.
   const args = spec.args.map(arg => arg === "{{prompt}}" ? prompt : arg);
   if (!spec.args.includes("{{prompt}}")) args.push(prompt);
-  return { executable: spec.executable, args, backend: "raw", harness };
+  return { executable: spec.executable, args, backend: "raw", harness, cwd };
 }
 
 const SESSION_MARKER = /omnigent session[:\s]+(\S+)/i;
