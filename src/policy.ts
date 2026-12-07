@@ -326,6 +326,20 @@ export interface WatchRule {
   };
 }
 
+/** gh-121: Global platform settings for node fleet. Per-node overrides available
+ *  in nodes.settings_json (node_id-keyed) or nodes.policy_json. */
+export interface PlatformSettingsRule {
+  heartbeat_interval_s?: number;        // Expected heartbeat cadence (default 15)
+  node_grace_s?: number;                 // Silence grace before early release (default 180)
+  claim_ttl_s?: number;                  // Task claim TTL (default 600)
+  claim_grace_after_node_loss_s?: number; // Grace on claim after node silent > grace (default 120)
+  job_lease_s?: number;                  // Job lease TTL (default 60)
+  stall_timeout_s?: number;              // DB stall recovery timeout (default 900)
+  usage_beat_s?: number;                 // Usage reporting interval (default 60)
+}
+
+export interface PlatformSettings extends Required<PlatformSettingsRule> {}
+
 export interface Policy {
   dod: Record<string, DodRule>;
   enforcement: "observe" | "warn" | "block";
@@ -356,6 +370,8 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** gh-121: global platform settings; per-node overrides in nodes.settings_json. */
+  platform_settings?: PlatformSettingsRule;
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
@@ -467,6 +483,44 @@ export function getHarnessMatrix(policy: Policy = loadPolicy()): HarnessMatrix {
 export function getHarnessBackend(agentId: string, policy: Policy = loadPolicy()): HarnessBackend {
   const { agents } = getHarnessMatrix(policy);
   return agents[agentId] ?? agents["*"] ?? {};
+}
+
+const DEFAULT_PLATFORM_SETTINGS: PlatformSettings = {
+  heartbeat_interval_s: 15,
+  node_grace_s: 180,
+  claim_ttl_s: 600,
+  claim_grace_after_node_loss_s: 120,
+  job_lease_s: 60,
+  stall_timeout_s: 900,
+  usage_beat_s: 60,
+};
+
+/** Resolve effective platform settings: global defaults -> per-node override.
+ *  Per-node settings come from nodes.settings_json (node_id-keyed) or policy_json. */
+export function resolvePlatformSettings(
+  nodeSettingsJson?: string,
+  policy: Policy = loadPolicy()
+): PlatformSettings {
+  const out = { ...DEFAULT_PLATFORM_SETTINGS };
+  const global = policy.platform_settings;
+  if (global && typeof global === "object") {
+    for (const k of Object.keys(out) as (keyof PlatformSettings)[]) {
+      const v = (global as Record<string, unknown>)[k];
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) out[k] = Math.floor(v);
+    }
+  }
+  let nodeOverride: Record<string, unknown> | undefined;
+  if (nodeSettingsJson) {
+    try { nodeOverride = typeof nodeSettingsJson === "string" ? JSON.parse(nodeSettingsJson) : nodeSettingsJson; }
+    catch { nodeOverride = undefined; }
+  }
+  if (nodeOverride && typeof nodeOverride === "object") {
+    for (const k of Object.keys(out) as (keyof PlatformSettings)[]) {
+      const v = nodeOverride[k];
+      if (typeof v === "number" && Number.isFinite(v) && v > 0) out[k] = Math.floor(v);
+    }
+  }
+  return out;
 }
 
 const DEFAULT_NOTIFY_EVENTS: HumanNotifyEventKind[] = ["task_completed", "claim_reclaimed"];

@@ -1,11 +1,11 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_NODES_SETTINGS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, resolvePlatformSettings, type DispatcherPolicy, type RubricRule, type PlatformSettings } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
@@ -621,11 +621,24 @@ export class PgStore implements IStore {
       await sql.unsafe('LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE');
       const expired = await s.nodeQuery(
         "SELECT * FROM jobs WHERE type='node' AND status='running' AND lease_expires<=now()", []) as any[];
+      // gh-121: also check for claims held by nodes that have gone silent > grace period.
+      // These can be released early even if the lease hasn't expired yet.
+      const settings = resolvePlatformSettings(undefined, loadPolicy());
+      const silenceThresholdSeconds = settings.node_grace_s;
+      const earlyExpired = await s.nodeQuery(
+        `SELECT j.* FROM jobs j
+         JOIN nodes n ON n.id=j.target_node_id
+         WHERE j.type='node' AND j.status='running' AND j.lease_expires>now()
+         AND (n.last_seen_at IS NULL OR n.last_seen_at<=now()-?::interval)`,
+        [`${silenceThresholdSeconds} seconds`]
+      ) as any[];
+
+      const allExpired = [...expired, ...earlyExpired];
       // Opt-in requeue for retryable kinds; outcome_unknown stays deliberate by default.
       const retry = getDispatcherPolicy().node_retry;
       const retried: string[] = [];
       const graced: string[] = [];
-      for (const job of expired) {
+      for (const job of allExpired) {
         // A runner still heartbeating this job as active is alive — its renew
         // was blocked, not lost. Extend and let it recover (gh-192).
         if (await s.nodeJobLiveClaimed(s, job)) {
@@ -1215,6 +1228,21 @@ export class PgStore implements IStore {
     if (body.active_job_ids !== undefined || body.active_job_id !== undefined) {
       const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : []);
       await this.nodeQuery("UPDATE nodes SET active_job_ids=? WHERE id=?", [JSON.stringify(claimed.slice(0, 32)), principal.node_id]);
+      // gh-121: heartbeat renews leases for all named claims implicitly.
+      // A heartbeating node's proof-of-life keeps its jobs alive without separate renew calls.
+      const leaseExpires = nodeExpiry(NODE_LEASE_SECONDS);
+      for (const jobId of claimed) {
+        const [job] = await this.nodeQuery(
+          "SELECT * FROM jobs WHERE id=? AND type='node' AND status='running' AND target_node_id=? AND session_id=?",
+          [jobId, principal.node_id, sessionId]
+        );
+        if (job && job.lease_expires) {
+          await this.nodeQuery(
+            "UPDATE jobs SET lease_expires=? WHERE id=?",
+            [leaseExpires, jobId]
+          );
+        }
+      }
     }
     // Liveness doubles as attestation freshness: when the heartbeat echoes
     // the stored capabilities_version the node asserts that inventory is
@@ -1226,7 +1254,10 @@ export class PgStore implements IStore {
       );
     await this.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
     const [row] = await this.nodeQuery("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
-    return { node_id: principal.node_id, server_time: now, ...projectNode(row) };
+    // gh-121: include effective platform settings in heartbeat response
+    const nodeSettingsJson = row?.settings_json;
+    const settings = resolvePlatformSettings(nodeSettingsJson, loadPolicy());
+    return { node_id: principal.node_id, server_time: now, settings, ...projectNode(row) };
   }
 
   async putNodeCapabilities(token: string, sessionId: string, version: number, inventory: unknown) {
@@ -1275,6 +1306,7 @@ export class PgStore implements IStore {
     await sql.unsafe(NODES_SCHEMA);
     await sql.unsafe(PG_JOBS_MIGRATION);
     await sql.unsafe(PG_ARTIFACTS_MIGRATION);
+    await sql.unsafe(PG_NODES_SETTINGS_MIGRATION);
     await sql.unsafe(LEDGER_SCHEMA);
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql.unsafe(OUTBOX_SCHEMA_PG);

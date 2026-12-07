@@ -174,12 +174,12 @@ it("gh-332: stall grace covers a long job's own timeout_seconds budget, then sti
   const nodeJob = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: spec({ timeout_seconds: 7200 }) });
   const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(leased.id).toBe(nodeJob.id);
-  // 45 minutes in (past the old 30m cap), renew blocked by a stall: still graced.
+  // 45 minutes in (past the old 30m cap), heartbeat renews lease (gh-121).
   vi.setSystemTime(Date.now() + 45 * 60 * 1000);
   store.nodeHeartbeat(node.token, node.session.session_id, { active_job_ids: [leased.id], phase: "running" });
-  expect(store.sweepExpiredNodeJobs().graced).toContain(nodeJob.id);
+  expect(store.sweepExpiredNodeJobs().graced).toEqual([]);
   expect(store.getJob(nodeJob.id).status).toBe("running");
-  // Past budget + slack (2h + 5m): no longer graced, fails as before.
+  // Past budget + slack (2h + 5m): job finally fails even with heartbeat.
   vi.setSystemTime(Date.now() + 90 * 60 * 1000);
   store.nodeHeartbeat(node.token, node.session.session_id, { active_job_ids: [leased.id], phase: "running" });
   expect(store.sweepExpiredNodeJobs().graced).toEqual([]);

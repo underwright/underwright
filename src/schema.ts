@@ -297,6 +297,11 @@ END $$;
 ALTER TABLE artifacts ADD CONSTRAINT artifacts_kind_check CHECK (kind IN (${ARTIFACT_KIND_SQL}));
 `;
 
+// gh-121: add per-node settings for cascading platform configuration
+export const PG_NODES_SETTINGS_MIGRATION = `
+ALTER TABLE nodes ADD COLUMN IF NOT EXISTS settings_json TEXT NOT NULL DEFAULT '{}';
+`;
+
 /** Portable additive node enrollment schema. ISO timestamps sort consistently on both stores. */
 export const NODES_SCHEMA = `
 CREATE TABLE IF NOT EXISTS nodes (
@@ -305,7 +310,7 @@ CREATE TABLE IF NOT EXISTS nodes (
   last_poll_at TEXT,
   session_epoch TEXT, session_expires_at TEXT, capabilities_json TEXT NOT NULL DEFAULT '{}',
   capabilities_version INTEGER NOT NULL DEFAULT 0, capabilities_observed_at TEXT,
-  active_job_ids TEXT
+  active_job_ids TEXT, settings_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS node_enrollments (
   id TEXT PRIMARY KEY, code_hash TEXT NOT NULL, device_secret_hash TEXT NOT NULL,
