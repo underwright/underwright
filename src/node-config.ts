@@ -20,6 +20,7 @@ const HARNESS_BINARIES: Record<string, string[]> = {
   copilot: ["copilot"],
   opencode: ["opencode"],
   pi: ["pi"],
+  "perplexity-agent": ["perplexity"],
 };
 
 /** Args that put each native CLI in unattended single-prompt mode (prompt is
@@ -31,6 +32,8 @@ const HARNESS_BINARIES: Record<string, string[]> = {
  *  - cursor (`agent`): `-p` without `--force` proposes edits but never applies them.
  *  - copilot: `-p` without `--allow-all-tools` refuses tool calls.
  *  - grok: `--single` runs tools without confirmation; no extra flag.
+ *  - perplexity-agent (Gemini-CLI-derived `perplexity` binary): `-p` is print mode; `--yolo`
+ *    (alias for `--approval-mode yolo`) auto-approves every tool call.
  *  - devin: fleet worktrees are not interactively trusted; the probe ships its
  *    documented non-interactive trust/permission flags and smoke proves it.
  *  Omni-routed harnesses inherit omnigent's own unattended policy. */
@@ -41,6 +44,7 @@ export const NATIVE_ARGS: Record<string, string[]> = {
   cursor: ["-p", "--force", "--trust"],
   copilot: ["-p", "--allow-all-tools"],
   devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
+  "perplexity-agent": ["-p", "--yolo"],
 };
 
 /** Per native harness: does this argv let the CLI use tools unattended? */
@@ -61,6 +65,11 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
   devin: {
     ok: (a) => a.includes("--respect-workspace-trust=false") || a.some((x, i) => x === "--respect-workspace-trust" && a[i + 1] === "false"),
     hint: "--respect-workspace-trust false",
+  },
+  "perplexity-agent": {
+    ok: (a) => a.includes("--yolo") || a.includes("-y") || a.includes("--approval-mode=yolo")
+      || a.some((x, i) => x === "--approval-mode" && a[i + 1] === "yolo"),
+    hint: "--yolo",
   },
 };
 

@@ -191,7 +191,11 @@ function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
   writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ enabledMcpjsonServers: ['underwright'] }, null, 2));
   mkdirSync(join(dir, '.cursor'), { recursive: true });
   writeFileSync(join(dir, '.cursor', 'mcp.json'), JSON.stringify(servers, null, 2));
-  exclude(dir, '.mcp.json', '.claude/', '.cursor/');
+  // Perplexity reads workspace MCP servers from .perplexity/settings.json; its
+  // folder-trust gate is off by default, so the file loads unattended.
+  mkdirSync(join(dir, '.perplexity'), { recursive: true });
+  writeFileSync(join(dir, '.perplexity', 'settings.json'), JSON.stringify({ mcpServers: { underwright: { url, headers: { Authorization: `Bearer ${token}` } } } }, null, 2));
+  exclude(dir, '.mcp.json', '.claude/', '.cursor/', '.perplexity/');
 }
 
 /** Isolated launch dir per job: a git worktree on branch `uw/<task>` when the
@@ -264,7 +268,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
     case 'install-harness': {
       const i = approved(cfg.installers, p.harness, 'installer');
       if (i.executable === 'packaged-install-agents') {
-        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'kilo'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
+        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'kilo', 'perplexity-agent'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
         return { executable: 'bash', args: [fileURLToPath(new URL('../scripts/install-agents.sh', import.meta.url)), 'install', '--agents', p.harness, '--yes', '--no-open'] };
       }
       return { executable: i.executable, args: [...(i.args ?? [])] };

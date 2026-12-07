@@ -28,7 +28,7 @@ OPEN_DASHBOARDS=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -55,6 +55,8 @@ URL_KILO_USAGE="https://app.kilo.ai/credits"
 URL_PPLX_DOCS="https://docs.perplexity.ai/docs/cli/overview"
 URL_PPLX_INSTALL="https://github.com/perplexityai/perplexity-cli/releases/latest/download/install.sh"
 URL_PPLX_API_ACCOUNT="https://www.perplexity.ai/account/api"
+URL_PERPLEXITY_AGENT_DOCS="https://github.com/NoQuli/perplexity-cli"
+URL_PERPLEXITY_AGENT_USAGE="https://www.perplexity.ai/settings/api"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -92,7 +94,7 @@ Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
                             command-code,cline,grok,cursor,kilo,
-                            perplexity
+                            perplexity,perplexity-agent
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -138,6 +140,7 @@ agent_label() {
     cursor) echo "Cursor Agent" ;;
     kilo) echo "Kilo Code CLI" ;;
     perplexity) echo "Perplexity pplx CLI" ;;
+    perplexity-agent) echo "Perplexity CLI" ;;
     *) echo "$1" ;;
   esac
 }
@@ -207,6 +210,7 @@ resolve_bin() {
     cursor) native_bin agent 2>/dev/null || true ;;
     kilo) native_bin kilo 2>/dev/null || native_bin kilocode 2>/dev/null || true ;;
     perplexity) native_bin pplx 2>/dev/null || true ;;
+    perplexity-agent) native_bin perplexity 2>/dev/null || true ;;
   esac
 }
 
@@ -329,6 +333,11 @@ install_agent() {
       npm install --global @kilocode/cli
       ;;
     perplexity) run_official_installer "$label" "$URL_PPLX_INSTALL" ;;
+    perplexity-agent)
+      require_npm_and_node 20 "$label" || return 1
+      require_writable_npm_prefix "$label" || return 1
+      npm install --global @perplexity-cli/perplexity-cli
+      ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -422,6 +431,10 @@ auth_agent() {
       say "Keys: $URL_PPLX_API_ACCOUNT — non-interactive alternative: export PERPLEXITY_API_KEY."
       "$bin" auth login || rc=$?
       ;;
+    perplexity-agent)
+      say "Perplexity authenticates with a PERPLEXITY_API_KEY (perplexity.ai/settings/api); inside the TUI, /auth prompts for it."
+      launch_tui_instruction "$label" "$bin" "/auth (enter your Perplexity API key), then /stats to verify, then exit" || rc=$?
+      ;;
   esac
 
   if (( rc == 0 )); then ok "$label authentication flow completed or returned successfully."; else warn "$label authentication flow exited with status $rc."; fi
@@ -508,6 +521,9 @@ verify_auth_agent() {
       else
         say "No stored key under the Perplexity config dir (\$XDG_CONFIG_HOME or ~/.config)."
       fi
+      ;;
+    perplexity-agent)
+      say "Perplexity has no documented non-interactive auth-status command; its TUI /auth panel is the check."
       print_env_presence PERPLEXITY_API_KEY
       ;;
   esac
@@ -618,6 +634,12 @@ quota_agent() {
       say "API key usage/billing: $URL_PPLX_API_ACCOUNT"
       open_url "$URL_PPLX_API_ACCOUNT" || true
       ;;
+    perplexity-agent)
+      say "Perplexity /stats shows token and request usage for the session; plan billing lives on the web."
+      quota_tui "$agent" "/stats"
+      say "Perplexity API keys/usage: $URL_PERPLEXITY_AGENT_USAGE"
+      open_url "$URL_PERPLEXITY_AGENT_USAGE" || true
+      ;;
   esac
 }
 
@@ -635,6 +657,7 @@ Official references used by this script:
   Cursor CLI:         $URL_CURSOR_DOCS
   Kilo Code CLI:      $URL_KILO_DOCS
   Perplexity pplx:    $URL_PPLX_DOCS
+  Perplexity CLI:     $URL_PERPLEXITY_AGENT_DOCS
 EOF
 }
 
