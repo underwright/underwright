@@ -6,7 +6,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
@@ -988,6 +988,14 @@ export class PgStore implements IStore {
       if ((await this.nodeQuery(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [task.id]))[0]) { skip("blocked_deps"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE task_id=? AND status IN ('queued','running') LIMIT 1", [task.id]))[0]) { skip("live_job"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND finished_at > now() - interval '5 minutes' LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
+      // gh-490: parked until a constrained seat's reset passes — a timed
+      // deferral, not a drop. Expired rows clear and the task dispatches.
+      const parked = (await this.nodeQuery("SELECT defer_until FROM dispatch_deferrals WHERE task_id=?", [task.id]))[0] as { defer_until: string } | undefined;
+      if (parked) {
+        if (Date.parse(String(parked.defer_until)) > Date.parse(now)) { skip("deferred_reset"); continue; }
+        await this.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
+        await this.log("task", task.id, "deferral_expired", "dispatch", { defer_until: String(parked.defer_until) });
+      }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness (see store.ts).
       const matchDispatch = claim
@@ -1004,6 +1012,24 @@ export class PgStore implements IStore {
       // A task claimed to one of this node's agents must run AS that agent —
       // the worker's claim_task only renews its own claim.
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
+      // gh-490: a deferrable task routed to a near-spent seat whose window
+      // resets soon gets parked until just-after reset.
+      const rd = dispatch.reset_deferral;
+      const rdThreshold = rd?.threshold ?? 0;
+      if (rdThreshold > 0 && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
+        const win = pickResetDeferral(
+          await this.nodeQuery("SELECT percent_used, reset_at FROM seat_quota_windows WHERE provider=?", [m.harness]) as { percent_used: number | null; reset_at: string | null }[],
+          rdThreshold, (rd?.horizon_minutes ?? 360) * 60_000, Date.parse(now));
+        if (win) {
+          await this.nodeQuery(
+            `INSERT INTO dispatch_deferrals(task_id,harness,defer_until,reason,created_at) VALUES (?,?,?,?,?)
+             ON CONFLICT(task_id) DO UPDATE SET defer_until=excluded.defer_until, reason=excluded.reason`,
+            [task.id, m.harness, win.reset_at, `${m.harness} at ${win.percent_used}% used`, now],
+          );
+          await this.log("task", task.id, "deferred_reset", "dispatch", { harness: m.harness, defer_until: win.reset_at, percent_used: win.percent_used });
+          skip("deferred_reset"); continue;
+        }
+      }
       const id = `job-${randomUUID().slice(0, 8)}`;
       const rubric = getRubric(repoFromSpecRef(task.spec_ref));
       const resumeRow = (await this.nodeQuery(
@@ -2212,21 +2238,35 @@ export class PgStore implements IStore {
     accepted: number; duplicates: number; seat_events: number;
   }> {
     let accepted = 0, duplicates = 0, seat_events = 0;
+    const now = new Date().toISOString();
     for (const obs of batch.observations ?? []) {
       const key = obs?.idempotency_key;
       if (typeof key === "string" && key) {
         const seen = (await this.nodeQuery("SELECT 1 AS x FROM observation_keys WHERE idempotency_key=?", [key])).length > 0;
         if (seen) { duplicates++; continue; }
-        await this.nodeQuery("INSERT INTO observation_keys(idempotency_key, received_at) VALUES (?,?)", [key, new Date().toISOString()]);
+        await this.nodeQuery("INSERT INTO observation_keys(idempotency_key, received_at) VALUES (?,?)", [key, now]);
       }
       accepted++;
+      const identity = obs?.identity ?? {};
+      const node = identity?.observer?.node ?? batch.node ?? null;
+      if (obs?.signal?.type === "quota_usage") {
+        const facts = obs.signal?.facts ?? {};
+        const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
+        await this.nodeQuery(
+          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at) VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(provider,account_key,seat,node,window_key) DO UPDATE SET percent_used=excluded.percent_used,
+             reset_at=excluded.reset_at, observed_at=excluded.observed_at`,
+          [identity.provider, identity.account ?? "", identity.seat, node ?? "", windowKey,
+           typeof facts.used === "number" ? facts.used : null, facts.reset_at ?? null, obs.observed_at ?? now],
+        );
+        continue;
+      }
       if (obs?.signal?.type !== "seat_state") continue;
       const state = obs?.signal?.facts?.state;
       if (!isSeatState(state)) continue;
-      const identity = obs?.identity ?? {};
       const result = await this.recordSeatState({
         provider: identity.provider, account: identity.account ?? null, seat: identity.seat,
-        node: identity?.observer?.node ?? batch.node ?? null,
+        node,
         state, observed_at: obs.observed_at, detail: obs?.signal?.facts?.reason ?? null,
         actor: batch.actor ?? "metewright-ship",
       });

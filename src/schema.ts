@@ -361,6 +361,29 @@ CREATE TABLE IF NOT EXISTS billing_usage (
   invocations INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (provider, day)
 );
+/** gh-490: latest quota-window reads per seat (fed by metewright ship
+ *  quota_usage signals). window_key = duration/limit_kind/model so a seat's
+ *  5h and weekly windows stay distinct. */
+CREATE TABLE IF NOT EXISTS seat_quota_windows (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  window_key TEXT NOT NULL,
+  percent_used REAL,
+  reset_at TEXT,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY (provider, account_key, seat, node, window_key)
+);
+/** gh-490: tasks parked until a constrained seat's reset passes — a timed
+ *  deferral, not a drop; the formation loop clears the row at defer_until. */
+CREATE TABLE IF NOT EXISTS dispatch_deferrals (
+  task_id TEXT PRIMARY KEY,
+  harness TEXT NOT NULL,
+  defer_until TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 /** Provider-level quota exhaustion observed from job results — keyed by
  *  provider (harness id), not node+harness, because subscription quota is
  *  per-account: claude exhausted on one node is exhausted fleet-wide. */

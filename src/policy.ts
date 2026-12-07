@@ -252,6 +252,11 @@ export interface DispatchRule {
   /** Backpressure: above this many in_review tasks, only review work
    *  dispatches — implementers wait for validators. 0 = gate off. */
   review_wip_limit?: number;
+  /** gh-490: park deferrable jobs when the routed seat is nearly spent and
+   *  its window resets soon. threshold = percent used (0-100 scale) that counts
+   *  as constrained; horizon_minutes = how far out a reset still defers;
+   *  urgent_below_priority = tasks with priority below this never defer. */
+  reset_deferral?: { threshold?: number; horizon_minutes?: number; urgent_below_priority?: number };
 }
 
 /** gh-175: weights for ranking eligible tasks at dispatch. Higher score
@@ -795,9 +800,23 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 }
 
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
+const RESET_DEFERRAL_DISABLED = { threshold: 0, horizon_minutes: 0, urgent_below_priority: 2 };
+
+function resetDeferralFrom(raw: DispatchRule["reset_deferral"]): { threshold: number; horizon_minutes: number; urgent_below_priority: number } {
+  if (!raw || typeof raw !== "object") return { ...RESET_DEFERRAL_DISABLED };
+  const threshold = Number(raw.threshold);
+  const horizon = Number(raw.horizon_minutes);
+  const urgent = Number(raw.urgent_below_priority);
+  return {
+    threshold: Number.isFinite(threshold) && threshold > 0 ? threshold : 0,
+    horizon_minutes: Number.isFinite(horizon) && horizon > 0 ? horizon : 360,
+    urgent_below_priority: Number.isFinite(urgent) ? Math.floor(urgent) : 2,
+  };
+}
+
 export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {} };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED } };
   const reviewFirst = d.review_first !== false;
   const scoring = dispatchScoring(d.scoring);
   if (!reviewFirst && d.scoring?.review_boost === undefined) scoring.review_boost = 0;
@@ -811,6 +830,7 @@ export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<
     review_first: reviewFirst,
     review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
     timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
+    reset_deferral: resetDeferralFrom(d.reset_deferral),
   };
 }
 
