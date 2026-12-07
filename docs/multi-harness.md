@@ -496,3 +496,21 @@ need independent review evidence before merge (peer-review policy).
 
 Review tasks route to a different harness than the implementer, preferring
 a stronger tier. Design reviews prefer a high-tier harness.
+
+## Metewright capacity adapter
+
+Seat capacity can come from Metewright in two channels, both translating to
+the same `quotaAllows()` gate — see `docs/metewright-adapter.md` for the full
+design and boundary contract:
+
+- **Poll:** `capacity.metewright.url` set → the control plane polls
+  `GET /v1/status` and overlays fresh fleet rows (`src/metewright.ts`).
+- **Push (gh-516):** hosts run `metewright ship` → `POST /v1/observations` →
+  `seat_states`; `seatGate()` (`src/metewright-adapter.ts`) folds the freshest
+  row per seat into `observedExhaustedProviders` when
+  `capacity.metewright.enabled` is true, no `url` required. Every accepted
+  observation is journaled in `observation_journal`.
+
+Both channels share the degraded-mode rule: unreachable service, absent
+config, or evidence older than its freshness budget gates nothing — dispatch
+falls back to attested capability and local failure marks.

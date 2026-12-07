@@ -23,6 +23,7 @@ The adapter is configured on the shared control plane only:
     "metewright": {
       "enabled": true,
       "url": "http://127.0.0.1:8377",
+      "stale_after_minutes": 30,
       "read_token_env": "METEWRIGHT_READ_TOKEN",
       "write_token_env": "METEWRIGHT_WRITE_TOKEN",
       "refresh_seconds": 30,
@@ -46,6 +47,19 @@ must not be written to policy. The control plane polls `GET /v1/status` at the
 configured cadence and keeps only the bounded current fleet rows in memory.
 Synchronous SQLite dispatch therefore never performs network I/O in its hot
 path.
+
+`url` is optional (gh-516). Without it, no polling or remote failure posts
+happen, but `enabled: true` still activates the push channel: `seat_state`
+observations ingested via `POST /v1/observations` (for example from
+`metewright ship`) land in `seat_states`, and the freshest row per seat folds
+into the same quota gate through `seatGate()` in `src/metewright-adapter.ts`.
+`stale_after_minutes` (default 30) is the freshness budget for that pushed
+evidence — older rows never gate, which is the same explicit degraded mode as
+an unreachable poll target. Every accepted observation is also journaled to
+`observation_journal` (deduped on `observation_id`/`idempotency_key`), and a
+classified job failure is journaled through the same path as a schema-valid
+`failure_observation` (`uw-failure:{jobId}:{class}` key) — a durable local
+copy whether or not a remote endpoint exists.
 
 `seats` is the logical-identity mapping. The key is the Underwright harness id;
 each entry names the Metewright `(provider, account, seat)` triple. When no

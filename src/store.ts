@@ -6,11 +6,12 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { buildFailureObservation, seatGate } from "./metewright-adapter.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
-import { isoTimestampOrUndefined, mergeMetewrightQuota, reportMetewrightFailureAsync } from "./metewright.js";
+import { getMetewrightCapacityConfig, isoTimestampOrUndefined, mergeMetewrightQuota, reportMetewrightFailureAsync } from "./metewright.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
@@ -168,6 +169,14 @@ export class SqliteStore implements IStore {
       accepted++;
       const identity = obs?.identity ?? {};
       const node = identity?.observer?.node ?? batch.node ?? null;
+      // gh-436: journal every accepted observation — the failure stream is
+      // auditable and replayable by downstream consumers.
+      const jid = (typeof obs?.observation_id === "string" && obs.observation_id) ? obs.observation_id
+        : (typeof key === "string" && key) ? key : nodeHash(JSON.stringify(obs));
+      this.nodeQuery(
+        "INSERT INTO observation_journal(id,signal_type,provider,seat,observed_at,received_at,doc) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+        [jid, obs?.signal?.type ?? null, identity?.provider ?? null, identity?.seat ?? null, obs?.observed_at ?? null, now, JSON.stringify(obs)],
+      );
       if (obs?.signal?.type === "quota_usage") {
         const facts = obs.signal?.facts ?? {};
         const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
@@ -297,6 +306,21 @@ export class SqliteStore implements IStore {
         attempt_id: typeof job?.attempt_id === "string" ? job.attempt_id : null,
         observed_at: isoTimestampOrUndefined(job?.finished_at),
       });
+      // gh-516: also journal the classification through the ingest path —
+      // a durable local copy when no metewright endpoint is configured,
+      // deduped per job+class on its idempotency key.
+      if (getMetewrightCapacityConfig()) {
+        this.ingestObservations({
+          node: nodeId ?? null, actor: "underwright-adapter",
+          observations: [buildFailureObservation({
+            provider, kind, jobId,
+            seat: seatKeyOfEnv(env) ?? "default",
+            node: nodeId ?? null,
+            resetsAt: parseResetAt(result ?? ""),
+            excerpt: boundNodeResult(result ?? ""),
+          })],
+        });
+      }
     }
     if (kind === "rate_limit" || kind === "billing") {
       const resetsAt = parseResetAt(result ?? "")
@@ -359,6 +383,16 @@ export class SqliteStore implements IStore {
     const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
     for (const [harness, cap] of Object.entries(getDispatcherPolicy().billing_daily_caps)) {
       if (this.billingUsedToday(harness, now) >= cap) m.set(harness, { state: "exhausted", resets_at: new Date(midnight).toISOString() });
+    }
+    // gh-436: fresh metewright seat states gate providers through the same
+    // map — only additive (job-result marks stay authoritative for their
+    // channel); stale evidence is degraded mode and never gates.
+    const mw = getMetewrightCapacityConfig();
+    if (mw) {
+      const seats = this.nodeQuery("SELECT provider, state, observed_at FROM seat_states", []) as { provider: string; state: string; observed_at: string }[];
+      const resets = this.nodeQuery("SELECT provider, reset_at FROM seat_quota_windows", []) as { provider: string; reset_at: string | null }[];
+      for (const [p, g] of seatGate(seats, resets, mw.stale_after_minutes * 60_000, now))
+        if (!m.has(p)) m.set(p, g);
     }
     return m;
   }

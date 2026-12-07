@@ -352,6 +352,18 @@ CREATE TABLE IF NOT EXISTS observation_keys (
   idempotency_key TEXT PRIMARY KEY,
   received_at TEXT NOT NULL
 );
+/** gh-436: journal of every accepted observation (raw doc + index columns)
+ *  so the failure stream is auditable and downstream consumers can replay
+ *  — dedup already guaranteed by observation_keys. */
+CREATE TABLE IF NOT EXISTS observation_journal (
+  id TEXT PRIMARY KEY,
+  signal_type TEXT,
+  provider TEXT,
+  seat TEXT,
+  observed_at TEXT,
+  received_at TEXT NOT NULL,
+  doc TEXT NOT NULL
+);
 /** gh-489: per-request-billing harnesses (perplexity/pplx) have no vendor
  *  quota window — the daily invocation counter IS the budget. Auditable in
  *  the store, not in memory; day keys are UTC. */
