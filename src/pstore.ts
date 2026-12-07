@@ -9,7 +9,7 @@ import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as 
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
-import { isSeatState, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
+import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
@@ -2100,7 +2100,39 @@ export class PgStore implements IStore {
         from_state: prior, to_state: input.state, observed_at: observedAt, detail: input.detail ?? null,
       });
     }
+    await this.syncSeatRemediation(input, account, node, observedAt);
     return { prior, state: input.state, event: action ? `seat.${action}` : null };
+  }
+
+  /** gh-488: an expired seat is a fixable human task — keep exactly one open
+   *  seat-auth task per seat identity while it reports expired, and close it
+   *  with an evidence artifact when the seat reports anything else. */
+  private async syncSeatRemediation(input: SeatStateInput, account: string, node: string, observedAt: string) {
+    const identity = `${input.provider}:${account}:${input.seat}:${node}`;
+    const title = `seat-auth: ${input.provider}/${account || "-"}/${input.seat}${node ? ` @ ${node}` : ""}`;
+    const open = (await this.nodeQuery(
+      "SELECT id FROM tasks WHERE title=? AND status IN ('open','claimed','in_review','blocked')", [title],
+    )) as { id: string }[];
+    const actor = input.actor ?? "metewright-ship";
+    if (input.state === "expired") {
+      if (open.length) return;
+      await this.createTask({
+        title, type: "ops", severity: "normal", estimate: "S", created_by: actor,
+        description:
+          `Seat \`${identity}\` reports \`expired\` auth (observed ${observedAt}` +
+          `${input.detail ? `, reason: ${input.detail}` : ""}). ` +
+          `Remediation: ${seatRemediationHint(input.provider)}. ` +
+          `This task auto-closes when the seat reports a non-expired state.`,
+      });
+      return;
+    }
+    for (const t of open) {
+      await this.setTaskStatus(t.id, "done", actor);
+      await this.postArtifact({
+        task_id: t.id, agent_id: actor, kind: "note", title: "seat recovered",
+        content: `Seat \`${identity}\` now reports \`${input.state}\` (observed ${observedAt}); closing remediation task.`,
+      });
+    }
   }
 
   /** gh-487: accept one metewright.observation-batch.v1 payload. Dedups by

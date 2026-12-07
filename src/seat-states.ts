@@ -44,3 +44,25 @@ export function seatTransitionAction(from: string | null | undefined, to: string
   if (to === "available" && from !== "unknown") return "recovered";
   return null;
 }
+
+/** gh-488: per-provider re-auth hints, mirroring install-agents.sh auth_agent —
+ *  the task body a human or node-side actor needs when a seat reports expired. */
+export const SEAT_REMEDIATION_HINTS: Record<string, string> = {
+  codex: "run `codex login`",
+  claude: "run `claude auth login` (browser login with the Claude account)",
+  antigravity: "launch the Antigravity/agent TUI and complete the sign-in flow",
+  kimi: "launch `kimi` and complete /login inside the TUI",
+  opencode: "run `opencode auth login`",
+  "command-code": "run `cmdc login`",
+  cline: "run `cline auth`",
+  grok: "run `grok login` (or `grok login --device-auth` in a headless session)",
+  cursor: "run `cursor login` (set NO_OPEN_BROWSER=1 for a printed URL in headless sessions)",
+  kilo: "run `kilo auth`",
+  perplexity: "run `pplx auth login`, or export PERPLEXITY_API_KEY (perplexity.ai/settings/api)",
+  "perplexity-agent": "export PERPLEXITY_API_KEY, or /auth inside the TUI",
+  copilot: "run `copilot login`, or export COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN",
+};
+
+export function seatRemediationHint(provider: string): string {
+  return SEAT_REMEDIATION_HINTS[provider] ?? "re-run the provider's native auth/login flow";
+}
