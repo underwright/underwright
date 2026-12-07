@@ -313,6 +313,11 @@ export async function smokeHarness(
   }
 }
 
+/** gh-489: harnesses that bill per request (no plan window to observe).
+ *  Attestation stamps billing:"per_request" so dispatch can apply
+ *  dispatcher.billing_daily_caps against the billing_usage counter. */
+export const PER_REQUEST_BILLING_HARNESSES = new Set(["perplexity-agent", "perplexity", "pplx"]);
+
 /** Refresh inventory.harnesses from what actually resolves on this host.
  *  `smoke` carries fresh smoke results by harness id: a pass is what flips a
  *  harness to ready; a failure demotes it (auth → missing, quota → exhausted,
@@ -348,6 +353,9 @@ export function attestHarnesses(config: ExecutorConfig, pathEnv = process.env.PA
       installed,
       auth_status,
       quota,
+      ...(keep?.billing ?? (PER_REQUEST_BILLING_HARNESSES.has(id) ? "per_request" : undefined)
+        ? { billing: keep?.billing ?? "per_request" }
+        : {}),
       ...(result ? { smoke: result } : {}),
     };
   });

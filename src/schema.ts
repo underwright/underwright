@@ -352,6 +352,15 @@ CREATE TABLE IF NOT EXISTS observation_keys (
   idempotency_key TEXT PRIMARY KEY,
   received_at TEXT NOT NULL
 );
+/** gh-489: per-request-billing harnesses (perplexity/pplx) have no vendor
+ *  quota window — the daily invocation counter IS the budget. Auditable in
+ *  the store, not in memory; day keys are UTC. */
+CREATE TABLE IF NOT EXISTS billing_usage (
+  provider TEXT NOT NULL,
+  day TEXT NOT NULL,
+  invocations INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (provider, day)
+);
 /** Provider-level quota exhaustion observed from job results — keyed by
  *  provider (harness id), not node+harness, because subscription quota is
  *  per-account: claude exhausted on one node is exhausted fleet-wide. */

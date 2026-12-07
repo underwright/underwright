@@ -135,6 +135,14 @@ export function mergeObservedQuota(
   } catch { return capabilitiesJson; }
 }
 
+/** gh-489: billing class of one harness inside a capabilities JSON blob. */
+export function nodeInventoryBillingClass(capabilitiesJson: string, harnessId: string): string | null {
+  try {
+    const h = (JSON.parse(capabilitiesJson || "{}")?.harnesses ?? []).find((x: any) => x?.id === harnessId);
+    return h?.billing ?? null;
+  } catch { return null; }
+}
+
 /** Node's launchable harnesses: attested, installed, auth ready, quota open,
  *  ordered by dispatch.harness_order then attestation order. When the node
  *  has an installed+ready harness blocked by quota and freeFallback names

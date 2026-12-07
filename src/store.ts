@@ -6,7 +6,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -179,6 +179,28 @@ export class SqliteStore implements IStore {
     return { accepted, duplicates, seat_events };
   }
 
+  /** gh-489: today's invocation count for a billing-classed harness (UTC). */
+  billingUsedToday(provider: string, now = Date.now()): number {
+    const day = new Date(now).toISOString().slice(0, 10);
+    return (this.nodeQuery("SELECT invocations FROM billing_usage WHERE provider=? AND day=?", [provider, day])[0] as { invocations: number } | undefined)?.invocations ?? 0;
+  }
+
+  /** gh-489: charge one invocation against today's counter; a crossing into
+   *  the policy cap logs one billing_cap audit row. Returns the new count. */
+  billingCharge(provider: string, now = Date.now()): number {
+    const day = new Date(now).toISOString().slice(0, 10);
+    this.nodeQuery(
+      `INSERT INTO billing_usage(provider,day,invocations) VALUES (?,?,1)
+       ON CONFLICT(provider,day) DO UPDATE SET invocations=invocations+1`,
+      [provider, day],
+    );
+    const used = this.billingUsedToday(provider, now);
+    const cap = getDispatcherPolicy().billing_daily_caps[provider];
+    if (cap !== undefined && used === cap)
+      this.log("harness", provider, "billing_cap", "dispatch", { cap, used, day });
+    return used;
+  }
+
   /** Write (or refresh) one provider_quota exhaustion row. */
   private markQuotaExhausted(key: string, resetsAt: string, jobId: string, kind: string) {
     this.nodeQuery(
@@ -301,6 +323,12 @@ export class SqliteStore implements IStore {
       if (!roster.length || marks.length < roster.length) continue;
       const resets = marks.map(x => x.resets_at).filter((x): x is string => !!x).sort();
       m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null });
+    }
+    // gh-489: billing-capped harnesses read as exhausted until the UTC day
+    // rolls — quotaAllows then gates them like any other exhausted window.
+    const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
+    for (const [harness, cap] of Object.entries(getDispatcherPolicy().billing_daily_caps)) {
+      if (this.billingUsedToday(harness, now) >= cap) m.set(harness, { state: "exhausted", resets_at: new Date(midnight).toISOString() });
     }
     return m;
   }
@@ -603,7 +631,9 @@ export class SqliteStore implements IStore {
       const policy = JSON.parse(node.policy_json) as NodePolicy;
       if (!s.nodePolicyAllows(policy, spec, node.capabilities_json, node.capabilities_observed_at)) return nodeError(spec.kind === "launch-agent" ? "launch requires fresh ready capability and approved policy" : "operation not permitted", 403);
       if (spec.kind === 'launch-agent') {
-        const inventory = JSON.parse(node.capabilities_json || '{}');
+        // gh-489: observed exhaustion (provider_quota + billing_daily_caps)
+        // overlays attested caps for direct submits the same as dispatch.
+        const inventory = JSON.parse(mergeObservedQuota(node.capabilities_json || '{}', s.observedExhaustedProviders()));
         const harness = inventory.harnesses?.find((h: any) => h.id === spec.payload.harness);
         if (!args.task_id || !args.agent_id || !spec.workspace_id || spec.payload.workspace_id !== spec.workspace_id ||
             !node.capabilities_observed_at || Date.now() - Date.parse(String(node.capabilities_observed_at)) > 120000 ||
@@ -646,6 +676,11 @@ export class SqliteStore implements IStore {
         throw new Error("node task insert failed");
       }
       s.log("job", id, "submitted", args.agent_id ?? "admin", { type: "node", target_node_id: targetId, kind: spec.kind, retry_of: args.retry_of ?? null });
+      if (spec.kind === 'launch-agent') {
+        const hId = spec.payload?.harness as string | undefined;
+        const caps = getDispatcherPolicy().billing_daily_caps;
+        if (hId && (caps[hId] !== undefined || (nodeInventoryBillingClass(node.capabilities_json, hId) === 'per_request'))) s.billingCharge(hId);
+      }
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
@@ -968,6 +1003,11 @@ export class SqliteStore implements IStore {
     const observed = this.observedExhaustedProviders();
     for (const [h, st] of this.observedBrokenHarnesses(nodeId)) observed.set(h, st);
     const capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
+    const billingHarnesses = new Set<string>(Object.keys(getDispatcherPolicy().billing_daily_caps));
+    try {
+      for (const h of JSON.parse(node.capabilities_json || "{}")?.harnesses ?? [])
+        if (h?.billing === "per_request" && h?.id) billingHarnesses.add(h.id);
+    } catch { /* malformed caps json falls through to match's own parse */ }
     // Per-(node,harness) backoff: dispatch-formed failures in the last 15 min
     // (excluding gh-327 hook-decided outcomes) park that harness — attested quota/readiness can lie (out-of-credits,
     // bad node-local config) and only execution reveals it.
@@ -1039,6 +1079,7 @@ export class SqliteStore implements IStore {
         type: "node", via: "pull-through", target_node_id: nodeId, task_id: task.id,
         harness: m.harness, tier: m.tier, model: m.model ?? null, workspace: m.workspace,
       });
+      if (billingHarnesses.has(m.harness)) s.billingCharge(m.harness);
       meta.formed = true;
       span.end("ok", undefined, { ...matchAttrs(meta), task_id: task.id, harness: m.harness, tier: m.tier, model: m.model ?? null, job_id: id });
       return meta;
