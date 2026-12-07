@@ -264,7 +264,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
     case 'install-harness': {
       const i = approved(cfg.installers, p.harness, 'installer');
       if (i.executable === 'packaged-install-agents') {
-        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
+        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'kilo'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
         return { executable: 'bash', args: [fileURLToPath(new URL('../scripts/install-agents.sh', import.meta.url)), 'install', '--agents', p.harness, '--yes', '--no-open'] };
       }
       return { executable: i.executable, args: [...(i.args ?? [])] };
