@@ -143,6 +143,10 @@ export const nodeHarnessSchema = z.object({
   version: z.string().max(64).default('unknown'),
   installed: z.boolean().default(false),
   auth_status: z.enum(['ready', 'missing', 'unknown']).default('unknown'),
+  /** gh-489: billing class — "per_request" harnesses (pplx) bill per call, so
+   *  there is no vendor quota window to observe; dispatcher.billing_daily_caps
+   *  is the local spend guard enforced against billing_usage. */
+  billing: z.enum(['per_request']).optional(),
   quota: z.object({
     state: z.enum(['available', 'unknown', 'stale', 'exhausted']).default('unknown'),
     observed_at: z.string().optional(),
