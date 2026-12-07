@@ -40,6 +40,10 @@ export const NODE_POLL_MAX_WAIT = 25;
  *  poll/renew and aborted every running child once an hour). */
 export const NODE_SESSION_SECONDS = 3600;
 export const NODE_LEASE_SECONDS = 60;
+/** gh-470: node credentials hard-expire after this TTL; the daemon rotates
+ *  once inside the renewal window so an approved node never lapses. */
+export const NODE_CREDENTIAL_TTL_SECONDS = 30 * 86400;
+export const NODE_CREDENTIAL_RENEW_SECONDS = 7 * 86400;
 export const nodeSpecSchema = z.object({
   version: z.literal(1),
   kind: z.enum(NODE_JOB_KINDS),
@@ -211,6 +215,8 @@ export function projectNode(node: any, now = Date.now()) {
   })) : [];
   return {
     id: node.id, name: node.name, state: node.state, liveness,
+    credential_expires_at: isoTimestamp(node.credential_expires_at),
+    credential_expires_in_days: node.credential_expires_at ? Math.round((Date.parse(node.credential_expires_at) - now) / 86400) / 1000 : null,
     last_seen_at, last_heartbeat_age_ms: last_seen_at ? now - Date.parse(last_seen_at) : null,
     last_poll_at, poll_liveness,
     current_job_id: node.current_job_id ?? null,
