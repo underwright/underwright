@@ -2,7 +2,7 @@
 
 One board, many harnesses. Underwright's store is a single SQLite file
 opened by one server process. Claude Code, Cursor, Cline, OpenCode, Codex,
-Kimi Code, Grok, Command Code (`cmdc`), and agy all talk to that process.
+Kimi Code, Grok, Command Code (`cmdc`), Perplexity (`perplexity-agent`), and agy all talk to that process.
 They do not each open the database.
 
 The shared server for this workspace is already running:
@@ -209,6 +209,11 @@ The `kimi` binary that only prints "kimi-cli is no longer maintained" is the
 old client. It does not load this file. Install Kimi Code CLI, then add the
 server.
 
+Underwright-created job worktrees are intentionally untrusted by the user's
+interactive Kimi config. The node daemon scopes
+`KIMI_CODE_TRUST_WORKSPACE=1` to the launched job process so Kimi loads the
+worker MCP there without trusting the workspace globally.
+
 ### Codex
 
 ```bash
@@ -363,6 +368,8 @@ grok --single "You are grok@alandesktop. Read AGENTS.md and follow it. Work the 
 cmdc -p --yolo "You are cmdc@winbox. Read AGENTS.md and follow it. Work the board until idle."
 
 agy --print "You are agy@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
+
+perplexity -p --yolo "You are perplexity-agent@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
 ```
 
 `claude -p` is Claude Code's non-interactive print mode.
@@ -407,6 +414,8 @@ which may override these defaults):
 | codex | yes | yes |
 | claude-sdk | yes | yes |
 | cmdc | pending the new support landing | yes (`cmdc -p --yolo`) |
+| perplexity-agent | not yet | yes (`perplexity -p --yolo`) |
+| copilot | not yet | yes (`copilot -p --allow-all-tools`) |
 | grok, agy, kimi, cline, opencode, cursor | not yet | yes |
 
 When omnigent drives the job, the runner captures the session it prints
@@ -462,7 +471,7 @@ Rules:
 - [ ] Client config has no `command` / stdio `serve` and no `UNDERWRIGHT_DB`
 - [ ] `agent_id` is `<harness>@<host>`, stable, one live worker per id
 - [ ] Code lives in a worktree or a separate clone on a `feat/<topic>` branch
-- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --single`, `cmdc -p --yolo`, `agy --print`, `devin -p -- <prompt>`)
+- [ ] Headless entrypoint matches the harness (`claude -p`, `codex exec`, `grok --permission-mode bypassPermissions --single`, `cmdc -t --yolo --print`, `agy --print`, `devin --permission-mode dangerous --respect-workspace-trust false --print -- <prompt>`)
 - [ ] `main` is not the branch being committed
 
 ## Cost tiers (dispatch guidance for #53)
@@ -474,7 +483,7 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 |---|---|---|
 | free | devin (swe-2), cmdc (command-code), opencode (free models) | devin@swe-2 has no marginal cost; cmdc/opencode have usable free tiers |
 | low | codex, grok | subscription/quota-bound |
-| high | claude, agy (Gemini), kimi | reserve for design/epics/review |
+| high | claude, agy (Gemini), kimi, copilot | reserve for design/epics/review |
 
 Free tier does not mean unreviewed: free/low-tier implementations still
 need independent review evidence before merge (peer-review policy).

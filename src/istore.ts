@@ -122,11 +122,18 @@ export interface IStore {
   setNodePolicy(id: string, policy: NodePolicy, actor: string): Awaitable<any>;
   authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Awaitable<NodePrincipal | NodeError>;
   startNodeSession(token: string, context?: NodeAuthContext): Awaitable<any>;
+  rotateNodeCredential(token: string, context?: NodeAuthContext): Awaitable<any>;
   submitNodeTask(a: SubmitNodeTaskArgs): Awaitable<any>;
   pollNodeJob(token: string, sessionId: string, waitSeconds?: number, signal?: AbortSignal, exclude?: string[]): Awaitable<any>;
   renewNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, result?: string): Awaitable<any>;
   finishNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, status: "done" | "failed", result: string, resultMetadata?: unknown): Awaitable<any>;
   sweepExpiredNodeJobs(): Awaitable<{ expired: string[]; retried?: string[]; graced?: string[] }>;
+  /** gh-487: upsert one seat's observed state; a real transition logs the
+   *  matching seat.* outbox event exactly once — steady state emits nothing. */
+  recordSeatState(input: import("./seat-states.js").SeatStateInput): Awaitable<import("./seat-states.js").SeatStateResult>;
+  /** gh-487: accept one metewright.observation-batch.v1 payload; dedups by
+   *  idempotency_key, routes seat_state signals through recordSeatState. */
+  ingestObservations(batch: { node?: string | null; observations?: any[]; actor?: string }): Awaitable<{ accepted: number; duplicates: number; seat_events: number }>;
   /** Fail queued jobs whose parent task has already closed; they can never produce useful work. */
   sweepClosedTaskJobs(): Awaitable<{ reaped: string[] }>;
   nodeHeartbeat(token: string, sessionId: string, body?: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string }): Awaitable<any>;
@@ -142,6 +149,7 @@ export interface IStore {
   setTaskStatus(id: string, status: TaskStatus, actor: string): Awaitable<any>;
   linkTask(id: string, spec_ref: string): Awaitable<any>;
   listTasks(status?: TaskStatus): Awaitable<any[]>;
+  renameTask(oldId: string, newId: string, actor: string): Awaitable<any>;
   /** Cheap id-only listing for sweeps — skips the per-task dependency joins. */
   listTaskIds(status: TaskStatus): Awaitable<string[]>;
   /** gh-286: move evidence-less in_review tasks to 'blocked'. */

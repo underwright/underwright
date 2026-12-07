@@ -65,9 +65,11 @@ export const HARNESS_TIERS: Readonly<Record<string, number>> = {
   opencode: 0,
   codex: 1,
   grok: 1,
+  "perplexity-agent": 1,
   claude: 2,
   agy: 2,
   kimi: 2,
+  copilot: 2, // premium-request quota — aligned with PR #213's retiering
 };
 
 const HIGH_TIER = 2;

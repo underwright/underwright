@@ -150,6 +150,9 @@ export interface DispatcherRule {
   /** Opt-in requeue for node jobs lost to lease expiry. Absent/empty = deliberate
    *  retry_of only (side effects stay admin-approved). */
   node_retry?: { kinds?: string[]; max_attempts?: number };
+  /** gh-489: daily invocation caps for per-request-billing harnesses (e.g.
+   *  perplexity-agent/pplx). Absent or 0 = uncapped. */
+  billing_daily_caps?: Record<string, number>;
 }
 
 export interface ReviewRoutingPolicy {
@@ -165,6 +168,8 @@ export interface DispatcherPolicy {
   /** kinds: operation kinds eligible for automatic requeue; max_attempts:
    *  total executions including the original. kinds empty = retry off. */
   node_retry: { kinds: string[]; max_attempts: number };
+  /** gh-489: harness id -> max launch-agent invocations per UTC day. */
+  billing_daily_caps: Record<string, number>;
 }
 
 const DEFAULT_REVIEW_ROUTING: ReviewRoutingPolicy = {
@@ -247,6 +252,11 @@ export interface DispatchRule {
   /** Backpressure: above this many in_review tasks, only review work
    *  dispatches — implementers wait for validators. 0 = gate off. */
   review_wip_limit?: number;
+  /** gh-490: park deferrable jobs when the routed seat is nearly spent and
+   *  its window resets soon. threshold = percent used (0-100 scale) that counts
+   *  as constrained; horizon_minutes = how far out a reset still defers;
+   *  urgent_below_priority = tasks with priority below this never defer. */
+  reset_deferral?: { threshold?: number; horizon_minutes?: number; urgent_below_priority?: number };
 }
 
 /** gh-175: weights for ranking eligible tasks at dispatch. Higher score
@@ -285,12 +295,15 @@ export interface GithubSyncRule {
   enabled?: boolean;
   interval_minutes?: number;
   repos?: string[];
+  /** gh-321: repo that owns bare `gh-N` task ids; other repos get gh-<slug>-N. */
+  primary_repo?: string;
 }
 
 export interface GithubSyncPolicy {
   enabled: boolean;
   interval_minutes: number;
   repos: string[];
+  primary_repo: string | null;
 }
 
 export interface ModelRoutingRule {
@@ -401,11 +414,16 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
   const raw = policy.dispatcher;
   const review = reviewRoutingFrom(raw);
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: { kinds: [], max_attempts: 0 } };
+    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: { kinds: [], max_attempts: 0 }, billing_daily_caps: {} };
   }
   const max = Number(raw.max_tasks_per_agent);
   const idle = Number(raw.idle_minutes);
   const retry = raw.node_retry;
+  const caps: Record<string, number> = {};
+  for (const [harness, cap] of Object.entries(raw.billing_daily_caps ?? {})) {
+    const n = Number(cap);
+    if (Number.isFinite(n) && n > 0) caps[harness] = Math.floor(n);
+  }
   return {
     enabled: raw.enabled === true,
     max_tasks_per_agent: Number.isFinite(max) && max > 0 ? Math.floor(max) : 0,
@@ -415,13 +433,14 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
       kinds: Array.isArray(retry?.kinds) ? retry.kinds.filter(k => typeof k === "string") : [],
       max_attempts: Math.max(0, Math.floor(Number(retry?.max_attempts) || 0)),
     },
+    billing_daily_caps: caps,
   };
 }
 
 export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPolicy {
   const raw = policy.github_sync;
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, interval_minutes: 60, repos: [] };
+    return { enabled: false, interval_minutes: 60, repos: [], primary_repo: null };
   }
   const repos = Array.isArray(raw.repos)
     ? [...new Set(raw.repos
@@ -430,10 +449,13 @@ export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPo
         .filter(repo => /^[\w.-]+\/[\w.-]+$/.test(repo)))]
     : [];
   const minutes = Number(raw.interval_minutes);
+  const primary = typeof raw.primary_repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(raw.primary_repo.trim())
+    ? raw.primary_repo.trim() : null;
   return {
     enabled: raw.enabled === true && repos.length > 0,
     interval_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 60,
     repos,
+    primary_repo: primary,
   };
 }
 
@@ -781,9 +803,23 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 }
 
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
+const RESET_DEFERRAL_DISABLED = { threshold: 0, horizon_minutes: 0, urgent_below_priority: 2 };
+
+function resetDeferralFrom(raw: DispatchRule["reset_deferral"]): { threshold: number; horizon_minutes: number; urgent_below_priority: number } {
+  if (!raw || typeof raw !== "object") return { ...RESET_DEFERRAL_DISABLED };
+  const threshold = Number(raw.threshold);
+  const horizon = Number(raw.horizon_minutes);
+  const urgent = Number(raw.urgent_below_priority);
+  return {
+    threshold: Number.isFinite(threshold) && threshold > 0 ? threshold : 0,
+    horizon_minutes: Number.isFinite(horizon) && horizon > 0 ? horizon : 360,
+    urgent_below_priority: Number.isFinite(urgent) ? Math.floor(urgent) : 2,
+  };
+}
+
 export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {} };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED } };
   const reviewFirst = d.review_first !== false;
   const scoring = dispatchScoring(d.scoring);
   if (!reviewFirst && d.scoring?.review_boost === undefined) scoring.review_boost = 0;
@@ -797,6 +833,7 @@ export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<
     review_first: reviewFirst,
     review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
     timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
+    reset_deferral: resetDeferralFrom(d.reset_deferral),
   };
 }
 

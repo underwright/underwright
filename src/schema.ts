@@ -334,6 +334,56 @@ CREATE TABLE IF NOT EXISTS node_auth_failures (
   last_seen_at TEXT NOT NULL,
   next_retry_at TEXT NOT NULL
 );
+/** gh-487: last-observed subscription-seat state per (provider, account, seat,
+ *  node), fed by Metewright ship batches; transitions emit seat.* outbox events.
+ *  observation_keys dedups shipped batches by metewright idempotency key. */
+CREATE TABLE IF NOT EXISTS seat_states (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  detail TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, account_key, seat, node)
+);
+CREATE TABLE IF NOT EXISTS observation_keys (
+  idempotency_key TEXT PRIMARY KEY,
+  received_at TEXT NOT NULL
+);
+/** gh-489: per-request-billing harnesses (perplexity/pplx) have no vendor
+ *  quota window — the daily invocation counter IS the budget. Auditable in
+ *  the store, not in memory; day keys are UTC. */
+CREATE TABLE IF NOT EXISTS billing_usage (
+  provider TEXT NOT NULL,
+  day TEXT NOT NULL,
+  invocations INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (provider, day)
+);
+/** gh-490: latest quota-window reads per seat (fed by metewright ship
+ *  quota_usage signals). window_key = duration/limit_kind/model so a seat's
+ *  5h and weekly windows stay distinct. */
+CREATE TABLE IF NOT EXISTS seat_quota_windows (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  window_key TEXT NOT NULL,
+  percent_used REAL,
+  reset_at TEXT,
+  observed_at TEXT NOT NULL,
+  PRIMARY KEY (provider, account_key, seat, node, window_key)
+);
+/** gh-490: tasks parked until a constrained seat's reset passes — a timed
+ *  deferral, not a drop; the formation loop clears the row at defer_until. */
+CREATE TABLE IF NOT EXISTS dispatch_deferrals (
+  task_id TEXT PRIMARY KEY,
+  harness TEXT NOT NULL,
+  defer_until TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 /** Provider-level quota exhaustion observed from job results — keyed by
  *  provider (harness id), not node+harness, because subscription quota is
  *  per-account: claude exhausted on one node is exhausted fleet-wide. */

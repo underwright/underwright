@@ -1,4 +1,4 @@
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
@@ -6,9 +6,10 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
+import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { isoTimestampOrUndefined, mergeMetewrightQuota, reportMetewrightFailureAsync } from "./metewright.js";
 import { telemetry } from "./telemetry.js";
@@ -271,7 +272,7 @@ export class PgStore implements IStore {
       const node = (await s.nodeQuery("SELECT id FROM nodes WHERE id=? AND state='approved'", [e.node_id]))[0];
       if (!node) return nodeError();
       const token = 'uw_node_' + nodeSecret();
-      const expires_at = nodeExpiry(30 * 86400);
+      const expires_at = nodeExpiry(NODE_CREDENTIAL_TTL_SECONDS);
       const token_id = 'nt-' + randomUUID();
       await s.nodeQuery('INSERT INTO node_tokens(id,node_id,secret_hash,scopes_json,expires_at) VALUES (?,?,?,?,?)',
         [token_id, e.node_id, nodeHash(token), JSON.stringify(NODE_SCOPES), expires_at]);
@@ -281,10 +282,35 @@ export class PgStore implements IStore {
     });
   }
 
+  /** gh-470: swap a live credential for a fresh 30-day token. Approved nodes
+   *  only — draining/rejected cannot extend their fleet access; the old token
+   *  is revoked in the same transaction so there is no dual-credential window. */
+  async rotateNodeCredential(token: string, context?: NodeAuthContext): Promise<any> {
+    return this.nodeTransaction(async s => {
+      if (!await s.nodeRate('credential-rotate', 60)) return nodeError('rotate limit reached', 429);
+      const principal = await s.authenticateNode(token, undefined, context);
+      if ('error' in principal) return principal;
+      const node = (await s.nodeQuery('SELECT id,state FROM nodes WHERE id=?', [principal.node_id]))[0];
+      if (!node || node.state !== 'approved') {
+        await s.nodeAudit(principal.node_id, 'credential_rotation_denied');
+        return nodeError();
+      }
+      const next = 'uw_node_' + nodeSecret();
+      const expires_at = nodeExpiry(NODE_CREDENTIAL_TTL_SECONDS);
+      const token_id = 'nt-' + randomUUID();
+      await s.nodeQuery('INSERT INTO node_tokens(id,node_id,secret_hash,scopes_json,expires_at) VALUES (?,?,?,?,?)',
+        [token_id, principal.node_id, nodeHash(next), JSON.stringify(NODE_SCOPES), expires_at]);
+      await s.nodeQuery('UPDATE node_tokens SET revoked_at=? WHERE id=?', [new Date().toISOString(), principal.token_id]);
+      await s.nodeAudit(principal.node_id, 'credential_rotated');
+      return { node_id: principal.node_id, token: next, token_id, expires_at };
+    });
+  }
+
   async listNodes(): Promise<any[]> {
     const now = Date.now();
     const rows = await this.nodeQuery(`SELECT n.id,n.name,n.state,n.policy_json,n.created_at,n.last_seen_at,n.last_poll_at,n.session_expires_at,
       n.capabilities_json,n.capabilities_version,n.capabilities_observed_at,
+      (SELECT MIN(t.expires_at) FROM node_tokens t WHERE t.node_id=n.id AND t.revoked_at IS NULL) AS credential_expires_at,
       (SELECT id FROM jobs j WHERE j.type='node' AND j.target_node_id=n.id AND j.status='running' LIMIT 1) AS current_job_id
       FROM nodes n ORDER BY n.created_at DESC LIMIT 1000`);
     return rows.map(row => projectNode(row, now));
@@ -442,7 +468,10 @@ export class PgStore implements IStore {
       const capabilities = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
       if (!s.nodePolicyAllows(policy, spec, capabilities, node.capabilities_observed_at)) return nodeError(spec.kind === "launch-agent" ? "launch requires fresh ready capability and approved policy" : "operation not permitted", 403);
       if (spec.kind === 'launch-agent') {
-        const inventory = JSON.parse(node.capabilities_json || '{}');
+        // gh-489: observed exhaustion (provider_quota + billing_daily_caps)
+        // overlays attested caps for direct submits the same as dispatch.
+        const rawCaps = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
+        const inventory = JSON.parse(mergeObservedQuota(rawCaps || '{}', await s.observedExhaustedProviders()));
         const harness = inventory.harnesses?.find((h: any) => h.id === spec.payload.harness);
         if (!args.task_id || !args.agent_id || !spec.workspace_id || spec.payload.workspace_id !== spec.workspace_id ||
             !node.capabilities_observed_at || Date.now() - Date.parse(String(node.capabilities_observed_at)) > 120000 ||
@@ -487,6 +516,11 @@ export class PgStore implements IStore {
         throw error;
       }
       await s.log("job", id, "submitted", args.agent_id ?? "admin", { type: "node", target_node_id: targetId, kind: spec.kind, retry_of: args.retry_of ?? null });
+      if (spec.kind === 'launch-agent') {
+        const hId = spec.payload?.harness as string | undefined;
+        const caps = getDispatcherPolicy().billing_daily_caps;
+        if (hId && (caps[hId] !== undefined || nodeInventoryBillingClass(capabilities, hId) === 'per_request')) await s.billingCharge(hId);
+      }
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) await s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
@@ -956,6 +990,14 @@ export class PgStore implements IStore {
       if ((await this.nodeQuery(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [task.id]))[0]) { skip("blocked_deps"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE task_id=? AND status IN ('queued','running') LIMIT 1", [task.id]))[0]) { skip("live_job"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND finished_at > now() - interval '5 minutes' LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
+      // gh-490: parked until a constrained seat's reset passes — a timed
+      // deferral, not a drop. Expired rows clear and the task dispatches.
+      const parked = (await this.nodeQuery("SELECT defer_until FROM dispatch_deferrals WHERE task_id=?", [task.id]))[0] as { defer_until: string } | undefined;
+      if (parked) {
+        if (Date.parse(String(parked.defer_until)) > Date.parse(now)) { skip("deferred_reset"); continue; }
+        await this.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
+        await this.log("task", task.id, "deferral_expired", "dispatch", { defer_until: String(parked.defer_until) });
+      }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness (see store.ts).
       const matchDispatch = claim
@@ -972,6 +1014,24 @@ export class PgStore implements IStore {
       // A task claimed to one of this node's agents must run AS that agent —
       // the worker's claim_task only renews its own claim.
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
+      // gh-490: a deferrable task routed to a near-spent seat whose window
+      // resets soon gets parked until just-after reset.
+      const rd = dispatch.reset_deferral;
+      const rdThreshold = rd?.threshold ?? 0;
+      if (rdThreshold > 0 && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
+        const win = pickResetDeferral(
+          await this.nodeQuery("SELECT percent_used, reset_at FROM seat_quota_windows WHERE provider=?", [m.harness]) as { percent_used: number | null; reset_at: string | null }[],
+          rdThreshold, (rd?.horizon_minutes ?? 360) * 60_000, Date.parse(now));
+        if (win) {
+          await this.nodeQuery(
+            `INSERT INTO dispatch_deferrals(task_id,harness,defer_until,reason,created_at) VALUES (?,?,?,?,?)
+             ON CONFLICT(task_id) DO UPDATE SET defer_until=excluded.defer_until, reason=excluded.reason`,
+            [task.id, m.harness, win.reset_at, `${m.harness} at ${win.percent_used}% used`, now],
+          );
+          await this.log("task", task.id, "deferred_reset", "dispatch", { harness: m.harness, defer_until: win.reset_at, percent_used: win.percent_used });
+          skip("deferred_reset"); continue;
+        }
+      }
       const id = `job-${randomUUID().slice(0, 8)}`;
       const rubric = getRubric(repoFromSpecRef(task.spec_ref));
       const resumeRow = (await this.nodeQuery(
@@ -1073,6 +1133,10 @@ export class PgStore implements IStore {
       type: "node", via: "pull-through", target_node_id: nodeId, task_id: selection.task.id,
       harness: selection.match.harness, tier: selection.match.tier, model: selection.match.model ?? null, workspace: selection.match.workspace,
     });
+    const hId = selection.match.harness;
+    const rawCaps = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
+    if (getDispatcherPolicy().billing_daily_caps[hId] !== undefined || nodeInventoryBillingClass(rawCaps, hId) === "per_request")
+      await this.billingCharge(hId);
     return true;
   }
 
@@ -1148,16 +1212,19 @@ export class PgStore implements IStore {
       const metaObj = resultMetadata != null && typeof resultMetadata === "object" ? resultMetadata as Record<string, unknown> : undefined;
       const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
+      const reportedReason = nodeOutcomeReason(status, metaObj);
+      const outcomeReason = !isHookOutcome(reportedReason) && ["rate_limit", "billing"].includes(classifyFailure(bounded))
+        ? "quota_exhausted" : reportedReason;
       const updated = await s.nodeQuery(
         `UPDATE jobs SET status=?, result=?, finished_at=now(), lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
          WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>now() RETURNING id`,
-        [status, bounded, digest, status, metadata, nodeOutcomeReason(status, metaObj), jobId, leaseToken, sessionId],
+        [status, bounded, digest, status, metadata, outcomeReason, jobId, leaseToken, sessionId],
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
       await s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
       // gh-327: a hook-decided outcome (block/skip/hook failure) says nothing about
       // the harness or provider — hook text must never quarantine or mark quota.
-      if (!isHookOutcome(nodeOutcomeReason(status, metaObj))) await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
+      if (!isHookOutcome(outcomeReason)) await s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
       if (job.task_id) await s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
       let finishedSpec: any = job.node_spec;
       if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
@@ -1608,6 +1675,39 @@ export class PgStore implements IStore {
     await this.sql`UPDATE tasks SET spec_ref=${spec_ref}, updated_at=now() WHERE id=${id}`;
     await this.log("task", id, "linked", "sync", { spec_ref });
     return { id, spec_ref };
+  }
+
+  /** gh-321: re-key a task, preserving history — clone the row under the new
+   *  id, reparent every task-scoped table, then drop the old key. Multi-repo
+   *  sync uses this to free a collided gh-N back to the primary repo. */
+  async renameTask(oldId: string, newId: string, actor: string): Promise<any> {
+    if (oldId === newId) return { error: 'same task id' };
+    return this.atomic(async s => {
+      if (!(await s.nodeQuery('SELECT id FROM tasks WHERE id=?', [oldId]))[0]) return { error: `task ${oldId} not found` };
+      if ((await s.nodeQuery('SELECT id FROM tasks WHERE id=?', [newId]))[0]) return { error: `task ${newId} already exists` };
+      await s.nodeQuery(`INSERT INTO tasks (id,title,description,spec_ref,ac_ids,type,severity,estimate,cluster,review_of,review_kind,status,priority,ownership,created_by,created_at,updated_at)
+        SELECT ?,title,description,spec_ref,ac_ids,type,severity,estimate,cluster,review_of,review_kind,status,priority,ownership,created_by,created_at,updated_at FROM tasks WHERE id=?`, [newId, oldId]);
+      for (const sql of [
+        'UPDATE task_ledger SET task_id=? WHERE task_id=?',
+        'UPDATE task_dependencies SET task_id=? WHERE task_id=?',
+        'UPDATE task_dependencies SET blocker_id=? WHERE blocker_id=?',
+        'UPDATE jobs SET task_id=? WHERE task_id=?',
+        'UPDATE claims SET task_id=? WHERE task_id=?',
+        'UPDATE artifacts SET task_id=? WHERE task_id=?',
+        'UPDATE evidence SET task_id=? WHERE task_id=?',
+        'UPDATE locks SET task_id=? WHERE task_id=?',
+        'UPDATE locks SET resource=? WHERE resource=?',
+        'UPDATE messages SET task_id=? WHERE task_id=?',
+        'UPDATE watches SET task_id=? WHERE task_id=?',
+        'UPDATE node_workers SET task_id=? WHERE task_id=?',
+        'UPDATE outbox_events SET task_id=? WHERE task_id=?',
+        'UPDATE tasks SET review_of=? WHERE review_of=?',
+        "UPDATE events SET entity_id=? WHERE entity_type='task' AND entity_id=?",
+      ]) await s.nodeQuery(sql, [newId, oldId]);
+      await s.nodeQuery('DELETE FROM tasks WHERE id=?', [oldId]);
+      await s.log('task', newId, 'renamed', actor, { from: oldId });
+      return { id: newId, from: oldId };
+    });
   }
 
   /** gh-286 reconciliation — see SqliteStore.reconcileInReview. */
@@ -2072,6 +2172,112 @@ export class PgStore implements IStore {
     };
   }
 
+  /** gh-487: upsert one seat's observed state; a real transition logs the
+   *  matching seat.* outbox event exactly once — steady-state writes emit
+   *  nothing, and a first sighting establishes the baseline silently. */
+  async recordSeatState(input: SeatStateInput): Promise<SeatStateResult> {
+    const account = input.account ?? "";
+    const node = input.node ?? "";
+    const now = new Date().toISOString();
+    const observedAt = input.observed_at ?? now;
+    const prior = (
+      await this.nodeQuery(
+        "SELECT state FROM seat_states WHERE provider=? AND account_key=? AND seat=? AND node=?",
+        [input.provider, account, input.seat, node],
+      ) as { state: string }[]
+    )[0]?.state ?? null;
+    await this.nodeQuery(
+      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at) VALUES (?,?,?,?,?,?,?,?)
+       ON CONFLICT(provider,account_key,seat,node) DO UPDATE SET state=excluded.state,
+         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at`,
+      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now],
+    );
+    const action = seatTransitionAction(prior, input.state);
+    if (action) {
+      await this.log("seat", `${input.provider}:${account}:${input.seat}:${node}`, action, input.actor ?? "metewright-ship", {
+        provider: input.provider, account: input.account ?? null, seat: input.seat, node: input.node ?? null,
+        from_state: prior, to_state: input.state, observed_at: observedAt, detail: input.detail ?? null,
+      });
+    }
+    await this.syncSeatRemediation(input, account, node, observedAt);
+    return { prior, state: input.state, event: action ? `seat.${action}` : null };
+  }
+
+  /** gh-488: an expired seat is a fixable human task — keep exactly one open
+   *  seat-auth task per seat identity while it reports expired, and close it
+   *  with an evidence artifact when the seat reports anything else. */
+  private async syncSeatRemediation(input: SeatStateInput, account: string, node: string, observedAt: string) {
+    const identity = `${input.provider}:${account}:${input.seat}:${node}`;
+    const title = `seat-auth: ${input.provider}/${account || "-"}/${input.seat}${node ? ` @ ${node}` : ""}`;
+    const open = (await this.nodeQuery(
+      "SELECT id FROM tasks WHERE title=? AND status IN ('open','claimed','in_review','blocked')", [title],
+    )) as { id: string }[];
+    const actor = input.actor ?? "metewright-ship";
+    if (input.state === "expired") {
+      if (open.length) return;
+      await this.createTask({
+        title, type: "ops", severity: "normal", estimate: "S", created_by: actor,
+        description:
+          `Seat \`${identity}\` reports \`expired\` auth (observed ${observedAt}` +
+          `${input.detail ? `, reason: ${input.detail}` : ""}). ` +
+          `Remediation: ${seatRemediationHint(input.provider)}. ` +
+          `This task auto-closes when the seat reports a non-expired state.`,
+      });
+      return;
+    }
+    for (const t of open) {
+      await this.setTaskStatus(t.id, "done", actor);
+      await this.postArtifact({
+        task_id: t.id, agent_id: actor, kind: "note", title: "seat recovered",
+        content: `Seat \`${identity}\` now reports \`${input.state}\` (observed ${observedAt}); closing remediation task.`,
+      });
+    }
+  }
+
+  /** gh-487: accept one metewright.observation-batch.v1 payload. Dedups by
+   *  idempotency_key so a retried ship lands each observation once; seat_state
+   *  signals flow through recordSeatState for transition events. */
+  async ingestObservations(batch: { node?: string | null; observations?: any[]; actor?: string }): Promise<{
+    accepted: number; duplicates: number; seat_events: number;
+  }> {
+    let accepted = 0, duplicates = 0, seat_events = 0;
+    const now = new Date().toISOString();
+    for (const obs of batch.observations ?? []) {
+      const key = obs?.idempotency_key;
+      if (typeof key === "string" && key) {
+        const seen = (await this.nodeQuery("SELECT 1 AS x FROM observation_keys WHERE idempotency_key=?", [key])).length > 0;
+        if (seen) { duplicates++; continue; }
+        await this.nodeQuery("INSERT INTO observation_keys(idempotency_key, received_at) VALUES (?,?)", [key, now]);
+      }
+      accepted++;
+      const identity = obs?.identity ?? {};
+      const node = identity?.observer?.node ?? batch.node ?? null;
+      if (obs?.signal?.type === "quota_usage") {
+        const facts = obs.signal?.facts ?? {};
+        const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
+        await this.nodeQuery(
+          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at) VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(provider,account_key,seat,node,window_key) DO UPDATE SET percent_used=excluded.percent_used,
+             reset_at=excluded.reset_at, observed_at=excluded.observed_at`,
+          [identity.provider, identity.account ?? "", identity.seat, node ?? "", windowKey,
+           typeof facts.used === "number" ? facts.used : null, facts.reset_at ?? null, obs.observed_at ?? now],
+        );
+        continue;
+      }
+      if (obs?.signal?.type !== "seat_state") continue;
+      const state = obs?.signal?.facts?.state;
+      if (!isSeatState(state)) continue;
+      const result = await this.recordSeatState({
+        provider: identity.provider, account: identity.account ?? null, seat: identity.seat,
+        node,
+        state, observed_at: obs.observed_at, detail: obs?.signal?.facts?.reason ?? null,
+        actor: batch.actor ?? "metewright-ship",
+      });
+      if (result.event) seat_events++;
+    }
+    return { accepted, duplicates, seat_events };
+  }
+
   /** Write (or refresh) one provider_quota exhaustion row. */
   private async markQuotaExhausted(key: string, resetsAt: string, jobId: string, kind: string) {
     await this.nodeQuery(
@@ -2203,7 +2409,35 @@ export class PgStore implements IStore {
       const observedAt = marks.map(x => x.observed_at).filter((x): x is string => !!x).sort().at(-1) ?? null;
       m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null, observed_at: observedAt });
     }
+    // gh-489: billing-capped harnesses read as exhausted until the UTC day
+    // rolls — quotaAllows then gates them like any other exhausted window.
+    const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
+    for (const [harness, cap] of Object.entries(getDispatcherPolicy().billing_daily_caps)) {
+      if (await this.billingUsedToday(harness, now) >= cap) m.set(harness, { state: "exhausted", resets_at: new Date(midnight).toISOString() });
+    }
     return m;
+  }
+
+  /** gh-489: today's invocation count for a billing-classed harness (UTC). */
+  async billingUsedToday(provider: string, now = Date.now()): Promise<number> {
+    const day = new Date(now).toISOString().slice(0, 10);
+    return (await this.nodeQuery("SELECT invocations FROM billing_usage WHERE provider=? AND day=?", [provider, day]) as { invocations: number }[])[0]?.invocations ?? 0;
+  }
+
+  /** gh-489: charge one invocation against today's counter; a crossing into
+   *  the policy cap logs one billing_cap audit row. Returns the new count. */
+  async billingCharge(provider: string, now = Date.now()): Promise<number> {
+    const day = new Date(now).toISOString().slice(0, 10);
+    await this.nodeQuery(
+      `INSERT INTO billing_usage(provider,day,invocations) VALUES (?,?,1)
+       ON CONFLICT(provider,day) DO UPDATE SET invocations=invocations+1`,
+      [provider, day],
+    );
+    const used = await this.billingUsedToday(provider, now);
+    const cap = getDispatcherPolicy().billing_daily_caps[provider];
+    if (cap !== undefined && used === cap)
+      await this.log("harness", provider, "billing_cap", "dispatch", { cap, used, day });
+    return used;
   }
 
   /** Harnesses quarantined on this node whose retry window hasn't passed.

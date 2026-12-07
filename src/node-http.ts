@@ -68,6 +68,10 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       z.object({ version: z.literal(1) }).strict().parse(body);
       const token = nodeBearer(req);
       result = token ? await store.startNodeSession(token, nodeAuthContext(req)) : { error: 'unauthorized', status_code: 401 };
+    } else if (req.url === '/nodes/v1/credential/rotate') {
+      z.object({ version: z.literal(1) }).strict().parse(body);
+      const token = nodeBearer(req);
+      result = token ? await store.rotateNodeCredential(token, nodeAuthContext(req)) : { error: 'unauthorized', status_code: 401 };
     } else if (req.url === '/nodes/v1/heartbeat') {
       const a = nodeHeartbeatSchema.parse(body);
       const token = nodeBearer(req);

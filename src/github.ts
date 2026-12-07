@@ -3,10 +3,14 @@ import type { CreateTaskArgs, IStore, TaskStatus } from "./istore.js";
 import {
   getAutoMergePolicy,
   getGithubLabelRule,
+  getGithubSyncPolicy,
   labelsToTaskFields,
   loadPolicy,
   type Policy,
 } from "./policy.js";
+import { repoSlugOf, githubTaskId, githubPrimaryRepo } from "./github-ids.js";
+
+export { repoSlugOf, githubTaskId, githubPrimaryRepo };
 
 // GitHub adapter v1: issue & PR sync + review gates via the `gh` CLI.
 // Requires `gh` to be installed and authenticated — no token plumbing here.
@@ -101,7 +105,10 @@ export async function syncIssues(
     ...(await runner(`issue list --repo ${repo} --state open --limit 2000 --json ${fields}`) as Issue[]),
     ...(await runner(`issue list --repo ${repo} --state closed --limit 1000 --json ${fields}`) as Issue[]),
   ];
-  const out = { imported: 0, updated: [] as string[], closed_tasks: [] as string[], closed_issues: [] as number[], skipped: 0 };
+  const out = { imported: 0, updated: [] as string[], closed_tasks: [] as string[], closed_issues: [] as number[], skipped: 0, migrated: [] as string[] };
+  // gh-321: bare gh-N belongs to the primary repo; every other repo's issues
+  // live under gh-<slug>-N. Resolved once per sync — never per issue.
+  const primary = await githubPrimaryRepo(store, repo, options.policy ?? loadPolicy());
 
   for (const issue of issues) {
     // Marker link: "uw:<task-id>" in the body binds the issue to an existing
@@ -123,7 +130,18 @@ export async function syncIssues(
       }
     }
 
-    const id = `gh-${issue.number}`;
+    const id = githubTaskId(repo, issue.number, primary);
+    // Migration: a bare gh-N whose spec_ref is this issue's URL is foreign
+    // state parked on a primary-reserved id (the gh-321 corruption shape).
+    // Re-key it under the namespaced id — history follows the row, and the
+    // primary repo's next sync re-imports its own issue N cleanly.
+    if (repo !== primary) {
+      const bare = await store.getTask(`gh-${issue.number}`);
+      if (bare && bare.spec_ref === issue.url) {
+        const renamed = await store.renameTask(bare.id, id, actor);
+        if (!renamed.error) out.migrated.push(id);
+      }
+    }
     const task = await store.getTask(id);
 
     if (!task) {

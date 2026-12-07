@@ -192,7 +192,9 @@
       "pi": true,
       "grok": true,
       "cursor": true,
-      "cline": true
+      "cline": true,
+      "perplexity-agent": false,
+      "copilot": false
     }
   },
   "github_status": {

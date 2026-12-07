@@ -380,6 +380,43 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
   }
 }
 
+const OBSERVATION_BATCH_SCHEMA = "metewright.observation-batch.v1";
+const OBSERVATIONS_BODY_LIMIT = 4_000_000;
+
+/** gh-487: POST /v1/observations — Metewright ship ingest. Bearer
+ *  UNDERWRIGHT_TOKEN when configured. Validates the observation-batch
+ *  envelope and folds seat_state transitions into seat.* outbox events via
+ *  store.ingestObservations; idempotent on the observation idempotency_key. */
+export async function handleObservationsHttp(store: IStore, req: IncomingMessage, res: ServerResponse, token: string | undefined) {
+  const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers }).end(JSON.stringify(body));
+  if (token && !bearerMatches(req.headers.authorization, token)) {
+    json(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" }); return;
+  }
+  if (req.method !== "POST") { json(405, { error: "method not allowed" }, { allow: "POST" }); return; }
+  let body: any;
+  try {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      const buf = Buffer.from(chunk); size += buf.length;
+      if (size > OBSERVATIONS_BODY_LIMIT) { json(413, { error: "body too large" }); return; }
+      chunks.push(buf);
+    }
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch { json(400, { error: "invalid JSON body" }); return; }
+  if (body?.schema_version !== OBSERVATION_BATCH_SCHEMA || !Array.isArray(body?.observations)) {
+    json(422, { error: `expected ${OBSERVATION_BATCH_SCHEMA} envelope with an observations array` }); return;
+  }
+  try {
+    const result = await store.ingestObservations({ node: body.node ?? null, observations: body.observations });
+    json(200, { status: "ok", ...result });
+  } catch (error: any) {
+    console.error("[underwright] /v1/observations failed:", error);
+    json(500, { error: "observation ingest failed" });
+  }
+}
+
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
@@ -395,7 +432,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-326: outbox webhook delivery is likewise control-plane only, so
   // stdio processes never race on subscriber cursors.
   const stopOutbox = startOutboxDelivery(store);
-  startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000));
+  startLoopWatch(Number(process.env.UNDERWRIGHT_LOOP_STALL_MS ?? 2000), Number(process.env.UNDERWRIGHT_LOOP_CHECK_MS ?? 5000));
   const stopSync = deps.githubSync?.issues ? startGithubSyncScheduler(store, deps.githubSync.issues) : async () => {};
   // gh-64: declarative policy `schedule` cadences fire from inside the shared
   // control plane (like starvation, not per-agent stdio servers).
@@ -447,6 +484,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
     }
     if (req.url === "/events" || req.url?.startsWith("/events?")) {
       await handleEventsHttp(store, req, res, token);
+      return;
+    }
+    if (req.url === "/v1/observations") {
+      await handleObservationsHttp(store, req, res, token);
       return;
     }
     if (token && req.url === "/mcp") {

@@ -4,6 +4,7 @@ import { basename, dirname, join, isAbsolute, delimiter } from "node:path";
 import { configHash, runPlan, type ExecutorConfig, type ExecutorConfigDoc, type NodeResult } from "./node-executors.js";
 import { classifyFailure, parseResetAt, type IssueKind } from "./provider-health.js";
 import { executorHooksSchema } from "./node-hooks.js";
+import { governedWhich } from "./probe-cache.js";
 
 export const DEFAULT_NODE_CONFIG_PATH = join(homedir(), ".config", "underwright", "node-executors.json");
 
@@ -20,6 +21,7 @@ const HARNESS_BINARIES: Record<string, string[]> = {
   copilot: ["copilot"],
   opencode: ["opencode"],
   pi: ["pi"],
+  "perplexity-agent": ["perplexity"],
 };
 
 /** Args that put each native CLI in unattended single-prompt mode (prompt is
@@ -31,15 +33,19 @@ const HARNESS_BINARIES: Record<string, string[]> = {
  *  - cursor (`agent`): `-p` without `--force` proposes edits but never applies them.
  *  - copilot: `-p` without `--allow-all-tools` refuses tool calls.
  *  - grok: `--single` runs tools without confirmation; no extra flag.
- *  - devin: operator choice — its permission model is account-side policy,
- *    so we ship the single-prompt form only and the smoke job proves it.
+ *  - perplexity-agent (Gemini-CLI-derived `perplexity` binary): `-p` is print mode; `--yolo`
+ *    (alias for `--approval-mode yolo`) auto-approves every tool call.
+ *  - devin: fleet worktrees are not interactively trusted; the probe ships its
+ *    documented non-interactive trust/permission flags and smoke proves it.
  *  Omni-routed harnesses inherit omnigent's own unattended policy. */
 export const NATIVE_ARGS: Record<string, string[]> = {
   claude: ["-p", "--dangerously-skip-permissions"],
-  grok: ["--single"],
-  cursor: ["-p", "--force"],
+  grok: ["--permission-mode", "bypassPermissions", "--single"],
+  "command-code": ["-t", "--yolo", "--print"],
+  cursor: ["-p", "--force", "--trust"],
   copilot: ["-p", "--allow-all-tools"],
-  devin: ["-p"],
+  devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
+  "perplexity-agent": ["-p", "--yolo"],
 };
 
 /** Per native harness: does this argv let the CLI use tools unattended? */
@@ -49,8 +55,23 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
       || a.some((x, i) => x === "--permission-mode" && a[i + 1] === "bypassPermissions"),
     hint: "--dangerously-skip-permissions",
   },
-  cursor: { ok: (a) => a.some((x) => x === "--force" || x === "-f" || x === "--yolo"), hint: "--force" },
+  grok: {
+    ok: (a) => a.includes("--always-approve") || a.includes("--permission-mode=bypassPermissions")
+      || a.some((x, i) => x === "--permission-mode" && a[i + 1] === "bypassPermissions"),
+    hint: "--permission-mode bypassPermissions",
+  },
+  "command-code": { ok: (a) => a.includes("--yolo"), hint: "--yolo" },
+  cursor: { ok: (a) => a.includes("--trust") || a.includes("--yolo") || a.includes("-f"), hint: "--trust" },
   copilot: { ok: (a) => a.some((x) => x === "--allow-all-tools" || x === "--allow-all" || x === "--yolo"), hint: "--allow-all-tools" },
+  devin: {
+    ok: (a) => a.includes("--respect-workspace-trust=false") || a.some((x, i) => x === "--respect-workspace-trust" && a[i + 1] === "false"),
+    hint: "--respect-workspace-trust false",
+  },
+  "perplexity-agent": {
+    ok: (a) => a.includes("--yolo") || a.includes("-y") || a.includes("--approval-mode=yolo")
+      || a.some((x, i) => x === "--approval-mode" && a[i + 1] === "yolo"),
+    hint: "--yolo",
+  },
 };
 
 /** True when the harness entry invokes the vendor CLI directly (not via omni). */
@@ -98,13 +119,9 @@ export interface ConfigReport {
 
 export const which = (executable: string, pathEnv = process.env.PATH ?? ""): string | null => {
   if (executable === "packaged-install-agents") return executable;
-  if (executable.includes("/")) return existsSync(executable) ? executable : null;
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue;
-    const full = join(dir, executable);
-    try { if (statSync(full).isFile()) return full; } catch { /* keep scanning */ }
-  }
-  return null;
+  // gh-300: resolutions are cached per (exe, PATH) under the probe governor —
+  // TTL, failure backoff, load-shed, and telemetry live in probe-cache.ts.
+  return governedWhich(executable, pathEnv);
 };
 
 /** Validate an ExecutorConfig against the host it would run on. */
@@ -273,14 +290,14 @@ const lastLine = (text: string) =>
 /** Run one lightweight end-to-end job through the harness exactly as a fleet
  *  job would (same argv shape, sanitized env, envAllow) in a scratch dir. */
 export async function smokeHarness(
-  h: { executable: string; args?: string[] },
+  h: { executable: string; args?: string[]; promptSep?: string },
   opts: { envAllow?: string[]; timeoutMs?: number; run?: (plan: { executable: string; args: string[]; cwd: string }) => Promise<NodeResult>; now?: () => number } = {},
 ): Promise<SmokeResult> {
   const now = opts.now ?? Date.now;
   const started = now();
   const cwd = mkdtempSync(join(tmpdir(), "uw-smoke-"));
   try {
-    const plan = { executable: h.executable, args: [...(h.args ?? []), SMOKE_PROMPT], cwd };
+    const plan = { executable: h.executable, args: [...(h.args ?? []), ...(h.promptSep ? [h.promptSep] : []), SMOKE_PROMPT], cwd };
     const res = await (opts.run ?? ((p) => runPlan(p, { workspaces: {}, envAllow: opts.envAllow, timeoutMs: opts.timeoutMs ?? 180_000, maxOutput: 8000 })))(plan);
     let wrote = false;
     try { wrote = readFileSync(join(cwd, SMOKE_FILE), "utf8").includes(SMOKE_MARKER); } catch { /* not written */ }
@@ -295,6 +312,11 @@ export async function smokeHarness(
     rmSync(cwd, { recursive: true, force: true });
   }
 }
+
+/** gh-489: harnesses that bill per request (no plan window to observe).
+ *  Attestation stamps billing:"per_request" so dispatch can apply
+ *  dispatcher.billing_daily_caps against the billing_usage counter. */
+export const PER_REQUEST_BILLING_HARNESSES = new Set(["perplexity-agent", "perplexity", "pplx"]);
 
 /** Refresh inventory.harnesses from what actually resolves on this host.
  *  `smoke` carries fresh smoke results by harness id: a pass is what flips a
@@ -331,6 +353,9 @@ export function attestHarnesses(config: ExecutorConfig, pathEnv = process.env.PA
       installed,
       auth_status,
       quota,
+      ...(keep?.billing ?? (PER_REQUEST_BILLING_HARNESSES.has(id) ? "per_request" : undefined)
+        ? { billing: keep?.billing ?? "per_request" }
+        : {}),
       ...(result ? { smoke: result } : {}),
     };
   });

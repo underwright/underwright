@@ -119,6 +119,42 @@ describe('node executors', () => {
     expect(crashed.status).toBe('failed');
     expect(crashed.metadata).toMatchObject({ outcome_reason: 'exit_nonzero', exit_code: 3 });
   });
+  it('skips tracked worker MCP config paths instead of failing the job (gh-493)', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, '.mcp.json'), '{ "mcpServers": { "mine": {} } }\n');
+    execFileSync('git', ['-C', ws, 'add', '.mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked mcp']);
+    const t: NodeTask = { id: 'job-tracked', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-1', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'c'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.');
+    // job proceeds; tracked file untouched; untracked siblings still written
+    expect(readFileSync(join(r.cwd, '.mcp.json'), 'utf8')).toBe('{ "mcpServers": { "mine": {} } }\n');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.cursor', 'mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8')).mcpServers.underwright.headers.Authorization).toContain('uw_worker_');
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.cursor/mcp.json']); // exit 0 = excluded
+  });
+
+  it('still writes .mcp.json when only other config paths are tracked', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    mkdirSync(join(ws, '.cursor'), { recursive: true });
+    writeFileSync(join(ws, '.cursor', 'mcp.json'), '{}\n');
+    execFileSync('git', ['-C', ws, 'add', '.cursor/mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked cursor']);
+    const t: NodeTask = { id: 'job-t2', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-2', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'd'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.');
+    expect(readFileSync(join(r.cwd, '.cursor', 'mcp.json'), 'utf8')).toBe('{}\n');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
+  });
+
   it('runOnce drives a stub transport', async () => {
     const { reg } = setup();
     const finished: any[] = [];
@@ -209,6 +245,24 @@ describe('gh-247 devin prompt separator', () => {
   });
 });
 
+describe('gh-447 workspace trust for unattended launches', () => {
+  it('sets Kimi workspace trust for only that job process while preserving worker env', async () => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = {
+      kimi: { executable: node, args: ['-e', 'console.log(JSON.stringify({trust:process.env.KIMI_CODE_TRUST_WORKSPACE??null,task:process.env.UNDERWRIGHT_TASK_ID??null}))'] },
+      other: { executable: node, args: ['-e', 'console.log(process.env.KIMI_CODE_TRUST_WORKSPACE??"")'] },
+    };
+    const reg = createExecutorRegistry(policy, cfg);
+    const kimiTask = task('launch-agent', { workspace_id: 'w1', harness: 'kimi', prompt: 'PROMPT-XYZ' });
+    kimiTask.worker = { UNDERWRIGHT_TASK_ID: 'gh-447', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) };
+    const r = await reg.execute(kimiTask);
+    expect(r.status).toBe('done');
+    expect(JSON.parse(r.result)).toEqual({ trust: '1', task: 'gh-447' });
+    const other = await reg.execute(task('launch-agent', { workspace_id: 'w1', harness: 'other', prompt: 'PROMPT-XYZ' }));
+    expect(other.result.trim()).toBe('');
+  });
+});
+
 describe('prepareLaunchDir', () => {
   it('creates a git worktree on a task branch and writes worker MCP config', async () => {
     const { execFileSync } = await import('node:child_process');
@@ -224,9 +278,19 @@ describe('prepareLaunchDir', () => {
     expect(existsSync(join(r.cwd, '.mcp.json'))).toBe(true);
     const mcp = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
     expect(mcp.mcpServers.underwright.url).toBe('http://x/worker/mcp');
-    // worktree gitdir excludes the secret-bearing config files
-    const gd = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-dir'], { encoding: 'utf8' }).trim();
-    const excl = (await import('node:fs')).readFileSync(join(resolve(r.cwd, gd), 'info', 'exclude'), 'utf8');
-    expect(excl).toContain('.mcp.json');
+    // shared gitdir excludes the secret-bearing config files
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.mcp.json']); // exit 0 = excluded
+    // perplexity loads workspace MCP servers from .perplexity/settings.json
+    const pplx = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8'));
+    expect(pplx.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(pplx.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.perplexity/settings.json']);
+    // gh-491: copilot loads repo-scoped MCP from .copilot/mcp-config.json and
+    // requires a tools allowlist — ["*"] exposes the task-scoped server fully.
+    const cop = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.copilot', 'mcp-config.json'), 'utf8'));
+    expect(cop.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(cop.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    expect(cop.mcpServers.underwright.tools).toEqual(['*']);
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.copilot/mcp-config.json']);
   });
 });

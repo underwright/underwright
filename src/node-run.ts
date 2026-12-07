@@ -7,8 +7,8 @@ import { AttemptJournal, processStart } from './node-journal.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { join } from "node:path";
-import { nodeStateDirectory, readNodeCredential, secureDirectory } from "./node-client.js";
-import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, type NodeCredential } from "./node-protocol.js";
+import { nodeStateDirectory, readNodeCredential, saveNodeCredential, secureDirectory } from "./node-client.js";
+import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, NODE_CREDENTIAL_RENEW_SECONDS, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
@@ -162,7 +162,7 @@ export async function runNode(opts: {
     await sleep(wait * 1000, sig);
   };
   let sessionFailures = 0;
-  const credentialFingerprint = nodeCredentialFingerprint(cred.token);
+  let credentialFingerprint = nodeCredentialFingerprint(cred.token);
   try {
     // gh-110: re-session loop. A 401/409 means the server-side session died —
     // abort the current loop set, re-authenticate, and start fresh loops
@@ -173,6 +173,26 @@ export async function runNode(opts: {
       const linkAbort = () => sessionAbort.abort();
       signal.addEventListener("abort", linkAbort);
       try {
+        // gh-470: rotate the credential inside the renewal window — a 30-day
+        // hard expiry with no renewal path would drop the node off the fleet.
+        // Fires at session start AND on the capabilities tick: sessions are
+        // sliding and can outlive the credential, so session-start alone
+        // would never run inside the window on a long-lived session.
+        const maybeRotate = async () => {
+          if (Date.parse(cred.expires_at) - Date.now() >= NODE_CREDENTIAL_RENEW_SECONDS * 1000) return;
+          try {
+            const rotated = await nodeCall(cred, "/nodes/v1/credential/rotate", { version: 1 }, "POST", sessionAbort.signal);
+            if (!rotated.error && rotated.token) {
+              cred.token = rotated.token;
+              cred.expires_at = rotated.expires_at;
+              saveNodeCredential(cred, dir);
+              credentialFingerprint = nodeCredentialFingerprint(cred.token);
+              console.error(`[underwright-node] credential rotated; new expiry ${rotated.expires_at}`);
+              tel.event("credential.rotated", { expires_at: rotated.expires_at });
+            }
+          } catch { /* best-effort — the session attempt below still runs */ }
+        };
+        await maybeRotate();
         const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
         if (session.error || !session.session_id) {
           sessionFailures += 1;
@@ -292,6 +312,7 @@ export async function runNode(opts: {
             try {
               const r = await attest();
               if ([401, 409].includes(r.status)) return;
+              await maybeRotate();
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(capabilitiesMs, sessionAbort.signal).catch(() => undefined);
           }

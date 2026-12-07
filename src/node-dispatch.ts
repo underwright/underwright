@@ -86,7 +86,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset";
 
 export interface DispatchMeta {
   eligible: number;
@@ -133,6 +133,31 @@ export function mergeObservedQuota(
     }
     return changed ? JSON.stringify(caps) : capabilitiesJson;
   } catch { return capabilitiesJson; }
+}
+
+/** gh-490: pick the quota window that should defer this harness — the
+ *  most-used seat_quota_windows row at/over threshold whose reset lands
+ *  inside the horizon — or null. Rows come from the store. */
+export function pickResetDeferral(
+  rows: Array<{ percent_used: number | null; reset_at: string | null }>,
+  threshold: number, horizonMs: number, now = Date.now(),
+): { reset_at: string; percent_used: number } | null {
+  let best: { reset_at: string; percent_used: number } | null = null;
+  for (const r of rows) {
+    if (r.percent_used == null || r.percent_used < threshold || !r.reset_at) continue;
+    const ts = Date.parse(r.reset_at);
+    if (!Number.isFinite(ts) || ts <= now || ts > now + horizonMs) continue;
+    if (!best || r.percent_used > best.percent_used) best = { reset_at: r.reset_at, percent_used: r.percent_used };
+  }
+  return best;
+}
+
+/** gh-489: billing class of one harness inside a capabilities JSON blob. */
+export function nodeInventoryBillingClass(capabilitiesJson: string, harnessId: string): string | null {
+  try {
+    const h = (JSON.parse(capabilitiesJson || "{}")?.harnesses ?? []).find((x: any) => x?.id === harnessId);
+    return h?.billing ?? null;
+  } catch { return null; }
 }
 
 /** Node's launchable harnesses: attested, installed, auth ready, quota open,
