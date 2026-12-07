@@ -30,15 +30,15 @@ export function startGithubSyncScheduler(
   syncIssues: SyncIssues,
   options: GithubSyncSchedulerOptions = {},
 ) {
-  const { enabled, repos, interval_minutes } = getGithubSyncPolicy(options.policy ?? loadPolicy());
-  if (!enabled) return async () => {};
+  const initial = getGithubSyncPolicy(options.policy ?? loadPolicy());
+  if (!initial.enabled) return async () => {};
 
   const onError = options.onError ?? (error => console.error("[underwright] github sync failed:", error));
-  const intervalMs = Math.min(interval_minutes * 60_000, MAX_TIMER_MS);
+  const intervalMs = Math.min(initial.interval_minutes * 60_000, MAX_TIMER_MS);
   telemetry().event("github_sync_scheduler", {
     status: "started",
-    repos: repos.join(","),
-    interval_minutes,
+    repos: initial.repos.join(","),
+    interval_minutes: initial.interval_minutes,
   });
 
   let stopped = false;
@@ -58,6 +58,10 @@ export function startGithubSyncScheduler(
     running = true;
     pending = (async () => {
       try {
+        // gh-300-adjacent: re-read the policy each tick so repo/policy edits
+        // take effect without a member restart. An injected policy stays
+        // frozen (tests); production reloads from disk.
+        const { repos } = getGithubSyncPolicy(options.policy ?? loadPolicy());
         for (const repo of repos) {
           const started = Date.now();
           try {
