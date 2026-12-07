@@ -247,6 +247,15 @@ describe('prepareLaunchDir', () => {
     expect(ignored).toContain('.mcp.json');
     expect(ignored).toContain('.claude/settings.local.json');
     expect(ignored).toContain('.cursor/mcp.json');
+    // worktree gitdir excludes the secret-bearing config files
+    const gd = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-path', 'info/exclude'], { encoding: 'utf8' }).trim();
+    const excl = (await import('node:fs')).readFileSync(resolve(r.cwd, gd), 'utf8');
+    expect(excl).toContain('.mcp.json');
+    // perplexity loads workspace MCP servers from .perplexity/settings.json
+    const pplx = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8'));
+    expect(pplx.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(pplx.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    expect(excl).toContain('.perplexity/');
   });
 
   it('refuses to overwrite a tracked worker MCP config with the scoped token', async () => {
