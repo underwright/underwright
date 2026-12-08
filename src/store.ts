@@ -281,7 +281,7 @@ export class SqliteStore implements IStore {
     // The spec's harness id is the provider identity — agent_id is whoever
     // claimed the job (a dispatcher id like `uw-watch` for legacy-runner jobs),
     // which is not a provider.
-    const job = (this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command,attempt_id,finished_at FROM jobs WHERE id=?", [jobId]) as any[])[0];
+    const job = (this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command,attempt_id,finished_at,started_at FROM jobs WHERE id=?", [jobId]) as any[])[0];
     let spec: any = null;
     try { spec = JSON.parse(job?.agent_spec || job?.node_spec || "null"); } catch { /* non-JSON spec */ }
     const provider = spec?.harness ?? spec?.payload?.harness ?? agentId?.split("@")[0];
@@ -337,6 +337,35 @@ export class SqliteStore implements IStore {
         if (next && this.quotaFailover(jobId, job, spec, withDead, deadSeat, next)) return;
       }
       this.markQuotaExhausted(provider, resetsAt, jobId, kind);
+      return;
+    }
+    if (kind === "other") {
+      if (!nodeId || /UW-RESULT/.test(result ?? "")) return;
+      const runtime = (job?.started_at && job?.finished_at)
+        ? (Date.parse(String(job.finished_at)) - Date.parse(String(job.started_at))) / 1000
+        : null;
+      if (typeof runtime !== "number" || runtime >= 60) return;
+      const prior = (this.nodeQuery("SELECT other_strikes, last_error FROM harness_health WHERE node_id=? AND harness=?", [nodeId, provider]) as { other_strikes: number; last_error: string }[])[0];
+      const otherStrikes = (prior?.other_strikes ?? 0) + 1;
+      const lastError = (result ?? "").split("\n").map(l => l.trim()).filter(Boolean).pop()?.slice(0, 200) ?? "";
+      const errorMatches = lastError === prior?.last_error;
+      if (otherStrikes >= 3 && errorMatches) {
+        const retryAt = new Date(Date.now() + 15 * 60_000).toISOString();
+        this.nodeQuery(
+          `INSERT INTO harness_health(node_id,harness,state,other_strikes,retry_at,last_error,source_job_id,updated_at) VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(node_id,harness) DO UPDATE SET state='broken', other_strikes=excluded.other_strikes, retry_at=excluded.retry_at,
+             last_error=excluded.last_error, source_job_id=excluded.source_job_id, updated_at=excluded.updated_at`,
+          [nodeId, provider, "broken", otherStrikes, retryAt, lastError, jobId, new Date().toISOString()],
+        );
+        this.log("harness", provider, "broken", "health-monitor", { node_id: nodeId, strikes: otherStrikes, retry_at: retryAt, kind, job_id: jobId });
+        telemetry().event("dispatch.seat_quarantined", { node_id: nodeId, harness: provider, strikes: otherStrikes });
+        return;
+      }
+      this.nodeQuery(
+        `INSERT INTO harness_health(node_id,harness,state,other_strikes,last_error,source_job_id,updated_at) VALUES (?,?,'healthy',?,?,?,?)
+         ON CONFLICT(node_id,harness) DO UPDATE SET other_strikes=excluded.other_strikes, last_error=excluded.last_error, source_job_id=excluded.source_job_id, updated_at=excluded.updated_at`,
+        [nodeId, provider, otherStrikes, lastError, jobId, new Date().toISOString()],
+      );
       return;
     }
     if (kind !== "auth" && kind !== "config") return;
