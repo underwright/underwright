@@ -16,7 +16,7 @@ import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
-import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
+import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
@@ -2212,6 +2212,10 @@ export class SqliteStore implements IStore {
     }
     if ((task.ac_ids as string[]).length === 0 && rows.length === 0) {
       return { error: "no evidence attached. Done requires proof." };
+    }
+    if (agentId === SWEEPER_ACTOR) {
+      const gate = sweeperCompletionGate(task, task.ac_ids as string[]);
+      if (gate) return { error: gate };
     }
 
     const policy = loadPolicy();
