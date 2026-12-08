@@ -268,10 +268,12 @@ function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>, har
   });
   if (harness === 'opencode') env.OPENCODE_CONFIG = opencodeConfig;
 
-  // Cline CLI honors CLINE_MCP_SETTINGS_PATH and expands ${env:NAME}.
+  // Cline CLI honors CLINE_MCP_SETTINGS_PATH but performs NO env interpolation
+  // in settings (verified against the 3.0.74 binary: zero `${` sequences) —
+  // embed the scoped token like agy/antigravity.
   const clineConfig = join(mcpDir, 'cline_mcp_settings.json');
   writeJson(clineConfig, {
-    mcpServers: { underwright: { type: 'streamableHttp', url, headers: { Authorization: 'Bearer ${env:UNDERWRIGHT_TOKEN}' }, disabled: false } },
+    mcpServers: { underwright: { type: 'streamableHttp', url, headers: { Authorization: `Bearer ${token}` }, disabled: false } },
   });
   if (harness === 'cline') env.CLINE_MCP_SETTINGS_PATH = clineConfig;
 
