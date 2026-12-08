@@ -50,7 +50,6 @@ export type PullRequest = {
   headRefOid?: string;
   baseRefName?: string;
   mergedAt?: string | null;
-  headRefOid?: string;
 };
 
 export interface CheckStatus {
