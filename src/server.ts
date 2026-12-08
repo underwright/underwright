@@ -420,7 +420,7 @@ export async function handleObservationsHttp(store: IStore, req: IncomingMessage
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
-export async function serveHttp(dbPath: string, host: string, port: number, token?: string, deps: ServeDeps = {}) {
+export async function serveHttp(dbPath: string, host: string, port: number, token?: string, authenticate?: (req: IncomingMessage) => {principal: unknown; scope: string} | Promise<{principal: unknown; scope: string}>, deps: ServeDeps = {}) {
   const store = await openStore(dbPath);
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
@@ -471,6 +471,34 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
     if (/^Bearer uw_(node|worker)_/.test(req.headers.authorization ?? "") || /^uw_(node|worker)_/.test(supplied ?? "")) {
       res.writeHead(401).end('{"error":"scoped credential cannot access admin surface"}'); return;
     }
+
+    // gh-7c4338ee: pluggable authenticate hook — determines principal + scope from request
+    let requestScope = 'task'; // default scope
+    let principal: unknown;
+    try {
+      if (authenticate) {
+        const result = authenticate(req);
+        // Check if result is a thenable (Promise-like)
+        if (result && typeof result === 'object' && typeof (result as any).then === 'function') {
+          // — we're inside an async serveHttp handler; race with http.listen below is acceptable
+          const resolved = await result;
+          principal = resolved.principal;
+          requestScope = resolved.scope || 'task';
+        } else {
+          // Plain object result
+          principal = (result as { principal: unknown; scope: string }).principal;
+          requestScope = (result as { principal: unknown; scope: string }).scope || 'task';
+        }
+      }
+    } catch (_e) {
+      // authenticate hook failed — fall through to default token check; scope stays 'task'
+    }
+
+    // reject mutations when the effective scope is 'read'
+    if (requestScope === 'read' && /^POST|PUT|DELETE/.test(req.method ?? '')) {
+      res.writeHead(403, { 'content-type': 'application/json' }).end('{"error":"read scope rejects mutations"}'); return;
+    }
+
     if (isGithubWebhookRequest(req.url)) {
       try {
         await handleGithubWebhookHttp(store, req, res, webhookSecretFromEnv());
