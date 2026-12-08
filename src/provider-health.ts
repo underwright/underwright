@@ -75,6 +75,14 @@ function excerpt(result: string): string {
   return line.slice(0, 90);
 }
 
+export interface SmokeResult {
+  ok: boolean;
+  at: string;
+  kind?: IssueKind;
+  detail?: string;
+  duration_ms?: number;
+}
+
 const harnessOf = (agentId: string) => agentId.split("@")[0];
 
 export function aggregateProviders(

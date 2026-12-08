@@ -251,3 +251,63 @@ describe("gh-288 smoke attestation", () => {
     expect(smokeBlocks({ smoke: { ok: false, kind: "other" } })).toBe(true);
   });
 });
+
+  describe("smokeHarnessMcp", () => {
+    const h = { executable: "/bin/true", args: [] };
+
+    it("passes when the harness calls the scoped MCP and writes the marker", async () => {
+      const r = await smokeHarnessMcp(h, { run: realHarnessRun() });
+      expect(r.ok).toBe(true);
+    });
+
+    it("fails classified when the harness never contacts the MCP", async () => {
+      const stub = await startSmokeMcpStub();
+      const r = await smokeHarnessMcp(h, { run: mcpSkippingRun(), stub });
+      expect(r.ok).toBe(false);
+      expect(r.kind).toBe("config");
+      expect(r.detail).toContain("worker MCP was never contacted");
+      expect(stub.calls).toHaveLength(0);
+    });
+
+    it("requires the marker file, not just MCP contact", async () => {
+      const stub = await startSmokeMcpStub();
+      const run = async (plan: Plan) => {
+        await fetch(stub.url, {
+          method: "POST",
+          headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${stub.token}` },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "smoke_marker" } }),
+        });
+        return done(); // contacted the MCP but wrote nothing
+      };
+      const r = await smokeHarnessMcp(h, { run, stub });
+      expect(r.ok).toBe(false);
+      expect(r.kind).toBe("config");
+    });
+
+    it("stub rejects requests without the issued bearer", async () => {
+      const stub = await startSmokeMcpStub();
+      const res = await fetch(stub.url, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      expect(res.status).toBe(401);
+      expect(stub.authFailures).toBe(1);
+      await stub.close();
+    });
+  });
+
+  describe("attestWithSmoke MCP gate", () => {
+    it("leaves a harness not-ready when the MCP smoke fails", async () => {
+      const config = { workspaces: { t: "/tmp" }, harnesses: { fake: { executable: "/bin/true", args: [] } }, timeoutMs: 1000 };
+      const out = await attestWithSmoke(config as never, {
+        run: async (plan) => {                                // file-write smoke passes
+          writeFileSync(join(plan.cwd, "uw-smoke.txt"), "UW-SMOKE-OK");
+          return done();
+        },
+        runMcp: async () => done("no mcp"),                   // MCP smoke: never contacts stub
+      });
+      const inv = (out.inventory as { harnesses: Array<{ id: string; auth_status: string; smoke?: { ok: boolean; kind?: string; detail?: string } }> }).harnesses;
+      const fake = inv.find((x) => x.id === "fake")!;
+      expect(fake.auth_status).not.toBe("ready");
+      expect(fake.smoke?.ok).toBe(false);
+      expect(fake.smoke?.detail).toContain("worker MCP");
+    });
+  });
+});

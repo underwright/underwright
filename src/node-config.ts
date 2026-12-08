@@ -2,8 +2,9 @@ import { copyFileSync, existsSync, fsyncSync, closeSync, mkdirSync, mkdtempSync,
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, isAbsolute, delimiter } from "node:path";
 import { configHash, runPlan, type ExecutorConfig, type ExecutorConfigDoc, type NodeResult } from "./node-executors.js";
-import { classifyFailure, parseResetAt, type IssueKind } from "./provider-health.js";
+import { classifyFailure, parseResetAt, type IssueKind, type SmokeResult } from "./provider-health.js";
 import { executorHooksSchema } from "./node-hooks.js";
+import { smokeHarnessMcp } from "./node-smoke-mcp.js";
 
 export const DEFAULT_NODE_CONFIG_PATH = join(homedir(), ".config", "underwright", "node-executors.json");
 
@@ -252,14 +253,6 @@ export function initConfig(opts: { workspaces?: Record<string, string>; concurre
   };
 }
 
-/** Outcome of a per-harness smoke job (gh-288): attestation means proven. */
-export interface SmokeResult {
-  ok: boolean;
-  at: string;
-  kind?: IssueKind;
-  detail?: string;
-  duration_ms?: number;
-}
 
 export const SMOKE_MARKER = "UW-SMOKE-OK";
 export const SMOKE_FILE = "uw-smoke.txt";
