@@ -2181,11 +2181,16 @@ export class SqliteStore implements IStore {
     if (missing.length > 0) {
       return { error: `unproven acceptance criteria: ${missing.join(", ")}. Attach evidence citing these ac_ids.` };
     }
+    // gh-518: validate that ac_ids are not empty when task has evidence
+    if (rows.length > 0 && (task.ac_ids as string[]).length === 0) {
+      return { error: "evidence reported but task has no acceptance criteria defined" };
+    }
     if ((task.ac_ids as string[]).length === 0 && rows.length === 0) {
       return { error: "no evidence attached. Done requires proof." };
     }
 
     const policy = loadPolicy();
+
     // gh-84: the DoR is the groom phase's exit gate — a groom task cannot
     // finish while a subject it blocks is still not ready to claim.
     const groomGate = groomExitGate(task, groomSubjects(task).map(id => this.getTask(id)), policy);

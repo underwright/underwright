@@ -1977,10 +1977,13 @@ export class PgStore implements IStore {
     if (missing.length > 0) {
       return { error: `unproven acceptance criteria: ${missing.join(", ")}. Attach evidence citing these ac_ids.` };
     }
+    // gh-518: validate that ac_ids are not empty when task has evidence
+    if (rows.length > 0 && acs.length === 0) {
+      return { error: "evidence reported but task has no acceptance criteria defined" };
+    }
     if (acs.length === 0 && rows.length === 0) {
       return { error: "no evidence attached. Done requires proof." };
     }
-
     const policy = loadPolicy();
     // gh-84: the DoR is the groom phase's exit gate (see groom.ts).
     const groomSubjectRows = [];
