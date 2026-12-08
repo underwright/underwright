@@ -67,10 +67,32 @@ be deliberate administrator submissions with `retry_of`.
 
 Children receive a small environment allowlist and, for agent launches only,
 `UNDERWRIGHT_TOKEN` (a worker token), `UNDERWRIGHT_MCP_URL` (`/worker/mcp`),
-and task/agent/job/attempt IDs. Configure the harness's HTTP MCP connection to
-use that URL and bearer from its environment. Parent control-plane credentials
-are excluded even if listed in `envAllow`. Local vendor auth remains available
-through HOME or explicitly allowed vendor environment names.
+and task/agent/job/attempt IDs. Parent control-plane credentials are excluded
+even if listed in `envAllow`. Local vendor auth remains available through HOME
+or explicitly allowed vendor environment names.
+
+The launch worktree is preconfigured for the worker MCP surface in the native
+shape understood by the fleet harnesses. Configs that support environment
+indirection name `UNDERWRIGHT_TOKEN` rather than embedding the worker token:
+
+| harness | generated config | token handling |
+|---|---|---|
+| Claude / Command Code | `.mcp.json`, `.claude/settings.local.json` | `${UNDERWRIGHT_TOKEN}` |
+| Cursor | `.cursor/mcp.json` | `${env:UNDERWRIGHT_TOKEN}` |
+| OpenCode | `.uw/mcp/opencode.json`, passed as `OPENCODE_CONFIG` | `{env:UNDERWRIGHT_TOKEN}` |
+| Cline | `.uw/mcp/cline_mcp_settings.json`, passed as `CLINE_MCP_SETTINGS_PATH` | `${env:UNDERWRIGHT_TOKEN}` |
+| Codex | `.codex/config.toml` | `bearer_token_env_var` |
+| Grok | `.grok/config.toml` | `${UNDERWRIGHT_TOKEN}` |
+| Kimi | `.kimi-code/mcp.json`, plus `KIMI_CODE_TRUST_WORKSPACE=1` | `bearerTokenEnvVar` |
+| Antigravity | `.agents/mcp_config.json` | raw job-scoped token (no env expansion support) |
+
+Generated config paths are added to the common git `info/exclude`; tracked
+overrides such as the repository's `.mcp.json` are also marked `skip-worktree`
+in the per-job index so `git add -A` cannot stage the job-local override.
+Antigravity's raw token file is therefore protected too, but operators should
+still treat it as sensitive for the life of the job. Codex loads project MCP
+config only for trusted projects; the harness argv or operator trust setup must
+account for that until end-to-end validation proves otherwise.
 
 The worker surface supports only task-local board/get_task/artifacts/evidence,
 claim/renew/release/complete, and artifact/evidence writes. Other tasks, agents,
