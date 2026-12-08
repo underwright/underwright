@@ -398,7 +398,7 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
   const raw = policy.dispatcher;
   const review = reviewRoutingFrom(raw);
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: { kinds: [], max_attempts: 0 } };
+    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: { kinds: ["launch-agent"], max_attempts: 5 } };
   }
   const max = Number(raw.max_tasks_per_agent);
   const idle = Number(raw.idle_minutes);
