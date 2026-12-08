@@ -389,6 +389,9 @@ it("done job without completion evidence gets one re-dispatch, then blocks (gh-2
 
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(t.id);
+  // the dispatcher claims the task for the dispatched agent before the job
+  // runs — a live dispatch finishes while status='claimed', not 'open'
+  expect(store.claimTask(t.id, j1.agent_id).error).toBeUndefined();
   // Worker jobs hold no board credential, so 'done' means "exited clean", not
   // "task closed". A first silent finish pins the worker's output on the task
   // as draft evidence and leaves it open for exactly one re-dispatch — the
@@ -397,6 +400,9 @@ it("done job without completion evidence gets one re-dispatch, then blocks (gh-2
 
   const row = store.db.prepare("SELECT status FROM tasks WHERE id=?").get(t.id) as { status: string };
   expect(row.status).toBe("open");
+  // the grace path released the dispatch claim — re-dispatch waits for the
+  // finished-job cooldown, not the 30-minute claim lease
+  expect(store.db.prepare("SELECT COUNT(*) n FROM claims WHERE task_id=?").get(t.id)).toEqual({ n: 0 });
   const draft = store.db.prepare("SELECT kind, content FROM artifacts WHERE task_id=? AND kind='note' AND title='draft-evidence'").get(t.id) as any;
   expect(draft.kind).toBe("note");
   expect(draft.content).toContain("could not reach the board");
@@ -410,7 +416,10 @@ it("done job without completion evidence gets one re-dispatch, then blocks (gh-2
   expect(j2.task_id).toBe(t.id);
 
   // a second silent finish now leaves the pool as visible 'blocked' work —
-  // never a silent in_review fossil, never an infinite re-dispatch loop
+  // never a silent in_review fossil, never an infinite re-dispatch loop. It
+  // must fire while the task is 'claimed' by the re-dispatch, which is every
+  // in-lease finish in production.
+  expect(store.claimTask(t.id, j2.agent_id).error).toBeUndefined();
   await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "done", "still no board");
   expect((store.getTask(t.id) as any).status).toBe("blocked");
   const ev = store.db.prepare("SELECT action FROM events WHERE entity_type='task' AND entity_id=? ORDER BY id DESC LIMIT 1").get(t.id) as any;

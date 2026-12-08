@@ -1262,12 +1262,22 @@ export class PgStore implements IStore {
             content: `Job ${jobId} (${job.agent_id ?? "dispatch"}) finished done without report_evidence/complete_task — task left open for one re-dispatch. Worker output:\n\n${bounded.slice(0, 4000)}` });
           telemetry().event("dispatch.job_done_no_evidence", { task_id: job.task_id, job_id: jobId, agent_id: job.agent_id ?? null, node_id: principal.node_id });
           await s.log("task", job.task_id, "reminder", principal.node_id, { job_id: jobId, reason: "dispatch job done without completion evidence — one re-dispatch before block" });
+          // release this job's dispatch claim so the grace re-dispatch is
+          // eligible as soon as the finished-job cooldown passes — a dispatched
+          // task is 'claimed', not 'open', and would otherwise wait out the
+          // claim lease. Agent-scoped: a foreign claim stays.
+          await s.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
+          await s.nodeQuery("UPDATE tasks SET status='open', updated_at=now() WHERE id=? AND status='claimed' AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.task_id=tasks.id)", [job.task_id]);
         }
+        // dispatched tasks are 'claimed' while their job runs — gating on
+        // 'open' alone means the transition can never fire in-window, and a
+        // second silent finish loops claim→sweep→re-dispatch instead of blocking
         const moved = next == null ? [] : await s.nodeQuery(
-          `UPDATE tasks SET status='${next}', updated_at=now() WHERE id=? AND status='open' RETURNING id`,
+          `UPDATE tasks SET status='${next}', updated_at=now() WHERE id=? AND status IN ('open','claimed') RETURNING id`,
           [job.task_id],
         );
         if (moved.length && next != null) {
+          await s.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
           await s.log("task", job.task_id, next, principal.node_id, undelivered
             ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
             : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
