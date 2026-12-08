@@ -378,7 +378,7 @@ Run these from the checkout, with `UNDERWRIGHT_TOKEN` exported and the HTTP
 server configured for that harness. The prompt carries the `agent_id` and
 points at `AGENTS.md`. The harness works the board until idle: call `board`,
 claim, implement, report evidence, complete, then read `inbox` and claim the
-assigned task. A message `your next task: <id>` is that assignment. Repeat
+assigned task. A `kind: next-task` message (body `your next task: <id>`) is that assignment. Repeat
 until no next task arrives.
 
 The same line belongs on a fleet agent job. The runner does not claim the

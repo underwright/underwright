@@ -193,7 +193,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       expect((await store.getTask(blocked.id)).claim).toBeNull();
       const mail = await store.inbox("agent-A");
       expect(mail).toEqual([expect.objectContaining({
-        from_agent: "dispatcher", task_id: high.id, body: nextTaskMessage(high.id),
+        from_agent: "dispatcher", task_id: high.id, body: nextTaskMessage(high.id), kind: "next-task",
       })]);
     });
 
@@ -249,7 +249,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       await store.claimTask(touch.id, "agent-B");
       await store.releaseTask(touch.id, "agent-B");
       const target = await ready("target");
-      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(target.id));
+      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(target.id), target.id, "next-task");
       const sweep = await store.sweepIdleDispatches();
       expect(sweep.reassigned).toEqual([target.id]);
       expect((await store.getTask(target.id)).claim.agent_id).toBe("agent-B");
@@ -258,7 +258,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
 
       const held = await ready("held");
       await store.claimTask(held.id, "agent-A");
-      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(held.id), held.id);
+      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(held.id), held.id, "next-task");
       expect(await store.sweepIdleDispatches()).toEqual({ reassigned: [], logged: [] });
       expect((await store.getTask(held.id)).claim.agent_id).toBe("agent-A");
     });
@@ -269,7 +269,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       await store.releaseTask(touch.id, "agent-B");
       const expired = await ready("expired");
       await store.claimTask(expired.id, "agent-A", -1);
-      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(expired.id), expired.id);
+      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(expired.id), expired.id, "next-task");
       expect((await store.sweepIdleDispatches()).reassigned).toEqual([expired.id]);
       expect((await store.getTask(expired.id)).claim.agent_id).toBe("agent-B");
 
@@ -277,7 +277,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       const done = await ready("done-by-b");
       await finish(done.id, "agent-B");
       const lonely = await ready("lonely");
-      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(lonely.id), lonely.id);
+      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(lonely.id), lonely.id, "next-task");
       const logged = await store.sweepIdleDispatches();
       expect(logged).toEqual({ reassigned: [], logged: [lonely.id] });
       expect((await store.getTask(lonely.id)).claim).toBeNull();
@@ -291,7 +291,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       await store.claimTask(touch.id, "agent-B");
       await store.releaseTask(touch.id, "agent-B");
       const target = await ready("fresh");
-      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(target.id), target.id);
+      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(target.id), target.id, "next-task");
       expect(await store.sweepIdleDispatches()).toEqual({ reassigned: [], logged: [] });
       expect((await store.getTask(target.id)).claim).toBeNull();
     });
@@ -302,7 +302,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
       const other = await ready("other");
       await store.claimTask(other.id, "agent-B");
       await store.releaseTask(other.id, "agent-B");
-      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(target.id), target.id);
+      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(target.id), target.id, "next-task");
       const sweep = await store.sweepIdleDispatches();
       expect(sweep.logged).toContain(target.id);
       expect(sweep.reassigned).not.toContain(target.id);
@@ -410,7 +410,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
         title: "review feature", review_of: feature.id, ac_ids: ["ac"], estimate: "S",
       });
       expect((await store.getTask(review.id)).status).toBe("open");
-      await store.sendMessage("grok@alandesktop", "dispatcher", nextTaskMessage(review.id), review.id);
+      await store.sendMessage("grok@alandesktop", "dispatcher", nextTaskMessage(review.id), review.id, "next-task");
       const sweep = await store.sweepIdleDispatches();
       expect(sweep.reassigned).toEqual([review.id]);
       expect((await store.getTask(review.id)).claim.agent_id).toBe("claude@minipc");

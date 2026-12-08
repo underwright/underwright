@@ -497,7 +497,7 @@ it("idle sweep reassigns to live agents, never to dead interactive ids", async (
   store.db.prepare(
     "INSERT INTO events (entity_type,entity_id,action,actor,data,created_at) VALUES ('task',?,'claimed','ghost@dead','{}',datetime('now','-2 days'))",
   ).run(t.id);
-  await store.sendMessage("ghost@dead", "dispatcher", `your next task: ${t.id}`, t.id);
+  await store.sendMessage("ghost@dead", "dispatcher", `your next task: ${t.id}`, t.id, "next-task");
   store.db.prepare("UPDATE messages SET created_at=datetime('now','-2 hours') WHERE task_id=?").run(t.id);
   const r = await store.sweepIdleDispatches();
   expect(r.reassigned).toEqual([t.id]);

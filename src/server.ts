@@ -7,6 +7,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createServer as createHttpServer } from "node:http";
 import { z } from "zod";
+import { MESSAGE_KINDS } from "./store.js";
 import { openStore } from "./store.js";
 import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
@@ -57,7 +58,7 @@ Rules of engagement:
 3. Coordinate through artifacts posted to tasks, never through side channels.
 4. Done requires evidence: report_evidence citing the task's acceptance criteria before complete_task.
 5. Prefer submit_job for long-running work (tests, builds) over running it in-context.
-6. Work the board until idle. After complete_task or release_task, read inbox. A message "your next task: <id>" is your assignment — claim it if you do not hold it, then repeat until no next task arrives.
+6. Work the board until idle. After complete_task or release_task, read inbox. A message with kind "next-task" (body "your next task: <id>") is your assignment — claim it if you do not hold it, then repeat until no next task arrives.
 7. Anti-escalation: before asking a human, search_context for helpers, check artifacts and handoffs on the task, and try the alternate harness CLI. If still blocked, post_artifact with kind "blocked" recording what was tried, send_message to the human, release_task, then read inbox and take the next dispatcher assignment. Do not go idle and do not stop silently.` }
   );
 
@@ -192,13 +193,22 @@ Rules of engagement:
     resources: z.array(z.string()),
   }, async (a) => text(await store.checkLocks(a.resources)));
 
-  server.tool("send_message", "Send a direct message to another agent (e.g. blocked-on, handoff request). Keep it structured and short.", {
+  server.tool("send_message", "Send a direct message to another agent (e.g. blocked-on, handoff request). Keep it structured and short. Unknown recipients are refused with near-match suggestions; the result carries recipient_presence (live/idle/stale, last_inbox_at) and delivery_warnings for cold recipients.", {
     to: z.string(), from: z.string(), body: z.string(), task_id: z.string().optional(),
-  }, async (a) => text(await store.sendMessage(a.to, a.from, a.body, a.task_id)));
+    kind: z.enum(MESSAGE_KINDS).optional().describe("status|question|handoff|blocked|next-task|info (default info)"),
+  }, async (a) => text(await store.deliverMessage(a)));
 
-  server.tool("inbox", "Read your messages. Returns unread by default and marks them read.", {
+  server.tool("inbox", "Read your messages. Returns unread by default and marks them read. Filter by kind (e.g. next-task for dispatcher assignments). Records your read-presence.", {
     agent_id: z.string(), unread_only: z.boolean().optional(),
-  }, async (a) => text(await store.inbox(a.agent_id, a.unread_only ?? true)));
+    kind: z.enum(MESSAGE_KINDS).optional(),
+  }, async (a) => text(await store.inbox(a.agent_id, a.unread_only ?? true, a.kind)));
+
+  server.tool("register_agent", "Register (or update) yourself in the agent registry with harness/host/model. Agents also auto-register on first board activity or inbox read.", {
+    agent_id: z.string(), harness: z.string().optional(), host: z.string().optional(), model: z.string().optional(),
+  }, async (a) => text(await store.registerAgent(a)));
+
+  server.tool("list_agents", "List registered agents with presence (live <5m, idle <30m, stale), last_seen, last_inbox_at, and unread count.", {},
+    async () => text(await store.listAgents()));
 
   server.tool("watch_task", "Subscribe to a task — the control plane messages you when its status or jobs change. This is how agents de-register instead of polling.", {
     agent_id: z.string(), task_id: z.string(),

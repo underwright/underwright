@@ -324,7 +324,7 @@ or `"executable": "agy", "args": ["--print"]`. The expanded prompt is appended
 as one argument when `{{prompt}}` is absent. Only `{{task_id}}`, `{{agent_id}}`,
 `{{host}}`, and `{{job_id}}` inside the prompt are expanded. The launched harness
 is responsible for claiming its task; a job lease does not claim that task.
-After `complete_task`, read inbox. A message `your next task: <id>` is the
+After `complete_task`, read inbox. A `kind: next-task` message (body `your next task: <id>`) is the
 next assignment. Work the board until idle.
 
 For autostart on reboot, `underwright service install runner --url URL --host NAME
