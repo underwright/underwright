@@ -9,6 +9,10 @@ import {
   type Policy,
 } from "./policy.js";
 import { repoSlugOf, githubTaskId, githubPrimaryRepo } from "./github-ids.js";
+import { reviewerMeetsTierFloor, tierOf } from "./dispatcher.js";
+import { reviewedHeadSha, shaMatches } from "./review-sha.js";
+
+export { reviewedHeadSha, shaMatches };
 
 export { repoSlugOf, githubTaskId, githubPrimaryRepo };
 
@@ -45,6 +49,7 @@ export type PullRequest = {
   headRefName?: string;
   baseRefName?: string;
   mergedAt?: string | null;
+  headRefOid?: string;
 };
 
 export interface CheckStatus {
@@ -201,7 +206,7 @@ export async function syncPRs(
   const policy = options.policy ?? loadPolicy();
   const amPolicy = getAutoMergePolicy(repo, policy);
   const prs = (await runner(
-    `pr list --repo ${repo} --state all --limit 1000 --json number,title,body,url,state,labels,headRefName,baseRefName,mergedAt`
+    `pr list --repo ${repo} --state all --limit 1000 --json number,title,body,url,state,labels,headRefName,baseRefName,mergedAt,headRefOid`
   )) as PullRequest[];
 
   const out = {
@@ -211,6 +216,7 @@ export async function syncPRs(
     merged: [] as { taskId: string; pr: number }[],
     conflicts: [] as { taskId: string; pr: number }[],
     duplicates: [] as { taskId: string; prs: number[]; flagged: boolean }[],
+    reviews_requested: [] as { taskId: string; pr: number; review_id: string; reason: string }[],
     skipped: 0,
   };
   // gh-545: open PRs grouped by the task they map to — >1 is a duplicate.
@@ -257,11 +263,13 @@ export async function syncPRs(
           await store.setTaskStatus(marker, "done", actor);
           out.closed_tasks.push(marker);
         } else if (pr.state === "OPEN" && amPolicy.enabled) {
+          await requestReviewIfNeeded(store, marker, pr, actor, out);
           const mRes = await autoMergePR(store, repo, marker, {
             actor,
             runner,
             policy,
             prNumber: pr.number,
+            headSha: pr.headRefOid,
             mergeable: (pr as any).mergeable,
             mergeStateStatus: (pr as any).mergeStateStatus,
           });
@@ -304,11 +312,13 @@ export async function syncPRs(
       await store.setTaskStatus(id, "done", actor);
       out.closed_tasks.push(id);
     } else if (pr.state === "OPEN" && amPolicy.enabled) {
+      await requestReviewIfNeeded(store, id, pr, actor, out);
       const mRes = await autoMergePR(store, repo, id, {
         actor,
         runner,
         policy,
         prNumber: pr.number,
+        headSha: pr.headRefOid,
         mergeable: (pr as any).mergeable,
         mergeStateStatus: (pr as any).mergeStateStatus,
       });
@@ -373,6 +383,31 @@ export async function flagDuplicatePRs(
     ].join("\n"),
   });
   return { flagged: true, prs: numbers };
+}
+
+/** gh-543 spawn-on-PR: an open PR on an opted-in repo with no fresh, qualified
+ *  review gets a review task — including PRs whose task already closed. */
+async function requestReviewIfNeeded(
+  store: IStore,
+  taskId: string,
+  pr: PullRequest,
+  actor: string,
+  out: { reviews_requested: { taskId: string; pr: number; review_id: string; reason: string }[] },
+) {
+  const task = await store.getTask(taskId);
+  if (!task || task.type === "review") return;
+  const verdict = await evaluateReviewGate(store, task, pr.headRefOid ?? null);
+  if (!REVIEW_RESPAWN_REASONS.has(verdict.reason ?? "")) return;
+  const res = await ensureFreshReview(store, taskId, {
+    actor,
+    headSha: pr.headRefOid ?? null,
+    prNumber: pr.number,
+    prUrl: pr.url,
+    reason: verdict.reason!,
+  });
+  if (res.review_id && res.spawned) {
+    out.reviews_requested.push({ taskId, pr: pr.number, review_id: res.review_id, reason: verdict.reason! });
+  }
 }
 
 /** Directly link a task to a PR URL or number, reporting pr-link evidence if required. */
@@ -608,6 +643,141 @@ export interface AutoMergeResult {
   taskId?: string;
   gate?: CheckGateResult;
   error?: string;
+  head_sha?: string | null;
+}
+
+/** Gate outcomes that a fresh review task can resolve. `review_failed` is not
+ *  one — the implementer must push a fix, which then reads as stale. */
+export const REVIEW_RESPAWN_REASONS = new Set(["missing_review", "self_review", "weaker_reviewer", "stale_review"]);
+
+export interface ReviewRecord {
+  agent_id: string;
+  exit_code: number | null;
+  head_sha: string | null;
+  created_at: string;
+  task_id: string;
+}
+
+/** Review evidence on the task itself plus on its linked review tasks
+ *  (reviewers report on the review task their token is scoped to). */
+export async function collectReviews(store: IStore, task: any): Promise<ReviewRecord[]> {
+  const ids = [task.id as string, ...((task.reviews as string[] | undefined) ?? [])];
+  const out: ReviewRecord[] = [];
+  for (const id of ids) {
+    for (const e of await store.getEvidence(id)) {
+      if (e.kind !== "review" || !e.agent_id) continue;
+      out.push({
+        agent_id: e.agent_id,
+        exit_code: e.exit_code === undefined ? null : e.exit_code,
+        head_sha: reviewedHeadSha(e),
+        created_at: String(e.created_at ?? ""),
+        task_id: id,
+      });
+    }
+  }
+  return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
+}
+
+const NON_AUTHORS = new Set(["github-adapter", "github-pr-sync", "github-sync", "automerge-bot", "human", "cli", "rubric"]);
+
+/** gh-543 review gate, in order: any passing review → missing_review; an
+ *  independent one → self_review; reviewer tier ≥ implementer tier →
+ *  weaker_reviewer; bound to the PR head → stale_review; newest qualifying
+ *  verdict at head passes → review_failed. */
+export async function evaluateReviewGate(
+  store: IStore,
+  task: any,
+  headSha: string | null,
+  actor = "automerge-bot",
+): Promise<{ ok: boolean; reason?: string; author: string | null; review?: ReviewRecord }> {
+  const evidence = await store.getEvidence(task.id);
+  const nonReviewAuthor = evidence.find(
+    (e: any) => e.kind !== "review" && e.kind !== "ci_check" && e.agent_id && !NON_AUTHORS.has(e.agent_id) && e.agent_id !== actor
+  )?.agent_id;
+  const createdByAuthor =
+    task.created_by && !["human", "github-sync", "github-pr-sync", "cli"].includes(task.created_by)
+      ? task.created_by
+      : null;
+  const author: string | null = task.claim?.agent_id ?? nonReviewAuthor ?? createdByAuthor ?? null;
+
+  const all = await collectReviews(store, task);
+  const passing = (r: ReviewRecord) => r.exit_code === null || r.exit_code === 0;
+  if (!all.some(passing)) return { ok: false, reason: "missing_review", author };
+  const independent = all.filter((r) => !author || r.agent_id !== author);
+  if (!independent.some(passing)) return { ok: false, reason: "self_review", author };
+  const qualified = independent.filter((r) => reviewerMeetsTierFloor(r.agent_id, author));
+  if (!qualified.some(passing)) return { ok: false, reason: "weaker_reviewer", author };
+  const fresh = qualified.filter((r) => shaMatches(r.head_sha, headSha));
+  if (!fresh.length) return { ok: false, reason: "stale_review", author };
+  const newest = fresh[fresh.length - 1];
+  if (!passing(newest)) return { ok: false, reason: "review_failed", author, review: newest };
+  return { ok: true, author, review: newest };
+}
+
+/** gh-543: open a review task bound to the PR head unless one is already open
+ *  or was already requested for this exact head (no respawn loop). An `open`
+ *  subject moves to in_review so the code review is not blocked on it. */
+export async function ensureFreshReview(
+  store: IStore,
+  taskId: string,
+  args: { actor: string; headSha: string | null; prNumber: number; prUrl?: string; reason: string },
+): Promise<{ spawned: boolean; review_id?: string; reason: string }> {
+  const task = await store.getTask(taskId);
+  if (!task || task.type === "review") return { spawned: false, reason: "not_reviewable" };
+  const marker = args.headSha ? `head_sha: ${args.headSha}` : null;
+  for (const id of (task.reviews as string[] | undefined) ?? []) {
+    const rt = await store.getTask(id);
+    if (!rt) continue;
+    if (rt.status !== "done") return { spawned: false, review_id: id, reason: "review_open" };
+    if (marker && String(rt.description ?? "").includes(marker)) {
+      return { spawned: false, review_id: id, reason: "already_requested" };
+    }
+  }
+  if (task.status === "open") {
+    const moved = (await store.setTaskStatus(taskId, "in_review", args.actor)) as any;
+    if (moved?.error) {
+      // in_review is reserved for delivered work; an open PR is the delivery.
+      await store.reportEvidence({
+        task_id: taskId,
+        agent_id: args.actor,
+        kind: "ci_check",
+        command: `gh pr view ${args.prNumber}`,
+        exit_code: 0,
+        output: `PR #${args.prNumber} open${args.headSha ? ` at ${args.headSha}` : ""}${args.prUrl ? ` — ${args.prUrl}` : ""}`,
+        ac_ids: [],
+      });
+      await store.setTaskStatus(taskId, "in_review", args.actor);
+    }
+  }
+  const sha7 = args.headSha ? args.headSha.slice(0, 7) : "unknown";
+  const created = (await store.createTask({
+    title: `Review PR #${args.prNumber} @ ${sha7}: ${String(task.title ?? taskId)}`.slice(0, 200),
+    description: [
+      `Independent code review of PR #${args.prNumber}${args.prUrl ? ` (${args.prUrl})` : ""} for ${taskId}.`,
+      `Requested because the automerge gate reported \`${args.reason}\`.`,
+      marker ? `Review exactly this commit — ${marker}` : "PR head commit unknown — review the current head.",
+      "Post a review artifact with a per-criterion verdict, then report_evidence kind=review with head_sha set to the commit you reviewed (exit_code 0 = PASS, non-zero = FAIL).",
+      "A review from a weaker tier than the implementer, or of an older commit, does not satisfy the merge gate.",
+    ].join("\n"),
+    spec_ref: args.prUrl ?? task.spec_ref ?? undefined,
+    type: "review",
+    review_of: taskId,
+    review_kind: "code",
+    estimate: "M",
+    ac_ids: ["review-verdict"],
+    created_by: args.actor,
+  })) as any;
+  if (!created?.id || created.error) {
+    await store.log("task", taskId, "review_spawn_failed", args.actor, { error: created?.error, pr: args.prNumber });
+    return { spawned: false, reason: "create_failed" };
+  }
+  await store.log("task", taskId, "review_spawned", args.actor, {
+    review_id: created.id,
+    pr: args.prNumber,
+    head_sha: args.headSha,
+    reason: args.reason,
+  });
+  return { spawned: true, review_id: created.id, reason: args.reason };
 }
 
 /** Evaluate PR gate and independent review evidence for a task's linked PR;
@@ -622,6 +792,8 @@ export async function autoMergePR(
     runner?: GhRunner;
     policy?: Policy;
     prNumber?: number | string;
+    /** PR head commit; fetched via `gh pr view --json headRefOid` when omitted. */
+    headSha?: string | null;
     mergeable?: string;
     mergeStateStatus?: string;
   } = {}
@@ -658,30 +830,31 @@ export async function autoMergePR(
     return { merged: false, reason: "checks_not_green", pr: prNumber, taskId, gate };
   }
 
-  const evidence = await store.getEvidence(taskId);
-  const systemActors = new Set(["github-adapter", "github-pr-sync", "github-sync", actor]);
-  const nonReviewAuthor = evidence.find(
-    (e: any) => e.kind !== "review" && e.kind !== "ci_check" && e.agent_id && !systemActors.has(e.agent_id)
-  )?.agent_id;
-  const createdByAuthor =
-    task.created_by && !["human", "github-sync", "github-pr-sync", "cli"].includes(task.created_by)
-      ? task.created_by
-      : null;
-  const authorAgent: string | null = task.claim?.agent_id ?? nonReviewAuthor ?? createdByAuthor ?? null;
-
-  const reviews = evidence.filter(
-    (e: any) =>
-      e.kind === "review" &&
-      (e.exit_code === null || e.exit_code === undefined || e.exit_code === 0)
-  );
-  if (reviews.length === 0) {
-    return { merged: false, reason: "missing_review", pr: prNumber, taskId, gate };
+  let headSha = options.headSha ?? null;
+  if (!headSha) {
+    try {
+      const view = await runner(`pr view ${prNumber} --repo ${repo} --json headRefOid`);
+      headSha = typeof view?.headRefOid === "string" ? view.headRefOid : null;
+    } catch {
+      headSha = null;
+    }
   }
 
-  const independentReview = reviews.find((e: any) => !authorAgent || e.agent_id !== authorAgent);
-  if (!independentReview) {
-    return { merged: false, reason: "self_review", pr: prNumber, taskId, gate };
+  const verdict = await evaluateReviewGate(store, task, headSha, actor);
+  const authorAgent = verdict.author;
+  if (!verdict.ok) {
+    if (REVIEW_RESPAWN_REASONS.has(verdict.reason ?? "")) {
+      await ensureFreshReview(store, taskId, {
+        actor,
+        headSha,
+        prNumber,
+        prUrl: `https://github.com/${repo}/pull/${prNumber}`,
+        reason: verdict.reason!,
+      });
+    }
+    return { merged: false, reason: verdict.reason, pr: prNumber, taskId, gate, head_sha: headSha };
   }
+  const independentReview = verdict.review!;
 
   const handleConflict = async (errMsg: string): Promise<AutoMergeResult> => {
     const comment = `Auto-merge aborted for PR #${prNumber} (task \`${taskId}\`): merge conflict detected (${errMsg}). Leaving to assigned agent to resolve.`;
@@ -729,7 +902,10 @@ export async function autoMergePR(
     method: amPolicy.method,
     merged_by: actor,
     reviewer: independentReview.agent_id,
+    reviewer_tier: tierOf(independentReview.agent_id),
     author: authorAgent,
+    author_tier: authorAgent ? tierOf(authorAgent) : null,
+    head_sha: headSha,
   });
 
   if (task.ac_ids && (task.ac_ids as string[]).includes("automerge")) {

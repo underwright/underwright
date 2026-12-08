@@ -137,6 +137,9 @@ export interface ReviewRoutingRule {
   require_different_harness?: boolean;
   /** Prefer a higher tier than the implementer. Default true. */
   prefer_stronger?: boolean;
+  /** gh-543: skip reviewer candidates whose tier is below the implementer's.
+   *  Default true — the automerge gate rejects such reviews anyway. */
+  require_tier_floor?: boolean;
 }
 
 /** Micro-manager. Absent or enabled:false leaves complete/release unchanged. */
@@ -158,6 +161,7 @@ export interface DispatcherRule {
 export interface ReviewRoutingPolicy {
   require_different_harness: boolean;
   prefer_stronger: boolean;
+  require_tier_floor: boolean;
 }
 
 export interface DispatcherPolicy {
@@ -175,6 +179,7 @@ export interface DispatcherPolicy {
 const DEFAULT_REVIEW_ROUTING: ReviewRoutingPolicy = {
   require_different_harness: true,
   prefer_stronger: true,
+  require_tier_floor: true,
 };
 
 function reviewRoutingFrom(raw: DispatcherRule | undefined): ReviewRoutingPolicy {
@@ -183,6 +188,7 @@ function reviewRoutingFrom(raw: DispatcherRule | undefined): ReviewRoutingPolicy
   return {
     require_different_harness: review.require_different_harness !== false,
     prefer_stronger: review.prefer_stronger !== false,
+    require_tier_floor: review.require_tier_floor !== false,
   };
 }
 
