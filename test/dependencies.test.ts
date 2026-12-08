@@ -153,7 +153,7 @@ for (const backend of ["sqlite", "postgres"]) {
 
       const blocker = await store.createTask({ title: "prereq fix", spec_ref: "https://github.com/org/repo/issues/10" });
       const dep = await store.createTask({ title: "downstream work", blocked_by: [blocker.id] });
-      const blockedArt = await store.postArtifact({ task_id: dep.id, agent_id: "worker-1", kind: "blocked", content: "waiting on prereq" });
+      const blockedArt = await store.postArtifact({ task_id: dep.id, agent_id: "worker-1", kind: "blocked", content: `waiting on prereq ${blocker.id}` });
       await store.setTaskStatus(dep.id, "blocked", "worker-1");
       await store.watchTask("dep-watcher-reopen", dep.id);
       await store.inbox("dep-watcher-reopen");
@@ -171,6 +171,128 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(resolution).toBeTruthy();
       expect(resolution.content).toContain(blocker.id);
       expect(resolution.content).toContain(blockedArt.id);
+    });
+
+    function enableUnblockPolicy() {
+      const policyPath = join(dir, "unblock-policy.json");
+      writeFileSync(policyPath, JSON.stringify({
+        dod: {},
+        enforcement: "observe",
+        watch: { unblock: { enabled: true, rules: [{ dep_satisfied: true, action: "reopen" }] } },
+      }));
+      process.env.UNDERWRIGHT_POLICY = policyPath;
+    }
+    const eventsFor = async (id: string, action: string) =>
+      (await store.auditLog(500)).filter((e: any) => e.entity_id === id && e.action === action)
+        .map((e: any) => ({ ...e, data: typeof e.data === "string" ? JSON.parse(e.data) : e.data }));
+
+    it("gh-125: an unresolved blocked-artifact escalation keeps the task blocked when its blockers finish", async () => {
+      enableUnblockPolicy();
+      const blocker = await store.createTask({ title: "prereq" });
+      const dep = await store.createTask({ title: "needs a cline harness", blocked_by: [blocker.id] });
+      const esc = await store.postArtifact({ task_id: dep.id, agent_id: "worker-1", kind: "blocked", content: "no cline harness on any node; needs a human" });
+      await store.setTaskStatus(dep.id, "blocked", "worker-1");
+      await store.watchTask("esc-watcher", dep.id);
+      await store.inbox("esc-watcher");
+
+      await finish(blocker.id);
+
+      expect(await store.getTask(dep.id)).toMatchObject({ status: "blocked", unfinished_blockers: [] });
+      expect(await eventsFor(dep.id, "unblocked")).toEqual([]);
+      const held = await eventsFor(dep.id, "blocker_completed");
+      expect(held.at(-1)!.data).toMatchObject({ blocker_id: blocker.id, held_by_escalation: esc.id });
+      const mail = await store.inbox("esc-watcher");
+      expect(mail).toHaveLength(1);
+      expect(mail[0].body).toContain("unresolved");
+      // The sweeper does not override the hold either.
+      expect(await store.sweepBlockedDependents("sweeper")).toEqual({ reopened: [], held: [dep.id] });
+      expect(await store.getTask(dep.id)).toHaveProperty("status", "blocked");
+    });
+
+    it("gh-125: completing a groom decision blocker resolves the escalation and reopens", async () => {
+      enableUnblockPolicy();
+      const dep = await store.createTask({ title: "escalated" });
+      await store.postArtifact({ task_id: dep.id, agent_id: "worker-1", kind: "blocked", content: "needs-stronger-model" });
+      await store.setTaskStatus(dep.id, "blocked", "worker-1");
+      const groom = await store.createTask({ title: "re-evaluate", type: "groom" });
+      await store.updateTask(dep.id, { blocked_by: [groom.id] }, "groomer");
+      await store.setTaskStatus(groom.id, "done", "groomer");
+      expect(await store.getTask(dep.id)).toHaveProperty("status", "open");
+      expect(await eventsFor(dep.id, "unblocked")).toHaveLength(1);
+    });
+
+    it("gh-125: a later claim or manual reopen resolves an older escalation", async () => {
+      enableUnblockPolicy();
+      const blocker = await store.createTask({ title: "prereq" });
+      const dep = await store.createTask({ title: "dependent" });
+      await store.postArtifact({ task_id: dep.id, agent_id: "worker-1", kind: "blocked", content: "flaky env" });
+      await store.setTaskStatus(dep.id, "blocked", "worker-1");
+      await store.setTaskStatus(dep.id, "open", "human");
+      await store.updateTask(dep.id, { blocked_by: [blocker.id] }, "human");
+      await store.setTaskStatus(dep.id, "blocked", "worker-2");
+      await finish(blocker.id);
+      expect(await store.getTask(dep.id)).toHaveProperty("status", "open");
+    });
+
+    it("gh-125: unblockTask reopens satisfied blocked tasks, needs force for escalations, and refuses the rest", async () => {
+      // Explicit action: not gated by watch.unblock policy (none configured here).
+      const a = await store.createTask({ title: "a" });
+      const plain = await store.createTask({ title: "plain", blocked_by: [a.id] });
+      await store.setTaskStatus(plain.id, "blocked", "human");
+      const waiting = await store.createTask({ title: "waiting", blocked_by: [a.id] });
+      await store.setTaskStatus(waiting.id, "blocked", "human");
+
+      // Negative: unfinished blockers.
+      expect((await store.unblockTask(waiting.id, "human")).error).toMatch(/unfinished blockers: .*\b/);
+      expect(await store.getTask(waiting.id)).toHaveProperty("status", "blocked");
+      // Negative: not blocked / missing.
+      expect((await store.unblockTask(a.id, "human")).error).toMatch(/is open, not blocked/);
+      expect((await store.unblockTask("nope", "human")).error).toMatch(/not found/);
+
+      await finish(a.id);
+      // No policy → completion did not reopen, the manual block holds.
+      expect(await store.getTask(plain.id)).toHaveProperty("status", "blocked");
+      await store.watchTask("unblock-watcher", plain.id);
+      await store.inbox("unblock-watcher");
+      expect(await store.unblockTask(plain.id, "alan")).toMatchObject({ id: plain.id, status: "open" });
+      expect(await store.getTask(plain.id)).toHaveProperty("status", "open");
+      expect((await eventsFor(plain.id, "unblocked")).at(-1)!.data).toMatchObject({ manual: true, reopened: true });
+      expect((await store.inbox("unblock-watcher"))[0].body).toContain("unblocked by alan");
+      expect(await store.claimTask(plain.id, "worker")).not.toHaveProperty("error");
+
+      // Escalation: refused without force, resolved with it.
+      const esc = await store.createTask({ title: "escalated" });
+      const art = await store.postArtifact({ task_id: esc.id, agent_id: "w", kind: "blocked", content: "needs a human decision" });
+      await store.setTaskStatus(esc.id, "blocked", "w");
+      expect((await store.unblockTask(esc.id, "alan")).error).toMatch(new RegExp(`unresolved blocked artifact ${art.id}`));
+      expect(await store.getTask(esc.id)).toHaveProperty("status", "blocked");
+      expect(await store.unblockTask(esc.id, "alan", true)).toMatchObject({ status: "open", resolved_escalation: art.id });
+      expect((await eventsFor(esc.id, "escalation_resolved"))[0].data).toMatchObject({ artifact_id: art.id });
+    });
+
+    it("gh-125: the blocked sweep reopens tasks whose blockers closed while reopening was off", async () => {
+      const a = await store.createTask({ title: "a" });
+      const b = await store.createTask({ title: "b" });
+      const ready = await store.createTask({ title: "ready", blocked_by: [a.id] });
+      const stillWaiting = await store.createTask({ title: "still waiting", blocked_by: [a.id, b.id] });
+      const noDeps = await store.createTask({ title: "undelivered" });
+      for (const id of [ready.id, stillWaiting.id, noDeps.id]) await store.setTaskStatus(id, "blocked", "human");
+      await store.setTaskStatus(a.id, "done", "github-sync");
+      expect(await store.getTask(ready.id)).toHaveProperty("status", "blocked");
+      // Policy off: the sweep is a no-op.
+      expect(await store.sweepBlockedDependents("sweeper")).toEqual({ reopened: [], held: [] });
+
+      enableUnblockPolicy();
+      await store.watchTask("sweep-watcher", ready.id);
+      await store.inbox("sweep-watcher");
+      expect(await store.sweepBlockedDependents("sweeper")).toEqual({ reopened: [ready.id], held: [] });
+      expect(await store.getTask(ready.id)).toMatchObject({ status: "open", unfinished_blockers: [] });
+      expect(await store.getTask(stillWaiting.id)).toHaveProperty("status", "blocked");
+      expect(await store.getTask(noDeps.id)).toHaveProperty("status", "blocked");
+      expect((await eventsFor(ready.id, "unblocked"))[0]).toMatchObject({ actor: "sweeper", data: { via: "sweep", reopened: true } });
+      expect((await store.inbox("sweep-watcher"))[0].body).toContain("reopened");
+      // Idempotent.
+      expect(await store.sweepBlockedDependents("sweeper")).toEqual({ reopened: [], held: [] });
     });
 
     it("notifies watchers and logs unblocked when updateTask clears blocked_by (gh-324)", async () => {

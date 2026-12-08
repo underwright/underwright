@@ -282,6 +282,12 @@ Rules of engagement:
     ac_ids: z.array(z.string()).optional(),
   }, async (a) => text(await store.reportEvidence(a)));
 
+  server.tool("unblock_task", "Reopen a blocked task (status blocked → open) once every blocked_by dependency is done. Refused while blockers are unfinished. A task held by an unresolved blocked-artifact escalation needs force: true — use it only once the escalation is actually resolved; it is recorded as escalation_resolved.", {
+    task_id: z.string(),
+    agent_id: z.string().describe("who is unblocking (recorded in the audit log)"),
+    force: z.boolean().optional().describe("also resolve an outstanding blocked-artifact escalation"),
+  }, async ({ task_id, agent_id, force }) => text(await store.unblockTask(task_id, agent_id, force ?? false)));
+
   server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence.", {
     task_id: z.string(), agent_id: z.string(),
   }, async ({ task_id, agent_id }) => text(await store.completeTask(task_id, agent_id)));

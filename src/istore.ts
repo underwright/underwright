@@ -147,6 +147,9 @@ export interface IStore {
   /** Summed token/cost usage across a task's finished jobs (gh-226). */
   taskUsage(id: string): Awaitable<any>;
   setTaskStatus(id: string, status: TaskStatus, actor: string): Awaitable<any>;
+  /** gh-125: reopen a blocked task whose dependencies are done; force also
+   *  resolves an outstanding blocked-artifact escalation. */
+  unblockTask(id: string, actor: string, force?: boolean): Awaitable<any>;
   linkTask(id: string, spec_ref: string): Awaitable<any>;
   listTasks(status?: TaskStatus): Awaitable<any[]>;
   renameTask(oldId: string, newId: string, actor: string): Awaitable<any>;
@@ -161,6 +164,9 @@ export interface IStore {
   sweepExpiredClaims(): Awaitable<{ reclaimed: string[] }>;
   /** Reassign dispatcher "your next task" mail whose task is still unclaimed. */
   sweepIdleDispatches(): Awaitable<{ reassigned: string[]; logged: string[] }>;
+  /** gh-125: reopen DB-blocked tasks whose dependencies all closed and that
+   *  have no unresolved escalation (watch.unblock policy gated). */
+  sweepBlockedDependents(actor?: string): Awaitable<{ reopened: string[]; held: string[] }>;
   claimResources(resources: string[], agentId: string, taskId?: string, ttlSeconds?: number): Awaitable<any>;
   releaseResources(resources: string[], agentId: string): Awaitable<any>;
   checkLocks(resources: string[]): Awaitable<any[]>;
