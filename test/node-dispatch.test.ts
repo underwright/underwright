@@ -423,7 +423,7 @@ it("cooldown expires — ISO-format finished_at older than the window does not p
   expect(j2.task_id).toBe(t.id);
 });
 
-it("done job without completion evidence parks the task blocked, not in_review (gh-286)", async () => {
+it("done job without completion evidence gets one re-dispatch, then blocks (gh-286, gh-527)", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
   await attest(store, node);
@@ -432,17 +432,31 @@ it("done job without completion evidence parks the task blocked, not in_review (
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(t.id);
   // Worker jobs hold no board credential, so 'done' means "exited clean", not
-  // "task closed". Without evidence nothing was delivered: the task leaves
-  // the dispatch pool (no quota burn) as visible 'blocked' work — never as a
-  // silent in_review fossil.
+  // "task closed". A first silent finish pins the worker's output on the task
+  // as draft evidence and leaves it open for exactly one re-dispatch — the
+  // retry starts from real state instead of a cold re-launch.
   await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "done", "could not reach the board");
 
   const row = store.db.prepare("SELECT status FROM tasks WHERE id=?").get(t.id) as { status: string };
-  expect(row.status).toBe("blocked");
+  expect(row.status).toBe("open");
+  const draft = store.db.prepare("SELECT kind, content FROM artifacts WHERE task_id=? AND kind='note' AND title='draft-evidence'").get(t.id) as any;
+  expect(draft.kind).toBe("note");
+  expect(draft.content).toContain("could not reach the board");
   // no rubric review is spawned for undelivered work
   expect(store.db.prepare("SELECT COUNT(*) n FROM tasks WHERE type='review'").get()).toEqual({ n: 0 });
 
-  // and it must not come back through dispatch, even after the cooldown window
+  // the task re-dispatches once the finished-job window passes
+  const old = new Date(Date.now() - 10 * 60_000).toISOString();
+  store.db.prepare("UPDATE jobs SET finished_at=? WHERE id=?").run(old, j1.id);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(t.id);
+
+  // a second silent finish now leaves the pool as visible 'blocked' work —
+  // never a silent in_review fossil, never an infinite re-dispatch loop
+  await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "done", "still no board");
+  expect((store.getTask(t.id) as any).status).toBe("blocked");
+  const ev = store.db.prepare("SELECT action FROM events WHERE entity_type='task' AND entity_id=? ORDER BY id DESC LIMIT 1").get(t.id) as any;
+  expect(ev.action).toBe("blocked");
   const again = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(again.empty).toBe(true);
 });
