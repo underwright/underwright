@@ -1284,12 +1284,41 @@ export class SqliteStore implements IStore {
       // the dispatch pool but visible and claimable, never fossilized in review.
       if (status === "done" && job.task_id && job.dedupe_key?.startsWith("dispatch:")) {
         const undelivered = (s.nodeQuery(`SELECT ${undeliveredSql("sqlite")} AS u FROM tasks t WHERE t.id=?`, [job.task_id])[0] as any)?.u;
-        const next = undelivered ? "blocked" : "in_review";
-        const moved = s.nodeQuery(
-          `UPDATE tasks SET status='${next}', updated_at=datetime('now') WHERE id=? AND status='open' RETURNING id`,
+        // gh-527: a worker that exits with no board close-out at all — no
+        // evidence, no blocked artifact — gets exactly one re-dispatch: its
+        // output is attached as draft evidence so the retry (and human triage)
+        // starts from real state. A worker that already escalated via a
+        // 'blocked' artifact made a judgment call; that still blocks
+        // immediately rather than earning a quota-burning retry. The telemetry
+        // counter makes a prompt-deficient harness measurable, not anecdotal.
+        const escalated = undelivered
+          ? (s.nodeQuery("SELECT 1 FROM artifacts WHERE task_id=? AND kind='blocked' LIMIT 1", [job.task_id])).length > 0
+          : false;
+        const reminded = undelivered && !escalated
+          ? (s.nodeQuery("SELECT 1 FROM artifacts WHERE task_id=? AND kind='note' AND title='draft-evidence' LIMIT 1", [job.task_id])).length > 0
+          : false;
+        const next = !undelivered ? "in_review" : escalated || reminded ? "blocked" : null;
+        if (undelivered && !escalated && !reminded) {
+          s.postArtifactAtomic({ task_id: job.task_id, agent_id: job.agent_id ?? principal.node_id, kind: "note", title: "draft-evidence",
+            content: `Job ${jobId} (${job.agent_id ?? "dispatch"}) finished done without report_evidence/complete_task — task left open for one re-dispatch. Worker output:\n\n${bounded.slice(0, 4000)}` });
+          telemetry().event("dispatch.job_done_no_evidence", { task_id: job.task_id, job_id: jobId, agent_id: job.agent_id ?? null, node_id: principal.node_id });
+          s.log("task", job.task_id, "reminder", principal.node_id, { job_id: jobId, reason: "dispatch job done without completion evidence — one re-dispatch before block" });
+          // release this job's dispatch claim so the grace re-dispatch is
+          // eligible as soon as the finished-job cooldown passes — a dispatched
+          // task is 'claimed', not 'open', and would otherwise wait out the
+          // claim lease. Agent-scoped: a foreign claim stays.
+          s.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
+          s.nodeQuery("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='claimed' AND NOT EXISTS (SELECT 1 FROM claims c WHERE c.task_id=tasks.id)", [job.task_id]);
+        }
+        // dispatched tasks are 'claimed' while their job runs — gating on
+        // 'open' alone means the transition can never fire in-window, and a
+        // second silent finish loops claim→sweep→re-dispatch instead of blocking
+        const moved = next == null ? [] : s.nodeQuery(
+          `UPDATE tasks SET status='${next}', updated_at=datetime('now') WHERE id=? AND status IN ('open','claimed') RETURNING id`,
           [job.task_id],
         );
-        if (moved.length) {
+        if (moved.length && next != null) {
+          s.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
           s.log("task", job.task_id, next, principal.node_id, undelivered
             ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
             : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
