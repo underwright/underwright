@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HOT_PATH_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
@@ -17,7 +17,7 @@ import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./work
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
-import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
+import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, moveClaimWorkload, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
@@ -32,6 +32,15 @@ import { PgStore } from "./pstore.js";
 /** gh-253: slow synchronous query threshold — read once; the wedge postmortem
  *  needs the culprit log lines, not per-query env parsing overhead. */
 const SLOW_QUERY_MS = Number(process.env.UNDERWRIGHT_SLOW_QUERY_MS ?? 500);
+
+/** gh-71: how long a writer waits on another connection's write lock before
+ *  SQLITE_BUSY ("database is locked"). The shared HTTP control plane and the
+ *  per-agent stdio servers write the same file; better-sqlite3's implicit
+ *  5 s left no headroom for a slow sweep. Explicit and tunable now. */
+export const SQLITE_BUSY_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.UNDERWRIGHT_SQLITE_BUSY_MS);
+  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 10_000;
+})();
 
 export class SqliteStore implements IStore {
   private db: Database.Database;
@@ -1360,7 +1369,7 @@ export class SqliteStore implements IStore {
   }
 
   constructor(path = "underwright.db") {
-    this.db = new Database(path);
+    this.db = new Database(path, { timeout: SQLITE_BUSY_TIMEOUT_MS });
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("foreign_keys = ON");
     this.db.exec(SCHEMA);
@@ -1369,6 +1378,7 @@ export class SqliteStore implements IStore {
     this.db.exec(OUTBOX_SCHEMA_SQLITE);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
+    this.db.exec(HOT_PATH_INDEXES);
   }
 
   /** Schema versioning via PRAGMA user_version. */
@@ -2397,11 +2407,16 @@ export class SqliteStore implements IStore {
 
   /** Interactive agents with recent board activity — they actually read inbox. */
   private recentActorIds(minutes = 60): Set<string> {
+    // gh-71: the leading `created_at >= day` bound is sargable (events_created)
+    // and loose — ISO and datetime('now') stamps both sort after their own
+    // day prefix — so the exact datetime() test only sees the recent tail
+    // instead of scanning the whole audit log.
+    const day = new Date(Date.now() - minutes * 60_000).toISOString().slice(0, 10);
     const rows = this.db.prepare(
       `SELECT DISTINCT actor FROM events
-       WHERE datetime(created_at) > datetime('now', ?)
+       WHERE created_at >= ? AND datetime(created_at) > datetime('now', ?)
          AND action IN ('claimed','released','completed','progress','evidence','artifact')`,
-    ).all(`-${minutes} minutes`) as { actor: string }[];
+    ).all(day, `-${minutes} minutes`) as { actor: string }[];
     return new Set(rows.map(r => r.actor).filter(a => a && !isSystemActor(a)));
   }
 
@@ -2423,6 +2438,10 @@ export class SqliteStore implements IStore {
   private sweepIdleAtomic(policy: DispatcherPolicy) {
     const reassigned: string[] = [];
     const logged: string[] = [];
+    // gh-71: one workload pool per sweep, not per stale message — recomputing
+    // it per row held the write lock for minutes on a mail backlog.
+    let pool: { id: string; workload: number }[] | undefined;
+    const agents = () => (pool ??= this.knownAgentWorkloads());
     for (const row of this.staleNextTasks(policy.idle_minutes)) {
       const task = this.rawClaim(row.taskId);
       const mark = (reason: string, extra: object = {}) => {
@@ -2441,7 +2460,7 @@ export class SqliteStore implements IStore {
       const next = meta?.type === "review"
         ? chooseReviewer({
           implementer: meta.review_of ? this.implementerOf(meta.review_of) : null,
-          agents: this.knownAgentWorkloads().filter((a) => a.id !== row.assignee),
+          agents: agents().filter((a) => a.id !== row.assignee),
           max: policy.max_tasks_per_agent,
           requireDifferentHarness: policy.review.require_different_harness,
           preferStronger: policy.review.prefer_stronger,
@@ -2449,12 +2468,13 @@ export class SqliteStore implements IStore {
         })
         : chooseReassignAgent({
           assignee: row.assignee,
-          agents: this.knownAgentWorkloads(),
+          agents: agents(),
           max: policy.max_tasks_per_agent,
         });
       if (!next) { mark("no_alternate_agent"); continue; }
       const claimed = this.claimTaskAtomic(row.taskId, next) as { error?: string };
       if (claimed.error) { mark("claim_failed", { error: claimed.error }); continue; }
+      moveClaimWorkload(agents(), next, task.claimAgent);
       this.sendMessage(next, DISPATCHER_AGENT, nextTaskMessage(row.taskId), row.taskId);
       this.log("message", row.messageId, "reassigned", DISPATCHER_AGENT, {
         task_id: row.taskId, from: row.assignee, to: next,

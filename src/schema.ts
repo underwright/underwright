@@ -96,6 +96,25 @@ CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id
 CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at);
 `;
 
+/** gh-71: indexes for the lease-sweeper hot paths. Every sweep step runs in
+ *  an IMMEDIATE (write-locked) transaction on the shared control plane, so a
+ *  full scan there blocks every other writer — stdio MCP servers hit
+ *  `database is locked` once a step outlasts busy_timeout.
+ *  - evidence/artifacts by task: reconcileInReview's undelivered predicate
+ *    (three correlated subqueries per in_review task).
+ *  - events by actor: agentWorkload's completed-task count (covering).
+ *  - events by created_at: recentActorIds' window prefilter.
+ *  - claims by agent / tasks by status: workload counts and status scans.
+ *  Portable DDL — executed verbatim by both SqliteStore and PgStore. */
+export const HOT_PATH_INDEXES = `
+CREATE INDEX IF NOT EXISTS evidence_task_created ON evidence(task_id, created_at);
+CREATE INDEX IF NOT EXISTS artifacts_task_kind ON artifacts(task_id, kind, created_at);
+CREATE INDEX IF NOT EXISTS events_actor_action ON events(actor, action, entity_type, entity_id);
+CREATE INDEX IF NOT EXISTS events_created ON events(created_at);
+CREATE INDEX IF NOT EXISTS claims_agent ON claims(agent_id);
+CREATE INDEX IF NOT EXISTS tasks_status ON tasks(status);
+`;
+
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
   id            TEXT PRIMARY KEY,

@@ -54,6 +54,23 @@ export function chooseReassignAgent(args: {
   return eligible[0]?.id ?? null;
 }
 
+/** gh-71: the idle sweep computes the candidate workload pool once per sweep
+ *  (each recompute is a full events scan per agent, held under the write
+ *  lock). When the sweep moves a claim, adjust the pool so later rows see the
+ *  same workloads a fresh recompute would: the new holder gains one claim and
+ *  a replaced (expired) holder loses one. */
+export function moveClaimWorkload(
+  pool: { id: string; workload: number }[],
+  to: string,
+  from: string | null,
+): void {
+  if (from === to) return;
+  const gain = pool.find((a) => a.id === to);
+  if (gain) gain.workload += 1;
+  const lose = from ? pool.find((a) => a.id === from) : undefined;
+  if (lose && lose.workload > 0) lose.workload -= 1;
+}
+
 /**
  * Harness cost tiers from docs/multi-harness.md.
  * Review routing prefers a higher tier than the implementer.

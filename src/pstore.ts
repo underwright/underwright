@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, HOT_PATH_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -18,7 +18,7 @@ import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./work
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
-import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
+import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, moveClaimWorkload, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
@@ -1357,6 +1357,7 @@ export class PgStore implements IStore {
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
+    await sql.unsafe(HOT_PATH_INDEXES);
     return new PgStore(sql);
   }
 
@@ -2537,6 +2538,9 @@ export class PgStore implements IStore {
   private async sweepIdleAtomic(policy: DispatcherPolicy) {
     const reassigned: string[] = [];
     const logged: string[] = [];
+    // gh-71: one workload pool per sweep, not per stale message.
+    let pool: { id: string; workload: number }[] | undefined;
+    const agents = async () => (pool ??= await this.knownAgentWorkloads());
     for (const row of await this.staleNextTasks(policy.idle_minutes)) {
       const task = await this.rawClaim(row.taskId);
       const mark = async (reason: string, extra: object = {}) => {
@@ -2555,7 +2559,7 @@ export class PgStore implements IStore {
       const next = meta?.type === "review"
         ? chooseReviewer({
           implementer: meta.review_of ? await this.implementerOf(meta.review_of) : null,
-          agents: (await this.knownAgentWorkloads()).filter((a) => a.id !== row.assignee),
+          agents: (await agents()).filter((a) => a.id !== row.assignee),
           max: policy.max_tasks_per_agent,
           requireDifferentHarness: policy.review.require_different_harness,
           preferStronger: policy.review.prefer_stronger,
@@ -2563,12 +2567,13 @@ export class PgStore implements IStore {
         })
         : chooseReassignAgent({
           assignee: row.assignee,
-          agents: await this.knownAgentWorkloads(),
+          agents: await agents(),
           max: policy.max_tasks_per_agent,
         });
       if (!next) { await mark("no_alternate_agent"); continue; }
       const claimed = await this.claimTaskAtomic(row.taskId, next) as { error?: string };
       if (claimed.error) { await mark("claim_failed", { error: claimed.error }); continue; }
+      moveClaimWorkload(await agents(), next, task.claimAgent);
       await this.sendMessage(next, DISPATCHER_AGENT, nextTaskMessage(row.taskId), row.taskId);
       await this.log("message", row.messageId, "reassigned", DISPATCHER_AGENT, {
         task_id: row.taskId, from: row.assignee, to: next,
