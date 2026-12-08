@@ -10,7 +10,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { IStore } from "./istore.js";
 import { getAutoMergePolicy, getGithubLabelRule, labelsToTaskFields, loadPolicy } from "./policy.js";
-import { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS } from "./github.js";
+import { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS } from "./review-gate.js";
 import { githubPrimaryRepo, githubTaskId } from "./github-ids.js";
 
 export const WEBHOOK_PATH = "/github/webhook";
