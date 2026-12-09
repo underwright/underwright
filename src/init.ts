@@ -107,6 +107,17 @@ model, do not thrash. Post a \`blocked\` artifact whose content includes
 re-dispatches the task one tier heavier. At the heavy tier it goes to the
 human instead.
 
+### Reopening a blocked task
+
+\`blocked\` is parking, not a terminal state. Once the cause is resolved,
+return the task to \`open\` with \`reopen_task {task_id, actor, reason}\` (CLI:
+\`underwright reopen <id> --reason "..."\`). The call is refused while any
+\`blocked_by\` dependency is still unfinished. It logs a \`status:open\` audit
+event and posts a note. When the \`watch.unblock\` policy has a
+\`{dep_satisfied: true, action: "reopen"}\` rule, \`update_task\` with
+\`blocked_by: []\` also reopens a blocked task, including one that had no
+dependencies. Never write \`tasks.status\` directly in the database.
+
 ## Git hygiene
 
 Work happens on branches, never as dirty files on \`main\`:

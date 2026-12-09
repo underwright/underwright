@@ -1705,6 +1705,37 @@ export class PgStore implements IStore {
     return { id, status };
   }
 
+  /** gh-571: explicit blocked → open transition. Refuses unless the task is
+   *  stored `blocked` and has zero unfinished dependency blockers. */
+  async reopenTask(id: string, actor: string, reason?: string) {
+    return this.dependencyTransaction(store => store.reopenTaskAtomic(id, actor, reason));
+  }
+
+  private async reopenTaskAtomic(id: string, actor: string, reason?: string) {
+    const t = await this.getTask(id);
+    if (!t) return { error: `task ${id} not found` };
+    const [raw] = await this.sql<{ status: TaskStatus }[]>`SELECT status FROM tasks WHERE id=${id}`;
+    const remaining = t.unfinished_blockers as string[];
+    if (remaining.length) {
+      return { error: `task ${id} still has unfinished blockers: ${remaining.join(", ")}`, unfinished_blockers: remaining };
+    }
+    if (raw.status !== "blocked") return { error: `task ${id} is ${raw.status}, not blocked — reopen only moves blocked → open` };
+    await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${id} AND status='blocked'`;
+    await this.log("task", id, "status:open", actor, { from: "blocked", reopened: true, ...(reason ? { reason } : {}) });
+    await this.notifyWatchers(id, `task ${id} reopened (blocked → open) by ${actor}${reason ? `: ${reason}` : ""}`);
+    const [priorBlocked] = await this.sql<{ id?: string }[]>`
+      SELECT id FROM artifacts WHERE task_id=${id} AND kind='blocked' ORDER BY created_at DESC, id DESC LIMIT 1`;
+    const note = formatBlockerResolvedArtifact({
+      blockerId: "manual reopen",
+      actor,
+      reopened: true,
+      evidenceSummary: reason ?? null,
+      priorBlockedArtifactId: priorBlocked?.id ?? null,
+    });
+    await this.postArtifact({ task_id: id, agent_id: "underwright", kind: "note", title: note.title, content: note.content });
+    return { ...(await this.getTask(id)), reopened: true };
+  }
+
   async updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string) {
     return this.dependencyTransaction(store => store.updateTaskAtomic(id, patch, actor));
   }
@@ -1728,7 +1759,9 @@ export class PgStore implements IStore {
     if (!sets.length && patch.blocked_by === undefined) return { id, unchanged: true };
     await this.sql.unsafe(`UPDATE tasks SET ${[...sets, "updated_at=now()"].join(",")} WHERE id=$1`, [id, ...vals]);
     await this.log("task", id, "updated", actor, patch);
-    if (patch.blocked_by !== undefined && hadUnfinished && raw.status !== "done") {
+    // gh-571: a stored-blocked task re-evaluates on any blocked_by patch, even
+    // when it had zero edges — otherwise a dep-free blocked task can never reopen.
+    if (patch.blocked_by !== undefined && (hadUnfinished || raw.status === "blocked") && raw.status !== "done") {
       const updatedType = patch.type ?? t.type;
       const remaining = (await this.dependencies(id, raw.status, updatedType)).unfinished_blockers;
       if (remaining.length === 0) {

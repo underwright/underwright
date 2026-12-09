@@ -2005,6 +2005,38 @@ export class SqliteStore implements IStore {
     return { id, status };
   }
 
+  /** gh-571: explicit blocked → open transition. Refuses unless the task is
+   *  stored `blocked` and has zero unfinished dependency blockers. */
+  reopenTask(id: string, actor: string, reason?: string) {
+    return this.db.transaction(() => this.reopenTaskAtomic(id, actor, reason)).immediate();
+  }
+
+  private reopenTaskAtomic(id: string, actor: string, reason?: string) {
+    const t = this.getTask(id);
+    if (!t) return { error: `task ${id} not found` };
+    const raw = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as { status: TaskStatus };
+    const remaining = t.unfinished_blockers as string[];
+    if (remaining.length) {
+      return { error: `task ${id} still has unfinished blockers: ${remaining.join(", ")}`, unfinished_blockers: remaining };
+    }
+    if (raw.status !== "blocked") return { error: `task ${id} is ${raw.status}, not blocked — reopen only moves blocked → open` };
+    this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='blocked'").run(id);
+    this.log("task", id, "status:open", actor, { from: "blocked", reopened: true, ...(reason ? { reason } : {}) });
+    this.notifyWatchers(id, `task ${id} reopened (blocked → open) by ${actor}${reason ? `: ${reason}` : ""}`);
+    const priorBlocked = this.db.prepare(
+      "SELECT id FROM artifacts WHERE task_id=? AND kind='blocked' ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(id) as { id?: string } | undefined;
+    const note = formatBlockerResolvedArtifact({
+      blockerId: "manual reopen",
+      actor,
+      reopened: true,
+      evidenceSummary: reason ?? null,
+      priorBlockedArtifactId: priorBlocked?.id ?? null,
+    });
+    this.postArtifact({ task_id: id, agent_id: "underwright", kind: "note", title: note.title, content: note.content });
+    return { ...this.getTask(id), reopened: true };
+  }
+
   updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string) {
     return this.db.transaction(() => this.updateTaskAtomic(id, patch, actor)).immediate();
   }
@@ -2029,7 +2061,9 @@ export class SqliteStore implements IStore {
     sets.push("updated_at=datetime('now')");
     this.db.prepare(`UPDATE tasks SET ${sets.join(",")} WHERE id=?`).run(...vals, id);
     this.log("task", id, "updated", actor, patch);
-    if (patch.blocked_by !== undefined && hadUnfinished && raw.status !== "done") {
+    // gh-571: a stored-blocked task re-evaluates on any blocked_by patch, even
+    // when it had zero edges — otherwise a dep-free blocked task can never reopen.
+    if (patch.blocked_by !== undefined && (hadUnfinished || raw.status === "blocked") && raw.status !== "done") {
       const updatedType = patch.type ?? t.type;
       const remaining = this.dependencies(id, raw.status, updatedType).unfinished_blockers;
       if (remaining.length === 0) {
