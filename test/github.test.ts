@@ -8,6 +8,9 @@ import {
   linkPR,
   evidencePack,
   autoMergePR,
+  acceptPR,
+  stageForAcceptance,
+  AWAITING_ACCEPTANCE,
 } from "../src/github.js";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 
@@ -242,6 +245,8 @@ describe("evidence-comment: postEvidenceComment", () => {
   });
 });
 
+const HEAD = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
 describe("automerge: PR green + independent review -> merge to main", () => {
   const greenRollup = {
     statusCheckRollup: [
@@ -331,7 +336,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
         task_id: task.id,
         agent_id: "agent-reviewer",
         kind: "review",
-        output: "LGTM",
+        output: `head_sha: ${HEAD}\nLGTM`,
         exit_code: 0,
       });
 
@@ -347,6 +352,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
             state: "OPEN",
             labels: [],
             headRefName: "feat/am-pass",
+            headRefOid: HEAD,
           }];
         }
         if (cmd.includes("pr view 71")) return greenRollup;
@@ -451,7 +457,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
         task_id: task.id,
         agent_id: "agent-reviewer",
         kind: "review",
-        output: "Approved",
+        output: `Approved — commit ${HEAD.slice(0, 7)}`,
         exit_code: 0,
       });
 
@@ -467,6 +473,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
             state: "OPEN",
             labels: [],
             headRefName: "feat/am-conflict",
+            headRefOid: HEAD,
           }];
         }
         if (cmd.includes("pr view 73")) return greenRollup;
@@ -509,6 +516,166 @@ describe("automerge: PR green + independent review -> merge to main", () => {
   });
 });
 
+
+describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept merges", () => {
+  const green = {
+    statusCheckRollup: [
+      { __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS" },
+    ],
+  };
+  const openPr = (n: number, marker: string, labels: string[] = [], head = "abc1234") => ({
+    number: n,
+    title: `PR ${n}`,
+    body: `uw:${marker}`,
+    url: `https://github.com/org/repo/pull/${n}`,
+    state: "OPEN",
+    labels: labels.map((name) => ({ name })),
+    headRefName: `feat/${marker}`,
+    headRefOid: head,
+  });
+  function usePolicy(pol: object) {
+    const dir = mkdtempSync("/tmp/uw-gh544-pol-");
+    writeFileSync(`${dir}/policy.json`, JSON.stringify(pol));
+    process.env.UNDERWRIGHT_POLICY = `${dir}/policy.json`;
+    return dir;
+  }
+  function reviewedTask(id: string) {
+    const t = store.createTask({ id, title: "done work" });
+    store.claimTask(t.id, "agent-author");
+    store.reportEvidence({ task_id: t.id, agent_id: "agent-author", kind: "test_run", command: "npm test", exit_code: 0 });
+    store.reportEvidence({ task_id: t.id, agent_id: "agent-reviewer", kind: "review", output: "head_sha: abc1234\nPASS", exit_code: 0 });
+    return t;
+  }
+  function fakeRunner(prs: any[]) {
+    const cmds: string[] = [];
+    const runner = (cmd: string) => {
+      cmds.push(cmd);
+      if (cmd.startsWith("pr list")) return prs;
+      if (cmd.startsWith("pr view")) return green;
+      if (cmd.startsWith("label create") || cmd.startsWith("pr edit")) return "";
+      if (cmd.startsWith("pr merge")) return "merged";
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    return { runner, cmds };
+  }
+  const merges = (cmds: string[]) => cmds.filter((c) => c.startsWith("pr merge"));
+
+  it("awaiting-acceptance-stage + no-merge-without-accept: green+reviewed PR is staged, human notified, zero merge calls", async () => {
+    for (const pol of [{}, { automerge: false }, { automerge: { "org/repo": false } }]) {
+      const dir = usePolicy(pol);
+      try {
+        rmSync(DB, { force: true });
+        store.close();
+        store = new SqliteStore(DB);
+        reviewedTask("task-aa");
+        const { runner, cmds } = fakeRunner([openPr(90, "task-aa")]);
+
+        const res = await syncPRs(store, "org/repo", "pr-sync", { runner });
+        expect(res.awaiting_acceptance).toEqual([{ taskId: "task-aa", pr: 90 }]);
+        expect(res.merged).toEqual([]);
+        expect(merges(cmds)).toHaveLength(0);
+        expect(cmds).toContain(`pr edit 90 --repo org/repo --add-label ${AWAITING_ACCEPTANCE}`);
+
+        const ev = store.auditLog(100).filter((e: any) => e.entity_id === "task-aa" && e.action === "awaiting_acceptance");
+        expect(ev).toHaveLength(1);
+        const human = store.inbox("human");
+        expect(human.some((m: any) => /awaiting acceptance/.test(m.body) && /underwright github accept/.test(m.body))).toBe(true);
+        const arts = store.listArtifacts("task-aa").filter((a: any) => a.title === AWAITING_ACCEPTANCE);
+        expect(arts).toHaveLength(1);
+        expect(store.getTask("task-aa").status).not.toBe("done");
+
+        // Repeated syncs (label now on PR, or same head without label) never re-stage or merge.
+        const again = fakeRunner([openPr(90, "task-aa", [AWAITING_ACCEPTANCE])]);
+        expect((await syncPRs(store, "org/repo", "pr-sync", { runner: again.runner })).awaiting_acceptance).toEqual([]);
+        const sameHead = fakeRunner([openPr(90, "task-aa")]);
+        expect((await syncPRs(store, "org/repo", "pr-sync", { runner: sameHead.runner })).awaiting_acceptance).toEqual([]);
+        expect(merges([...again.cmds, ...sameHead.cmds])).toHaveLength(0);
+        // A new head re-stages (fresh notification for the new commit), still no merge.
+        const newHead = fakeRunner([openPr(90, "task-aa", [], "def4567")]);
+        expect((await syncPRs(store, "org/repo", "pr-sync", { runner: newHead.runner })).awaiting_acceptance).toHaveLength(1);
+        expect(merges(newHead.cmds)).toHaveLength(0);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("no-merge-without-accept: unreviewed, self-reviewed or red PRs are not staged and nothing merges", async () => {
+    const dir = usePolicy({});
+    try {
+      store.createTask({ id: "task-norev", title: "no review" });
+      store.claimTask("task-norev", "agent-author");
+      const self = store.createTask({ id: "task-self", title: "self review" });
+      store.claimTask(self.id, "agent-author");
+      store.reportEvidence({ task_id: self.id, agent_id: "agent-author", kind: "review", exit_code: 0 });
+      reviewedTask("task-red");
+      const cmds: string[] = [];
+      const runner = (cmd: string) => {
+        cmds.push(cmd);
+        if (cmd.startsWith("pr list")) return [openPr(91, "task-norev"), openPr(92, "task-self"), openPr(93, "task-red")];
+        if (cmd.startsWith("pr view 93")) {
+          return { statusCheckRollup: [{ __typename: "CheckRun", name: "t", status: "COMPLETED", conclusion: "FAILURE" }] };
+        }
+        throw new Error(`Unexpected command: ${cmd}`);
+      };
+      const res = await syncPRs(store, "org/repo", "pr-sync", { runner });
+      expect(res.awaiting_acceptance).toEqual([]);
+      expect(merges(cmds)).toHaveLength(0);
+      // Unreviewed/self-reviewed PRs cost no gh call at all.
+      expect(cmds.filter((c) => c.startsWith("pr view")).map((c) => c.split(" ")[2])).toEqual(["93"]);
+      expect(await autoMergePR(store, "org/repo", "task-red", { runner })).toMatchObject({ merged: false, reason: "policy_disabled" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("accept-action-merges: explicit accept merges, removes the label, audit-logs `accepted` with actor", async () => {
+    const dir = usePolicy({ automerge: { "org/repo": { enabled: false, method: "squash" } } });
+    try {
+      reviewedTask("task-acc");
+      store.linkTask("task-acc", "https://github.com/org/repo/pull/94");
+      const staged = fakeRunner([]);
+      expect(await stageForAcceptance(store, "org/repo", "task-acc", { runner: staged.runner })).toMatchObject({ staged: true, pr: 94 });
+      expect(merges(staged.cmds)).toHaveLength(0);
+
+      // The implementer cannot accept their own PR.
+      const selfTry = fakeRunner([]);
+      expect(await acceptPR(store, "org/repo", "task-acc", { actor: "agent-author", runner: selfTry.runner }))
+        .toMatchObject({ merged: false, reason: "self_accept" });
+      expect(merges(selfTry.cmds)).toHaveLength(0);
+
+      const { runner, cmds } = fakeRunner([]);
+      const res = await acceptPR(store, "org/repo", "task-acc", { actor: "alan", runner });
+      expect(res).toMatchObject({ merged: true, reason: "accepted", pr: 94 });
+      expect(merges(cmds)).toEqual(["pr merge 94 --repo org/repo --squash"]);
+      expect(cmds).toContain(`pr edit 94 --repo org/repo --remove-label ${AWAITING_ACCEPTANCE}`);
+      expect(store.getTask("task-acc").status).toBe("done");
+      const ev = store.auditLog(100).filter((e: any) => e.entity_id === "task-acc" && e.action === "accepted");
+      expect(ev).toHaveLength(1);
+      expect(ev[0].actor).toBe("alan");
+      const data = typeof ev[0].data === "string" ? JSON.parse(ev[0].data) : ev[0].data;
+      expect(data).toMatchObject({ accepted_by: "alan", reviewer: "agent-reviewer", pr: 94, repo: "org/repo" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("automerge true bypasses the stage: same conditions merge directly", async () => {
+    const dir = usePolicy({ automerge: { "org/repo": true } });
+    try {
+      reviewedTask("task-am");
+      const { runner, cmds } = fakeRunner([openPr(95, "task-am")]);
+      const res = await syncPRs(store, "org/repo", "pr-sync", { runner });
+      expect(res.merged).toEqual([{ taskId: "task-am", pr: 95 }]);
+      expect(res.awaiting_acceptance).toEqual([]);
+      expect(cmds.some((c) => c.includes(AWAITING_ACCEPTANCE))).toBe(false);
+      expect(await stageForAcceptance(store, "org/repo", "task-am", { runner })).toMatchObject({ staged: false, reason: "automerge_enabled" });
+      expect(store.auditLog(100).some((e: any) => e.action === "awaiting_acceptance")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("gh-171: label → task field mapping in syncIssues", () => {
   const issueRunner = (open: any[], closed: any[] = []) => (cmd: string) => {

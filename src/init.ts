@@ -24,6 +24,30 @@ agent working in this repo, follow these rules — they are not suggestions.
 3. **Search before building.** Call \`search_context\` before writing any new
    shared utility, pattern, or config. If a helper exists, reuse it. When you
    create something reusable, call \`register_helper\`.
+
+### The reuse library
+
+Reusable code written during real work is **harvested, curated, and exposed**
+back to agents through the reuse library (\`docs/helper-library.md\`).
+
+- **Find:** \`search_context\` (helpers kind) or \`list_helpers\` for metadata.
+  Entries marked \`curated\` are reviewed and safe; \`candidate\` means
+  unreviewed — read before trusting.
+- **Fetch:** \`get_helper {id}\` (or \`{path, symbol}\`) returns the source plus a
+  stable module specifier \`underwright:helper/<id>\`. Deprecated helpers are
+  refused unless \`include_deprecated\`.
+- **Register:** \`register_helper\` with \`content\` — the actual source, capped
+  at 64 KiB — so the library serves code, not pointers. Identical content is
+  deduped by content hash and returns \`duplicate_of\`; same \`(path, symbol)\`
+  with new content updates in place and reverts to \`candidate\`.
+- **Curate:** \`curate_helper {id, status, reason}\` moves a helper
+  \`candidate → curated → deprecated\`. Curate after reviewing, deprecate when
+  superseded — a deprecated helper stops resolving so stale code breaks
+  loudly.
+- **Harvest:** finished jobs are swept automatically every ~10 min for
+  \`scripts/**\`, \`utils/**\`, \`helpers/**\`, and \`*validat*\` files, which arrive
+  as \`candidate\` helpers attributed to the source job. \`harvest_helpers\`
+  does the same manually for explicit \`{path, content}\` files.
 4. **Communicate through artifacts.** Post specs, designs, and handoffs with
    \`post_artifact\` on the task. No side channels — the artifact store is the
    record.

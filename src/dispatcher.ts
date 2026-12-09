@@ -6,7 +6,7 @@ export const NEXT_TASK_PREFIX = "your next task: ";
 
 /** Fleet launch prompt. Placeholders: task_id, agent_id, host, job_id. */
 export const LAUNCH_PROMPT =
-  "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, the endpoint is $UNDERWRIGHT_MCP_URL with bearer $UNDERWRIGHT_TOKEN). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}.";
+  "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, the endpoint is $UNDERWRIGHT_MCP_URL with bearer $UNDERWRIGHT_TOKEN). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}.";
 
 const SYSTEM_ACTORS = new Set([
   DISPATCHER_AGENT,
@@ -90,6 +90,19 @@ export function tierOf(agentId: string): number {
   return tier === undefined ? 1 : tier;
 }
 
+/** gh-543: GitHub-identity reviewers (`github:<login>`, from pull_request_review
+ *  webhooks) are humans and always meet the floor. */
+export function isHumanReviewer(agentId: string): boolean {
+  return agentId === "human" || agentId.startsWith("github:");
+}
+
+/** gh-543 tier floor: a review only counts when the reviewer's tier is at least
+ *  the implementer's. No known implementer means nothing to compare against. */
+export function reviewerMeetsTierFloor(reviewer: string, implementer: string | null): boolean {
+  if (!implementer || isHumanReviewer(reviewer)) return true;
+  return tierOf(reviewer) >= tierOf(implementer);
+}
+
 /** Prefer the agent who finished the subject, then whoever holds or last held it. */
 export function implementerFromRecords(args: {
   completedBy?: string | null;
@@ -162,6 +175,8 @@ export function chooseReviewer(args: {
   requireDifferentHarness: boolean;
   preferStronger: boolean;
   designReview: boolean;
+  /** gh-543: never hand a review to a weaker tier than the implementer. */
+  requireTierFloor?: boolean;
 }): string | null {
   const impl = args.implementer;
   const implHarness = impl ? harnessOf(impl) : null;
@@ -171,6 +186,10 @@ export function chooseReviewer(args: {
   const differentHarness = eligible.filter((a) => !implHarness || harnessOf(a.id) !== implHarness);
   if (args.requireDifferentHarness && implHarness && differentHarness.length === 0) return null;
   let pool = args.requireDifferentHarness && differentHarness.length ? differentHarness : eligible;
+  if (args.requireTierFloor && impl) {
+    pool = pool.filter((a) => reviewerMeetsTierFloor(a.id, impl));
+    if (pool.length === 0) return null;
+  }
   if (args.designReview) {
     const heavy = pool.filter((a) => tierOf(a.id) >= HIGH_TIER);
     if (heavy.length) pool = heavy;
