@@ -164,3 +164,28 @@ describe("harvest sweep from git", () => {
     expect((await harvestJob(s, dir, { id: "k", task_id: "nope", result: "UW-RESULT head=deadbeef" }) as any).skipped).toMatch(/not found/);
   });
 });
+
+// Same contract on Postgres; needs a dedicated test database.
+it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)("PgStore reuse library parity: dedupe, lifecycle, harvest (gh-558)", async () => {
+  const { PgStore } = await import("../src/pstore.js");
+  const s = await PgStore.connect(process.env.UNDERWRIGHT_TEST_DATABASE_URL!);
+  const tag = Math.random().toString(36).slice(2, 10);
+  const body = `${SRC}// ${tag}\n`;
+  const ids: string[] = [];
+  try {
+    const r = await s.registerHelper({ agent_id: "a", path: `src/utils/${tag}.ts`, symbol: "retry", kind: "util", summary: "retry with backoff", content: body });
+    ids.push(r.id);
+    expect(await s.getHelper({ id: r.id })).toMatchObject({ content: body, status: "candidate", module: `underwright:helper/${r.id}` });
+    expect(await s.registerHelper({ agent_id: "b", path: `scripts/${tag}.mjs`, kind: "util", summary: "y", content: body.replace(/\n/g, "\r\n") })).toMatchObject({ duplicate_of: r.id });
+    const h = await s.harvestHelpers({ agent_id: "w", job_id: `job-${tag}`, files: [{ path: `scripts/${tag}-probe.sh`, content: `# probe ${tag}\necho ok\n` }, { path: `scripts/${tag}-again.mjs`, content: body }] });
+    expect(h.proposed).toHaveLength(1); ids.push(h.proposed[0].id);
+    expect(h.duplicates[0].duplicate_of).toBe(r.id);
+    await s.curateHelper({ id: r.id, status: "deprecated", agent_id: "r" });
+    expect((await s.getHelper({ id: r.id })).error).toMatch(/deprecated/);
+    expect((await s.listHelpers()).some((x: any) => x.id === r.id)).toBe(false);
+    expect((await s.searchContext("backoff", ["helper"])).some((x: any) => x.entity_id === r.id)).toBe(false);
+  } finally {
+    for (const id of ids) await (s as any).sql`DELETE FROM helpers WHERE id=${id}`;
+    await s.close();
+  }
+});
