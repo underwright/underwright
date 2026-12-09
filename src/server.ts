@@ -1,4 +1,5 @@
 import { BUILD_INFO } from "./build-info.js";
+import { assertPolicyConfigured, policyStatus } from "./policy.js";
 import { createWorkerServer } from './node-worker.js';
 import { handleNodeHttp } from "./node-http.js";
 import { nodePolicySchema, nodeSpecSchema } from "./node-protocol.js";
@@ -423,7 +424,14 @@ export async function handleObservationsHttp(store: IStore, req: IncomingMessage
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
 export async function serveHttp(dbPath: string, host: string, port: number, token?: string, deps: ServeDeps = {}) {
+  // gh-283: refuse to start on an explicitly configured but missing policy —
+  // DEFAULT_POLICY disables dispatch and the outage looks like idle polls.
+  const policy = assertPolicyConfigured();
   const store = await openStore(dbPath);
+  if (!policy.loaded) {
+    console.error(`[underwright] WARNING: control plane starting without a policy file — ${policy.warning}`);
+    await store.log("policy", policy.path, "policy_missing", "server", policy);
+  }
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
@@ -510,7 +518,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       return;
     }
     if (req.url === "/health") {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO, policy: policyStatus() }));
       return;
     }
     // Interactive dashboard: reads and form-posted mutations share the

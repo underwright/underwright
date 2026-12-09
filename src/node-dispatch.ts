@@ -92,6 +92,13 @@ export interface DispatchMeta {
   eligible: number;
   considered: number;
   skipped: Partial<Record<SkipReason, number>>;
+  /** gh-283: policy dispatch.enabled is false — no matching was attempted. */
+  disabled?: boolean;
+}
+
+/** gh-283: node.poll outcome — a dispatch-disabled poll is not "empty". */
+export function pollOutcome(meta: { disabled?: boolean } | null | undefined): "empty" | "dispatch_disabled" {
+  return meta?.disabled ? "dispatch_disabled" : "empty";
 }
 
 /** Flatten skip counters into telemetry attrs (skip_no_workspace: 2, …). */
@@ -99,6 +106,7 @@ export function matchAttrs(meta: DispatchMeta & { formed?: boolean }): Record<st
   const out: Record<string, number | boolean> = { eligible: meta.eligible, considered: meta.considered };
   for (const [k, v] of Object.entries(meta.skipped)) out[`skip_${k}`] = v as number;
   if (meta.formed !== undefined) out.formed = meta.formed;
+  if (meta.disabled) out.dispatch_disabled = true;
   return out;
 }
 

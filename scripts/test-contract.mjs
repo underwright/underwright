@@ -32,6 +32,7 @@ async function matrix(token) {
     const base = `http://127.0.0.1:${port}`;
     writeFileSync(join(dir, 'gh'), '#!/bin/sh\nif echo " $* " | grep -q -- " --json "; then echo "[]"; fi\n');
     chmodSync(join(dir, 'gh'), 0o755);
+    writeFileSync(join(dir, 'no-policy.json'), '{"dod":{}}\n');
     child = spawn(process.execPath, ['dist/cli.js', 'serve', '--http', `127.0.0.1:${port}`], {
       cwd: root,
       env: { ...process.env, DATABASE_URL: '', UNDERWRIGHT_DB: join(dir, 'scratch.db'),
