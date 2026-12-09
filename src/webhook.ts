@@ -9,7 +9,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { IStore } from "./istore.js";
-import { getGithubLabelRule, labelsToTaskFields, loadPolicy } from "./policy.js";
+import { getAutoMergePolicy, getGithubLabelRule, labelsToTaskFields, loadPolicy } from "./policy.js";
+import { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS } from "./review-gate.js";
 import { githubPrimaryRepo, githubTaskId } from "./github-ids.js";
 
 export const WEBHOOK_PATH = "/github/webhook";
@@ -24,7 +25,7 @@ const FAILING = new Set([
 ]);
 
 export type WebhookEffect = {
-  action: "created" | "synced" | "evidence" | "ignored" | "skipped";
+  action: "created" | "synced" | "evidence" | "ignored" | "skipped" | "review_requested";
   task_id?: string;
   evidence_id?: string;
   kind?: string;
@@ -84,6 +85,8 @@ export async function dispatchGithubEvent(
       return { event: name, effects: await onCheck(store, name, payload?.check_suite, actor, meta.delivery) };
     case "issues":
       return { event: name, effects: await onIssue(store, payload, actor) };
+    case "pull_request":
+      return { event: name, effects: await onPullRequest(store, payload, actor) };
     case "pull_request_review":
       return { event: name, effects: await onReview(store, payload, actor, meta.delivery) };
     default:
@@ -256,6 +259,49 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
     await store.setTaskStatus(existing.id, "open", actor);
   }
   return [{ action: "synced", task_id: existing.id }];
+}
+
+const PR_REVIEW_ACTIONS = new Set(["opened", "reopened", "synchronize", "ready_for_review"]);
+
+/** gh-543 spawn-on-PR: a PR opened or pushed on an automerge repo gets a review
+ *  task bound to its new head unless a fresh qualifying review already exists —
+ *  including PRs whose task closed before the PR was opened. */
+async function onPullRequest(store: IStore, payload: any, actor: string): Promise<WebhookEffect[]> {
+  const pr = payload?.pull_request;
+  if (!pr || typeof pr !== "object") return [{ action: "ignored", reason: "missing pull_request" }];
+  const action = String(payload?.action ?? "");
+  if (!PR_REVIEW_ACTIONS.has(action)) return [{ action: "ignored", reason: `pull_request ${action || "unknown"}` }];
+  if (pr.draft === true) return [{ action: "ignored", reason: "draft" }];
+  const repo = typeof payload?.repository?.full_name === "string" ? payload.repository.full_name : "";
+  if (!repo || !getAutoMergePolicy(repo, loadPolicy()).enabled) {
+    return [{ action: "ignored", reason: "automerge not enabled for repo" }];
+  }
+  const number = asNumber(pr.number);
+  if (number == null) return [{ action: "ignored", reason: "missing pr number" }];
+  const headSha = typeof pr.head?.sha === "string" && /^[0-9a-f]{7,40}$/i.test(pr.head.sha) ? pr.head.sha.toLowerCase() : null;
+  const url = typeof pr.html_url === "string" ? pr.html_url : `https://github.com/${repo}/pull/${number}`;
+  const tasks = (await linkedTasks(store, [{
+    kind: "pull",
+    number,
+    url,
+    body: typeof pr.body === "string" ? pr.body : undefined,
+    headRef: typeof pr.head?.ref === "string" ? pr.head.ref : undefined,
+  }])).filter((t) => t.type !== "review");
+  if (!tasks.length) return [{ action: "ignored", reason: "no linked task" }];
+
+  const effects: WebhookEffect[] = [];
+  for (const task of tasks) {
+    const verdict = await evaluateReviewGate(store, task, headSha);
+    if (!REVIEW_RESPAWN_REASONS.has(verdict.reason ?? "")) {
+      effects.push({ action: "skipped", task_id: task.id, reason: verdict.ok ? "fresh_review" : verdict.reason });
+      continue;
+    }
+    const res = await ensureFreshReview(store, task.id, { actor, headSha, prNumber: number, prUrl: url, reason: verdict.reason! });
+    effects.push(res.spawned
+      ? { action: "review_requested", task_id: res.review_id, reason: verdict.reason }
+      : { action: "skipped", task_id: task.id, reason: res.reason });
+  }
+  return effects;
 }
 
 async function onReview(

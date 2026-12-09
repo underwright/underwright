@@ -25,6 +25,7 @@ import {
   syncIssues,
   syncPRs,
   checkPRGate,
+  acceptPR,
   linkPR,
   postEvidenceComment,
   listOpenIssues,
@@ -473,7 +474,7 @@ switch (cmd) {
     const sub = args[0];
     const repo = args[args.indexOf("--repo") + 1];
     if (!repo) {
-      console.error("usage: underwright github sync|sync-prs|gate|post-evidence|link-pr --repo owner/name [--task ID] [--pr NUM]");
+      console.error("usage: underwright github sync|sync-prs|gate|accept|post-evidence|link-pr --repo owner/name [--task ID] [--pr NUM] [--as ACTOR]");
       process.exit(1);
     }
     const store = await openStore(dbPath);
@@ -503,6 +504,18 @@ switch (cmd) {
     } else if (sub === "gate" || sub === "check-gate") {
       const task = args[args.indexOf("--task") + 1];
       console.log(JSON.stringify(await checkPRGate(store, repo, task), null, 2));
+    } else if (sub === "accept") {
+      // gh-544: the explicit user-acceptance action — the only merge path when
+      // automerge is off for the repo. Audit-logged as `accepted` with --as.
+      const task = args[args.indexOf("--task") + 1];
+      const prIdx = args.indexOf("--pr");
+      const asIdx = args.indexOf("--as");
+      const res = await acceptPR(store, repo, task, {
+        actor: asIdx !== -1 ? args[asIdx + 1] : "human",
+        prNumber: prIdx !== -1 ? args[prIdx + 1] : undefined,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      if (!res.merged) process.exitCode = 1;
     } else if (sub === "post-evidence") {
       const task = args[args.indexOf("--task") + 1];
       console.log(JSON.stringify(await postEvidenceComment(store, repo, task)));

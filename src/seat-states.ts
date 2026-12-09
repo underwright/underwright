@@ -15,6 +15,11 @@ export interface SeatStateInput {
   observed_at?: string;
   detail?: string | null;
   actor?: string;
+  /** gh-560: parsed signal.facts JSON, the raw observation doc, and the
+   *  journal id of the observation that produced this state row. */
+  facts?: string | null;
+  doc?: string | null;
+  observation_id?: string | null;
 }
 
 export interface SeatStateResult {

@@ -25,6 +25,7 @@ import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { foldHeadSha, HEAD_SHA_RE } from "./review-sha.js";
 
 /** Adapters wired by the entrypoint (cli.ts / pro serve) — the depcruise
  *  github-adapter-only rule keeps server.ts from importing github.ts. */
@@ -282,7 +283,8 @@ Rules of engagement:
     exit_code: z.number().int().optional(),
     output: z.string().optional().describe("raw output; for kind=coverage pass the vitest text table or coverage-summary.json"),
     ac_ids: z.array(z.string()).optional(),
-  }, async (a) => text(await store.reportEvidence(a)));
+    head_sha: z.string().regex(HEAD_SHA_RE).optional().describe("for kind=review: the PR head commit you reviewed — the automerge gate only accepts reviews of the current head"),
+  }, async (a) => text(await store.reportEvidence(foldHeadSha(a))));
 
   server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence.", {
     task_id: z.string(), agent_id: z.string(),
