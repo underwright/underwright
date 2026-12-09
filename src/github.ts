@@ -47,9 +47,9 @@ export type PullRequest = {
   state: string;
   labels: { name: string }[];
   headRefName?: string;
+  headRefOid?: string;
   baseRefName?: string;
   mergedAt?: string | null;
-  headRefOid?: string;
 };
 
 export interface CheckStatus {
@@ -206,7 +206,7 @@ export async function syncPRs(
   const policy = options.policy ?? loadPolicy();
   const amPolicy = getAutoMergePolicy(repo, policy);
   const prs = (await runner(
-    `pr list --repo ${repo} --state all --limit 1000 --json number,title,body,url,state,labels,headRefName,baseRefName,mergedAt,headRefOid`
+    `pr list --repo ${repo} --state all --limit 1000 --json number,title,body,url,state,labels,headRefName,headRefOid,baseRefName,mergedAt`
   )) as PullRequest[];
 
   const out = {
@@ -217,6 +217,7 @@ export async function syncPRs(
     conflicts: [] as { taskId: string; pr: number }[],
     duplicates: [] as { taskId: string; prs: number[]; flagged: boolean }[],
     reviews_requested: [] as { taskId: string; pr: number; review_id: string; reason: string }[],
+    awaiting_acceptance: [] as { taskId: string; pr: number }[],
     skipped: 0,
   };
   // gh-545: open PRs grouped by the task they map to — >1 is a duplicate.
@@ -279,6 +280,9 @@ export async function syncPRs(
           } else if (mRes.conflict) {
             out.conflicts.push({ taskId: marker, pr: pr.number });
           }
+        } else if (pr.state === "OPEN") {
+          const sRes = await stageForAcceptance(store, repo, marker, { actor, runner, policy, pr });
+          if (sRes.staged) out.awaiting_acceptance.push({ taskId: marker, pr: pr.number });
         }
         continue;
       }
@@ -330,6 +334,10 @@ export async function syncPRs(
       } else {
         out.skipped++;
       }
+    } else if (pr.state === "OPEN") {
+      const sRes = await stageForAcceptance(store, repo, id, { actor, runner, policy, pr });
+      if (sRes.staged) out.awaiting_acceptance.push({ taskId: id, pr: pr.number });
+      else out.skipped++;
     } else {
       out.skipped++;
     }
@@ -634,6 +642,36 @@ export async function postEvidenceComment(
   return { posted: `${target}#${number}` };
 }
 
+type ReviewVerdict =
+  | { ok: true; authorAgent: string | null; independentReview: any }
+  | { ok: false; reason: "missing_review" | "self_review"; authorAgent: string | null };
+
+/** Independent-review check shared by the automerge gate and the gh-544
+ *  acceptance stage: a passing kind=review evidence row from an agent other
+ *  than the task's implementer. */
+async function reviewVerdict(store: IStore, task: any, actor: string): Promise<ReviewVerdict> {
+  const evidence = await store.getEvidence(task.id);
+  const systemActors = new Set(["github-adapter", "github-pr-sync", "github-sync", actor]);
+  const nonReviewAuthor = evidence.find(
+    (e: any) => e.kind !== "review" && e.kind !== "ci_check" && e.agent_id && !systemActors.has(e.agent_id)
+  )?.agent_id;
+  const createdByAuthor =
+    task.created_by && !["human", "github-sync", "github-pr-sync", "cli"].includes(task.created_by)
+      ? task.created_by
+      : null;
+  const authorAgent: string | null = task.claim?.agent_id ?? nonReviewAuthor ?? createdByAuthor ?? null;
+
+  const reviews = evidence.filter(
+    (e: any) =>
+      e.kind === "review" &&
+      (e.exit_code === null || e.exit_code === undefined || e.exit_code === 0)
+  );
+  if (reviews.length === 0) return { ok: false, reason: "missing_review", authorAgent };
+  const independentReview = reviews.find((e: any) => !authorAgent || e.agent_id !== authorAgent);
+  if (!independentReview) return { ok: false, reason: "self_review", authorAgent };
+  return { ok: true, authorAgent, independentReview };
+}
+
 export interface AutoMergeResult {
   merged: boolean;
   skipped?: boolean;
@@ -791,4 +829,156 @@ export async function autoMergePR(
   }
 
   return { merged: true, pr: prNumber, taskId, gate };
+}
+
+/** gh-544: PR label + artifact title marking the user-acceptance stage. */
+export const AWAITING_ACCEPTANCE = "awaiting-acceptance";
+
+export interface AcceptanceResult {
+  staged?: boolean;
+  merged?: boolean;
+  reason?: string;
+  pr?: number;
+  taskId: string;
+  gate?: CheckGateResult;
+  error?: string;
+}
+
+function prNumberFor(task: any, explicit?: number | string): number | null {
+  if (explicit !== undefined && explicit !== null && String(explicit) !== "") return Number(explicit);
+  const m = String(task?.spec_ref ?? "").match(/\/pull\/(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+/** gh-544: with automerge off for `repo`, a PR that would pass the merge gate
+ *  (green checks + independent review) halts at a user-acceptance stage:
+ *  labelled `awaiting-acceptance`, recorded as an artifact + `awaiting_acceptance`
+ *  audit event, and the human is messaged with the accept command. This path
+ *  never issues `gh pr merge` — only acceptPR does, on an explicit action. */
+export async function stageForAcceptance(
+  store: IStore,
+  repo: string,
+  taskId: string,
+  options: { actor?: string; runner?: GhRunner; policy?: Policy; pr?: PullRequest; prNumber?: number | string } = {}
+): Promise<AcceptanceResult> {
+  const actor = options.actor ?? "github-pr-sync";
+  const runner = options.runner ?? defaultGhRunner;
+  const policy = options.policy ?? loadPolicy();
+  if (getAutoMergePolicy(repo, policy).enabled) {
+    return { staged: false, reason: "automerge_enabled", taskId };
+  }
+  const task = await store.getTask(taskId);
+  if (!task) return { staged: false, reason: "task_not_found", taskId, error: `task ${taskId} not found` };
+  const prNumber = prNumberFor(task, options.pr?.number ?? options.prNumber);
+  if (prNumber === null) return { staged: false, reason: "no_pr_linked", taskId };
+
+  // Idempotence: once per PR head. The label is the GitHub-side marker; the
+  // artifact is the board-side record (survives label removal / label failure).
+  if (options.pr?.labels?.some((l) => l.name === AWAITING_ACCEPTANCE)) {
+    return { staged: false, reason: "already_staged", pr: prNumber, taskId };
+  }
+  const head = options.pr?.headRefOid ?? "";
+  const prior = (await store.listArtifacts(taskId)).filter(
+    (a: any) => a.kind === "note" && a.title === AWAITING_ACCEPTANCE && String(a.content).includes(`PR #${prNumber} `)
+  );
+  if (prior.some((a: any) => !head || String(a.content).includes(`head=${head}`))) {
+    return { staged: false, reason: "already_staged", pr: prNumber, taskId };
+  }
+
+  // Review check first: it is local, so PRs without a review cost no gh call
+  // and leave no ci_check evidence behind on every sync.
+  const rv = await reviewVerdict(store, task, actor);
+  if (!rv.ok) return { staged: false, reason: rv.reason, pr: prNumber, taskId };
+  const gate = await checkPRGate(store, repo, taskId, { actor, runner });
+  if (!gate.ok) return { staged: false, reason: "checks_not_green", pr: prNumber, taskId, gate };
+
+  let labelError: string | undefined;
+  try {
+    await runner(
+      `label create ${AWAITING_ACCEPTANCE} --repo ${repo} --color FBCA04 --description "Green + reviewed; waiting for explicit user acceptance" --force`
+    );
+    await runner(`pr edit ${prNumber} --repo ${repo} --add-label ${AWAITING_ACCEPTANCE}`);
+  } catch (err: any) {
+    labelError = err?.message ?? String(err);
+  }
+
+  const reviewer = rv.independentReview.agent_id;
+  const acceptCmd = `underwright github accept --repo ${repo} --task ${taskId}`;
+  const summary =
+    `PR #${prNumber} (${repo}) for ${taskId} is awaiting acceptance: checks ${gate.passed}/${gate.total} green, ` +
+    `independently reviewed by ${reviewer}${rv.authorAgent ? ` (author ${rv.authorAgent})` : ""}. ` +
+    `automerge is off — nothing merges until you accept: ${acceptCmd}`;
+  await store.postArtifact({
+    task_id: taskId,
+    agent_id: actor,
+    kind: "note",
+    title: AWAITING_ACCEPTANCE,
+    content: `PR #${prNumber} head=${head || "unknown"}\n${summary}${labelError ? `\nlabel error: ${labelError}` : ""}`,
+  });
+  await store.log("task", taskId, "awaiting_acceptance", actor, {
+    repo,
+    pr: prNumber,
+    head: head || null,
+    reviewer,
+    author: rv.authorAgent,
+    ...(labelError ? { label_error: labelError } : {}),
+  });
+  await store.sendMessage("human", actor, summary, taskId);
+  await store.notifyWatchers(taskId, `task ${taskId}: PR #${prNumber} → awaiting user acceptance (no merge until accepted)`);
+  return { staged: true, reason: "awaiting_acceptance", pr: prNumber, taskId, gate };
+}
+
+/** gh-544 explicit accept action: re-verifies the gate (green checks +
+ *  independent review), merges via `gh pr merge`, and records an `accepted`
+ *  audit event naming the accepting actor. The task's own implementer cannot
+ *  accept their own PR. */
+export async function acceptPR(
+  store: IStore,
+  repo: string,
+  taskId: string,
+  options: { actor: string; runner?: GhRunner; policy?: Policy; prNumber?: number | string }
+): Promise<AcceptanceResult> {
+  const actor = String(options.actor ?? "").trim();
+  const runner = options.runner ?? defaultGhRunner;
+  const policy = options.policy ?? loadPolicy();
+  if (!actor) return { merged: false, reason: "actor_required", taskId, error: "accept requires an explicit actor" };
+  const task = await store.getTask(taskId);
+  if (!task) return { merged: false, reason: "task_not_found", taskId, error: `task ${taskId} not found` };
+  const prNumber = prNumberFor(task, options.prNumber);
+  if (prNumber === null) return { merged: false, reason: "no_pr_linked", taskId, error: `task ${taskId} has no linked pull request` };
+
+  const refuse = async (reason: string, gate?: CheckGateResult): Promise<AcceptanceResult> => {
+    await store.log("task", taskId, "accept_refused", actor, { repo, pr: prNumber, reason });
+    return { merged: false, reason, pr: prNumber, taskId, gate, error: `accept refused: ${reason}` };
+  };
+  const rv = await reviewVerdict(store, task, actor);
+  if (!rv.ok) return refuse(rv.reason);
+  if (rv.authorAgent && rv.authorAgent === actor) return refuse("self_accept");
+  const gate = await checkPRGate(store, repo, taskId, { actor, runner });
+  if (!gate.ok) return refuse("checks_not_green", gate);
+
+  const am = getAutoMergePolicy(repo, policy);
+  const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${am.method}${am.delete_branch ? " --delete-branch" : ""}`;
+  try {
+    await runner(mergeCmd);
+  } catch (err: any) {
+    const msg = err?.message ?? String(err);
+    await store.log("task", taskId, "accept_failed", actor, { repo, pr: prNumber, error: msg });
+    return { merged: false, reason: "merge_failed", pr: prNumber, taskId, gate, error: msg };
+  }
+  try {
+    await runner(`pr edit ${prNumber} --repo ${repo} --remove-label ${AWAITING_ACCEPTANCE}`);
+  } catch {
+    // label may never have been applied; the merge is what matters
+  }
+  await store.log("task", taskId, "accepted", actor, {
+    repo,
+    pr: prNumber,
+    method: am.method,
+    accepted_by: actor,
+    reviewer: rv.independentReview.agent_id,
+    author: rv.authorAgent,
+  });
+  if (task.status !== "done") await store.setTaskStatus(taskId, "done", actor);
+  return { merged: true, reason: "accepted", pr: prNumber, taskId, gate };
 }
