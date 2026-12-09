@@ -157,6 +157,8 @@ export interface IStore {
   reconcileInReview(actor?: string): Awaitable<{ reconciled: string[] }>;
   claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object): Awaitable<any>;
   updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string): Awaitable<any>;
+  /** gh-571: blocked → open when no unfinished blockers remain; audit `status:open`. */
+  reopenTask(id: string, actor: string, reason?: string): Awaitable<any>;
   releaseTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
   renewLease(taskId: string, agentId: string, ttlSeconds?: number): Awaitable<any>;
   sweepExpiredClaims(): Awaitable<{ reclaimed: string[] }>;

@@ -300,6 +300,9 @@ async function matrix(token) {
     assert.match((await call('claim_task', { task_id: dependent.id, agent_id: other }, second)).error, /blocked by/);
     assert.equal((await call('update_task', { task_id: dependent.id, actor: agent, blocked_by: [] })).status, 'open');
     await call('update_task', { task_id: dependent.id, actor: agent, blocked_by: [task_id] });
+    // gh-571: reopen_task refusals — unfinished blockers reject; non-blocked status rejects.
+    assert.match((await call('reopen_task', { task_id: dependent.id, actor: agent })).error, /unfinished blockers/);
+    assert.match((await call('reopen_task', { task_id, actor: agent, reason: 'n/a' })).error, /not blocked/);
     await call('watch_task', { task_id: dependent.id, agent_id: other }, second);
 
     const job = await call('submit_job', { task_id, agent_id: agent, type: 'test', command: 'echo contract' });
