@@ -213,7 +213,9 @@ it("pull-through dispatch starves on fresh exhausted Metewright evidence and rec
   updateMetewrightStatus(statusDoc([statusRow("exhausted")]));
   const empty = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(empty.empty).toBe(true);
-  expect(empty.match.skipped.no_harness).toBe(1);
+  // gh-566: the exhausted seat carries reset_at — a return ETA — so the task
+  // parks in dispatch_deferrals until that reset instead of bare-skipping.
+  expect(empty.match.skipped.deferred_seat_return).toBe(1);
 
   updateMetewrightStatus(statusDoc([statusRow("available", { latest_observed_at: future(1) })]));
   store.lastDispatchAttempt.clear(); // test the second placement immediately; production keeps the throttle

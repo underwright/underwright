@@ -19,6 +19,7 @@ export const OUTBOX_EVENT_TYPES = [
   "job.dispatched", "job.started", "job.finished",
   "evidence.reported", "artifact.posted", "wait.resolved",
   "seat.exhausted", "seat.constrained", "seat.expired", "seat.disabled", "seat.recovered",
+  "seat.returning", "seat.returned",
 ] as const;
 export type OutboxEventType = typeof OUTBOX_EVENT_TYPES[number];
 
@@ -90,6 +91,7 @@ const JOB_ACTIONS: Record<string, OutboxEventType> = {
 const SEAT_ACTIONS: Record<string, OutboxEventType> = {
   constrained: "seat.constrained", exhausted: "seat.exhausted",
   expired: "seat.expired", disabled: "seat.disabled", recovered: "seat.recovered",
+  returning: "seat.returning", returned: "seat.returned",
 };
 
 /** Canonical event type for an audit (entity_type, action), or null when the

@@ -348,6 +348,21 @@ CREATE TABLE IF NOT EXISTS seat_states (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (provider, account_key, seat, node)
 );
+/** gh-566: Metewright return-to-rotation estimate per seat — when a down
+ *  seat is projected back into rotation, with the estimator's confidence.
+ *  Companion to seat_states (additive on existing databases); a live report
+ *  clears the row. */
+CREATE TABLE IF NOT EXISTS seat_return_estimates (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  returns_at TEXT NOT NULL,
+  confidence TEXT,
+  observed_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, account_key, seat, node)
+);
 CREATE TABLE IF NOT EXISTS observation_keys (
   idempotency_key TEXT PRIMARY KEY,
   received_at TEXT NOT NULL

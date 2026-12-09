@@ -15,6 +15,10 @@ export interface SeatStateInput {
   observed_at?: string;
   detail?: string | null;
   actor?: string;
+  /** gh-566: Metewright's projected return-to-rotation time for a down seat. */
+  returns_at?: string | null;
+  /** Estimator confidence in returns_at (free-form Metewright vocabulary). */
+  confidence?: string | number | null;
 }
 
 export interface SeatStateResult {
@@ -30,6 +34,11 @@ const DEGRADED_ACTIONS: Record<string, string> = {
   expired: "expired",
   disabled: "disabled",
 };
+
+/** States that mean the seat can take work — anything else is down. */
+export function isLiveSeatState(state: string | null | undefined): boolean {
+  return state === "available" || state === "constrained";
+}
 
 export function isSeatState(state: unknown): state is SeatState {
   return typeof state === "string" && (SEAT_STATES as readonly string[]).includes(state);
