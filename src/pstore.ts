@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -17,8 +17,9 @@ import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
-import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR } from "./delivery.js";
+import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
+import { foldHeadSha } from "./review-sha.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
@@ -605,7 +606,7 @@ export class PgStore implements IStore {
         case 'release_task': return s.releaseTaskAtomic(w.task_id, w.agent_id, true);
         case 'complete_task': { const { _notify, ...result } = await s.completeTaskAtomic(w.task_id, w.agent_id, true) as any; return result; }
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
-        case 'report_evidence': return s.reportEvidence({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
+        case 'report_evidence': return s.reportEvidence(foldHeadSha({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any) as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
         case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined);
         case 'send_message': return s.sendMessage("human", w.agent_id, String(args.body ?? ""), w.task_id);
@@ -1372,6 +1373,7 @@ export class PgStore implements IStore {
     await sql.unsafe(NODES_SCHEMA);
     await sql.unsafe(PG_JOBS_MIGRATION);
     await sql.unsafe(PG_ARTIFACTS_MIGRATION);
+    await sql.unsafe(PG_HARNESS_HEALTH_MIGRATION);
     await sql.unsafe(LEDGER_SCHEMA);
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql.unsafe(OUTBOX_SCHEMA_PG);
@@ -1383,6 +1385,16 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS active_job_ids TEXT`;
+    // gh-560: seat projections keep parsed counters + the raw observation doc.
+    for (const [table, col, type] of [
+      ["seat_quota_windows", "unit", "TEXT"], ["seat_quota_windows", "used_value", "REAL"],
+      ["seat_quota_windows", "limit_value", "REAL"], ["seat_quota_windows", "remaining", "REAL"],
+      ["seat_quota_windows", "facts", "TEXT"], ["seat_quota_windows", "doc", "TEXT"],
+      ["seat_quota_windows", "observation_id", "TEXT"],
+      ["seat_states", "facts", "TEXT"], ["seat_states", "doc", "TEXT"], ["seat_states", "observation_id", "TEXT"],
+    ] as [string, string, string][]) {
+      await sql.unsafe(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} ${type}`);
+    }
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
@@ -2009,6 +2021,10 @@ export class PgStore implements IStore {
     if (acs.length === 0 && rows.length === 0) {
       return { error: "no evidence attached. Done requires proof." };
     }
+    if (agentId === SWEEPER_ACTOR) {
+      const gate = sweeperCompletionGate(task, acs);
+      if (gate) return { error: gate };
+    }
 
     const policy = loadPolicy();
     // gh-84: the DoR is the groom phase's exit gate (see groom.ts).
@@ -2120,6 +2136,7 @@ export class PgStore implements IStore {
         max: policy.max_tasks_per_agent,
         requireDifferentHarness: policy.review.require_different_harness,
         preferStronger: policy.review.prefer_stronger,
+        requireTierFloor: policy.review.require_tier_floor,
         designReview: meta.review_kind === "design",
       });
       if (!reviewer || (self && reviewer === agentId)) continue;
@@ -2217,10 +2234,12 @@ export class PgStore implements IStore {
       ) as { state: string }[]
     )[0]?.state ?? null;
     await this.nodeQuery(
-      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at) VALUES (?,?,?,?,?,?,?,?)
+      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(provider,account_key,seat,node) DO UPDATE SET state=excluded.state,
-         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at`,
-      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now],
+         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at,
+         facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
+      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now,
+       input.facts ?? null, input.doc ?? null, input.observation_id ?? null],
     );
     const action = seatTransitionAction(prior, input.state);
     if (action) {
@@ -2285,19 +2304,38 @@ export class PgStore implements IStore {
       // gh-436: journal every accepted observation — see store.ts.
       const jid = (typeof obs?.observation_id === "string" && obs.observation_id) ? obs.observation_id
         : (typeof key === "string" && key) ? key : nodeHash(JSON.stringify(obs));
+      const obsDoc = JSON.stringify(obs);
       await this.nodeQuery(
         "INSERT INTO observation_journal(id,signal_type,provider,seat,observed_at,received_at,doc) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-        [jid, obs?.signal?.type ?? null, identity?.provider ?? null, identity?.seat ?? null, obs?.observed_at ?? null, now, JSON.stringify(obs)],
+        [jid, obs?.signal?.type ?? null, identity?.provider ?? null, identity?.seat ?? null, obs?.observed_at ?? null, now, obsDoc],
+      );
+      // gh-560: latest-observation projection for every signal type — see store.ts.
+      await this.nodeQuery(
+        `INSERT INTO seat_signal_latest(provider,account_key,seat,node,signal_type,observed_at,unit,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(provider,account_key,seat,node,signal_type) DO UPDATE SET observed_at=excluded.observed_at,
+           unit=excluded.unit, facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
+        [identity.provider ?? "", identity.account ?? "", identity.seat ?? "", node ?? "",
+         obs?.signal?.type ?? "unknown", obs?.observed_at ?? now, obs?.signal?.unit ?? null,
+         obs?.signal?.facts != null ? JSON.stringify(obs.signal.facts) : null, obsDoc, jid],
       );
       if (obs?.signal?.type === "quota_usage") {
         const facts = obs.signal?.facts ?? {};
         const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
+        const used = typeof facts.used === "number" ? facts.used : null;
+        const limit = typeof facts.limit === "number" ? facts.limit : null;
+        // gh-560: real percent for absolute-unit rows; `used` verbatim only for
+        // legacy percent-shaped facts with no limit — see store.ts.
+        const percentUsed = used != null && limit != null && limit > 0 ? (used / limit) * 100 : used;
         await this.nodeQuery(
-          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at) VALUES (?,?,?,?,?,?,?,?)
+          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at,unit,used_value,limit_value,remaining,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(provider,account_key,seat,node,window_key) DO UPDATE SET percent_used=excluded.percent_used,
-             reset_at=excluded.reset_at, observed_at=excluded.observed_at`,
+             reset_at=excluded.reset_at, observed_at=excluded.observed_at, unit=excluded.unit,
+             used_value=excluded.used_value, limit_value=excluded.limit_value, remaining=excluded.remaining,
+             facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
           [identity.provider, identity.account ?? "", identity.seat, node ?? "", windowKey,
-           typeof facts.used === "number" ? facts.used : null, facts.reset_at ?? null, obs.observed_at ?? now],
+           percentUsed, facts.reset_at ?? null, obs.observed_at ?? now,
+           obs.signal?.unit ?? null, used, limit, typeof facts.remaining === "number" ? facts.remaining : null,
+           obs.signal?.facts != null ? JSON.stringify(facts) : null, obsDoc, jid],
         );
         continue;
       }
@@ -2309,6 +2347,8 @@ export class PgStore implements IStore {
         node,
         state, observed_at: obs.observed_at, detail: obs?.signal?.facts?.reason ?? null,
         actor: batch.actor ?? "metewright-ship",
+        facts: obs?.signal?.facts != null ? JSON.stringify(obs.signal.facts) : null,
+        doc: obsDoc, observation_id: jid,
       });
       if (result.event) seat_events++;
     }
@@ -2364,7 +2404,7 @@ export class PgStore implements IStore {
    *  the provider-level mark lands only when the whole roster is spent — a
    *  dead seat must not read as a dead provider. */
   private async observeProviderOutcome(jobId: string, agentId: string | null | undefined, status: string, result: string | null, nodeId?: string) {
-    const job = ((await this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command,attempt_id,finished_at FROM jobs WHERE id=?", [jobId])) as any[])[0];
+    const job = ((await this.nodeQuery("SELECT agent_spec,node_spec,type,task_id,agent_id,target_node_id,host,target_agent_id,command,attempt_id,finished_at,started_at FROM jobs WHERE id=?", [jobId])) as any[])[0];
     let spec: any = null;
     try { spec = JSON.parse(job?.agent_spec || job?.node_spec || "null"); } catch { /* non-JSON spec */ }
     const provider = spec?.harness ?? spec?.payload?.harness ?? agentId?.split("@")[0];
@@ -2420,6 +2460,35 @@ export class PgStore implements IStore {
         if (next && await this.quotaFailover(jobId, job, spec, withDead, deadSeat, next)) return;
       }
       await this.markQuotaExhausted(provider, resetsAt, jobId, kind);
+      return;
+    }
+    if (kind === "other") {
+      if (!nodeId || /UW-RESULT/.test(result ?? "")) return;
+      const runtime = (job?.started_at && job?.finished_at)
+        ? (Date.parse(String(job.finished_at)) - Date.parse(String(job.started_at))) / 1000
+        : null;
+      if (typeof runtime !== "number" || runtime >= 60) return;
+      const prior = ((await this.nodeQuery("SELECT other_strikes, last_error FROM harness_health WHERE node_id=? AND harness=?", [nodeId, provider])) as { other_strikes: number; last_error: string }[])[0];
+      const otherStrikes = (prior?.other_strikes ?? 0) + 1;
+      const lastError = (result ?? "").split("\n").map(l => l.trim()).filter(Boolean).pop()?.slice(0, 200) ?? "";
+      const errorMatches = lastError === prior?.last_error;
+      if (otherStrikes >= 3 && errorMatches) {
+        const retryAt = new Date(Date.now() + 15 * 60_000).toISOString();
+        await this.nodeQuery(
+          `INSERT INTO harness_health(node_id,harness,state,other_strikes,retry_at,last_error,source_job_id,updated_at) VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(node_id,harness) DO UPDATE SET state='broken', other_strikes=excluded.other_strikes, retry_at=excluded.retry_at,
+             last_error=excluded.last_error, source_job_id=excluded.source_job_id, updated_at=excluded.updated_at`,
+          [nodeId, provider, "broken", otherStrikes, retryAt, lastError, jobId, new Date().toISOString()],
+        );
+        await this.log("harness", provider, "broken", "health-monitor", { node_id: nodeId, strikes: otherStrikes, retry_at: retryAt, kind, job_id: jobId });
+        telemetry().event("dispatch.seat_quarantined", { node_id: nodeId, harness: provider, strikes: otherStrikes });
+        return;
+      }
+      await this.nodeQuery(
+        `INSERT INTO harness_health(node_id,harness,state,other_strikes,last_error,source_job_id,updated_at) VALUES (?,?,'healthy',?,?,?,?)
+         ON CONFLICT(node_id,harness) DO UPDATE SET other_strikes=excluded.other_strikes, last_error=excluded.last_error, source_job_id=excluded.source_job_id, updated_at=excluded.updated_at`,
+        [nodeId, provider, otherStrikes, lastError, jobId, new Date().toISOString()],
+      );
       return;
     }
     if (kind !== "auth" && kind !== "config") return;
@@ -2588,6 +2657,7 @@ export class PgStore implements IStore {
           max: policy.max_tasks_per_agent,
           requireDifferentHarness: policy.review.require_different_harness,
           preferStronger: policy.review.prefer_stronger,
+          requireTierFloor: policy.review.require_tier_floor,
           designReview: meta.review_kind === "design",
         })
         : chooseReassignAgent({
