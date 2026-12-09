@@ -207,7 +207,8 @@ export async function runNode(opts: {
               const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
               const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
-              if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
+              if (result.status === 401) { sessionAbort.abort(); return; }
+ if (result.status === 409) { /* stale session — re-authenticate gracefully, do not abort whole node session */ }
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
           }
@@ -238,7 +239,8 @@ export async function runNode(opts: {
             const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
             result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
           }
-          if ([401, 409].includes(result.status)) sessionAbort.abort();
+          if (result.status === 401) sessionAbort.abort();
+ if (result.status === 409) { /* stale inventory version — re-attest, do not abort whole node session */ }
           // Surface silent attestation failures — a schema/policy rejection
           // otherwise retries invisibly forever while heartbeats keep the
           // node looking healthy (the 19h stale-capability incident).
@@ -296,7 +298,8 @@ export async function runNode(opts: {
             let held = false;
             try {
               job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
-              if ([401, 409].includes(job.status)) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
+              if (job.status === 401) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
+ if (job.status === 409) { tel.event("node.poll", { slot, outcome: "stale", job_id: job.id }); continue; }
               if (job.empty || job.status === 204 || !job.id) {
                 tel.event("node.poll", { slot, outcome: "empty", ...(job.match ?? {}) });
                 continue;
