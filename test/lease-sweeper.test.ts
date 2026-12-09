@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -310,6 +310,10 @@ it("stdio server sweeps periodically and clears its timer on close", async () =>
 it("HTTP server sweeps on startup without requiring an MCP request", async () => {
   vi.stubEnv("DATABASE_URL", "");
   const dir = mkdtempSync(join(tmpdir(), "uw-sweep-http-"));
+  // gh-283: serveHttp refuses a missing UNDERWRIGHT_POLICY — give it a
+  // default-equivalent policy file instead.
+  writeFileSync(join(dir, "policy.json"), JSON.stringify({ dod: {}, enforcement: "observe" }));
+  vi.stubEnv("UNDERWRIGHT_POLICY", join(dir, "policy.json"));
   const store = new SqliteStore(join(dir, "store.db"));
   const task = store.createTask({ title: "abandoned before startup" });
   store.claimTask(task.id, "holder", -1);

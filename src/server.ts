@@ -1,4 +1,5 @@
 import { BUILD_INFO } from "./build-info.js";
+import { assertPolicyConfigured, policyStatus } from "./policy.js";
 import { createWorkerServer } from './node-worker.js';
 import { handleNodeHttp } from "./node-http.js";
 import { nodePolicySchema, nodeSpecSchema } from "./node-protocol.js";
@@ -12,6 +13,7 @@ import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
 import { intakeDigest } from "./intake.js";
 import { startLeaseSweeper, startOutboxDelivery } from "./sweeper.js";
+import { startHelperHarvest } from "./helper-harvest.js";
 import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
@@ -265,13 +267,43 @@ Rules of engagement:
     depth: z.number().int().min(1).max(10).optional(),
   }, async ({ name, depth }) => text(codeStore().blastRadius(name, depth)));
 
-  server.tool("register_helper", "Publish a reusable helper (utility, pattern, config, fixture) so other agents reuse it instead of duplicating.", {
+  server.tool("register_helper", "Publish a reusable helper (utility, pattern, config, fixture) so other agents reuse it instead of duplicating. Include `content` (the source) so get_helper can serve it; identical content already in the library is rejected (content-hash dedupe) and returns duplicate_of.", {
     agent_id: z.string(),
     path: z.string(),
     symbol: z.string().optional(),
     kind: z.enum(["util", "pattern", "config", "fixture"]),
     summary: z.string(),
+    content: z.string().max(65536).optional().describe("helper source; stored and served by get_helper"),
+    usage: z.string().max(8000).optional().describe("how to call it: example invocation, args, caveats"),
+    language: z.string().max(32).optional(),
+    status: z.enum(["candidate", "curated"]).optional().describe("default candidate; curated means reviewed"),
   }, async (a) => text(await store.registerHelper(a)));
+
+  server.tool("get_helper", "Fetch a helper's source + metadata from the reuse library by id (or path + symbol). Returns status (candidate|curated) and a stable module specifier (underwright:helper/<id>). Deprecated helpers are refused unless include_deprecated.", {
+    id: z.string().optional(),
+    path: z.string().optional(),
+    symbol: z.string().optional(),
+    include_deprecated: z.boolean().optional(),
+  }, async (a) => text(await store.getHelper(a)));
+
+  server.tool("list_helpers", "List reuse-library helpers (metadata only, no source). Excludes deprecated unless status=deprecated.", {
+    status: z.enum(["candidate", "curated", "deprecated"]).optional(),
+    limit: z.number().int().min(1).max(500).optional(),
+  }, async (a) => text(await store.listHelpers(a)));
+
+  server.tool("curate_helper", "Move a helper through its lifecycle: candidate → curated (reviewed, safe to reuse) → deprecated (never served as fresh).", {
+    id: z.string(),
+    status: z.enum(["candidate", "curated", "deprecated"]),
+    agent_id: z.string(),
+    reason: z.string().max(2000).optional(),
+  }, async (a) => text(await store.curateHelper(a)));
+
+  server.tool("harvest_helpers", "Propose candidate helpers from a job's changed files (scripts/**, utils/**, helpers/**, validators). Duplicates by content hash are reported, not re-registered.", {
+    agent_id: z.string(),
+    job_id: z.string().optional(),
+    task_id: z.string().optional(),
+    files: z.array(z.object({ path: z.string(), content: z.string().max(65536) })).max(100),
+  }, async (a) => text(await store.harvestHelpers(a)));
 
   server.tool("report_evidence", "Attach proof of work to a task: a test run, CI check, review, or coverage result, citing which acceptance criteria it proves. Coverage output is parsed into structured lines/statements/branches/functions percentages.", {
     task_id: z.string(),
@@ -423,7 +455,14 @@ export async function handleObservationsHttp(store: IStore, req: IncomingMessage
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
 export async function serveHttp(dbPath: string, host: string, port: number, token?: string, deps: ServeDeps = {}) {
+  // gh-283: refuse to start on an explicitly configured but missing policy —
+  // DEFAULT_POLICY disables dispatch and the outage looks like idle polls.
+  const policy = assertPolicyConfigured();
   const store = await openStore(dbPath);
+  if (!policy.loaded) {
+    console.error(`[underwright] WARNING: control plane starting without a policy file — ${policy.warning}`);
+    await store.log("policy", policy.path, "policy_missing", "server", policy);
+  }
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
@@ -440,7 +479,9 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // control plane (like starvation, not per-agent stdio servers).
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
   const stopMetewright = startMetewrightAdapter();
-  const stopAll = async () => { await stopMetewright(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  // gh-558: harvest helper candidates from completed jobs, no human prompt.
+  const stopHarvest = startHelperHarvest(store);
+  const stopAll = async () => { await stopHarvest(); await stopMetewright(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();
@@ -510,7 +551,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       return;
     }
     if (req.url === "/health") {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO, policy: policyStatus() }));
       return;
     }
     // Interactive dashboard: reads and form-posted mutations share the

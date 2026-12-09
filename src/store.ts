@@ -1,13 +1,14 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
+import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { buildFailureObservation, seatGate } from "./metewright-adapter.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -887,6 +888,8 @@ export class SqliteStore implements IStore {
         case 'report_evidence': return s.reportEvidence(foldHeadSha({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any) as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
         case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined);
+        case 'get_helper': return s.getHelper({ id: args.id as string | undefined, path: args.path as string | undefined, symbol: args.symbol as string | undefined });
+        case 'register_helper': return s.registerHelper({ path: String(args.path ?? ''), symbol: args.symbol as string | undefined, kind: String(args.kind ?? 'util'), summary: String(args.summary ?? ''), content: args.content as string | undefined, usage: args.usage as string | undefined, agent_id: w.agent_id, status: 'candidate', source_job_id: w.job_id, source_task_id: w.task_id });
         case 'send_message': return s.sendMessage("human", w.agent_id, String(args.body ?? ""), w.task_id);
         default: return nodeError('worker tool denied', 403);
       }
@@ -1043,7 +1046,7 @@ export class SqliteStore implements IStore {
         const meta = this.dispatchToNode(s, principal.node_id, node, now);
         if (meta.formed) queued = (s.nodeQuery(queuedSql, [principal.node_id]))[0];
         if (!queued) {
-          telemetry().event("node.poll", { node_id: principal.node_id, outcome: "empty", ...matchAttrs(meta) });
+          telemetry().event("node.poll", { node_id: principal.node_id, outcome: pollOutcome(meta), ...matchAttrs(meta) });
           return { empty: true, status_code: 204, match: meta };
         }
       }
@@ -1082,7 +1085,7 @@ export class SqliteStore implements IStore {
     const span = telemetry().span("dispatch.match", { node_id: nodeId, node: node.name ?? nodeId });
     const meta: DispatchMeta & { formed: boolean } = { formed: false, eligible: 0, considered: 0, skipped: {} };
     const dispatch = getDispatchPolicy();
-    if (!dispatch.enabled) { span.end(); return meta; }
+    if (!dispatch.enabled) { meta.disabled = true; span.end(); return meta; }
     const routing = getModelRouting();
     // Agent ids this node can execute as: harness@node for every attested
     // ready harness. Tasks claimed to one of these stay dispatchable to this
@@ -1454,6 +1457,7 @@ export class SqliteStore implements IStore {
     this.db.exec(OUTBOX_SCHEMA_SQLITE);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
+    this.db.exec(HELPERS_INDEXES);
   }
 
   /** Schema versioning via PRAGMA user_version. */
@@ -1617,6 +1621,12 @@ export class SqliteStore implements IStore {
         ["remaining", "REAL"], ["facts", "TEXT"], ["doc", "TEXT"], ["observation_id", "TEXT"],
       ]);
       addCols("seat_states", [["facts", "TEXT"], ["doc", "TEXT"], ["observation_id", "TEXT"]]);
+      // v14 (gh-558): reuse library — helper source, content hash, lifecycle.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('helpers')").all().map((r: any) => r.name)
+      );
+      for (const [name, ddl] of HELPER_LIBRARY_COLUMNS)
+        if (!cols.has(name)) this.db.exec(`ALTER TABLE helpers ADD COLUMN ${name} ${ddl};`);
       this.db.exec("PRAGMA user_version = 14;");
     }
   }
@@ -2588,17 +2598,113 @@ export class SqliteStore implements IStore {
     return rows.map((r) => (r.kind === "coverage" ? { ...r, coverage: parseCoverage(r.output ?? "") } : r));
   }
 
-  registerHelper(args: { agent_id: string; path: string; symbol?: string; kind: string; summary: string }) {
-    const id = `hlp-${randomUUID().slice(0, 8)}`;
-    this.db
-      .prepare(
-        `INSERT INTO helpers (id, agent_id, path, symbol, kind, summary) VALUES (?,?,?,?,?,?)
-         ON CONFLICT(path, symbol) DO UPDATE SET summary=excluded.summary, agent_id=excluded.agent_id`
-      )
-      .run(id, args.agent_id, args.path, args.symbol ?? "", args.kind, args.summary);
-    this.index("helper", id, `${args.symbol || args.path}`, args.summary);
-    this.log("helper", id, "registered", args.agent_id, args);
-    return { id };
+  /** gh-558: register (or update) a helper. Content-hash dedupe: the same
+   *  body can never be registered again as a new helper, and a deprecated
+   *  helper cannot be resurrected by re-registering it. */
+  registerHelper(args: RegisterHelperArgs, opts: { harvest?: boolean } = {}): any {
+    const bad = checkRegisterHelper(args);
+    if (bad) return { error: bad };
+    const symbol = args.symbol ?? "";
+    const content = args.content ?? "";
+    const hash = content ? helperContentHash(content) : "";
+    const language = args.language ?? (content ? helperLanguage(args.path) : "");
+    return this.db.transaction(() => {
+      if (hash) {
+        const dup = this.db.prepare("SELECT id, status FROM helpers WHERE content_hash=?").get(hash) as any;
+        if (dup) {
+          this.log("helper", dup.id, "duplicate_rejected", args.agent_id, { path: args.path, symbol, content_hash: hash, source_job_id: args.source_job_id ?? null });
+          return { error: `duplicate content: already registered as ${dup.id} (${dup.status})`, duplicate_of: dup.id, status: dup.status, content_hash: hash };
+        }
+      }
+      const now = new Date().toISOString();
+      const prior = this.db.prepare("SELECT * FROM helpers WHERE path=? AND symbol=?").get(args.path, symbol) as any;
+      if (prior) {
+        if (prior.status === "deprecated")
+          return { error: `helper ${prior.id} at ${args.path}${symbol ? `#${symbol}` : ""} is deprecated; curate_helper it back before updating`, id: prior.id, status: prior.status };
+        if (opts.harvest && prior.status !== "candidate")
+          return { error: `path held by ${prior.status} helper ${prior.id}`, id: prior.id, status: prior.status, held: true };
+        const changed = !!hash && hash !== prior.content_hash;
+        const status = args.status ?? (changed ? "candidate" : prior.status || "candidate");
+        this.db.prepare(`UPDATE helpers SET agent_id=?, kind=?, summary=?, content=?, content_hash=?, status=?, usage=?, language=?,
+            source_job_id=COALESCE(?, source_job_id), source_task_id=COALESCE(?, source_task_id), updated_at=? WHERE id=?`)
+          .run(args.agent_id, args.kind, args.summary, hash ? content : prior.content, hash || prior.content_hash, status,
+            args.usage ?? prior.usage ?? "", language || prior.language || "", args.source_job_id ?? null, args.source_task_id ?? null, now, prior.id);
+        this.reindexHelper(prior.id);
+        this.log("helper", prior.id, "updated", args.agent_id, { path: args.path, symbol, status, content_hash: hash || prior.content_hash, content_changed: changed });
+        return { id: prior.id, status, content_hash: (hash || prior.content_hash) || null, updated: true, module: helperModuleSpecifier(prior.id) };
+      }
+      const id = `hlp-${randomUUID().slice(0, 8)}`;
+      const status = args.status ?? "candidate";
+      this.db.prepare(`INSERT INTO helpers (id, agent_id, path, symbol, kind, summary, content, content_hash, status, usage, language, source_job_id, source_task_id, updated_at)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(id, args.agent_id, args.path, symbol, args.kind, args.summary, content, hash, status, args.usage ?? "", language,
+          args.source_job_id ?? null, args.source_task_id ?? null, now);
+      this.reindexHelper(id);
+      this.log("helper", id, "registered", args.agent_id, { path: args.path, symbol, kind: args.kind, status, content_hash: hash || null, source_job_id: args.source_job_id ?? null });
+      return { id, status, content_hash: hash || null, module: helperModuleSpecifier(id) };
+    })();
+  }
+
+  /** Search index mirrors the helper row; deprecated helpers are dropped so
+   *  search_context never serves them as fresh. */
+  private reindexHelper(id: string) {
+    this.db.prepare("DELETE FROM search_idx WHERE entity_type='helper' AND entity_id=?").run(id);
+    const r = this.db.prepare("SELECT * FROM helpers WHERE id=?").get(id) as any;
+    if (!r || r.status === "deprecated") return;
+    this.index("helper", id, r.symbol || r.path, [r.summary, r.path, r.usage, r.content].filter(Boolean).join("\n"));
+  }
+
+  getHelper(a: GetHelperArgs): any {
+    const r = (a.id
+      ? this.db.prepare("SELECT * FROM helpers WHERE id=?").get(a.id)
+      : a.path ? this.db.prepare("SELECT * FROM helpers WHERE path=? AND symbol=?").get(a.path, a.symbol ?? "") : undefined) as any;
+    if (!r) return { error: a.id || a.path ? "helper not found" : "id or path required" };
+    if (r.status === "deprecated" && !a.include_deprecated)
+      return { error: `helper ${r.id} is deprecated`, id: r.id, status: "deprecated" };
+    return projectHelper(r);
+  }
+
+  listHelpers(a: { status?: string; limit?: number } = {}): any[] {
+    const limit = Math.max(1, Math.min(a.limit ?? 100, 500));
+    const rows = (a.status
+      ? this.db.prepare("SELECT * FROM helpers WHERE status=? ORDER BY created_at DESC LIMIT ?").all(a.status, limit)
+      : this.db.prepare("SELECT * FROM helpers WHERE status<>'deprecated' ORDER BY created_at DESC LIMIT ?").all(limit)) as any[];
+    return rows.map((r) => projectHelper(r, false));
+  }
+
+  curateHelper(a: CurateHelperArgs): any {
+    if (!isHelperStatus(a.status)) return { error: `status must be one of ${HELPER_STATUSES.join(", ")}` };
+    return this.db.transaction(() => {
+      const r = this.db.prepare("SELECT id, status FROM helpers WHERE id=?").get(a.id) as any;
+      if (!r) return { error: "helper not found" };
+      if (r.status === a.status) return { id: r.id, status: r.status, unchanged: true };
+      this.db.prepare("UPDATE helpers SET status=?, updated_at=? WHERE id=?").run(a.status, new Date().toISOString(), a.id);
+      this.reindexHelper(a.id);
+      this.log("helper", a.id, `status_${a.status}`, a.agent_id, { from: r.status, to: a.status, reason: a.reason ?? "" });
+      return { id: a.id, status: a.status, from: r.status };
+    })();
+  }
+
+  /** Propose candidate helpers from a job's changed files (gh-558 harvest). */
+  harvestHelpers(a: HarvestHelpersArgs): any {
+    const { candidates, skipped } = buildHelperCandidates(a.files ?? []);
+    const proposed: any[] = []; const duplicates: any[] = [];
+    for (const c of candidates) {
+      const r = this.registerHelper({ ...c, agent_id: a.agent_id, status: "candidate", source_job_id: a.job_id, source_task_id: a.task_id }, { harvest: true });
+      if (r.duplicate_of) duplicates.push({ path: c.path, duplicate_of: r.duplicate_of, status: r.status });
+      else if (r.error) skipped.push({ path: c.path, reason: r.error });
+      else proposed.push({ id: r.id, path: c.path, symbol: c.symbol, updated: !!r.updated });
+    }
+    if (proposed.length)
+      this.log("helper", a.job_id ?? "harvest", "harvested", a.agent_id, { job_id: a.job_id ?? null, task_id: a.task_id ?? null, proposed: proposed.map((p) => p.id), duplicates: duplicates.length });
+    return { job_id: a.job_id ?? null, proposed, duplicates, skipped };
+  }
+
+  /** Done agent/node jobs finished at or after sinceIso — harvest sweep input. */
+  recentFinishedJobs(sinceIso: string, limit = 50): any[] {
+    return this.db.prepare(`SELECT id, task_id, agent_id, type, result, finished_at FROM jobs
+      WHERE status='done' AND type IN ('agent','node') AND finished_at IS NOT NULL AND datetime(finished_at) >= datetime(?)
+      ORDER BY datetime(finished_at) LIMIT ?`).all(sinceIso, Math.max(1, Math.min(limit, 500))) as any[];
   }
 
   /** Pre-flight: what already exists? Search helpers + artifacts + indexed code symbols. */
@@ -2614,6 +2720,14 @@ export class SqliteStore implements IStore {
         )
         .all(query) as any[];
       if (ftsKinds?.length) rows = rows.filter((r) => ftsKinds.includes(r.entity_type));
+      // gh-558: helpers carry lifecycle; deprecated ones never surface.
+      const st = this.db.prepare("SELECT status FROM helpers WHERE id=?");
+      rows = rows.flatMap((r) => {
+        if (r.entity_type !== "helper") return [r];
+        const h = st.get(r.entity_id) as any;
+        if (h?.status === "deprecated") return [];
+        return [h ? { ...r, status: h.status, module: helperModuleSpecifier(r.entity_id) } : r];
+      });
     }
     if (wantsSymbols) {
       for (const s of this.searchSymbols(query, undefined, 10)) {
