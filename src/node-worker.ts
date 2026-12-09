@@ -15,7 +15,7 @@ export function createWorkerServer(store: IStore, token: string, workerScope: Wo
   };
   for (const name of ['board', 'get_task', 'get_evidence', 'list_artifacts', 'claim_task', 'renew_lease', 'release_task', 'complete_task']) register(name, scope);
   register('post_artifact', { ...scope, kind: z.enum(['spec', 'design', 'handoff', 'note', 'review', 'blocked']), title: z.string().max(512).optional(), content: z.string().max(64000) });
-  register('report_evidence', { ...scope, kind: z.enum(['test_run', 'ci_check', 'review', 'coverage', 'deploy', 'contract_test', 'security_scan', 'smoke_test', 'mutation']), command: z.string().max(8192).optional(), exit_code: z.number().int().optional(), output: z.string().max(64000).optional(), ac_ids: z.array(z.string()).max(128).optional() });
+  register('report_evidence', { ...scope, kind: z.enum(['test_run', 'ci_check', 'review', 'coverage', 'deploy', 'contract_test', 'security_scan', 'smoke_test', 'mutation']), command: z.string().max(8192).optional(), exit_code: z.number().int().optional(), output: z.string().max(64000).optional(), ac_ids: z.array(z.string()).max(128).optional(), head_sha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional() });
   // gh-154: groom/triage tasks read board-wide and set DoR fields on their
   // subject tasks (the tasks they block). Every call re-checks scope in the store.
   if (workerScope === 'groom') {

@@ -242,6 +242,8 @@ describe("evidence-comment: postEvidenceComment", () => {
   });
 });
 
+const HEAD = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+
 describe("automerge: PR green + independent review -> merge to main", () => {
   const greenRollup = {
     statusCheckRollup: [
@@ -331,7 +333,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
         task_id: task.id,
         agent_id: "agent-reviewer",
         kind: "review",
-        output: "LGTM",
+        output: `head_sha: ${HEAD}\nLGTM`,
         exit_code: 0,
       });
 
@@ -347,6 +349,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
             state: "OPEN",
             labels: [],
             headRefName: "feat/am-pass",
+            headRefOid: HEAD,
           }];
         }
         if (cmd.includes("pr view 71")) return greenRollup;
@@ -451,7 +454,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
         task_id: task.id,
         agent_id: "agent-reviewer",
         kind: "review",
-        output: "Approved",
+        output: `Approved — commit ${HEAD.slice(0, 7)}`,
         exit_code: 0,
       });
 
@@ -467,6 +470,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
             state: "OPEN",
             labels: [],
             headRefName: "feat/am-conflict",
+            headRefOid: HEAD,
           }];
         }
         if (cmd.includes("pr view 73")) return greenRollup;
