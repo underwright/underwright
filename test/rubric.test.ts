@@ -91,7 +91,7 @@ describe("repo rubrics (gh-155)", () => {
       }) as any;
       store.claimTask(t.id, "claude@laptop");
       store.reportEvidence({ task_id: t.id, agent_id: "claude@laptop", kind: "test_run",
-        command: "uv run pytest tests/", output: "ok", exit_code: 0, ac_ids: ["ac1"] });
+        command: "uv run pytest tests/", output: "ok https://github.com/o/r/pull/1", exit_code: 0, ac_ids: ["ac1"] });
       store.reportEvidence({ task_id: t.id, agent_id: "claude@laptop", kind: "smoke_test", output: "ok", exit_code: 0 });
       return t;
     }

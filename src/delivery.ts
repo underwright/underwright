@@ -34,3 +34,53 @@ export function sweeperCompletionGate(task: { id: string; ac_ids: unknown; ledge
   }
   return null;
 }
+
+/** gh-167: `done` closes the GitHub issue, so it must mean *delivered* — an
+ *  unpushed commit is undelivered work. For code tasks synced from a GitHub
+ *  issue, completion evidence must show the work left the node: a PR URL or
+ *  real `git push` output. A node without push credentials therefore fails
+ *  the gate and must post a `blocked` artifact instead of closing the issue.
+ *
+ *  Policy `delivery: { enabled?: boolean, types?: string[] }` tunes it;
+ *  defaults: enabled, code types + untyped tasks. Independent of DoD
+ *  `enforcement` — warn mode must not let an issue close on stranded work. */
+export interface DeliveryRule { enabled?: boolean; types?: string[] }
+
+export const DEFAULT_DELIVERY_TYPES = ["feature", "bug", "tdd", "docs"];
+
+const ISSUE_REF = /^https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/\d+/i;
+const DELIVERY_PROOF: RegExp[] = [
+  // PR URL (also matches `pr=https://github.com/o/r/pull/12`; `pr=none` does not).
+  /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/i,
+  // git push output: new branch or fast-forward/forced update to a ref.
+  /\*?\s*\[new branch\]\s+\S+\s+->\s+\S+/,
+  /\b[0-9a-f]{7,40}\.\.\.?[0-9a-f]{7,40}\s+\S+\s+->\s+\S+/,
+];
+
+/** True when any evidence row's command/output proves delivery. */
+export function hasDeliveryProof(evidence: Array<{ command?: unknown; output?: unknown }>): boolean {
+  return evidence.some((e) => {
+    const text = `${String(e.command ?? "")}\n${String(e.output ?? "")}`;
+    return DELIVERY_PROOF.some((re) => re.test(text));
+  });
+}
+
+/** Does this task owe delivery proof before `done`? */
+export function requiresDelivery(task: { type?: string | null; spec_ref?: string | null }, rule: DeliveryRule = {}): boolean {
+  if (rule.enabled === false) return false;
+  if (!ISSUE_REF.test(String(task.spec_ref ?? ""))) return false;
+  if (!task.type) return true;
+  return (rule.types ?? DEFAULT_DELIVERY_TYPES).includes(task.type);
+}
+
+/** Error for completeTask when delivery is owed but unproven, else null. */
+export function deliveryGap(
+  task: { id: string; type?: string | null; spec_ref?: string | null },
+  evidence: Array<{ command?: unknown; output?: unknown }>,
+  rule: DeliveryRule = {},
+): string | null {
+  if (!requiresDelivery(task, rule) || hasDeliveryProof(evidence)) return null;
+  return `undelivered: task ${task.id} closes ${task.spec_ref} but no evidence shows the work left this node. ` +
+    `Push the branch and report_evidence with the PR URL (or the \`git push\` output). ` +
+    `If this node cannot push, post_artifact kind=blocked and release_task instead — an unpushed commit is undelivered work.`;
+}

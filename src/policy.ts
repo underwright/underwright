@@ -484,6 +484,8 @@ export interface WatchRule {
 
 export interface Policy {
   dod: Record<string, DodRule>;
+  /** gh-167: delivery gate for issue-backed code tasks — see delivery.ts. */
+  delivery?: { enabled?: boolean; types?: string[] };
   enforcement: "observe" | "warn" | "block";
   templates?: TaskTemplate[];
   automerge?: boolean | string[] | Record<string, boolean | AutoMergeRule>;

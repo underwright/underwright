@@ -27,7 +27,7 @@ for (const backend of ["sqlite", "postgres"]) {
     });
 
     async function finish(id: string) {
-      await store.reportEvidence({ task_id: id, agent_id: "a", kind: "test_run", exit_code: 0, ac_ids: ["ac"] });
+      await store.reportEvidence({ task_id: id, agent_id: "a", kind: "test_run", exit_code: 0, ac_ids: ["ac"], output: "https://github.com/o/r/pull/1" });
       expect(await store.completeTask(id, "a")).toHaveProperty("completed", id);
     }
 

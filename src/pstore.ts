@@ -20,7 +20,7 @@ import { currentPgOperation, lockTablesSql, pgOperationLabel, retryTransient } f
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
-import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
+import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate, deliveryGap } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
 import { dependencyRefCandidates } from "./dep-refs.js";
@@ -2588,6 +2588,12 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     });
     if (dod.blocked) {
       return { error: `definition of done not met (${task.type}): ${dod.missing.join("; ")}` };
+    }
+    // gh-167: done closes the issue — require proof the work was pushed.
+    const undelivered = deliveryGap(task, rows, policy.delivery);
+    if (undelivered) {
+      await this.log("task", taskId, "completion_refused", agentId, { reason: "undelivered" });
+      return { error: undelivered };
     }
 
     await this.sql`UPDATE tasks SET status='done', updated_at=now() WHERE id=${taskId}`;
