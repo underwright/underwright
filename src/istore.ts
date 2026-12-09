@@ -154,10 +154,10 @@ export interface IStore {
   listTaskIds(status: TaskStatus): Awaitable<string[]>;
   /** gh-286: move evidence-less in_review tasks to 'blocked'. */
   reconcileInReview(actor?: string): Awaitable<{ reconciled: string[] }>;
-  claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object): Awaitable<any>;
+  claimTask(taskId: string | undefined, agentId: string | undefined, ttlSeconds?: number, scope?: object): Awaitable<any>;
   updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string): Awaitable<any>;
-  releaseTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
-  renewLease(taskId: string, agentId: string, ttlSeconds?: number): Awaitable<any>;
+  releaseTask(taskId: string | undefined, agentId: string | undefined, scoped?: boolean): Awaitable<any>;
+  renewLease(taskId: string | undefined, agentId: string | undefined, ttlSeconds?: number): Awaitable<any>;
   sweepExpiredClaims(): Awaitable<{ reclaimed: string[] }>;
   /** Reassign dispatcher "your next task" mail whose task is still unclaimed. */
   sweepIdleDispatches(): Awaitable<{ reassigned: string[]; logged: string[] }>;
@@ -166,7 +166,7 @@ export interface IStore {
   checkLocks(resources: string[]): Awaitable<any[]>;
   sendMessage(to: string, from: string, body: string, taskId?: string): Awaitable<any>;
   inbox(agentId: string, unreadOnly?: boolean): Awaitable<any[]>;
-  watchTask(agentId: string, taskId: string): Awaitable<any>;
+  watchTask(agentId: string | undefined, taskId: string | undefined): Awaitable<any>;
   notifyWatchers(taskId: string, body: string): Awaitable<void>;
   log(entityType: string, entityId: string, action: string, actor: string, data?: unknown): Awaitable<void>;
   /** gh-326 pull cursor over the durable outbox: events with id > after, ascending. */
@@ -187,11 +187,11 @@ export interface IStore {
   }): Awaitable<any>;
   listArtifacts(taskId: string): Awaitable<any[]>;
   reportEvidence(a: {
-    task_id: string; agent_id: string; kind: string; command?: string;
+    task_id: string | undefined; agent_id: string | undefined; kind: string; command?: string;
     exit_code?: number; output?: string; ac_ids?: string[];
   }): Awaitable<any>;
   getEvidence(taskId: string): Awaitable<any[]>;
-  completeTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
+  completeTask(taskId: string | undefined, agentId: string | undefined, scoped?: boolean): Awaitable<any>;
   registerHelper(a: { agent_id: string; path: string; symbol?: string; kind: string; summary: string }): Awaitable<any>;
   searchContext(query: string, kinds?: string[]): Awaitable<any[]>;
   submitJob(a: SubmitJobArgs): Awaitable<any>;

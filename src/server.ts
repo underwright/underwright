@@ -153,27 +153,27 @@ Rules of engagement:
   }, async ({ status }) => text(await store.listTasks(status)));
 
   server.tool("get_task", "Get a task with its claim state and full detail.", {
-    task_id: z.string(),
-  }, async ({ task_id }) => text(await store.getTask(task_id) ?? { error: "not found" }));
+    task_id: z.string().optional(),
+  }, async ({ task_id }) => text(await store.getTask(task_id ?? '') ?? { error: "not found" }));
 
   server.tool("task_usage", "Summed token/cost usage across a task's finished jobs (all attempts).", {
     task_id: z.string(),
   }, async ({ task_id }) => text(await store.taskUsage(task_id)));
 
   server.tool("claim_task", "Atomically claim a task with a lease. Fails if another agent holds an unexpired claim.", {
-    task_id: z.string(),
-    agent_id: z.string().describe("stable identity for this agent/session"),
+    task_id: z.string().optional(),
+    agent_id: z.string().optional(),
     ttl_seconds: z.number().int().optional().describe("lease duration, default 1800"),
     scope: z.object({ paths: z.array(z.string()).optional(), symbols: z.array(z.string()).optional() }).optional()
       .describe("subset of the task's ownership you're claiming"),
   }, async (a) => text(await store.claimTask(a.task_id, a.agent_id, a.ttl_seconds, a.scope)));
 
   server.tool("release_task", "Release your claim, returning the task to open.", {
-    task_id: z.string(), agent_id: z.string(),
+    task_id: z.string().optional(), agent_id: z.string().optional(),
   }, async ({ task_id, agent_id }) => text(await store.releaseTask(task_id, agent_id)));
 
   server.tool("renew_lease", "Extend your claim's lease.", {
-    task_id: z.string(), agent_id: z.string(), ttl_seconds: z.number().int().optional(),
+    task_id: z.string().optional(), agent_id: z.string().optional(), ttl_seconds: z.number().int().optional(),
   }, async (a) => text(await store.renewLease(a.task_id, a.agent_id, a.ttl_seconds)));
 
   server.tool("claim_resources", "Lock files/folders/entities so no other agent duplicates your intermediate work. Call check_locks first for batch conflict check.", {
@@ -201,7 +201,7 @@ Rules of engagement:
   }, async (a) => text(await store.inbox(a.agent_id, a.unread_only ?? true)));
 
   server.tool("watch_task", "Subscribe to a task — the control plane messages you when its status or jobs change. This is how agents de-register instead of polling.", {
-    agent_id: z.string(), task_id: z.string(),
+    agent_id: z.string().optional(), task_id: z.string().optional(),
   }, async (a) => text(await store.watchTask(a.agent_id, a.task_id)));
 
   server.tool("post_artifact", "Post a durable artifact (spec, design, handoff, note, review, blocked) — the only inter-agent communication channel. kind blocked records an escalation after self-recovery fails.", {
@@ -273,8 +273,8 @@ Rules of engagement:
   }, async (a) => text(await store.registerHelper(a)));
 
   server.tool("report_evidence", "Attach proof of work to a task: a test run, CI check, review, or coverage result, citing which acceptance criteria it proves. Coverage output is parsed into structured lines/statements/branches/functions percentages.", {
-    task_id: z.string(),
-    agent_id: z.string(),
+    task_id: z.string().optional(),
+    agent_id: z.string().optional(),
     kind: z.enum(["test_run", "ci_check", "review", "coverage", "deploy", "contract_test", "security_scan", "smoke_test", "mutation"]),
     command: z.string().optional(),
     exit_code: z.number().int().optional(),
@@ -283,7 +283,7 @@ Rules of engagement:
   }, async (a) => text(await store.reportEvidence(a)));
 
   server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence.", {
-    task_id: z.string(), agent_id: z.string(),
+    task_id: z.string().optional(), agent_id: z.string().optional(),
   }, async ({ task_id, agent_id }) => text(await store.completeTask(task_id, agent_id)));
 
   server.tool("submit_job", "Submit long-running work (test/build/deploy/review) to the job queue and continue other work. Don't poll in-context — check job_status later or let the runner callback.", {

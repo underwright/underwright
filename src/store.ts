@@ -1723,17 +1723,18 @@ export class SqliteStore implements IStore {
     return allTemplates(loadPolicy());
   }
 
-  getTask(id: string) {
-    const t = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as any;
+  getTask(id: string | undefined) {
+    const tid = id ?? '';
+    const t = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(tid) as any;
     if (!t) return null;
-    const claim = this.db.prepare("SELECT * FROM claims WHERE task_id = ?").get(id) ?? null;
+    const claim = this.db.prepare("SELECT * FROM claims WHERE task_id = ?").get(tid) ?? null;
     return {
-      ...t, ...this.dependencies(id, t.status, t.type),
+      ...t, ...this.dependencies(id ?? t.id, t.status, t.type),
       ac_ids: JSON.parse(t.ac_ids), ownership: JSON.parse(t.ownership), claim,
-      artifacts: this.listArtifacts(id),
-      ledger: this.listLedger(id),
-      reviews: this.reviewIds(id),
-      usage: this.taskUsage(id),
+      artifacts: this.listArtifacts(id ?? t.id),
+      ledger: this.listLedger(id ?? t.id),
+      reviews: this.reviewIds(id ?? t.id),
+      usage: this.taskUsage(id ?? t.id),
     };
   }
 
@@ -1902,7 +1903,9 @@ export class SqliteStore implements IStore {
   }
 
   /** Atomic claim with lease. Returns the claim or an error string. */
-  claimTask(taskId: string, agentId: string, ttlSeconds = 1800, scope: object = {}) {
+  claimTask(taskId: string | undefined, agentId: string | undefined, ttlSeconds = 1800, scope: object = {}) {
+    if (!taskId) return { error: "task_id is required" };
+    if (!agentId) return { error: "agent_id is required" };
     return this.db.transaction(() => this.claimTaskAtomic(taskId, agentId, ttlSeconds, scope)).immediate();
   }
 
@@ -2005,26 +2008,42 @@ export class SqliteStore implements IStore {
     return rows.reverse();
   }
 
-  watchTask(agentId: string, taskId: string) {
+  watchTask(agentId: string | undefined, taskId: string | undefined) {
+    if (!agentId || !taskId) return { error: "agent_id and task_id are required" };
     this.db.prepare("INSERT OR IGNORE INTO watches (agent_id, task_id) VALUES (?,?)").run(agentId, taskId);
     this.log("watch", taskId, "watching", agentId);
     return { watching: taskId };
   }
 
-  releaseTask(taskId: string, agentId: string, scoped = false) {
-    return this.db.transaction(() => {
+  releaseTask(taskId: string | undefined, agentId: string | undefined, scoped = false) {
+    if (!taskId) return { error: "task_id is required" };
+    if (!agentId) {
       const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId) as any;
       if (!claim) return { error: `task ${taskId} is not claimed` };
-      if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
-      this.db.prepare("DELETE FROM claims WHERE task_id = ?").run(taskId);
-      this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=?").run(taskId);
-      this.log("task", taskId, "released", agentId);
-      const dispatched = scoped ? undefined : this.dispatchNext(agentId, taskId, "release");
-      return { released: taskId, ...(dispatched ? { dispatched } : {}) };
+      agentId = claim.agent_id;
+    }
+    // After the checks, taskId and agentId are guaranteed to be strings
+    const taskId_ = taskId;
+    const agentId_ = agentId;
+    return this.db.transaction(() => {
+      const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId_) as any;
+      if (!claim) return { error: `task ${taskId_} is not claimed` };
+      if (claim.agent_id !== agentId_) return { error: `task ${taskId_} is claimed by ${claim.agent_id}` };
+      this.db.prepare("DELETE FROM claims WHERE task_id = ?").run(taskId_);
+      this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=?").run(taskId_);
+      this.log("task", taskId_, "released", agentId_ as string);
+      const dispatched = scoped ? undefined : this.dispatchNext(agentId_ as string, taskId_ as string, "release");
+      return { released: taskId_, ...(dispatched ? { dispatched } : {}) };
     }).immediate();
   }
 
-  renewLease(taskId: string, agentId: string, ttlSeconds = 1800) {
+  renewLease(taskId: string | undefined, agentId: string | undefined, ttlSeconds = 1800) {
+    if (!taskId) return { error: "task_id is required" };
+    if (!agentId) {
+      const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId) as any;
+      if (!claim) return { error: `task ${taskId} is not claimed` };
+      agentId = claim.agent_id;
+    }
     const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId) as any;
     if (!claim || claim.agent_id !== agentId) return { error: `task ${taskId} not claimed by ${agentId}` };
     const expires = new Date(Date.now() + ttlSeconds * 1000).toISOString();
@@ -2129,10 +2148,14 @@ export class SqliteStore implements IStore {
   }
 
   reportEvidence(args: {
-    task_id: string; agent_id: string; kind: string; command?: string;
+    task_id: string | undefined; agent_id: string | undefined; kind: string; command?: string;
     exit_code?: number; output?: string; ac_ids?: string[];
   }) {
-    return this.db.transaction(() => this.reportEvidenceAtomic(args)).immediate();
+    if (!args.task_id) return { error: "task_id is required" };
+    if (!args.agent_id) return { error: "agent_id is required" };
+    const taskId = args.task_id;
+    const agentId = args.agent_id;
+    return this.db.transaction(() => this.reportEvidenceAtomic({ task_id: taskId, agent_id: agentId, kind: args.kind, command: args.command, exit_code: args.exit_code, output: args.output, ac_ids: args.ac_ids })).immediate();
   }
 
   private reportEvidenceAtomic(args: {
@@ -2158,7 +2181,9 @@ export class SqliteStore implements IStore {
   }
 
   /** Close a task. Requires evidence for every declared acceptance criterion. */
-  completeTask(taskId: string, agentId: string, scoped = false) {
+  completeTask(taskId: string | undefined, agentId: string | undefined, scoped = false) {
+    if (!taskId) return { error: "task_id is required" };
+    if (!agentId) return { error: "agent_id is required" };
     const res = this.db.transaction(() => this.completeTaskAtomic(taskId, agentId, scoped)).immediate() as any;
     if (res && res._notify) {
       const { _notify, ...publicRes } = res;
