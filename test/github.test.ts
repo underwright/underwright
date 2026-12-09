@@ -523,7 +523,7 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
       { __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS" },
     ],
   };
-  const openPr = (n: number, marker: string, labels: string[] = [], head = "abc123") => ({
+  const openPr = (n: number, marker: string, labels: string[] = [], head = "abc1234") => ({
     number: n,
     title: `PR ${n}`,
     body: `uw:${marker}`,
@@ -543,7 +543,7 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
     const t = store.createTask({ id, title: "done work" });
     store.claimTask(t.id, "agent-author");
     store.reportEvidence({ task_id: t.id, agent_id: "agent-author", kind: "test_run", command: "npm test", exit_code: 0 });
-    store.reportEvidence({ task_id: t.id, agent_id: "agent-reviewer", kind: "review", output: "PASS", exit_code: 0 });
+    store.reportEvidence({ task_id: t.id, agent_id: "agent-reviewer", kind: "review", output: "head_sha: abc1234\nPASS", exit_code: 0 });
     return t;
   }
   function fakeRunner(prs: any[]) {
@@ -591,7 +591,7 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
         expect((await syncPRs(store, "org/repo", "pr-sync", { runner: sameHead.runner })).awaiting_acceptance).toEqual([]);
         expect(merges([...again.cmds, ...sameHead.cmds])).toHaveLength(0);
         // A new head re-stages (fresh notification for the new commit), still no merge.
-        const newHead = fakeRunner([openPr(90, "task-aa", [], "def456")]);
+        const newHead = fakeRunner([openPr(90, "task-aa", [], "def4567")]);
         expect((await syncPRs(store, "org/repo", "pr-sync", { runner: newHead.runner })).awaiting_acceptance).toHaveLength(1);
         expect(merges(newHead.cmds)).toHaveLength(0);
       } finally {
