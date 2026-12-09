@@ -8,7 +8,7 @@ import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLa
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { buildFailureObservation, seatGate } from "./metewright-adapter.js";
-import { type DispatchMeta, BLOCKER_RESOLVED_TITLE_PREFIX, repoFromSpecRef, matchAttrs, rankDispatchCandidates, formatBlockerResolvedArtifact, formatEvidenceNotification, type DispatchTask, pickResetDeferral, deniedLocalWorkspaces, nodeInventoryBillingClass, matchTaskToNode, DISPATCH_CANDIDATE_WINDOW, DISPATCH_CANDIDATE_POOL, mergeObservedQuota, type SkipReason, pollOutcome, buildLaunchSpec, type DependencyEdge } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";

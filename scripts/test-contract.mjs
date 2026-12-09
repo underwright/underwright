@@ -23,35 +23,47 @@ async function matrix(token) {
   let exited;
   let logs = '';
   try {
-    // Reserve a scratch port, then release it immediately before booting the CLI.
-    const reservation = createServer();
-    reservation.listen(0, '127.0.0.1');
-    await once(reservation, 'listening');
-    const port = reservation.address().port;
-    await new Promise((resolve, reject) => reservation.close(e => e ? reject(e) : resolve()));
-    const base = `http://127.0.0.1:${port}`;
     writeFileSync(join(dir, 'gh'), '#!/bin/sh\nif echo " $* " | grep -q -- " --json "; then echo "[]"; fi\n');
     chmodSync(join(dir, 'gh'), 0o755);
     writeFileSync(join(dir, 'no-policy.json'), '{"dod":{}}\n');
-    child = spawn(process.execPath, ['dist/cli.js', 'serve', '--http', `127.0.0.1:${port}`], {
-      cwd: root,
-      env: { ...process.env, DATABASE_URL: '', UNDERWRIGHT_DB: join(dir, 'scratch.db'),
-        UNDERWRIGHT_POLICY: join(dir, 'no-policy.json'), UNDERWRIGHT_TOKEN: token ?? '',
-        PATH: `${dir}:${process.env.PATH}` },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    exited = new Promise(resolve => {
-      child.once('exit', (code, signal) => resolve({ code, signal }));
-      child.once('error', error => resolve({ error }));
-    });
-    child.stdout.on('data', chunk => { logs += chunk; });
-    child.stderr.on('data', chunk => { logs += chunk; });
-    const deadline = Date.now() + 120_000;
-    while (!logs.includes('MCP over HTTP at')) {
+    // Reserve a scratch port, then release it immediately before booting the
+    // CLI. The gap between close() and the child binding races other work on
+    // the runner — retry a few times when the child dies on EADDRINUSE.
+    let base;
+    for (let attempt = 1; ; attempt++) {
+      const reservation = createServer();
+      reservation.listen(0, '127.0.0.1');
+      await once(reservation, 'listening');
+      const port = reservation.address().port;
+      await new Promise((resolve, reject) => reservation.close(e => e ? reject(e) : resolve()));
+      base = `http://127.0.0.1:${port}`;
+      logs = '';
+      child = spawn(process.execPath, ['dist/cli.js', 'serve', '--http', `127.0.0.1:${port}`], {
+        cwd: root,
+        env: { ...process.env, DATABASE_URL: '', UNDERWRIGHT_DB: join(dir, 'scratch.db'),
+          UNDERWRIGHT_POLICY: join(dir, 'no-policy.json'), UNDERWRIGHT_TOKEN: token ?? '',
+          PATH: `${dir}:${process.env.PATH}` },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      exited = new Promise(resolve => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+        child.once('error', error => resolve({ error }));
+      });
+      child.stdout.on('data', chunk => { logs += chunk; });
+      child.stderr.on('data', chunk => { logs += chunk; });
+      const deadline = Date.now() + 120_000;
+      while (!logs.includes('MCP over HTTP at')) {
+        if (child.exitCode !== null || child.signalCode !== null) break;
+        assert(Date.now() < deadline, `server startup timed out: ${logs}`);
+        await delay(50);
+      }
+      // 'exit' fires before stdio flushes — wait for 'close' so a startup
+      // failure's stderr (e.g. EADDRINUSE) is actually in `logs` before judging.
+      await Promise.race([once(child, 'close').catch(() => {}), delay(1500)]);
+      if (logs.includes('MCP over HTTP at')) break;
+      if (/EADDRINUSE/.test(logs) && attempt < 5) continue;
       assert.equal(child.exitCode, null, `server exited: ${logs}`);
       assert.equal(child.signalCode, null, `server killed: ${logs}`);
-      assert(Date.now() < deadline, `server startup timed out: ${logs}`);
-      await delay(50);
     }
     const request = (path, options = {}) => fetch(`${base}${path}`, {
       ...options, signal: AbortSignal.timeout(10_000),

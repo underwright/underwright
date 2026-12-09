@@ -480,11 +480,11 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // DEFAULT_POLICY disables dispatch and the outage looks like idle polls.
   const policy = assertPolicyConfigured();
   const store = await openStore(dbPath);
-  const telemetryFile = dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl";
   if (!policy.loaded) {
     console.error(`[underwright] WARNING: control plane starting without a policy file — ${policy.warning}`);
     await store.log("policy", policy.path, "policy_missing", "server", policy);
   }
+  const telemetryFile = dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl";
   return serveHttpStore(store, host, port, token, telemetryFile, deps, { loops: true });
 }
 
