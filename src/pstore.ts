@@ -1383,6 +1383,16 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS active_job_ids TEXT`;
+    // gh-560: seat projections keep parsed counters + the raw observation doc.
+    for (const [table, col, type] of [
+      ["seat_quota_windows", "unit", "TEXT"], ["seat_quota_windows", "used_value", "REAL"],
+      ["seat_quota_windows", "limit_value", "REAL"], ["seat_quota_windows", "remaining", "REAL"],
+      ["seat_quota_windows", "facts", "TEXT"], ["seat_quota_windows", "doc", "TEXT"],
+      ["seat_quota_windows", "observation_id", "TEXT"],
+      ["seat_states", "facts", "TEXT"], ["seat_states", "doc", "TEXT"], ["seat_states", "observation_id", "TEXT"],
+    ] as [string, string, string][]) {
+      await sql.unsafe(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${col} ${type}`);
+    }
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
@@ -2217,10 +2227,12 @@ export class PgStore implements IStore {
       ) as { state: string }[]
     )[0]?.state ?? null;
     await this.nodeQuery(
-      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at) VALUES (?,?,?,?,?,?,?,?)
+      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(provider,account_key,seat,node) DO UPDATE SET state=excluded.state,
-         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at`,
-      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now],
+         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at,
+         facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
+      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now,
+       input.facts ?? null, input.doc ?? null, input.observation_id ?? null],
     );
     const action = seatTransitionAction(prior, input.state);
     if (action) {
@@ -2285,19 +2297,38 @@ export class PgStore implements IStore {
       // gh-436: journal every accepted observation — see store.ts.
       const jid = (typeof obs?.observation_id === "string" && obs.observation_id) ? obs.observation_id
         : (typeof key === "string" && key) ? key : nodeHash(JSON.stringify(obs));
+      const obsDoc = JSON.stringify(obs);
       await this.nodeQuery(
         "INSERT INTO observation_journal(id,signal_type,provider,seat,observed_at,received_at,doc) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-        [jid, obs?.signal?.type ?? null, identity?.provider ?? null, identity?.seat ?? null, obs?.observed_at ?? null, now, JSON.stringify(obs)],
+        [jid, obs?.signal?.type ?? null, identity?.provider ?? null, identity?.seat ?? null, obs?.observed_at ?? null, now, obsDoc],
+      );
+      // gh-560: latest-observation projection for every signal type — see store.ts.
+      await this.nodeQuery(
+        `INSERT INTO seat_signal_latest(provider,account_key,seat,node,signal_type,observed_at,unit,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(provider,account_key,seat,node,signal_type) DO UPDATE SET observed_at=excluded.observed_at,
+           unit=excluded.unit, facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
+        [identity.provider ?? "", identity.account ?? "", identity.seat ?? "", node ?? "",
+         obs?.signal?.type ?? "unknown", obs?.observed_at ?? now, obs?.signal?.unit ?? null,
+         obs?.signal?.facts != null ? JSON.stringify(obs.signal.facts) : null, obsDoc, jid],
       );
       if (obs?.signal?.type === "quota_usage") {
         const facts = obs.signal?.facts ?? {};
         const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
+        const used = typeof facts.used === "number" ? facts.used : null;
+        const limit = typeof facts.limit === "number" ? facts.limit : null;
+        // gh-560: real percent for absolute-unit rows; `used` verbatim only for
+        // legacy percent-shaped facts with no limit — see store.ts.
+        const percentUsed = used != null && limit != null && limit > 0 ? (used / limit) * 100 : used;
         await this.nodeQuery(
-          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at) VALUES (?,?,?,?,?,?,?,?)
+          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at,unit,used_value,limit_value,remaining,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(provider,account_key,seat,node,window_key) DO UPDATE SET percent_used=excluded.percent_used,
-             reset_at=excluded.reset_at, observed_at=excluded.observed_at`,
+             reset_at=excluded.reset_at, observed_at=excluded.observed_at, unit=excluded.unit,
+             used_value=excluded.used_value, limit_value=excluded.limit_value, remaining=excluded.remaining,
+             facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
           [identity.provider, identity.account ?? "", identity.seat, node ?? "", windowKey,
-           typeof facts.used === "number" ? facts.used : null, facts.reset_at ?? null, obs.observed_at ?? now],
+           percentUsed, facts.reset_at ?? null, obs.observed_at ?? now,
+           obs.signal?.unit ?? null, used, limit, typeof facts.remaining === "number" ? facts.remaining : null,
+           obs.signal?.facts != null ? JSON.stringify(facts) : null, obsDoc, jid],
         );
         continue;
       }
@@ -2309,6 +2340,8 @@ export class PgStore implements IStore {
         node,
         state, observed_at: obs.observed_at, detail: obs?.signal?.facts?.reason ?? null,
         actor: batch.actor ?? "metewright-ship",
+        facts: obs?.signal?.facts != null ? JSON.stringify(obs.signal.facts) : null,
+        doc: obsDoc, observation_id: jid,
       });
       if (result.event) seat_events++;
     }

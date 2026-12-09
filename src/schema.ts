@@ -336,7 +336,8 @@ CREATE TABLE IF NOT EXISTS node_auth_failures (
 );
 /** gh-487: last-observed subscription-seat state per (provider, account, seat,
  *  node), fed by Metewright ship batches; transitions emit seat.* outbox events.
- *  observation_keys dedups shipped batches by metewright idempotency key. */
+ *  observation_keys dedups shipped batches by metewright idempotency key.
+ *  gh-560: facts/doc/observation_id carry the raw signal alongside the state. */
 CREATE TABLE IF NOT EXISTS seat_states (
   provider TEXT NOT NULL,
   account_key TEXT NOT NULL DEFAULT '',
@@ -346,6 +347,9 @@ CREATE TABLE IF NOT EXISTS seat_states (
   observed_at TEXT NOT NULL,
   detail TEXT,
   updated_at TEXT NOT NULL,
+  facts TEXT,
+  doc TEXT,
+  observation_id TEXT,
   PRIMARY KEY (provider, account_key, seat, node)
 );
 CREATE TABLE IF NOT EXISTS observation_keys (
@@ -375,7 +379,11 @@ CREATE TABLE IF NOT EXISTS billing_usage (
 );
 /** gh-490: latest quota-window reads per seat (fed by metewright ship
  *  quota_usage signals). window_key = duration/limit_kind/model so a seat's
- *  5h and weekly windows stay distinct. */
+ *  5h and weekly windows stay distinct.
+ *  gh-560: unit/used_value/limit_value/remaining carry the absolute counters
+ *  the probe reported (percent_used stays a real percent: used/limit*100);
+ *  facts is the parsed signal.facts JSON, doc the raw observation, and
+ *  observation_id joins back to observation_journal. */
 CREATE TABLE IF NOT EXISTS seat_quota_windows (
   provider TEXT NOT NULL,
   account_key TEXT NOT NULL DEFAULT '',
@@ -385,7 +393,31 @@ CREATE TABLE IF NOT EXISTS seat_quota_windows (
   percent_used REAL,
   reset_at TEXT,
   observed_at TEXT NOT NULL,
+  unit TEXT,
+  used_value REAL,
+  limit_value REAL,
+  remaining REAL,
+  facts TEXT,
+  doc TEXT,
+  observation_id TEXT,
   PRIMARY KEY (provider, account_key, seat, node, window_key)
+);
+/** gh-560: latest observation of ANY signal type per seat — a queryable
+ *  surface for signals without a dedicated projection (account_details,
+ *  failure_observation, collector_health, ...). quota_usage/seat_state rows
+ *  land here too so one table answers "what did this seat last report". */
+CREATE TABLE IF NOT EXISTS seat_signal_latest (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  signal_type TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  unit TEXT,
+  facts TEXT,
+  doc TEXT NOT NULL,
+  observation_id TEXT,
+  PRIMARY KEY (provider, account_key, seat, node, signal_type)
 );
 /** gh-490: tasks parked until a constrained seat's reset passes — a timed
  *  deferral, not a drop; the formation loop clears the row at defer_until. */

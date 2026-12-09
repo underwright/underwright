@@ -102,10 +102,12 @@ export class SqliteStore implements IStore {
       ) as { state: string }[]
     )[0]?.state ?? null;
     this.nodeQuery(
-      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at) VALUES (?,?,?,?,?,?,?,?)
+      `INSERT INTO seat_states(provider,account_key,seat,node,state,observed_at,detail,updated_at,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(provider,account_key,seat,node) DO UPDATE SET state=excluded.state,
-         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at`,
-      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now],
+         observed_at=excluded.observed_at, detail=excluded.detail, updated_at=excluded.updated_at,
+         facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
+      [input.provider, account, input.seat, node, input.state, observedAt, input.detail ?? null, now,
+       input.facts ?? null, input.doc ?? null, input.observation_id ?? null],
     );
     const action = seatTransitionAction(prior, input.state);
     if (action) {
@@ -173,19 +175,41 @@ export class SqliteStore implements IStore {
       // auditable and replayable by downstream consumers.
       const jid = (typeof obs?.observation_id === "string" && obs.observation_id) ? obs.observation_id
         : (typeof key === "string" && key) ? key : nodeHash(JSON.stringify(obs));
+      const obsDoc = JSON.stringify(obs);
       this.nodeQuery(
         "INSERT INTO observation_journal(id,signal_type,provider,seat,observed_at,received_at,doc) VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
-        [jid, obs?.signal?.type ?? null, identity?.provider ?? null, identity?.seat ?? null, obs?.observed_at ?? null, now, JSON.stringify(obs)],
+        [jid, obs?.signal?.type ?? null, identity?.provider ?? null, identity?.seat ?? null, obs?.observed_at ?? null, now, obsDoc],
+      );
+      // gh-560: latest-observation projection for every signal type — parsed
+      // facts + the raw doc — so account_details/failure_observation and any
+      // future signal stay queryable without replaying the journal.
+      this.nodeQuery(
+        `INSERT INTO seat_signal_latest(provider,account_key,seat,node,signal_type,observed_at,unit,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(provider,account_key,seat,node,signal_type) DO UPDATE SET observed_at=excluded.observed_at,
+           unit=excluded.unit, facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
+        [identity.provider ?? "", identity.account ?? "", identity.seat ?? "", node ?? "",
+         obs?.signal?.type ?? "unknown", obs?.observed_at ?? now, obs?.signal?.unit ?? null,
+         obs?.signal?.facts != null ? JSON.stringify(obs.signal.facts) : null, obsDoc, jid],
       );
       if (obs?.signal?.type === "quota_usage") {
         const facts = obs.signal?.facts ?? {};
         const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
+        const used = typeof facts.used === "number" ? facts.used : null;
+        const limit = typeof facts.limit === "number" ? facts.limit : null;
+        // gh-560: percent_used is a real percent — absolute-unit rows (credits,
+        // usd, quota_units) used to land their raw `used` here. Fall back to
+        // `used` verbatim only for legacy percent-shaped facts with no limit.
+        const percentUsed = used != null && limit != null && limit > 0 ? (used / limit) * 100 : used;
         this.nodeQuery(
-          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at) VALUES (?,?,?,?,?,?,?,?)
+          `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at,unit,used_value,limit_value,remaining,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(provider,account_key,seat,node,window_key) DO UPDATE SET percent_used=excluded.percent_used,
-             reset_at=excluded.reset_at, observed_at=excluded.observed_at`,
+             reset_at=excluded.reset_at, observed_at=excluded.observed_at, unit=excluded.unit,
+             used_value=excluded.used_value, limit_value=excluded.limit_value, remaining=excluded.remaining,
+             facts=excluded.facts, doc=excluded.doc, observation_id=excluded.observation_id`,
           [identity.provider, identity.account ?? "", identity.seat, node ?? "", windowKey,
-           typeof facts.used === "number" ? facts.used : null, facts.reset_at ?? null, obs.observed_at ?? now],
+           percentUsed, facts.reset_at ?? null, obs.observed_at ?? now,
+           obs.signal?.unit ?? null, used, limit, typeof facts.remaining === "number" ? facts.remaining : null,
+           obs.signal?.facts != null ? JSON.stringify(facts) : null, obsDoc, jid],
         );
         continue;
       }
@@ -197,6 +221,8 @@ export class SqliteStore implements IStore {
         node,
         state, observed_at: obs.observed_at, detail: obs?.signal?.facts?.reason ?? null,
         actor: batch.actor ?? "metewright-ship",
+        facts: obs?.signal?.facts != null ? JSON.stringify(obs.signal.facts) : null,
+        doc: obsDoc, observation_id: jid,
       });
       if (result.event) seat_events++;
     }
@@ -1543,6 +1569,25 @@ export class SqliteStore implements IStore {
       );
       if (!cols.has("cluster")) this.db.exec("ALTER TABLE tasks ADD COLUMN cluster TEXT NOT NULL DEFAULT '';");
       this.db.exec("PRAGMA user_version = 13;");
+    }
+    if (v < 14) {
+      // v14: gh-560 — seat projections keep the full observation: parsed
+      // counters + the raw doc, so absolute-unit rows (credits/usd) stop
+      // losing everything except a mislabeled "percent".
+      const addCols = (table: string, cols: [string, string][]) => {
+        const have = new Set(
+          this.db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all().map((r: any) => r.name)
+        );
+        for (const [name, type] of cols) {
+          if (!have.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`);
+        }
+      };
+      addCols("seat_quota_windows", [
+        ["unit", "TEXT"], ["used_value", "REAL"], ["limit_value", "REAL"],
+        ["remaining", "REAL"], ["facts", "TEXT"], ["doc", "TEXT"], ["observation_id", "TEXT"],
+      ]);
+      addCols("seat_states", [["facts", "TEXT"], ["doc", "TEXT"], ["observation_id", "TEXT"]]);
+      this.db.exec("PRAGMA user_version = 14;");
     }
   }
 
