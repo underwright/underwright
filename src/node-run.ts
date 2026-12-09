@@ -343,7 +343,7 @@ export async function runNode(opts: {
               }
               pollFailures = 0;
               if (job.empty || job.status === 204 || !job.id) {
-                tel.event("node.poll", { slot, outcome: "empty", ...(job.match ?? {}) });
+                tel.event("node.poll", { slot, outcome: job.match?.disabled ? "dispatch_disabled" : "empty", ...(job.match ?? {}) });
                 continue;
               }
               tel.event("node.poll", { slot, outcome: "job", job_id: job.id, task_id: job.task_id });

@@ -15,7 +15,7 @@ export function createWorkerServer(store: IStore, token: string, workerScope: Wo
   };
   for (const name of ['board', 'get_task', 'get_evidence', 'list_artifacts', 'claim_task', 'renew_lease', 'release_task', 'complete_task']) register(name, scope);
   register('post_artifact', { ...scope, kind: z.enum(['spec', 'design', 'handoff', 'note', 'review', 'blocked']), title: z.string().max(512).optional(), content: z.string().max(64000) });
-  register('report_evidence', { ...scope, kind: z.enum(['test_run', 'ci_check', 'review', 'coverage', 'deploy', 'contract_test', 'security_scan', 'smoke_test', 'mutation']), command: z.string().max(8192).optional(), exit_code: z.number().int().optional(), output: z.string().max(64000).optional(), ac_ids: z.array(z.string()).max(128).optional() });
+  register('report_evidence', { ...scope, kind: z.enum(['test_run', 'ci_check', 'review', 'coverage', 'deploy', 'contract_test', 'security_scan', 'smoke_test', 'mutation']), command: z.string().max(8192).optional(), exit_code: z.number().int().optional(), output: z.string().max(64000).optional(), ac_ids: z.array(z.string()).max(128).optional(), head_sha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional() });
   // gh-154: groom/triage tasks read board-wide and set DoR fields on their
   // subject tasks (the tasks they block). Every call re-checks scope in the store.
   if (workerScope === 'groom') {
@@ -30,6 +30,11 @@ export function createWorkerServer(store: IStore, token: string, workerScope: Wo
       description: z.string().max(64000).optional(),
     });
   }
+  // gh-558 reuse library: workers search, fetch, and propose helpers. A
+  // worker registration is always a `candidate` attributed to its job.
+  register('search_context', { query: z.string(), kinds: z.array(z.enum(['helper', 'artifact', 'evidence', 'symbol'])).optional() });
+  register('get_helper', { id: z.string().optional(), path: z.string().optional(), symbol: z.string().optional() });
+  register('register_helper', { agent_id: z.string().optional(), path: z.string(), symbol: z.string().optional(), kind: z.enum(['util', 'pattern', 'config', 'fixture']), summary: z.string(), content: z.string().max(65536).optional(), usage: z.string().max(8000).optional() });
   register('record_progress', { ...scope, status: z.enum(['started', 'progress', 'blocked', 'done', 'cancelled']), summary: z.string().min(1).max(500), details: z.string().max(20000).optional(), operation_id: z.string().max(64).optional() });
   return server;
 }

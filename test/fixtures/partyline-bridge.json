@@ -1,0 +1,17 @@
+{
+  "_comment": "gh-526 recorded partyline fixture: `partyline queue list --queue covasant/Aura --json` shape plus the gh issues it references. Mirrors the 2026-12-08 live run where #7069 (8pt P1) was 'Blocked by' the open #7067.",
+  "repo": "covasant/Aura",
+  "queue": [
+    { "source_ref": "covasant/Aura#7069", "title": "Native build on reviewed assessment", "priority": "P1", "points": 8, "band": "now", "cluster": "native-build", "claimed_by": null },
+    { "source_ref": "covasant/Aura#7100", "title": "Already on the board", "priority": "P2", "points": 2, "band": "next", "claimed_by": null },
+    { "source_ref": "covasant/Aura#7200", "title": "Held by a human", "priority": "P2", "points": 3, "band": "next", "claimed_by": "alan_aura_6" }
+  ],
+  "issues": {
+    "7067": { "number": 7067, "title": "Reviewed native assessment", "state": "OPEN", "labels": [{ "name": "sp:3" }],
+      "body": "Assess the native path.\n\n## Acceptance criteria\n- [ ] Assessment reviewed and recorded\n" },
+    "7069": { "number": 7069, "title": "Native build on reviewed assessment", "state": "OPEN", "labels": [{ "name": "bug" }],
+      "body": "Blocked by the reviewed native assessment\nBlocked by #7067\n\n## Acceptance criteria\n- [ ] Native build passes on the reviewed path\n- [ ] Regression test added\n" },
+    "7100": { "number": 7100, "title": "Already on the board", "state": "OPEN", "labels": [], "body": "- [ ] something" },
+    "7200": { "number": 7200, "title": "Held by a human", "state": "OPEN", "labels": [], "body": "- [ ] something" }
+  }
+}

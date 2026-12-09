@@ -137,6 +137,9 @@ export interface ReviewRoutingRule {
   require_different_harness?: boolean;
   /** Prefer a higher tier than the implementer. Default true. */
   prefer_stronger?: boolean;
+  /** gh-543: skip reviewer candidates whose tier is below the implementer's.
+   *  Default true — the automerge gate rejects such reviews anyway. */
+  require_tier_floor?: boolean;
 }
 
 /** Micro-manager. Absent or enabled:false leaves complete/release unchanged. */
@@ -158,6 +161,7 @@ export interface DispatcherRule {
 export interface ReviewRoutingPolicy {
   require_different_harness: boolean;
   prefer_stronger: boolean;
+  require_tier_floor: boolean;
 }
 
 export interface DispatcherPolicy {
@@ -175,6 +179,7 @@ export interface DispatcherPolicy {
 const DEFAULT_REVIEW_ROUTING: ReviewRoutingPolicy = {
   require_different_harness: true,
   prefer_stronger: true,
+  require_tier_floor: true,
 };
 
 function reviewRoutingFrom(raw: DispatcherRule | undefined): ReviewRoutingPolicy {
@@ -183,6 +188,7 @@ function reviewRoutingFrom(raw: DispatcherRule | undefined): ReviewRoutingPolicy
   return {
     require_different_harness: review.require_different_harness !== false,
     prefer_stronger: review.prefer_stronger !== false,
+    require_tier_floor: review.require_tier_floor !== false,
   };
 }
 
@@ -306,6 +312,108 @@ export interface GithubSyncPolicy {
   primary_repo: string | null;
 }
 
+/** gh-526: Partyline queue → board bridge. See partyline-bridge.ts. */
+export interface PartylineBridgeRule {
+  enabled?: boolean;
+  /** Partyline queues (owner/name) to feed from. */
+  repos?: string[];
+  /** Selections fed per tick per repo, prerequisites included (default 3). */
+  max_feed_per_tick?: number;
+  /** Partyline agent id the fleet claims under (default "uw-fleet"). */
+  identity?: string;
+  /** Cap on bridge-fed tasks not yet done, across repos (0 = no cap). */
+  max_in_flight?: number;
+  /** Max prerequisite depth walked from a selection (default 2). */
+  dep_depth?: number;
+  /** Issue-body phrases that introduce dependency refs. */
+  dep_keywords?: string[];
+  /** Issues carrying any of these labels are never fed (privileged classes). */
+  skip_labels?: string[];
+  /** Board transition → partyline sprint event type; false disables one. */
+  events?: Partial<Record<PartylineTransition, string | false>>;
+  /** Hours after a task's last update during which write-back still looks at it (default 72). */
+  writeback_window_hours?: number;
+  /** partyline argv overrides; placeholders {repo} {number} {identity} {event}. */
+  commands?: Partial<Record<PartylineCommand, string[]>>;
+}
+
+export type PartylineCommand = "list" | "claim" | "event";
+
+export const DEFAULT_PARTYLINE_COMMANDS: Record<PartylineCommand, string[]> = {
+  list: ["queue", "list", "--queue", "{repo}", "--json"],
+  claim: ["claim-issue", "{number}", "--agent", "{identity}"],
+  event: ["sprint", "record-event", "--issue", "{number}", "--type", "{event}"],
+};
+
+export type PartylineTransition = "fed" | "claimed" | "done" | "blocked";
+
+export interface PartylineBridgePolicy {
+  enabled: boolean;
+  repos: string[];
+  max_feed_per_tick: number;
+  identity: string;
+  max_in_flight: number;
+  dep_depth: number;
+  dep_keywords: string[];
+  skip_labels: string[];
+  events: Record<PartylineTransition, string | false>;
+  writeback_window_hours: number;
+  commands: Record<PartylineCommand, string[]>;
+}
+
+export const DEFAULT_PARTYLINE_EVENTS: Record<PartylineTransition, string | false> = {
+  fed: "claimed",
+  claimed: "branch_created",
+  done: "validation_passed",
+  blocked: "validation_failed",
+};
+
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+const posInt = (v: unknown, dflt: number, min = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : dflt;
+};
+
+/** Missing or malformed block → disabled. Bad values fall back to defaults. */
+export function getPartylineBridgePolicy(policy: Policy = loadPolicy()): PartylineBridgePolicy {
+  const raw = (policy.partyline_bridge && typeof policy.partyline_bridge === "object" ? policy.partyline_bridge : {}) as PartylineBridgeRule;
+  const repos = Array.isArray(raw.repos)
+    ? [...new Set(raw.repos.filter((r): r is string => typeof r === "string").map(r => r.trim()).filter(r => REPO_RE.test(r)))]
+    : [];
+  const strList = (v: unknown, dflt: string[]) => Array.isArray(v)
+    ? v.filter((s): s is string => typeof s === "string" && s.trim() !== "").map(s => s.trim().toLowerCase())
+    : dflt;
+  const events = { ...DEFAULT_PARTYLINE_EVENTS };
+  if (raw.events && typeof raw.events === "object") {
+    for (const k of Object.keys(events) as PartylineTransition[]) {
+      const v = (raw.events as Record<string, unknown>)[k];
+      if (v === false) events[k] = false;
+      else if (typeof v === "string" && /^[\w-]+$/.test(v)) events[k] = v;
+    }
+  }
+  const commands = { ...DEFAULT_PARTYLINE_COMMANDS };
+  if (raw.commands && typeof raw.commands === "object") {
+    for (const k of Object.keys(commands) as PartylineCommand[]) {
+      const v = (raw.commands as Record<string, unknown>)[k];
+      if (Array.isArray(v) && v.length && v.every(a => typeof a === "string")) commands[k] = v as string[];
+    }
+  }
+  const identity = typeof raw.identity === "string" && /^[\w.@:-]+$/.test(raw.identity.trim()) ? raw.identity.trim() : "uw-fleet";
+  return {
+    enabled: raw.enabled === true && repos.length > 0,
+    repos,
+    max_feed_per_tick: posInt(raw.max_feed_per_tick, 3, 1),
+    identity,
+    max_in_flight: posInt(raw.max_in_flight, 0),
+    dep_depth: posInt(raw.dep_depth, 2),
+    dep_keywords: strList(raw.dep_keywords, ["blocked by", "depends on", "child of"]),
+    skip_labels: strList(raw.skip_labels, []),
+    events,
+    writeback_window_hours: posInt(raw.writeback_window_hours, 72, 1),
+    commands,
+  };
+}
+
 export interface ModelRoutingRule {
   enabled?: boolean;
   default_tier?: string;
@@ -347,6 +455,7 @@ export interface Policy {
   dispatcher?: DispatcherRule;
   dispatch?: DispatchRule;
   github_sync?: GithubSyncRule;
+  partyline_bridge?: PartylineBridgeRule;
   model_routing?: ModelRoutingRule;
   watch?: WatchRule;
   human_notify?: string | HumanNotifyRule;
@@ -554,9 +663,77 @@ export function getHumanNotifyPolicy(policy: Policy = loadPolicy()): HumanNotify
 
 export const getNotifyPolicy = getHumanNotifyPolicy;
 
+/** gh-556: registered capacity-provider implementations. `capacity.provider`
+ *  selects one; an unknown value fails closed at config load. When unset the
+ *  presence of `capacity.metewright.enabled` keeps today's default. */
+export const CAPACITY_PROVIDER_IDS = ["metewright", "local"] as const;
+export type CapacityProviderId = typeof CAPACITY_PROVIDER_IDS[number];
+
+export function capacityProviderId(policy: Policy): CapacityProviderId {
+  const capacity = (policy as { capacity?: { provider?: unknown; metewright?: { enabled?: unknown } } }).capacity;
+  const raw = capacity?.provider;
+  if (raw === undefined || raw === null || raw === "") {
+    return capacity?.metewright?.enabled === true ? "metewright" : "local";
+  }
+  if (typeof raw !== "string" || !(CAPACITY_PROVIDER_IDS as readonly string[]).includes(raw)) {
+    throw new Error(
+      `capacity.provider must be one of ${CAPACITY_PROVIDER_IDS.join(", ")}; got ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw as CapacityProviderId;
+}
+
+/** gh-283: how the policy path was resolved — explicit argument,
+ *  UNDERWRIGHT_POLICY, or underwright.policy.json under process.cwd(). */
+export type PolicySource = "arg" | "env" | "cwd";
+
+export interface PolicyStatus {
+  /** True when a policy file was read; false when DEFAULT_POLICY is in force. */
+  loaded: boolean;
+  source: PolicySource;
+  path: string;
+  /** Problem summary when the file is missing or fails to load; null when loaded. */
+  warning: string | null;
+  dispatch_enabled: boolean;
+  dispatcher_enabled: boolean;
+  enforcement: Policy["enforcement"];
+  model_routing_enabled: boolean;
+}
+
+/** Thrown when an explicitly configured policy path (UNDERWRIGHT_POLICY)
+ *  does not exist — the operator asked for a config we cannot honour. */
+export class PolicyConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PolicyConfigError";
+  }
+}
+
+function resolvePolicyPath(path?: string): { path: string; source: PolicySource } {
+  if (path) return { path, source: "arg" };
+  const env = process.env.UNDERWRIGHT_POLICY;
+  if (env) return { path: env, source: "env" };
+  return { path: resolve(process.cwd(), "underwright.policy.json"), source: "cwd" };
+}
+
+function missingPolicyMessage(path: string, source: PolicySource): string {
+  const what = source === "env" ? `UNDERWRIGHT_POLICY=${path}` : source === "cwd" ? `${path} (resolved from cwd; UNDERWRIGHT_POLICY unset)` : path;
+  return `policy file ${what} does not exist; running on DEFAULT_POLICY (dispatch disabled, enforcement observe, no model routing/templates/rubrics)`;
+}
+
+const warnedMissing = new Set<string>();
+
 export function loadPolicy(path?: string): Policy {
-  const p = path ?? process.env.UNDERWRIGHT_POLICY ?? resolve(process.cwd(), "underwright.policy.json");
-  if (!p || !existsSync(p)) return DEFAULT_POLICY;
+  const { path: p, source } = resolvePolicyPath(path);
+  if (!existsSync(p)) {
+    // gh-283: a missing policy silently disabled dispatch for days. Warn
+    // loudly (once per path — loadPolicy runs per request) instead.
+    if (source !== "arg" && !warnedMissing.has(p)) {
+      warnedMissing.add(p);
+      console.error(`[underwright] WARNING: ${missingPolicyMessage(p, source)}`);
+    }
+    return DEFAULT_POLICY;
+  }
   const parsed = JSON.parse(readFileSync(p, "utf8"));
   // gh-64: fail at load, naming every bad entry, rather than at first firing.
   try { parseSchedule(parsed?.schedule); }
@@ -564,11 +741,52 @@ export function loadPolicy(path?: string): Policy {
     if (error instanceof ScheduleConfigError) throw new ScheduleConfigError(error.problems.map(m => `${p}: ${m}`));
     throw error;
   }
+  // gh-556: an unknown capacity provider must reject here, not silently
+  // dispatch on whichever implementation happened to be registered.
+  try { capacityProviderId({ ...(parsed as Policy), capacity: parsed?.capacity }); }
+  catch (error) {
+    throw new Error(`${p}: ${error instanceof Error ? error.message : String(error)}`);
+  }
   return {
     ...parsed,
     dod: parsed.dod ?? {},
     enforcement: parsed.enforcement ?? "warn",
   };
+}
+
+/** gh-283: report which policy is in force and the flags that decide whether
+ *  the control plane actually forms work. Served on /health. */
+export function policyStatus(path?: string): PolicyStatus {
+  const { path: p, source } = resolvePolicyPath(path);
+  const exists = existsSync(p);
+  let policy: Policy;
+  let warning: string | null = exists ? null : missingPolicyMessage(p, source);
+  try { policy = loadPolicy(path); }
+  catch (error) {
+    // A malformed file must not take /health down with it — report it.
+    policy = DEFAULT_POLICY;
+    warning = `policy file ${p} failed to load: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const loaded = policy !== DEFAULT_POLICY;
+  return {
+    loaded,
+    source,
+    path: p,
+    warning,
+    dispatch_enabled: getDispatchPolicy(policy).enabled,
+    dispatcher_enabled: getDispatcherPolicy(policy).enabled,
+    enforcement: policy.enforcement,
+    model_routing_enabled: getModelRouting(policy).enabled,
+  };
+}
+
+/** gh-283: startup gate for the shared control plane. An explicitly set
+ *  UNDERWRIGHT_POLICY that does not exist is a hard error; a missing cwd
+ *  policy is returned as a warning status for the caller to surface. */
+export function assertPolicyConfigured(): PolicyStatus {
+  const status = policyStatus();
+  if (!status.loaded && status.source === "env") throw new PolicyConfigError(`[underwright] ${status.warning}`);
+  return status;
 }
 
 /** Definition of Ready — mirror of DoD at intake. Policy "dor" block lists

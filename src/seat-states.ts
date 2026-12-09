@@ -19,6 +19,11 @@ export interface SeatStateInput {
   returns_at?: string | null;
   /** Estimator confidence in returns_at (free-form Metewright vocabulary). */
   confidence?: string | number | null;
+  /** gh-560: parsed signal.facts JSON, the raw observation doc, and the
+   *  journal id of the observation that produced this state row. */
+  facts?: string | null;
+  doc?: string | null;
+  observation_id?: string | null;
 }
 
 export interface SeatStateResult {

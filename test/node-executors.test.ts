@@ -318,17 +318,20 @@ describe('prepareLaunchDir worker MCP config matrix', () => {
     expect(grok).not.toContain('uw_worker_');
   });
 
-  it('writes Cline config through CLINE_MCP_SETTINGS_PATH with env-token indirection', async () => {
+  it('writes Cline config through CLINE_MCP_SETTINGS_PATH with an embedded token (no env interpolation)', async () => {
     const { ws } = await gitRepo();
     const { prepareLaunchDir } = await import('../src/node-executors.js');
-    const r = prepareLaunchDir(ws, launchTask('cline'), '.');
+    const t = launchTask('cline');
+    const r = prepareLaunchDir(ws, t, '.');
     const env = (r as any).env ?? {};
     expect(env.CLINE_MCP_SETTINGS_PATH).toBeTruthy();
     const raw = (await import('node:fs')).readFileSync(env.CLINE_MCP_SETTINGS_PATH, 'utf8');
     const cfg = JSON.parse(raw);
     expect(cfg.mcpServers.underwright).toMatchObject({ type: 'streamableHttp', url: 'http://x/worker/mcp', disabled: false });
-    expect(cfg.mcpServers.underwright.headers.Authorization).toBe('Bearer ${env:UNDERWRIGHT_TOKEN}');
-    expect(raw).not.toContain('uw_worker_');
+    // cline 3.0.74 performs no ${env:...} expansion in settings — the scoped
+    // token must be embedded like agy/antigravity
+    expect(cfg.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    expect(raw).not.toContain('${');
   });
 
   it('preserves pre-existing MCP servers while replacing only the underwright entry', async () => {
@@ -374,12 +377,16 @@ describe('prepareLaunchDir worker MCP config matrix', () => {
     const secret = t.worker!.UNDERWRIGHT_TOKEN!;
     const agy = fs.readFileSync(join(r.cwd, '.agents', 'mcp_config.json'), 'utf8');
     expect(agy).toContain(secret);
-    for (const rel of ['.mcp.json', '.cursor/mcp.json', '.codex/config.toml', '.grok/config.toml', '.kimi-code/mcp.json', '.uw/mcp/opencode.json', '.uw/mcp/cline_mcp_settings.json']) {
+    // cline also embeds the token (no env interpolation in its settings)
+    const cline = fs.readFileSync(join(r.cwd, '.uw', 'mcp', 'cline_mcp_settings.json'), 'utf8');
+    expect(cline).toContain(secret);
+    for (const rel of ['.mcp.json', '.cursor/mcp.json', '.codex/config.toml', '.grok/config.toml', '.kimi-code/mcp.json', '.uw/mcp/opencode.json']) {
       expect(fs.readFileSync(join(r.cwd, rel), 'utf8'), rel).not.toContain(secret);
     }
     execFileSync('git', ['-C', r.cwd, 'add', '-A']);
     const staged = execFileSync('git', ['-C', r.cwd, 'diff', '--cached', '--name-only'], { encoding: 'utf8' });
     expect(staged).not.toMatch(/^\.agents\//m);
+    expect(staged).not.toMatch(/^\.uw\//m);
   });
 
   it('passes harness-specific MCP config env through launch execution while worker identity still wins', async () => {
