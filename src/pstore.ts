@@ -6,13 +6,14 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import postgres from "postgres";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { buildFailureObservation, seatGate } from "./metewright-adapter.js";
+import { buildFailureObservation } from "./metewright-adapter.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
-import { getMetewrightCapacityConfig, isoTimestampOrUndefined, mergeMetewrightQuota, reportMetewrightFailureAsync } from "./metewright.js";
+import { getMetewrightCapacityConfig, isoTimestampOrUndefined, reportMetewrightFailureAsync } from "./metewright.js";
+import { resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
@@ -472,7 +473,7 @@ export class PgStore implements IStore {
         // gh-489: observed exhaustion (provider_quota + billing_daily_caps)
         // overlays attested caps for direct submits the same as dispatch.
         const rawCaps = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
-        const inventory = JSON.parse(mergeObservedQuota(rawCaps || '{}', await s.observedExhaustedProviders()));
+        const inventory = JSON.parse(await s.capacityCapabilities(rawCaps || '{}'));
         const harness = inventory.harnesses?.find((h: any) => h.id === spec.payload.harness);
         if (!args.task_id || !args.agent_id || !spec.workspace_id || spec.payload.workspace_id !== spec.workspace_id ||
             !node.capabilities_observed_at || Date.now() - Date.parse(String(node.capabilities_observed_at)) > 120000 ||
@@ -965,12 +966,9 @@ export class PgStore implements IStore {
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
     const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json || "{}") : node.policy_json;
-    const observed = await this.observedExhaustedProviders();
-    let capsJson = mergeObservedQuota(
+    let capsJson = await this.capacityCapabilities(
       typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {}),
-      observed,
     );
-    capsJson = mergeMetewrightQuota(capsJson);
     capsJson = mergeObservedQuota(capsJson, await this.observedBrokenHarnesses(nodeId));
     const now = new Date().toISOString();
     const avoid = new Set(
@@ -1097,12 +1095,9 @@ export class PgStore implements IStore {
       if (inReview > dispatch.review_wip_limit) return false;
     }
     const routing = getModelRouting();
-    const observed = await this.observedExhaustedProviders();
-    let capsJson = mergeObservedQuota(
+    let capsJson = await this.capacityCapabilities(
       typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {}),
-      observed,
     );
-    capsJson = mergeMetewrightQuota(capsJson);
     capsJson = mergeObservedQuota(capsJson, await this.observedBrokenHarnesses(nodeId));
     const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json || "{}") : node.policy_json;
     const matchDispatch = claim
@@ -2408,46 +2403,41 @@ export class PgStore implements IStore {
     await this.log("harness", provider, "broken", "health-monitor", { node_id: nodeId, strikes, retry_at: retryAt, kind, job_id: jobId });
   }
 
-  /** Providers currently observed-exhausted (reset window not yet passed).
-   *  gh-191: a provider whose whole seat roster is marked dead reads as
-   *  provider-exhausted even without a provider-level row. */
-  private async observedExhaustedProviders(now = Date.now()): Promise<Map<string, { state: string; resets_at: string | null; observed_at?: string | null }>> {
-    const rows = await this.nodeQuery("SELECT provider, resets_at, observed_at FROM provider_quota WHERE state='exhausted'", []) as { provider: string; resets_at: string | null; observed_at: string | null }[];
-    const m = new Map<string, { state: string; resets_at: string | null; observed_at?: string | null }>();
-    const seatMarks = new Map<string, Array<{ state: string; resets_at: string | null; observed_at?: string | null }>>();
-    for (const r of rows) {
-      if (r.resets_at && Date.parse(String(r.resets_at)) <= now) continue;
-      m.set(r.provider, { state: "exhausted", resets_at: r.resets_at ? String(r.resets_at) : null, observed_at: r.observed_at ? String(r.observed_at) : null });
-      const seat = r.provider.match(/^(.+):([^:]+)$/);
-      if (seat && !m.has(seat[1])) {
-        const list = seatMarks.get(seat[1]) ?? [];
-        list.push({ state: "exhausted", resets_at: r.resets_at ? String(r.resets_at) : null, observed_at: r.observed_at ? String(r.observed_at) : null });
-        seatMarks.set(seat[1], list);
+  /** gh-556: snapshot of the capacity rows both providers read. SQL stays in
+   *  the store; the provider implementations stay pure and backend-agnostic. */
+  private async capacitySnapshot(now = Date.now()): Promise<CapacitySnapshot> {
+    const policy = loadPolicy();
+    const providerQuota = await this.nodeQuery(
+      "SELECT provider, state, resets_at, observed_at FROM provider_quota WHERE state='exhausted'", [],
+    ) as CapacitySnapshot["providerQuota"];
+    const seats = await this.nodeQuery(
+      "SELECT provider, account_key AS account, seat, node, state, observed_at FROM seat_states", [],
+    ) as CapacitySnapshot["seats"];
+    const windows = await this.nodeQuery(
+      "SELECT provider, account_key AS account, seat, node, window_key, percent_used, reset_at, observed_at FROM seat_quota_windows", [],
+    ) as CapacitySnapshot["windows"];
+    const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
+    const billingCaps: CapacitySnapshot["billingCaps"] = [];
+    for (const [harness, cap] of Object.entries(getDispatcherPolicy(policy).billing_daily_caps)) {
+      if (await this.billingUsedToday(harness, now) >= cap) {
+        billingCaps.push({ harness, resets_at: new Date(midnight).toISOString() });
       }
     }
-    for (const [provider, marks] of seatMarks) {
-      const roster = seatRosterFor(provider, loadPolicy());
-      if (!roster.length || marks.length < roster.length) continue;
-      const resets = marks.map(x => x.resets_at).filter((x): x is string => !!x).sort();
-      const observedAt = marks.map(x => x.observed_at).filter((x): x is string => !!x).sort().at(-1) ?? null;
-      m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null, observed_at: observedAt });
-    }
-    // gh-489: billing-capped harnesses read as exhausted until the UTC day
-    // rolls — quotaAllows then gates them like any other exhausted window.
-    const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
-    for (const [harness, cap] of Object.entries(getDispatcherPolicy().billing_daily_caps)) {
-      if (await this.billingUsedToday(harness, now) >= cap) m.set(harness, { state: "exhausted", resets_at: new Date(midnight).toISOString() });
-    }
-    // gh-436: fresh metewright seat states gate providers through the same
-    // map — only additive; stale evidence is degraded mode and never gates.
-    const mw = getMetewrightCapacityConfig();
-    if (mw) {
-      const seats = await this.nodeQuery("SELECT provider, state, observed_at FROM seat_states", []) as { provider: string; state: string; observed_at: string }[];
-      const resets = await this.nodeQuery("SELECT provider, reset_at FROM seat_quota_windows", []) as { provider: string; reset_at: string | null }[];
-      for (const [p, g] of seatGate(seats, resets.map(r => ({ provider: r.provider, reset_at: r.reset_at ? String(r.reset_at) : null })), mw.stale_after_minutes * 60_000, now))
-        if (!m.has(p)) m.set(p, g);
-    }
-    return m;
+    return { now, seats, windows, providerQuota, billingCaps, roster: capacityRoster(policy) };
+  }
+
+  /** Providers currently observed-exhausted (reset window not yet passed).
+   *  gh-191/gh-436/gh-489: job-result marks, spent seat rosters, billing caps
+   *  and (for the Metewright provider) fresh pushed seat evidence all arrive
+   *  through the configured CapacityProvider. */
+  private async observedExhaustedProviders(now = Date.now()): Promise<Map<string, { state: string; resets_at: string | null; observed_at?: string | null }>> {
+    return resolveCapacityProvider(loadPolicy()).quotaOverlay(await this.capacitySnapshot(now));
+  }
+
+  /** gh-556: dispatch's only capacity read — attested caps with this provider's
+   *  evidence applied. Harness health stays a separate local concern. */
+  private async capacityCapabilities(capabilitiesJson: string, now = Date.now()): Promise<string> {
+    return resolveCapacityProvider(loadPolicy()).applyToCapabilities(capabilitiesJson, await this.capacitySnapshot(now));
   }
 
   /** gh-489: today's invocation count for a billing-classed harness (UTC). */

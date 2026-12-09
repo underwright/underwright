@@ -13,6 +13,44 @@ unreachable, stale, or has only unknown evidence for a seat, Underwright keeps
 its existing readiness and local provider-quota behavior. That is the explicit
 degraded mode; there is no separate fail-closed path.
 
+## Capacity provider seam (gh-556)
+
+Dispatch, the quota gate, and seat inventory read capacity through a single
+`CapacityProvider` interface (`src/capacity.ts`):
+
+- `seatAvailability(provider, account, seat)` — usable / constrained / unknown,
+  with provenance and confidence;
+- `quotaWindows(seat)` — observed windows with remaining units and reset times;
+- `allocationLease(task, seat)` — the gh-412 allocation-id join contract
+  (`uw-alloc:<task-id>`), plus the logical seat identity;
+- `quotaOverlay` / `applyToCapabilities` — the coarse per-harness gate the
+  dispatch quota check consumes.
+
+Every fact carries `provenance` (implementation id + concrete source channel)
+and `freshness`/`confidence`. Store-specific SQL stays in the store: providers
+receive a `CapacitySnapshot` of already-queried rows, so the SQLite and
+Postgres backends share one capacity code path.
+
+Selection is by policy:
+
+```json
+{ "capacity": { "provider": "metewright" } }
+```
+
+- `metewright` (default when `capacity.metewright.enabled = true`) implements
+  the interface with the polled fleet status plus pushed `seat_states` /
+  `seat_quota_windows` evidence described below.
+- `local` reads only Underwright's own job-result evidence: `provider_quota`
+  marks, the spent-seat-roster rule, and `dispatcher.billing_daily_caps`.
+- An unregistered value fails closed at config load (`loadPolicy`) and at
+  provider resolution — dispatch never silently continues on an unvalidated
+  capacity plane.
+
+Metewright-specific mapping (failure taxonomy, headless probes, reset-window
+derivation) stays inside the Metewright provider; callers only see the
+interface.
+
+
 ## Configuration
 
 The adapter is configured on the shared control plane only:
