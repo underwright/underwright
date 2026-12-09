@@ -210,8 +210,11 @@ export async function syncPRs(
     closed_tasks: [] as string[],
     merged: [] as { taskId: string; pr: number }[],
     conflicts: [] as { taskId: string; pr: number }[],
+    duplicates: [] as { taskId: string; prs: number[]; flagged: boolean }[],
     skipped: 0,
   };
+  // gh-545: open PRs grouped by the task they map to — >1 is a duplicate.
+  const openByTask = new Map<string, PullRequest[]>();
 
   for (const pr of prs) {
     const bodyMarker = pr.body?.match(/uw:([\w-]+)/)?.[1];
@@ -244,6 +247,11 @@ export async function syncPRs(
           }
         }
         out.linked.push({ taskId: marker, pr: pr.number });
+        if (pr.state === "OPEN") {
+          const group = openByTask.get(marker) ?? [];
+          group.push(pr);
+          openByTask.set(marker, group);
+        }
 
         if ((pr.state === "MERGED" || pr.state === "CLOSED") && task.status !== "done") {
           await store.setTaskStatus(marker, "done", actor);
@@ -317,7 +325,54 @@ export async function syncPRs(
     }
   }
 
+  const mergedNow = new Set(out.merged.map((m) => m.pr));
+  for (const [taskId, all] of openByTask) {
+    const group = all.filter((p) => !mergedNow.has(p.number));
+    if (group.length < 2) continue;
+    const res = await flagDuplicatePRs(store, taskId, group, actor);
+    out.duplicates.push({ taskId, prs: res.prs, flagged: res.flagged });
+  }
+
   return out;
+}
+
+export const DUPLICATE_PR_TITLE = "duplicate_pr";
+
+/** gh-545: record a `duplicate_pr` note on a task when several open PRs map
+ *  to it. Visibility only — nothing is blocked or closed. Idempotent per set of
+ *  PR numbers, so repeated sync cycles don't spam the task; a changed set
+ *  (new racer, or one closed) posts a fresh note. */
+export async function flagDuplicatePRs(
+  store: IStore,
+  taskId: string,
+  prs: Pick<PullRequest, "number" | "url" | "title" | "headRefName">[],
+  actor = "github-pr-sync"
+): Promise<{ flagged: boolean; prs: number[] }> {
+  const sorted = [...prs].sort((a, b) => a.number - b.number);
+  const numbers = sorted.map((p) => p.number);
+  if (numbers.length < 2) return { flagged: false, prs: numbers };
+  const signature = `open-prs: ${numbers.map((n) => `#${n}`).join(",")}`;
+  const existing = await store.listArtifacts(taskId);
+  if (existing.some((a: any) => a.title === DUPLICATE_PR_TITLE && String(a.content ?? "").includes(signature))) {
+    return { flagged: false, prs: numbers };
+  }
+  const lines = sorted.map(
+    (p) => `- #${p.number} ${p.url}${p.headRefName ? ` (branch ${p.headRefName})` : ""}${p.title ? ` — ${p.title}` : ""}`
+  );
+  await store.postArtifact({
+    task_id: taskId,
+    agent_id: actor,
+    kind: "note",
+    title: DUPLICATE_PR_TITLE,
+    content: [
+      `${numbers.length} open PRs map to task ${taskId} — only one can merge.`,
+      signature,
+      ...lines,
+      "",
+      "Pick one to carry forward and close the rest (or rebase them onto the winner).",
+    ].join("\n"),
+  });
+  return { flagged: true, prs: numbers };
 }
 
 /** Directly link a task to a PR URL or number, reporting pr-link evidence if required. */
