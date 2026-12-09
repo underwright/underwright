@@ -85,7 +85,7 @@ try {
     const node = await enrollClaudeNode(store);
 
     // Decision shape: the interface returns the documented facts for every provider.
-    const snapshot = { now: Date.now(), seats: [], windows: [], providerQuota: [], billingCaps: [], roster: {} };
+    const snapshot = { now: Date.now(), seats: [], windows: [], providerQuota: [], billingCaps: [], returnEstimates: [], roster: {} };
     const availability = provider.seatAvailability(snapshot, { provider: "claude", account: "acct", seat: "s1" });
     const windows = provider.quotaWindows(snapshot, { provider: "claude", account: "acct", seat: "s1" });
     const lease = provider.allocationLease({ id: "task-shape" }, { provider: "claude", account: "acct", seat: "s1" });

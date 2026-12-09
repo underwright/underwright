@@ -26,13 +26,18 @@ export interface SeatGateRow {
   provider: string;
   state: string;
   observed_at: string;
+  /** gh-566: projected return-to-rotation time, when Metewright ships one. */
+  returns_at?: string | null;
 }
 
 /** A provider is observed-exhausted when every fresh seat is dead and no
  *  fresh seat reports live; stale rows are degraded evidence — ignored
  *  entirely, never a gate. resets_at comes from the provider's earliest
  *  future quota window (expired/disabled seats carry none — a fresh
- *  available observation is their only release). */
+ *  available observation is their only release). gh-566: a dead seat past
+ *  its return ETA is retired evidence — same rule Metewright applies to
+ *  exhausted rows whose reset passed — so the gate reopens and dispatch
+ *  probes the seat once rather than blocking forever. */
 export function seatGate(
   seats: SeatGateRow[],
   resets: Array<{ provider: string; reset_at: string | null }>,
@@ -43,6 +48,7 @@ export function seatGate(
   for (const s of seats) {
     const t = Date.parse(s.observed_at);
     if (!Number.isFinite(t) || now - t > staleAfterMs) continue;
+    if (GATING_STATES.has(s.state) && s.returns_at && Date.parse(s.returns_at) <= now) continue;
     const agg = byProvider.get(s.provider) ?? { live: 0, dead: 0 };
     if (GATING_STATES.has(s.state)) agg.dead++;
     else if (s.state === "available" || s.state === "constrained") agg.live++;
@@ -60,6 +66,28 @@ export function seatGate(
     gated.set(provider, { state: "exhausted", resets_at });
   }
   return gated;
+}
+
+/** gh-566: earliest future return-to-rotation ETA per provider whose fresh
+ *  seat roster is entirely down. Same aggregation as seatGate — a provider
+ *  qualifies only when every fresh seat is gating and none reports live —
+ *  but resets come from seat_return_estimates, not quota windows, so the
+ *  ETA signal stays distinct from gh-490's quota-reset scheduling. */
+export function seatReturnEtas(
+  seats: SeatGateRow[],
+  estimates: Array<{ provider: string; returns_at: string | null }>,
+  staleAfterMs: number,
+  now = Date.now(),
+): Map<string, string> {
+  const gated = seatGate(
+    seats,
+    estimates.map(e => ({ provider: e.provider, reset_at: e.returns_at })),
+    staleAfterMs,
+    now,
+  );
+  const out = new Map<string, string>();
+  for (const [provider, g] of gated) if (g.resets_at) out.set(provider, g.resets_at);
+  return out;
 }
 
 /** underwright IssueKind → metewright failure vocabulary. */

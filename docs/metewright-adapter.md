@@ -126,6 +126,23 @@ contract before `quotaAllows()` runs:
 Because translation reuses `quotaAllows()`, reset passage naturally reopens
 the gate. Positive evidence is never invented merely because a reset elapsed.
 
+### Return-to-rotation ETAs (gh-566)
+
+A `seat_state` observation may carry `facts.returns_at` (+ optional
+`facts.confidence`) — Metewright's estimate of when a down seat rejoins
+rotation. Estimates persist in `seat_return_estimates` beside `seat_states`:
+
+- a down seat with a future ETA emits `seat.returning`; a live report clears
+  the estimate and emits `seat.returned`;
+- while the ETA is future it joins the seat gate's reset pool;
+- a task that can't match any harness parks in `dispatch_deferrals` (reason
+  `seat_return:<harness> …`) until the earliest ETA for the harness it would
+  have taken — deferred, not failed or re-polled;
+- an early live report releases the deferral immediately; a revised estimate
+  rewrites `defer_until`; ETA passage alone retires the dead-seat evidence
+  (Metewright's own reset-passage rule) so dispatch probes the seat once;
+- `board().seats` exposes `state`, `returns_at`, and `confidence` per seat.
+
 ## Failure feedback
 
 When an execution failure has a provider/capacity-relevant classification,

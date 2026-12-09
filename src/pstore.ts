@@ -7,13 +7,13 @@ import postgres from "postgres";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { buildFailureObservation } from "./metewright-adapter.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { buildFailureObservation, seatGate, seatReturnEtas } from "./metewright-adapter.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
-import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
+import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
-import { getMetewrightCapacityConfig, isoTimestampOrUndefined, reportMetewrightFailureAsync } from "./metewright.js";
+import { getMetewrightCapacityConfig, isoTimestampOrUndefined, metewrightQuotaOverlay, reportMetewrightFailureAsync } from "./metewright.js";
 import { resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
@@ -975,6 +975,10 @@ export class PgStore implements IStore {
     );
     capsJson = mergeObservedQuota(capsJson, await this.observedBrokenHarnesses(nodeId));
     const now = new Date().toISOString();
+    // gh-566: all-down seat pools with a return ETA park tasks on the
+    // earliest return — the same deferral seam gh-490 uses for quota resets.
+    const seatEtas = await this.seatReturnEtas(Date.parse(now));
+    const rd = dispatch.reset_deferral;
     const avoid = new Set(
       ((await this.nodeQuery(
         "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
@@ -995,11 +999,29 @@ export class PgStore implements IStore {
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND finished_at > now() - interval '5 minutes' LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
       // gh-490: parked until a constrained seat's reset passes — a timed
       // deferral, not a drop. Expired rows clear and the task dispatches.
-      const parked = (await this.nodeQuery("SELECT defer_until FROM dispatch_deferrals WHERE task_id=?", [task.id]))[0] as { defer_until: string } | undefined;
+      const parked = (await this.nodeQuery("SELECT defer_until, harness, reason FROM dispatch_deferrals WHERE task_id=?", [task.id]))[0] as { defer_until: string; harness: string; reason: string } | undefined;
       if (parked) {
-        if (Date.parse(String(parked.defer_until)) > Date.parse(now)) { skip("deferred_reset"); continue; }
-        await this.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
-        await this.log("task", task.id, "deferral_expired", "dispatch", { defer_until: String(parked.defer_until) });
+        // gh-566: seat-return deferrals re-evaluate against the live gate —
+        // a seat that reports back early releases its parked work now, and a
+        // revised estimate shifts the wake-up to the new ETA.
+        if (parked.reason?.startsWith("seat_return:")) {
+          const eta = seatEtas.get(parked.harness);
+          const gateOpen = launchableHarnesses(capsJson, [parked.harness], Date.parse(now)).includes(parked.harness);
+          if (gateOpen || !eta || Date.parse(eta) <= Date.parse(now)) {
+            await this.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
+            await this.log("task", task.id, "deferral_expired", "dispatch", { defer_until: String(parked.defer_until), reason: parked.reason });
+          } else {
+            if (Date.parse(eta) !== Date.parse(String(parked.defer_until))) {
+              await this.nodeQuery("UPDATE dispatch_deferrals SET defer_until=?, reason=? WHERE task_id=?", [eta, `seat_return:${parked.harness} returns ${eta}`, task.id]);
+              await this.log("task", task.id, "deferral_revised", "dispatch", { harness: parked.harness, from: String(parked.defer_until), to: eta });
+            }
+            skip("deferred_seat_return"); continue;
+          }
+        } else if (Date.parse(String(parked.defer_until)) > Date.parse(now)) { skip("deferred_reset"); continue; }
+        else {
+          await this.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
+          await this.log("task", task.id, "deferral_expired", "dispatch", { defer_until: String(parked.defer_until) });
+        }
       }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness (see store.ts).
@@ -1012,14 +1034,39 @@ export class PgStore implements IStore {
         capabilitiesJson: capsJson,
         capabilitiesObservedAt: node.capabilities_observed_at,
       }, matchDispatch, routing, Date.parse(now), avoid);
-      if ("skip" in result) { skip(result.skip); continue; }
+      if ("skip" in result) {
+        // gh-566: nothing launchable — but if the only blocker is a down seat
+        // pool with a return ETA, park the task on the earliest return rather
+        // than re-skipping every poll. Ordinary matching already ran, so live
+        // fallback capacity wins first; the re-match opens only the returning
+        // gates and asks which of them the task would take.
+        if (result.skip === "no_harness" && seatEtas.size
+            && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
+          const rawCaps = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
+          const openCaps = reopenSeatGates(capsJson, rawCaps, new Set(seatEtas.keys()));
+          const hypo = matchTaskToNode(task, {
+            name: node.name ?? nodeId, policy,
+            capabilitiesJson: openCaps, capabilitiesObservedAt: node.capabilities_observed_at,
+          }, matchDispatch, routing, Date.parse(now), avoid);
+          const eta = "match" in hypo ? seatEtas.get(hypo.match.harness) : undefined;
+          if (eta && "match" in hypo) {
+            await this.nodeQuery(
+              `INSERT INTO dispatch_deferrals(task_id,harness,defer_until,reason,created_at) VALUES (?,?,?,?,?)
+               ON CONFLICT(task_id) DO UPDATE SET defer_until=excluded.defer_until, reason=excluded.reason`,
+              [task.id, hypo.match.harness, eta, `seat_return:${hypo.match.harness} returns ${eta}`, now],
+            );
+            await this.log("task", task.id, "deferred_seat_return", "dispatch", { harness: hypo.match.harness, defer_until: eta });
+            skip("deferred_seat_return"); continue;
+          }
+        }
+        skip(result.skip); continue;
+      }
       const m = result.match;
       // A task claimed to one of this node's agents must run AS that agent —
       // the worker's claim_task only renews its own claim.
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
       // gh-490: a deferrable task routed to a near-spent seat whose window
       // resets soon gets parked until just-after reset.
-      const rd = dispatch.reset_deferral;
       const rdThreshold = rd?.threshold ?? 0;
       if (rdThreshold > 0 && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
         const win = pickResetDeferral(
@@ -2243,11 +2290,50 @@ export class PgStore implements IStore {
        input.facts ?? null, input.doc ?? null, input.observation_id ?? null],
     );
     const action = seatTransitionAction(prior, input.state);
+    const seatId = `${input.provider}:${account}:${input.seat}:${node}`;
+    const actor = input.actor ?? "metewright-ship";
     if (action) {
-      await this.log("seat", `${input.provider}:${account}:${input.seat}:${node}`, action, input.actor ?? "metewright-ship", {
+      await this.log("seat", seatId, action, actor, {
         provider: input.provider, account: input.account ?? null, seat: input.seat, node: input.node ?? null,
         from_state: prior, to_state: input.state, observed_at: observedAt, detail: input.detail ?? null,
       });
+    }
+    // gh-566: persist the return-to-rotation estimate beside the seat row.
+    // A down seat carrying a new/revised future ETA emits seat.returning; a
+    // live report clears the estimate and emits seat.returned.
+    const returnsAt = typeof input.returns_at === "string" && Number.isFinite(Date.parse(input.returns_at))
+      && Date.parse(input.returns_at) > Date.parse(observedAt) ? input.returns_at : null;
+    const confidence = input.confidence == null ? null : String(input.confidence);
+    const priorEta = (
+      await this.nodeQuery(
+        "SELECT returns_at FROM seat_return_estimates WHERE provider=? AND account_key=? AND seat=? AND node=?",
+        [input.provider, account, input.seat, node],
+      ) as { returns_at: string }[]
+    )[0]?.returns_at ?? null;
+    if (returnsAt && !isLiveSeatState(input.state)) {
+      await this.nodeQuery(
+        `INSERT INTO seat_return_estimates(provider,account_key,seat,node,returns_at,confidence,observed_at,updated_at) VALUES (?,?,?,?,?,?,?,?)
+         ON CONFLICT(provider,account_key,seat,node) DO UPDATE SET returns_at=excluded.returns_at,
+           confidence=excluded.confidence, observed_at=excluded.observed_at, updated_at=excluded.updated_at`,
+        [input.provider, account, input.seat, node, returnsAt, confidence, observedAt, now],
+      );
+      if (returnsAt !== priorEta) {
+        await this.log("seat", seatId, "returning", actor, {
+          provider: input.provider, account: input.account ?? null, seat: input.seat, node: input.node ?? null,
+          to_state: input.state, returns_at: returnsAt, confidence, observed_at: observedAt,
+        });
+      }
+    } else if (priorEta) {
+      await this.nodeQuery(
+        "DELETE FROM seat_return_estimates WHERE provider=? AND account_key=? AND seat=? AND node=?",
+        [input.provider, account, input.seat, node],
+      );
+      if (isLiveSeatState(input.state)) {
+        await this.log("seat", seatId, "returned", actor, {
+          provider: input.provider, account: input.account ?? null, seat: input.seat, node: input.node ?? null,
+          to_state: input.state, was_returns_at: priorEta, observed_at: observedAt,
+        });
+      }
     }
     await this.syncSeatRemediation(input, account, node, observedAt);
     return { prior, state: input.state, event: action ? `seat.${action}` : null };
@@ -2347,6 +2433,8 @@ export class PgStore implements IStore {
         provider: identity.provider, account: identity.account ?? null, seat: identity.seat,
         node,
         state, observed_at: obs.observed_at, detail: obs?.signal?.facts?.reason ?? null,
+        returns_at: obs?.signal?.facts?.returns_at ?? obs?.signal?.facts?.reset_at ?? null,
+        confidence: obs?.signal?.facts?.confidence ?? null,
         actor: batch.actor ?? "metewright-ship",
         facts: obs?.signal?.facts != null ? JSON.stringify(obs.signal.facts) : null,
         doc: obsDoc, observation_id: jid,
@@ -2514,12 +2602,21 @@ export class PgStore implements IStore {
     const providerQuota = await this.nodeQuery(
       "SELECT provider, state, resets_at, observed_at FROM provider_quota WHERE state='exhausted'", [],
     ) as CapacitySnapshot["providerQuota"];
+    // gh-566: seat return estimates join each seat row so a dead seat past
+    // its ETA reads as retired evidence, and ride the reset pool through
+    // returnEstimates — at ETA the gate reopens and dispatch retries the seat
+    // rather than waiting for a poll's luck.
     const seats = await this.nodeQuery(
-      "SELECT provider, account_key AS account, seat, node, state, observed_at FROM seat_states", [],
+      `SELECT s.provider, s.account_key AS account, s.seat, s.node, s.state, s.observed_at, e.returns_at
+       FROM seat_states s LEFT JOIN seat_return_estimates e
+         ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node`, [],
     ) as CapacitySnapshot["seats"];
     const windows = await this.nodeQuery(
       "SELECT provider, account_key AS account, seat, node, window_key, percent_used, reset_at, observed_at FROM seat_quota_windows", [],
     ) as CapacitySnapshot["windows"];
+    const returnEstimates = await this.nodeQuery(
+      "SELECT provider, returns_at FROM seat_return_estimates", [],
+    ) as CapacitySnapshot["returnEstimates"];
     const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
     const billingCaps: CapacitySnapshot["billingCaps"] = [];
     for (const [harness, cap] of Object.entries(getDispatcherPolicy(policy).billing_daily_caps)) {
@@ -2527,7 +2624,7 @@ export class PgStore implements IStore {
         billingCaps.push({ harness, resets_at: new Date(midnight).toISOString() });
       }
     }
-    return { now, seats, windows, providerQuota, billingCaps, roster: capacityRoster(policy) };
+    return { now, seats, windows, providerQuota, billingCaps, returnEstimates, roster: capacityRoster(policy) };
   }
 
   /** Providers currently observed-exhausted (reset window not yet passed).
@@ -2542,6 +2639,29 @@ export class PgStore implements IStore {
    *  evidence applied. Harness health stays a separate local concern. */
   private async capacityCapabilities(capabilitiesJson: string, now = Date.now()): Promise<string> {
     return resolveCapacityProvider(loadPolicy()).applyToCapabilities(capabilitiesJson, await this.capacitySnapshot(now));
+  }
+
+  /** gh-566: per-harness earliest future return-to-rotation ETA — see the
+   *  SqliteStore implementation for the push/pull source split. */
+  private async seatReturnEtas(now = Date.now()): Promise<Map<string, string>> {
+    const m = new Map<string, string>();
+    const mw = getMetewrightCapacityConfig();
+    if (mw) {
+      const seats = await this.nodeQuery(
+        `SELECT s.provider, s.state, s.observed_at, e.returns_at
+         FROM seat_states s LEFT JOIN seat_return_estimates e
+           ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node`, [],
+      ) as { provider: string; state: string; observed_at: string; returns_at: string | null }[];
+      const estimates = await this.nodeQuery("SELECT provider, returns_at FROM seat_return_estimates", []) as { provider: string; returns_at: string | null }[];
+      for (const [p, eta] of seatReturnEtas(seats, estimates, mw.stale_after_minutes * 60_000, now)) m.set(p, eta);
+    }
+    for (const [harness, entry] of metewrightQuotaOverlay(undefined, now)) {
+      if (entry.state === "exhausted" && entry.resets_at && Date.parse(entry.resets_at) > now) {
+        const cur = m.get(harness);
+        if (!cur || Date.parse(entry.resets_at) < Date.parse(cur)) m.set(harness, entry.resets_at);
+      }
+    }
+    return m;
   }
 
   /** gh-489: today's invocation count for a billing-classed harness (UTC). */
@@ -2887,12 +3007,22 @@ export class PgStore implements IStore {
     const failures = await this.sql`SELECT agent_id, right(result,-800) AS result, finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at::timestamptz > now() - interval '6 hours'`;
     const counts = await this.sql`SELECT agent_id, status, COUNT(*)::int AS n FROM jobs WHERE type='node' AND created_at::timestamptz > now() - interval '6 hours' GROUP BY agent_id, status`;
     const dependencyInfo = await this.dependenciesMany(tasks as any);
+    // gh-566: seat roster with return-to-rotation ETAs — "kimi@host out,
+    // returns ~17:40" instead of a flat dead marker.
+    const seats = await this.nodeQuery(
+      `SELECT s.provider, s.account_key AS account, s.seat, s.node, s.state, s.observed_at, s.detail,
+              e.returns_at, e.confidence
+       FROM seat_states s
+       LEFT JOIN seat_return_estimates e
+         ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node
+       ORDER BY s.provider, s.account_key, s.seat, s.node`, []);
     return {
       tasks: (tasks as any[]).map(t => ({ ...t, ...dependencyInfo.get(t.id) })),
       job_counts,
       helpers_registered: n,
       nodes,
       providers: aggregateProviders(nodes, failures as any, counts as any),
+      seats,
       unread_messages: Object.fromEntries(unread.map(r => [r.to_agent, r.n])),
       agent_activity: Object.fromEntries(activity.map(r => [r.actor, r.last_at])),
     };

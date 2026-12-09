@@ -90,6 +90,9 @@ export interface CapacitySeatRow {
   node?: string;
   state: string;
   observed_at: string;
+  /** gh-566: projected return-to-rotation time for a down seat — a dead seat
+   *  past its ETA reads as retired evidence and stops gating. */
+  returns_at?: string | null;
 }
 export interface CapacityWindowRow {
   provider: string;
@@ -123,6 +126,9 @@ export interface CapacitySnapshot {
   providerQuota: CapacityProviderQuotaRow[];
   /** Harnesses at/over their daily invocation cap → exhausted until reset. */
   billingCaps: CapacityBillingCapRow[];
+  /** gh-566: Metewright's per-seat return ETAs — join the quota windows'
+   *  reset pool so a gated provider's overlay entry carries the ETA. */
+  returnEstimates: { provider: string; returns_at: string | null }[];
   /** Full seat roster per harness from policy `watch.seats`/`watch.codex_seats`. */
   roster: Record<string, string[]>;
 }
@@ -396,7 +402,12 @@ export function createMetewrightCapacityProvider(config: MetewrightCapacityConfi
       const out = localQuotaOverlay(snapshot);
       if (config && config.enabled) {
         const staleMs = config.stale_after_minutes * 60_000;
-        const resets = snapshot.windows.map(w => ({ provider: w.provider, reset_at: w.reset_at }));
+        // gh-566: return estimates union the reset pool — a seat dead until
+        // its ETA keeps gating, then the gate reopens on schedule.
+        const resets = [
+          ...snapshot.windows.map(w => ({ provider: w.provider, reset_at: w.reset_at })),
+          ...snapshot.returnEstimates.map(e => ({ provider: e.provider, reset_at: e.returns_at })),
+        ];
         for (const [provider, gate] of seatGate(snapshot.seats, resets, staleMs, snapshot.now)) {
           if (!out.has(provider)) out.set(provider, { state: "exhausted", resets_at: gate.resets_at, observed_at: null });
         }

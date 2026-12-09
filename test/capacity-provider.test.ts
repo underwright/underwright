@@ -27,7 +27,7 @@ const past = (ms: number) => new Date(Date.now() - ms).toISOString();
 const now = Date.now();
 
 function snapshot(over: Partial<CapacitySnapshot> = {}): CapacitySnapshot {
-  return { now, seats: [], windows: [], providerQuota: [], billingCaps: [], roster: {}, ...over };
+  return { now, seats: [], windows: [], providerQuota: [], billingCaps: [], returnEstimates: [], roster: {}, ...over };
 }
 
 const policy = (capacity: unknown): Policy => ({ dod: {}, enforcement: "observe", capacity }) as Policy;
