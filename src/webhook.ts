@@ -10,6 +10,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { IStore } from "./istore.js";
 import { getAutoMergePolicy, getGithubLabelRule, labelsToTaskFields, loadPolicy } from "./policy.js";
+import { deriveIssueFields } from "./issue-derive.js";
 import { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS } from "./review-gate.js";
 import { githubPrimaryRepo, githubTaskId } from "./github-ids.js";
 
@@ -216,9 +217,13 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
   const existing = await taskForIssue(store, issue, payload);
   const closed = action === "closed" || String(issue.state ?? "").toLowerCase() === "closed";
   const repo = typeof payload?.repository?.full_name === "string" ? payload.repository.full_name : null;
-  const mapped = labelsToTaskFields(issue.labels, getGithubLabelRule(repo, loadPolicy()));
+  const labelRule = getGithubLabelRule(repo, loadPolicy());
+  const mapped = labelsToTaskFields(issue.labels, labelRule);
   if (!existing) {
     if (closed) return [{ action: "skipped", reason: "closed issue has no task" }];
+    // gh-568: same creation-only derivation as `github sync`.
+    const derived = labelRule.derive_from_body ? deriveIssueFields(issue) : {};
+    const estimate = mapped.estimate ?? derived.estimate;
     const created = await store.createTask({
       // gh-321: non-primary repos get namespaced ids, same as syncIssues.
       id: repo ? githubTaskId(repo, number, await githubPrimaryRepo(store, repo, loadPolicy())) : `gh-${number}`,
@@ -226,7 +231,8 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
       description: typeof issue.body === "string" ? issue.body : "",
       spec_ref: issueUrl(payload, issue) || undefined,
       priority: mapped.priority ?? 2,
-      ...(mapped.estimate ? { estimate: mapped.estimate } : {}),
+      ...(derived.ac_ids ? { ac_ids: derived.ac_ids } : {}),
+      ...(estimate ? { estimate } : {}),
       ...(mapped.type ? { type: mapped.type } : {}),
       ...(mapped.cluster ? { cluster: mapped.cluster } : {}),
       created_by: actor,
