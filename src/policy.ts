@@ -69,6 +69,9 @@ export interface GithubLabelRule {
   type?: Record<string, string>;
   /** label prefix whose suffix becomes the task's cluster batching key (gh-85). */
   cluster_prefix?: string;
+  /** gh-568: derive ac_ids/estimate from the issue body + sp-N/est-N labels on
+   *  NEW task creation. Default true; set false to opt a repo out. */
+  derive_from_body?: boolean;
 }
 
 export const DEFAULT_GITHUB_LABEL_RULE: Required<GithubLabelRule> = {
@@ -76,6 +79,7 @@ export const DEFAULT_GITHUB_LABEL_RULE: Required<GithubLabelRule> = {
   priority: { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4 },
   type: { bug: "bug", "tech-debt": "tech-debt", security: "security", docs: "docs", feature: "feature" },
   cluster_prefix: "cluster:",
+  derive_from_body: true,
 };
 
 /** Resolve the label mapping for a repo slug — repo entry wins over "*",
@@ -89,6 +93,7 @@ export function getGithubLabelRule(repo: string | null, policy: Policy = loadPol
     priority: entry.priority && typeof entry.priority === "object" ? entry.priority : DEFAULT_GITHUB_LABEL_RULE.priority,
     type: entry.type && typeof entry.type === "object" ? entry.type : DEFAULT_GITHUB_LABEL_RULE.type,
     cluster_prefix: typeof entry.cluster_prefix === "string" ? entry.cluster_prefix : DEFAULT_GITHUB_LABEL_RULE.cluster_prefix,
+    derive_from_body: typeof entry.derive_from_body === "boolean" ? entry.derive_from_body : DEFAULT_GITHUB_LABEL_RULE.derive_from_body,
   };
 }
 

@@ -10,6 +10,7 @@ import {
 } from "./policy.js";
 import { repoSlugOf, githubTaskId, githubPrimaryRepo } from "./github-ids.js";
 import { tierOf } from "./dispatcher.js";
+import { deriveIssueFields } from "./issue-derive.js";
 import { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS } from "./review-gate.js";
 
 export { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS };
@@ -152,13 +153,18 @@ export async function syncIssues(
     if (!task) {
       if (issue.state === "CLOSED") { out.skipped++; continue; }
       const mapped = labelsToTaskFields(issue.labels, labelRule);
+      // gh-568: new tasks only — derive ac_ids/estimate from the issue's own
+      // structure. Re-sync below never touches ac_ids, so triage survives.
+      const derived = labelRule.derive_from_body ? deriveIssueFields(issue) : {};
+      const estimate = mapped.estimate ?? derived.estimate;
       await store.createTask({
         id,
         title: `[#${issue.number}] ${issue.title}`,
         description: issue.body ?? "",
         spec_ref: issue.url,
         priority: mapped.priority ?? 2,
-        ...(mapped.estimate ? { estimate: mapped.estimate } : {}),
+        ...(derived.ac_ids ? { ac_ids: derived.ac_ids } : {}),
+        ...(estimate ? { estimate } : {}),
         ...(mapped.type ? { type: mapped.type } : {}),
         ...(mapped.cluster ? { cluster: mapped.cluster } : {}),
         created_by: actor,
