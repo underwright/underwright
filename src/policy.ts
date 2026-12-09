@@ -69,6 +69,9 @@ export interface GithubLabelRule {
   type?: Record<string, string>;
   /** label prefix whose suffix becomes the task's cluster batching key (gh-85). */
   cluster_prefix?: string;
+  /** gh-568: derive ac_ids/estimate from the issue body + sp-N/est-N labels on
+   *  NEW task creation. Default true; set false to opt a repo out. */
+  derive_from_body?: boolean;
 }
 
 export const DEFAULT_GITHUB_LABEL_RULE: Required<GithubLabelRule> = {
@@ -76,6 +79,7 @@ export const DEFAULT_GITHUB_LABEL_RULE: Required<GithubLabelRule> = {
   priority: { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4 },
   type: { bug: "bug", "tech-debt": "tech-debt", security: "security", docs: "docs", feature: "feature" },
   cluster_prefix: "cluster:",
+  derive_from_body: true,
 };
 
 /** Resolve the label mapping for a repo slug — repo entry wins over "*",
@@ -89,6 +93,7 @@ export function getGithubLabelRule(repo: string | null, policy: Policy = loadPol
     priority: entry.priority && typeof entry.priority === "object" ? entry.priority : DEFAULT_GITHUB_LABEL_RULE.priority,
     type: entry.type && typeof entry.type === "object" ? entry.type : DEFAULT_GITHUB_LABEL_RULE.type,
     cluster_prefix: typeof entry.cluster_prefix === "string" ? entry.cluster_prefix : DEFAULT_GITHUB_LABEL_RULE.cluster_prefix,
+    derive_from_body: typeof entry.derive_from_body === "boolean" ? entry.derive_from_body : DEFAULT_GITHUB_LABEL_RULE.derive_from_body,
   };
 }
 
@@ -663,6 +668,26 @@ export function getHumanNotifyPolicy(policy: Policy = loadPolicy()): HumanNotify
 
 export const getNotifyPolicy = getHumanNotifyPolicy;
 
+/** gh-556: registered capacity-provider implementations. `capacity.provider`
+ *  selects one; an unknown value fails closed at config load. When unset the
+ *  presence of `capacity.metewright.enabled` keeps today's default. */
+export const CAPACITY_PROVIDER_IDS = ["metewright", "local"] as const;
+export type CapacityProviderId = typeof CAPACITY_PROVIDER_IDS[number];
+
+export function capacityProviderId(policy: Policy): CapacityProviderId {
+  const capacity = (policy as { capacity?: { provider?: unknown; metewright?: { enabled?: unknown } } }).capacity;
+  const raw = capacity?.provider;
+  if (raw === undefined || raw === null || raw === "") {
+    return capacity?.metewright?.enabled === true ? "metewright" : "local";
+  }
+  if (typeof raw !== "string" || !(CAPACITY_PROVIDER_IDS as readonly string[]).includes(raw)) {
+    throw new Error(
+      `capacity.provider must be one of ${CAPACITY_PROVIDER_IDS.join(", ")}; got ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw as CapacityProviderId;
+}
+
 /** gh-283: how the policy path was resolved — explicit argument,
  *  UNDERWRIGHT_POLICY, or underwright.policy.json under process.cwd(). */
 export type PolicySource = "arg" | "env" | "cwd";
@@ -720,6 +745,12 @@ export function loadPolicy(path?: string): Policy {
   catch (error) {
     if (error instanceof ScheduleConfigError) throw new ScheduleConfigError(error.problems.map(m => `${p}: ${m}`));
     throw error;
+  }
+  // gh-556: an unknown capacity provider must reject here, not silently
+  // dispatch on whichever implementation happened to be registered.
+  try { capacityProviderId({ ...(parsed as Policy), capacity: parsed?.capacity }); }
+  catch (error) {
+    throw new Error(`${p}: ${error instanceof Error ? error.message : String(error)}`);
   }
   return {
     ...parsed,

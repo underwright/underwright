@@ -86,7 +86,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "workspace_denied" | "deferred_reset";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "workspace_denied" | "deferred_reset" | "deferred_seat_return";
 
 export interface DispatchMeta {
   eligible: number;
@@ -172,6 +172,31 @@ export function pickResetDeferral(
     if (!best || r.percent_used > best.percent_used) best = { reset_at: r.reset_at, percent_used: r.percent_used };
   }
   return best;
+}
+
+/** gh-566: hypothetical capabilities with the named seat-return gates opened
+ *  — each listed harness's quota reverts to the node's raw attestation so the
+ *  matcher can answer "which returning seat would this task take once it's
+ *  back in rotation" without trusting the estimate itself. */
+export function reopenSeatGates(overlaidJson: string, rawJson: string, harnesses: ReadonlySet<string>): string {
+  if (!harnesses.size) return overlaidJson;
+  try {
+    const overlaid = JSON.parse(overlaidJson || "{}");
+    if (!Array.isArray(overlaid.harnesses)) return overlaidJson;
+    let raw: { harnesses?: Array<{ id?: string; quota?: unknown }> } = {};
+    try { raw = JSON.parse(rawJson || "{}"); } catch { /* attestation unreadable — quotas clear */ }
+    const rawQuota = new Map<string, unknown>();
+    for (const h of raw.harnesses ?? []) if (h?.id) rawQuota.set(h.id, h.quota);
+    let changed = false;
+    for (const h of overlaid.harnesses) {
+      if (!h?.id || !harnesses.has(h.id)) continue;
+      const attested = rawQuota.get(h.id);
+      if (attested === undefined) delete h.quota;
+      else h.quota = attested;
+      changed = true;
+    }
+    return changed ? JSON.stringify(overlaid) : overlaidJson;
+  } catch { return overlaidJson; }
 }
 
 /** gh-489: billing class of one harness inside a capabilities JSON blob. */

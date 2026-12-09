@@ -445,6 +445,21 @@ switch (cmd) {
     break;
   }
 
+  case "reopen": {
+    // underwright reopen TASK_ID [--reason TEXT] [--by ACTOR] — blocked → open (gh-571)
+    const id = args[0];
+    if (!id || id.startsWith("--")) {
+      console.error("usage: underwright reopen TASK_ID [--reason TEXT] [--by ACTOR]");
+      process.exit(1);
+    }
+    const store = await openStore(dbPath);
+    const result = await store.reopenTask(id, flag("by") ?? "cli", flag("reason"));
+    console.log(JSON.stringify(result, null, 2));
+    await store.close();
+    if (result?.error) process.exit(1);
+    break;
+  }
+
   case "templates": {
     const store = await openStore(dbPath);
     console.log(JSON.stringify(await store.listTemplates(), null, 2));

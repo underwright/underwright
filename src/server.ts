@@ -153,6 +153,12 @@ Rules of engagement:
     return text(await store.updateTask(task_id, patch, actor ?? "unknown"));
   });
 
+  server.tool("reopen_task", "Return a stored-blocked task to open (gh-571). Refused unless the task is blocked and every blocked_by dependency is finished; logs a status:open audit event and posts a note. Use after the cause of a blocked artifact is resolved.", {
+    task_id: z.string(),
+    actor: z.string().describe("who is reopening the task"),
+    reason: z.string().optional().describe("why the block no longer applies — recorded in the audit event and note"),
+  }, async (a) => text(await store.reopenTask(a.task_id, a.actor ?? "unknown", a.reason)));
+
   server.tool("list_tasks", "List tasks, optionally filtered by status.", {
     status: z.enum(["open", "claimed", "in_review", "done", "blocked"]).optional(),
   }, async ({ status }) => text(await store.listTasks(status)));
