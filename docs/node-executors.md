@@ -262,6 +262,21 @@ private. On other platforms use a supervisor that kills the whole process tree.
 The fixture tests exercise harmless local children; they do not claim desktop
 or production repository validation.
 
+### Self-update timer (`scripts/uw-node-update.sh`, gh-539)
+
+A node can track a deploy branch with a timer that runs
+`scripts/uw-node-update.sh [REPO] [UNIT] [--user|--system]` (install it as
+`/usr/local/bin/uw-node-update.sh`). It fast-forwards the checkout and rebuilds,
+then restarts the unit **iff the dist the unit actually execs changed**. It finds
+that dist from the unit's `ExecStart`, so a global-install unit points at
+`lib/node_modules/underwright/dist`. The script restarts when the dist stamp
+(`build-info.json` + `cli.js`) differs before vs after the update, or when the
+dist is newer than the service's `ActiveEnterTimestamp`. The second check catches
+a dist refreshed out-of-band under a running daemon. A no-change run does not
+restart. Each run logs one line to the journal (and syslog tag `uw-node-update`):
+`restart-decision: updated+restarted | updated+restart-failed | no-change`.
+Validate with `scripts/validate/539.sh`.
+
 ## Remote config push (`configure-node`, gh-151)
 
 A node can be configured from the control plane instead of editing
