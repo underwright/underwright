@@ -205,7 +205,10 @@ git push origin main --follow-tags
 | `post_artifact` | Specs, designs, handoffs, reviews, and blocked escalations — durable, searchable |
 | `import_speckit` | Import Spec Kit `constitution.md`/`spec.md`/`plan.md`/`tasks.md` as spec artifacts and link `ac_ids` |
 | `search_context` | FTS over helpers + artifacts — call before writing shared code |
-| `register_helper` | Publish a reusable util/pattern/config |
+| `register_helper` | Publish a reusable util/pattern/config (with `content`; duplicate bodies rejected by content hash) |
+| `get_helper` / `list_helpers` | Fetch helper source + metadata from the reuse library (see `docs/helper-library.md`) |
+| `curate_helper` | Move a helper candidate → curated → deprecated |
+| `harvest_helpers` | Propose candidate helpers from a job's changed files (also swept automatically) |
 | `report_evidence` | Attach test/CI/review proof citing acceptance criteria |
 | `complete_task` | Refuses unless every AC has cited evidence |
 | `submit_job` / `job_status` | Async job queue — wait on processes, not inference |

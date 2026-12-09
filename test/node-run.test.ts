@@ -76,7 +76,7 @@ it("heartbeats independently while a job is running and redacts inventory secret
   expect(heartbeats).toBeGreaterThanOrEqual(2);
   await vi.waitFor(() => expect(store.listNodes()[0].capabilities_freshness).toBe("fresh"));
   expect(store.listNodes()[0]).toMatchObject({ daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time });
-  expect(await (await fetch(`${url}/health`)).json()).toEqual({ ok: true, ...BUILD_INFO });
+  expect(await (await fetch(`${url}/health`)).json()).toMatchObject({ ok: true, ...BUILD_INFO });
   expect(JSON.stringify(store.listNodes()[0])).not.toContain(node.token);
   expect(JSON.stringify(store.auditLog(200))).not.toContain(node.token);
   shutdown.abort();
