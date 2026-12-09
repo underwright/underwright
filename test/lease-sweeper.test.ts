@@ -96,6 +96,75 @@ function sweepContract(open: () => Promise<IStore>) {
     expect(results.flatMap(r => r.reclaimed)).toEqual([task.id]);
     expect((await store.auditLog(100)).filter(e => e.entity_id === task.id && e.action === "lease_expired")).toHaveLength(1);
   });
+
+  // gh-282: the sweeper completed an epic 52s after its agent posted a
+  // blocked ledger entry, with dod: [] and no evidence per ac_id.
+  const parkedWithEvidence = async (title: string, ac_ids: string[]) => {
+    const task = await store.createTask({ title, ac_ids });
+    await store.claimTask(task.id, "worker");
+    await store.reportEvidence({ task_id: task.id, agent_id: "worker", kind: "test_run", output: "ok", ac_ids });
+    return task.id as string;
+  };
+  const park = async (id: string) => {
+    await store.releaseTask(id, "worker");
+    await store.setTaskStatus(id, "in_review", "worker");
+  };
+  const tick = () => new Promise(r => setTimeout(r, 5));
+  const completions = async (id: string) =>
+    (await store.auditLog(500)).filter(e => e.entity_id === id && e.action === "completed");
+
+  it("gh-282: sweeper cannot complete a task whose latest ledger entry is blocked", async () => {
+    const id = await parkedWithEvidence("blocked epic", ["ac1"]);
+    await store.recordProgress({ task_id: id, agent_id: "worker", status: "progress", summary: "half done" });
+    await tick();
+    await store.recordProgress({ task_id: id, agent_id: "worker", status: "blocked", summary: "6 of 9 children open" });
+    await park(id);
+
+    const res = await store.completeTask(id, "sweeper", true);
+    expect(res.error).toContain("latest ledger status is blocked");
+    expect((await store.getTask(id)).status).toBe("in_review");
+    expect(await completions(id)).toHaveLength(0);
+
+    // The real sweeper loop leaves it parked too.
+    const stop = startLeaseSweeper(store, 60_000, () => {});
+    await stop();
+    expect((await store.getTask(id)).status).not.toBe("done");
+    expect(await completions(id)).toHaveLength(0);
+  });
+
+  it("gh-282: sweeper may close once a later ledger entry supersedes blocked", async () => {
+    const id = await parkedWithEvidence("unblocked", ["ac1"]);
+    await store.recordProgress({ task_id: id, agent_id: "worker", status: "blocked", summary: "waiting" });
+    await tick();
+    await store.recordProgress({ task_id: id, agent_id: "worker", status: "done", summary: "unblocked and delivered" });
+    await park(id);
+    expect(await store.completeTask(id, "sweeper", true)).toMatchObject({ completed: id });
+    expect((await store.getTask(id)).status).toBe("done");
+  });
+
+  it("gh-282: sweeper completion still requires evidence for every ac_id", async () => {
+    const partial = await store.createTask({ title: "partial", ac_ids: ["ac1", "ac2"] });
+    await store.reportEvidence({ task_id: partial.id, agent_id: "worker", kind: "test_run", output: "ok", ac_ids: ["ac1"] });
+    await store.setTaskStatus(partial.id, "in_review", "worker");
+    expect((await store.completeTask(partial.id, "sweeper", true)).error).toContain("unproven acceptance criteria: ac2");
+
+    // No ac_ids at all: vacuously "proven" → the dod: [] completion. Refused.
+    const noAcs = await store.createTask({ title: "no acs" });
+    await store.reportEvidence({ task_id: noAcs.id, agent_id: "worker", kind: "test_run", output: "ok" });
+    await store.setTaskStatus(noAcs.id, "in_review", "worker");
+    expect((await store.completeTask(noAcs.id, "sweeper", true)).error).toContain("has no ac_ids");
+
+    for (const id of [partial.id, noAcs.id]) {
+      expect((await store.getTask(id)).status).toBe("in_review");
+      expect(await completions(id)).toHaveLength(0);
+    }
+  });
+
+  it("gh-282: agents are not affected by the sweeper-only gate", async () => {
+    const id = await parkedWithEvidence("agent completes", ["ac1"]);
+    await store.recordProgress({ task_id: id, agent_id: "worker", status: "blocked", summary: "was stuck" });
+    expect(await store.completeTask(id, "worker")).toMatchObject({ completed: id });
+  });
 }
 
 describe("SQLite lease sweeper", () => {
