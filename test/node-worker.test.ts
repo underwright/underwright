@@ -69,6 +69,19 @@ it('scoped completion and release suppress dispatcher assignments', async () => 
   expect(f.store.inbox('worker')).toEqual([]);
   expect(f.store.getTask('other').claim).toBeNull();
 });
+it('workers propose candidate helpers attributed to their job and fetch them back (gh-558)', async () => {
+  const f = await fixture(); const c = await f.client();
+  const names = (await c.listTools()).tools.map(t => t.name);
+  expect(names).toEqual(expect.arrayContaining(['search_context', 'get_helper', 'register_helper']));
+  expect(names).not.toContain('curate_helper');
+  const reg = JSON.parse((await c.callTool({ name: 'register_helper', arguments: { path: 'scripts/x.mjs', kind: 'util', summary: 'x helper', content: 'export const x = 1;\n' } }) as any).content[0].text);
+  expect(reg.status).toBe('candidate');
+  const got = JSON.parse((await c.callTool({ name: 'get_helper', arguments: { id: reg.id } }) as any).content[0].text);
+  expect(got).toMatchObject({ content: 'export const x = 1;\n', agent_id: 'worker', source_job_id: f.job.id, source_task_id: 'mine', status: 'candidate' });
+  const dup = await c.callTool({ name: 'register_helper', arguments: { path: 'scripts/y.mjs', kind: 'util', summary: 'y', content: 'export const x = 1;' } }) as any;
+  expect(dup.isError).toBe(true);
+  expect(dup.content[0].text).toContain(reg.id);
+});
 it.each(['lease', 'session', 'attempt', 'finish', 'revoke'])('fences worker credentials after %s changes', async reason => {
   const f = await fixture();
   if (reason === 'lease') (f.store as any).nodeQuery('UPDATE jobs SET lease_expires=? WHERE id=?', ['2000-01-01T00:00:00Z', f.job.id]);
