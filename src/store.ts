@@ -7,12 +7,13 @@ import Database from "better-sqlite3";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { buildFailureObservation, seatGate } from "./metewright-adapter.js";
+import { buildFailureObservation } from "./metewright-adapter.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
-import { getMetewrightCapacityConfig, isoTimestampOrUndefined, mergeMetewrightQuota, reportMetewrightFailureAsync } from "./metewright.js";
+import { getMetewrightCapacityConfig, isoTimestampOrUndefined, reportMetewrightFailureAsync } from "./metewright.js";
+import { resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
@@ -411,47 +412,43 @@ export class SqliteStore implements IStore {
     this.log("harness", provider, "broken", "health-monitor", { node_id: nodeId, strikes, retry_at: retryAt, kind, job_id: jobId });
   }
 
-  /** Providers currently observed-exhausted (reset window not yet passed).
-   *  gh-191: a provider whose whole seat roster is marked dead reads as
-   *  provider-exhausted even without a provider-level row. */
-  private observedExhaustedProviders(now = Date.now()): Map<string, { state: string; resets_at: string | null; observed_at?: string | null }> {
-    const rows = this.nodeQuery("SELECT provider, resets_at, observed_at FROM provider_quota WHERE state='exhausted'", []) as { provider: string; resets_at: string | null; observed_at: string | null }[];
-    const m = new Map<string, { state: string; resets_at: string | null; observed_at?: string | null }>();
-    const seatMarks = new Map<string, Array<{ state: string; resets_at: string | null; observed_at?: string | null }>>();
-    for (const r of rows) {
-      if (r.resets_at && Date.parse(r.resets_at) <= now) continue;
-      m.set(r.provider, { state: "exhausted", resets_at: r.resets_at, observed_at: r.observed_at });
-      const seat = r.provider.match(/^(.+):([^:]+)$/);
-      if (seat && !m.has(seat[1])) {
-        const list = seatMarks.get(seat[1]) ?? [];
-        list.push({ state: "exhausted", resets_at: r.resets_at, observed_at: r.observed_at });
-        seatMarks.set(seat[1], list);
-      }
-    }
-    for (const [provider, marks] of seatMarks) {
-      const roster = seatRosterFor(provider, loadPolicy());
-      if (!roster.length || marks.length < roster.length) continue;
-      const resets = marks.map(x => x.resets_at).filter((x): x is string => !!x).sort();
-      const observedAt = marks.map(x => x.observed_at).filter((x): x is string => !!x).sort().at(-1) ?? null;
-      m.set(provider, { state: "exhausted", resets_at: resets[0] ?? null, observed_at: observedAt });
-    }
+  /** gh-556: snapshot of the capacity rows both providers read. SQL stays in
+   *  the store; the provider implementations stay pure and backend-agnostic. */
+  private capacitySnapshot(now = Date.now()): CapacitySnapshot {
+    const policy = loadPolicy();
+    const providerQuota = this.nodeQuery(
+      "SELECT provider, state, resets_at, observed_at FROM provider_quota WHERE state='exhausted'", [],
+    ) as CapacitySnapshot["providerQuota"];
+    const seats = this.nodeQuery(
+      "SELECT provider, account_key AS account, seat, node, state, observed_at FROM seat_states", [],
+    ) as CapacitySnapshot["seats"];
+    const windows = this.nodeQuery(
+      "SELECT provider, account_key AS account, seat, node, window_key, percent_used, reset_at, observed_at FROM seat_quota_windows", [],
+    ) as CapacitySnapshot["windows"];
     // gh-489: billing-capped harnesses read as exhausted until the UTC day
     // rolls — quotaAllows then gates them like any other exhausted window.
     const midnight = new Date(new Date(now).toISOString().slice(0, 10) + "T00:00:00Z").getTime() + 86_400_000;
-    for (const [harness, cap] of Object.entries(getDispatcherPolicy().billing_daily_caps)) {
-      if (this.billingUsedToday(harness, now) >= cap) m.set(harness, { state: "exhausted", resets_at: new Date(midnight).toISOString() });
+    const billingCaps: CapacitySnapshot["billingCaps"] = [];
+    for (const [harness, cap] of Object.entries(getDispatcherPolicy(policy).billing_daily_caps)) {
+      if (this.billingUsedToday(harness, now) >= cap) {
+        billingCaps.push({ harness, resets_at: new Date(midnight).toISOString() });
+      }
     }
-    // gh-436: fresh metewright seat states gate providers through the same
-    // map — only additive (job-result marks stay authoritative for their
-    // channel); stale evidence is degraded mode and never gates.
-    const mw = getMetewrightCapacityConfig();
-    if (mw) {
-      const seats = this.nodeQuery("SELECT provider, state, observed_at FROM seat_states", []) as { provider: string; state: string; observed_at: string }[];
-      const resets = this.nodeQuery("SELECT provider, reset_at FROM seat_quota_windows", []) as { provider: string; reset_at: string | null }[];
-      for (const [p, g] of seatGate(seats, resets, mw.stale_after_minutes * 60_000, now))
-        if (!m.has(p)) m.set(p, g);
-    }
-    return m;
+    return { now, seats, windows, providerQuota, billingCaps, roster: capacityRoster(policy) };
+  }
+
+  /** Providers currently observed-exhausted (reset window not yet passed).
+   *  gh-191/gh-436/gh-489: job-result marks, spent seat rosters, billing caps
+   *  and (for the Metewright provider) fresh pushed seat evidence all arrive
+   *  through the configured CapacityProvider. */
+  private observedExhaustedProviders(now = Date.now()): Map<string, { state: string; resets_at: string | null; observed_at?: string | null }> {
+    return resolveCapacityProvider(loadPolicy()).quotaOverlay(this.capacitySnapshot(now));
+  }
+
+  /** gh-556: dispatch's only capacity read — attested caps with this provider's
+   *  evidence applied. Harness health stays a separate local concern. */
+  private capacityCapabilities(capabilitiesJson: string, now = Date.now()): string {
+    return resolveCapacityProvider(loadPolicy()).applyToCapabilities(capabilitiesJson, this.capacitySnapshot(now));
   }
 
   /** Harnesses quarantined on this node whose retry window hasn't passed.
@@ -754,7 +751,7 @@ export class SqliteStore implements IStore {
       if (spec.kind === 'launch-agent') {
         // gh-489: observed exhaustion (provider_quota + billing_daily_caps)
         // overlays attested caps for direct submits the same as dispatch.
-        const inventory = JSON.parse(mergeObservedQuota(node.capabilities_json || '{}', s.observedExhaustedProviders()));
+        const inventory = JSON.parse(s.capacityCapabilities(node.capabilities_json || '{}'));
         const harness = inventory.harnesses?.find((h: any) => h.id === spec.payload.harness);
         if (!args.task_id || !args.agent_id || !spec.workspace_id || spec.payload.workspace_id !== spec.workspace_id ||
             !node.capabilities_observed_at || Date.now() - Date.parse(String(node.capabilities_observed_at)) > 120000 ||
@@ -1123,9 +1120,7 @@ export class SqliteStore implements IStore {
     // node's attested caps — quotaAllows then blocks it on every node, and
     // dispatch.free_fallback promotes zero-cost harnesses while quota is scarce.
     // Node-local harness breakage (harness_health) overlays the same way.
-    const observed = this.observedExhaustedProviders();
-    let capabilitiesJson = mergeObservedQuota(node.capabilities_json, observed);
-    capabilitiesJson = mergeMetewrightQuota(capabilitiesJson);
+    let capabilitiesJson = this.capacityCapabilities(node.capabilities_json);
     capabilitiesJson = mergeObservedQuota(capabilitiesJson, this.observedBrokenHarnesses(nodeId));
     const billingHarnesses = new Set<string>(Object.keys(getDispatcherPolicy().billing_daily_caps));
     try {

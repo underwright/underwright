@@ -663,6 +663,26 @@ export function getHumanNotifyPolicy(policy: Policy = loadPolicy()): HumanNotify
 
 export const getNotifyPolicy = getHumanNotifyPolicy;
 
+/** gh-556: registered capacity-provider implementations. `capacity.provider`
+ *  selects one; an unknown value fails closed at config load. When unset the
+ *  presence of `capacity.metewright.enabled` keeps today's default. */
+export const CAPACITY_PROVIDER_IDS = ["metewright", "local"] as const;
+export type CapacityProviderId = typeof CAPACITY_PROVIDER_IDS[number];
+
+export function capacityProviderId(policy: Policy): CapacityProviderId {
+  const capacity = (policy as { capacity?: { provider?: unknown; metewright?: { enabled?: unknown } } }).capacity;
+  const raw = capacity?.provider;
+  if (raw === undefined || raw === null || raw === "") {
+    return capacity?.metewright?.enabled === true ? "metewright" : "local";
+  }
+  if (typeof raw !== "string" || !(CAPACITY_PROVIDER_IDS as readonly string[]).includes(raw)) {
+    throw new Error(
+      `capacity.provider must be one of ${CAPACITY_PROVIDER_IDS.join(", ")}; got ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw as CapacityProviderId;
+}
+
 /** gh-283: how the policy path was resolved — explicit argument,
  *  UNDERWRIGHT_POLICY, or underwright.policy.json under process.cwd(). */
 export type PolicySource = "arg" | "env" | "cwd";
@@ -720,6 +740,12 @@ export function loadPolicy(path?: string): Policy {
   catch (error) {
     if (error instanceof ScheduleConfigError) throw new ScheduleConfigError(error.problems.map(m => `${p}: ${m}`));
     throw error;
+  }
+  // gh-556: an unknown capacity provider must reject here, not silently
+  // dispatch on whichever implementation happened to be registered.
+  try { capacityProviderId({ ...(parsed as Policy), capacity: parsed?.capacity }); }
+  catch (error) {
+    throw new Error(`${p}: ${error instanceof Error ? error.message : String(error)}`);
   }
   return {
     ...parsed,
