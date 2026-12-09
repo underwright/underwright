@@ -90,6 +90,19 @@ export function tierOf(agentId: string): number {
   return tier === undefined ? 1 : tier;
 }
 
+/** gh-543: GitHub-identity reviewers (`github:<login>`, from pull_request_review
+ *  webhooks) are humans and always meet the floor. */
+export function isHumanReviewer(agentId: string): boolean {
+  return agentId === "human" || agentId.startsWith("github:");
+}
+
+/** gh-543 tier floor: a review only counts when the reviewer's tier is at least
+ *  the implementer's. No known implementer means nothing to compare against. */
+export function reviewerMeetsTierFloor(reviewer: string, implementer: string | null): boolean {
+  if (!implementer || isHumanReviewer(reviewer)) return true;
+  return tierOf(reviewer) >= tierOf(implementer);
+}
+
 /** Prefer the agent who finished the subject, then whoever holds or last held it. */
 export function implementerFromRecords(args: {
   completedBy?: string | null;
@@ -162,6 +175,8 @@ export function chooseReviewer(args: {
   requireDifferentHarness: boolean;
   preferStronger: boolean;
   designReview: boolean;
+  /** gh-543: never hand a review to a weaker tier than the implementer. */
+  requireTierFloor?: boolean;
 }): string | null {
   const impl = args.implementer;
   const implHarness = impl ? harnessOf(impl) : null;
@@ -171,6 +186,10 @@ export function chooseReviewer(args: {
   const differentHarness = eligible.filter((a) => !implHarness || harnessOf(a.id) !== implHarness);
   if (args.requireDifferentHarness && implHarness && differentHarness.length === 0) return null;
   let pool = args.requireDifferentHarness && differentHarness.length ? differentHarness : eligible;
+  if (args.requireTierFloor && impl) {
+    pool = pool.filter((a) => reviewerMeetsTierFloor(a.id, impl));
+    if (pool.length === 0) return null;
+  }
   if (args.designReview) {
     const heavy = pool.filter((a) => tierOf(a.id) >= HIGH_TIER);
     if (heavy.length) pool = heavy;

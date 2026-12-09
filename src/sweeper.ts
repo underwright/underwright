@@ -1,6 +1,7 @@
 import type { IStore } from "./istore.js";
 import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
 import { loadPolicy } from "./policy.js";
+import { SWEEPER_ACTOR } from "./delivery.js";
 
 /** gh-326: push outbox events to policy webhook subscribers on their own
  *  timer, so a slow subscriber never delays lease/dispatch sweeps. Started
@@ -50,7 +51,7 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
   // gh-286: undelivered tasks never stay parked — reclassify them to
   // 'blocked' before trying to close what is left.
   try {
-    await store.reconcileInReview?.("sweeper");
+    await store.reconcileInReview?.(SWEEPER_ACTOR);
   } catch (error) {
     onError(error);
   }
@@ -63,7 +64,7 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
     try {
       // Error objects (unproven ac_ids, foreign claim) mean "not closable
       // yet" — the store already logs completions, nothing else to do.
-      await store.completeTask(id, "sweeper", true);
+      await store.completeTask(id, SWEEPER_ACTOR, true);
     } catch (error) {
       onError(error);
     }
