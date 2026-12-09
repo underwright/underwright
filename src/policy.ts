@@ -312,6 +312,108 @@ export interface GithubSyncPolicy {
   primary_repo: string | null;
 }
 
+/** gh-526: Partyline queue → board bridge. See partyline-bridge.ts. */
+export interface PartylineBridgeRule {
+  enabled?: boolean;
+  /** Partyline queues (owner/name) to feed from. */
+  repos?: string[];
+  /** Selections fed per tick per repo, prerequisites included (default 3). */
+  max_feed_per_tick?: number;
+  /** Partyline agent id the fleet claims under (default "uw-fleet"). */
+  identity?: string;
+  /** Cap on bridge-fed tasks not yet done, across repos (0 = no cap). */
+  max_in_flight?: number;
+  /** Max prerequisite depth walked from a selection (default 2). */
+  dep_depth?: number;
+  /** Issue-body phrases that introduce dependency refs. */
+  dep_keywords?: string[];
+  /** Issues carrying any of these labels are never fed (privileged classes). */
+  skip_labels?: string[];
+  /** Board transition → partyline sprint event type; false disables one. */
+  events?: Partial<Record<PartylineTransition, string | false>>;
+  /** Hours after a task's last update during which write-back still looks at it (default 72). */
+  writeback_window_hours?: number;
+  /** partyline argv overrides; placeholders {repo} {number} {identity} {event}. */
+  commands?: Partial<Record<PartylineCommand, string[]>>;
+}
+
+export type PartylineCommand = "list" | "claim" | "event";
+
+export const DEFAULT_PARTYLINE_COMMANDS: Record<PartylineCommand, string[]> = {
+  list: ["queue", "list", "--queue", "{repo}", "--json"],
+  claim: ["claim-issue", "{number}", "--agent", "{identity}"],
+  event: ["sprint", "record-event", "--issue", "{number}", "--type", "{event}"],
+};
+
+export type PartylineTransition = "fed" | "claimed" | "done" | "blocked";
+
+export interface PartylineBridgePolicy {
+  enabled: boolean;
+  repos: string[];
+  max_feed_per_tick: number;
+  identity: string;
+  max_in_flight: number;
+  dep_depth: number;
+  dep_keywords: string[];
+  skip_labels: string[];
+  events: Record<PartylineTransition, string | false>;
+  writeback_window_hours: number;
+  commands: Record<PartylineCommand, string[]>;
+}
+
+export const DEFAULT_PARTYLINE_EVENTS: Record<PartylineTransition, string | false> = {
+  fed: "claimed",
+  claimed: "branch_created",
+  done: "validation_passed",
+  blocked: "validation_failed",
+};
+
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+const posInt = (v: unknown, dflt: number, min = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : dflt;
+};
+
+/** Missing or malformed block → disabled. Bad values fall back to defaults. */
+export function getPartylineBridgePolicy(policy: Policy = loadPolicy()): PartylineBridgePolicy {
+  const raw = (policy.partyline_bridge && typeof policy.partyline_bridge === "object" ? policy.partyline_bridge : {}) as PartylineBridgeRule;
+  const repos = Array.isArray(raw.repos)
+    ? [...new Set(raw.repos.filter((r): r is string => typeof r === "string").map(r => r.trim()).filter(r => REPO_RE.test(r)))]
+    : [];
+  const strList = (v: unknown, dflt: string[]) => Array.isArray(v)
+    ? v.filter((s): s is string => typeof s === "string" && s.trim() !== "").map(s => s.trim().toLowerCase())
+    : dflt;
+  const events = { ...DEFAULT_PARTYLINE_EVENTS };
+  if (raw.events && typeof raw.events === "object") {
+    for (const k of Object.keys(events) as PartylineTransition[]) {
+      const v = (raw.events as Record<string, unknown>)[k];
+      if (v === false) events[k] = false;
+      else if (typeof v === "string" && /^[\w-]+$/.test(v)) events[k] = v;
+    }
+  }
+  const commands = { ...DEFAULT_PARTYLINE_COMMANDS };
+  if (raw.commands && typeof raw.commands === "object") {
+    for (const k of Object.keys(commands) as PartylineCommand[]) {
+      const v = (raw.commands as Record<string, unknown>)[k];
+      if (Array.isArray(v) && v.length && v.every(a => typeof a === "string")) commands[k] = v as string[];
+    }
+  }
+  const identity = typeof raw.identity === "string" && /^[\w.@:-]+$/.test(raw.identity.trim()) ? raw.identity.trim() : "uw-fleet";
+  return {
+    enabled: raw.enabled === true && repos.length > 0,
+    repos,
+    max_feed_per_tick: posInt(raw.max_feed_per_tick, 3, 1),
+    identity,
+    max_in_flight: posInt(raw.max_in_flight, 0),
+    dep_depth: posInt(raw.dep_depth, 2),
+    dep_keywords: strList(raw.dep_keywords, ["blocked by", "depends on", "child of"]),
+    skip_labels: strList(raw.skip_labels, []),
+    events,
+    writeback_window_hours: posInt(raw.writeback_window_hours, 72, 1),
+    commands,
+  };
+}
+
 export interface ModelRoutingRule {
   enabled?: boolean;
   default_tier?: string;
@@ -353,6 +455,7 @@ export interface Policy {
   dispatcher?: DispatcherRule;
   dispatch?: DispatchRule;
   github_sync?: GithubSyncRule;
+  partyline_bridge?: PartylineBridgeRule;
   model_routing?: ModelRoutingRule;
   watch?: WatchRule;
   human_notify?: string | HumanNotifyRule;

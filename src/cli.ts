@@ -29,6 +29,36 @@ import {
   listOpenIssues,
 } from "./github.js";
 import { intakeDigest } from "./intake.js";
+import { execFileSync } from "node:child_process";
+import { partylineBridgeTick, type BridgeDeps, type BridgeIssue } from "./partyline-bridge.js";
+import type { ScheduleHook } from "./scheduler.js";
+
+/** gh-526: real process runners for the partyline bridge (cli-only — the
+ *  bridge module itself never spawns). */
+const partylineDeps = (): BridgeDeps => ({
+  partyline: (argv) => execFileSync(process.env.UNDERWRIGHT_PARTYLINE_BIN ?? "partyline", argv,
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }),
+  fetchIssue: (repo, number) => {
+    try {
+      return JSON.parse(execFileSync("gh", ["issue", "view", String(number), "--repo", repo, "--json", "number,title,body,url,state,labels"],
+        { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 60_000 })) as BridgeIssue;
+    } catch (e: any) {
+      if (/could not resolve|not found/i.test(String(e?.stderr ?? e?.message ?? ""))) return null;
+      throw e;
+    }
+  },
+});
+
+/** Policy schedule entry `{ "action": { "type": "hook", "hook": "partyline_feed" } }`. */
+const scheduleHooks: Record<string, ScheduleHook> = {
+  partyline_feed: async ({ store, entry }) => {
+    const r = await partylineBridgeTick(store as any, partylineDeps(), { dryRun: entry.action.dry_run === true });
+    return {
+      fed: r.feed.fed.map(f => f.id), skipped: r.feed.skipped.length, errors: r.feed.errors,
+      events: r.writeback.emitted.length, event_failures: r.writeback.failed.length,
+    };
+  },
+};
 
 const [cmd, ...args] = process.argv.slice(2);
 const dbPath = process.env.UNDERWRIGHT_DB ?? "underwright.db";
@@ -38,6 +68,13 @@ const flag = (name: string) => {
   const i = args.indexOf(`--${name}`);
   return i === -1 ? undefined : args[i + 1];
 };
+/** Every occurrence of `--name value` — for repeatable flags like --url. */
+const flagAll = (name: string) => {
+  const out: string[] = [];
+  args.forEach((a, i) => { if (a === `--${name}` && args[i + 1] !== undefined) out.push(args[i + 1]); });
+  return out;
+};
+
 
 switch (cmd) {
   case "--version":
@@ -73,9 +110,9 @@ switch (cmd) {
     const httpIdx = args.indexOf("--http");
     if (httpIdx !== -1) {
       const [host, port] = (args[httpIdx + 1] ?? "127.0.0.1:8741").split(":");
-      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs } });
+      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs }, scheduleHooks });
     } else {
-      await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs } });
+      await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs }, scheduleHooks });
     }
     break;
   }
@@ -435,6 +472,32 @@ switch (cmd) {
     break;
   }
 
+  case "partyline": {
+    // underwright partyline feed [--dry-run] [--repo O/N] [--max N] [--force]
+    const sub = args[0];
+    if (sub !== "feed") {
+      console.error("usage: underwright partyline feed [--dry-run] [--repo owner/name] [--max N] [--force]");
+      process.exit(1);
+    }
+    const store = await openStore(dbPath);
+    try {
+      const max = flag("max");
+      const result = await partylineBridgeTick(store, partylineDeps(), {
+        dryRun: args.includes("--dry-run"),
+        repos: flagAll("repo"),
+        max: max !== undefined ? Number(max) : undefined,
+        force: args.includes("--force"),
+      });
+      console.log(JSON.stringify(result, null, 2));
+      if (!result.feed.enabled && !args.includes("--force")) {
+        console.error("[underwright] partyline_bridge is disabled in policy (enable it or pass --force)");
+      }
+    } finally {
+      await store.close();
+    }
+    break;
+  }
+
   default:
     console.log(`underwright — control plane for agentic software development
 
@@ -461,6 +524,9 @@ Usage:
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.
+  underwright partyline feed     Feed ranked Partyline queue selections onto the board (deps first,
+                                 spec_ref dedupe) and write sprint events back for fed tasks.
+                                 [--dry-run] [--repo O/N]... [--max N] [--force]. Policy: partyline_bridge.
 
 Env:
   UNDERWRIGHT_DB      Path to workspace DB (default: ./underwright.db)
