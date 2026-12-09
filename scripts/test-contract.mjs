@@ -251,6 +251,20 @@ async function matrix(token) {
     assert(speckitRes.ac_ids.includes('http-ac'));
     assert.match((await call('register_helper', { agent_id: agent, path: 'contract/helper.ts',
       symbol: 'matrixhelper', kind: 'fixture', summary: 'matrixhelper HTTP fixture' })).id, /^hlp-/);
+    const hlp2 = await call('register_helper', { agent_id: agent, path: 'contract/helper2.ts',
+      symbol: 'matrixhelper2', kind: 'fixture', summary: 'matrixhelper2 HTTP fixture', content: 'export const x = 1;' });
+    assert.match(hlp2.id, /^hlp-/);
+    const hlpGot = await call('get_helper', { id: hlp2.id });
+    assert.equal(hlpGot.id, hlp2.id);
+    assert.equal(hlpGot.content, 'export const x = 1;');
+    assert.equal(hlpGot.status, 'candidate');
+    assert.equal(hlpGot.module, `underwright:helper/${hlp2.id}`);
+    assert((await call('list_helpers', {})).some(h => h.id === hlp2.id));
+    assert.equal((await call('curate_helper', { id: hlp2.id, status: 'curated', agent_id: agent })).status, 'curated');
+    await call('curate_helper', { id: hlp2.id, status: 'deprecated', agent_id: agent });
+    assert.match((await call('get_helper', { id: hlp2.id })).error, /deprecated/);
+    assert.deepEqual(await call('harvest_helpers', { agent_id: agent, job_id: 'contract-job', files: [] }),
+      { job_id: 'contract-job', proposed: [], duplicates: [], skipped: [] });
     assert((await call('search_context', { query: 'matrixhelper', kinds: ['helper'] })).some(h => h.entity_type === 'helper'));
 
     await call('index_code', { root: join(root, 'src'), agent_id: agent });
@@ -339,7 +353,7 @@ async function matrix(token) {
     assert((await call('audit_log', { limit: 100 })).some(e => e.entity_id === task_id && e.action === 'completed'));
     const board = await call('board', {}, second);
     assert.equal(board.tasks.find(t => t.id === task_id).status, 'done');
-    assert.equal(board.helpers_registered, 1);
+    assert.equal(board.helpers_registered, 2);
     assert(board.job_counts.some(j => j.status === 'queued' && j.n === 1));
     const digest = await call('digest', { since: '24h', to_agent: other, from_agent: agent }, first);
     assert.equal(digest.sent_to, other);

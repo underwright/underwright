@@ -540,3 +540,26 @@ CREATE TABLE IF NOT EXISTS outbox_deliveries (
 
 );
 `;
+
+// gh-558: reuse library. Helpers carry their source (content), a content hash
+// for dedupe, and a lifecycle status (candidate → curated → deprecated). Both
+// backends add these columns from this one list (SQLite: user_version
+// migration; Postgres: ADD COLUMN IF NOT EXISTS) so the shapes cannot drift.
+export const HELPER_STATUSES = ["candidate", "curated", "deprecated"] as const;
+export type HelperStatus = typeof HELPER_STATUSES[number];
+export const HELPER_LIBRARY_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["content", "TEXT NOT NULL DEFAULT ''"],
+  ["content_hash", "TEXT NOT NULL DEFAULT ''"],
+  ["status", "TEXT NOT NULL DEFAULT 'candidate'"],
+  ["usage", "TEXT NOT NULL DEFAULT ''"],
+  ["language", "TEXT NOT NULL DEFAULT ''"],
+  ["source_job_id", "TEXT"],
+  ["source_task_id", "TEXT"],
+  ["updated_at", "TEXT"],
+];
+// Partial unique index: one helper per content hash; legacy metadata-only
+// rows (empty hash) are exempt. Same DDL is valid on SQLite and Postgres.
+export const HELPERS_INDEXES = `
+CREATE UNIQUE INDEX IF NOT EXISTS helpers_content_hash ON helpers(content_hash) WHERE content_hash <> '';
+CREATE INDEX IF NOT EXISTS helpers_status ON helpers(status);
+`;

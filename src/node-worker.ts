@@ -30,6 +30,11 @@ export function createWorkerServer(store: IStore, token: string, workerScope: Wo
       description: z.string().max(64000).optional(),
     });
   }
+  // gh-558 reuse library: workers search, fetch, and propose helpers. A
+  // worker registration is always a `candidate` attributed to its job.
+  register('search_context', { query: z.string(), kinds: z.array(z.enum(['helper', 'artifact', 'evidence', 'symbol'])).optional() });
+  register('get_helper', { id: z.string().optional(), path: z.string().optional(), symbol: z.string().optional() });
+  register('register_helper', { agent_id: z.string().optional(), path: z.string(), symbol: z.string().optional(), kind: z.enum(['util', 'pattern', 'config', 'fixture']), summary: z.string(), content: z.string().max(65536).optional(), usage: z.string().max(8000).optional() });
   register('record_progress', { ...scope, status: z.enum(['started', 'progress', 'blocked', 'done', 'cancelled']), summary: z.string().min(1).max(500), details: z.string().max(20000).optional(), operation_id: z.string().max(64).optional() });
   return server;
 }
