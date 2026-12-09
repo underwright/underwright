@@ -297,6 +297,11 @@ END $$;
 ALTER TABLE artifacts ADD CONSTRAINT artifacts_kind_check CHECK (kind IN (${ARTIFACT_KIND_SQL}));
 `;
 
+// gh-530: Add other_strikes column to harness_health for tracking unclassifiable instant failures.
+export const PG_HARNESS_HEALTH_MIGRATION = `
+ALTER TABLE harness_health ADD COLUMN IF NOT EXISTS other_strikes INTEGER NOT NULL DEFAULT 0;
+`;
+
 /** Portable additive node enrollment schema. ISO timestamps sort consistently on both stores. */
 export const NODES_SCHEMA = `
 CREATE TABLE IF NOT EXISTS nodes (
@@ -442,12 +447,14 @@ CREATE TABLE IF NOT EXISTS provider_quota (
 /** Node-local harness breakage observed from job results — keyed (node,
  *  harness) because a broken install/auth is the node's problem, not the
  *  account's. state='broken' with retry_at = next permitted attempt
- *  (escalating backoff); a successful job clears the row — self-healing. */
+ *  (escalating backoff); a successful job clears the row — self-healing.
+ *  other_strikes tracks unclassifiable instant failures separately. */
 CREATE TABLE IF NOT EXISTS harness_health (
   node_id TEXT NOT NULL,
   harness TEXT NOT NULL,
   state TEXT NOT NULL,
   strikes INTEGER NOT NULL DEFAULT 0,
+  other_strikes INTEGER NOT NULL DEFAULT 0,
   retry_at TEXT,
   last_error TEXT,
   source_job_id TEXT,
