@@ -32,6 +32,34 @@ control plane:
   and do other work instead of burning inference on polling
 - **Audit log** — every mutation is an event. The compliance trail is free.
 
+## Capabilities
+
+Beyond the core registry, the OSS plane provides:
+
+- **Node dispatch** — enrolled fleet nodes advertise harnesses, workspaces,
+  and concurrency; `submit_node_task` forms process-isolated agent jobs.
+- **Capacity provider registry** — `registerCapacityProvider` plugs a
+  quota/availability source into dispatch. OSS ships the builtin
+  `localCapacityProvider` (node-attested quota); unknown providers fail
+  closed. Seat marks are keyed `provider:seat`, so one seat's exhaustion
+  never contaminates the provider. See `src/capacity.ts` and the `./capacity`
+  / `./seats` exports.
+- **Plugin HTTP surface** — `ServeDeps.extraRoutes` lets a registered plane
+  serve its own endpoints through the same auth path.
+- **Job failure reporters** — `registerJobFailureReporter` routes job
+  failures to external observation sinks.
+- **Multi-repo sync** — `github_sync` imports issues from several repos;
+  non-primary repos get namespaced task ids (`gh-<repo>-N`) so same-numbered
+  issues never collide.
+- **HA control plane** — fenced active/standby members with lease epochs;
+  a standby serves reads and takes over on lease expiry.
+
+The private `underwright-pro` package builds on this surface (license-gated):
+the metewright capacity plane — a quota-window-aware provider fed by fleet
+observation shippers — plus org-wide reporting. The tier boundary and
+rationale live in [docs/adr/0015](docs/adr/0015-pro-oss-build-split.md) and
+[COMMERCIAL.md](COMMERCIAL.md).
+
 ## Quick start
 
 Install globally or run directly with `npx`:
