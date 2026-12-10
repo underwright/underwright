@@ -668,11 +668,23 @@ export function getHumanNotifyPolicy(policy: Policy = loadPolicy()): HumanNotify
 
 export const getNotifyPolicy = getHumanNotifyPolicy;
 
-/** gh-556: registered capacity-provider implementations. `capacity.provider`
- *  selects one; an unknown value fails closed at config load. When unset the
- *  presence of `capacity.metewright.enabled` keeps today's default. */
-export const CAPACITY_PROVIDER_IDS = ["metewright", "local"] as const;
-export type CapacityProviderId = typeof CAPACITY_PROVIDER_IDS[number];
+/** gh-556/gh-574: capacity-provider id registry. `local` is the OSS builtin;
+ *  plugins (e.g. underwright-pro's metewright plane) register their id before
+ *  policy load so `capacity.provider` keeps failing closed on unknown ids at
+ *  config load. When unset the presence of `capacity.metewright.enabled`
+ *  keeps today's default — resolution then fails closed if unregistered. */
+const registeredCapacityProviderIds = new Set<string>();
+
+export function registerCapacityProviderId(id: string): void {
+  if (typeof id !== "string" || !id.trim() || id === "local") return;
+  registeredCapacityProviderIds.add(id);
+}
+
+export function capacityProviderIds(): string[] {
+  return ["local", ...registeredCapacityProviderIds];
+}
+
+export type CapacityProviderId = string;
 
 export function capacityProviderId(policy: Policy): CapacityProviderId {
   const capacity = (policy as { capacity?: { provider?: unknown; metewright?: { enabled?: unknown } } }).capacity;
@@ -680,12 +692,13 @@ export function capacityProviderId(policy: Policy): CapacityProviderId {
   if (raw === undefined || raw === null || raw === "") {
     return capacity?.metewright?.enabled === true ? "metewright" : "local";
   }
-  if (typeof raw !== "string" || !(CAPACITY_PROVIDER_IDS as readonly string[]).includes(raw)) {
+  const known = capacityProviderIds();
+  if (typeof raw !== "string" || !known.includes(raw)) {
     throw new Error(
-      `capacity.provider must be one of ${CAPACITY_PROVIDER_IDS.join(", ")}; got ${JSON.stringify(raw)}`,
+      `capacity.provider must be one of ${known.join(", ")}; got ${JSON.stringify(raw)}`,
     );
   }
-  return raw as CapacityProviderId;
+  return raw;
 }
 
 /** gh-283: how the policy path was resolved — explicit argument,

@@ -7,14 +7,12 @@ import postgres from "postgres";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { buildFailureObservation, seatGate, seatReturnEtas } from "./metewright-adapter.js";
+import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
-import { getMetewrightCapacityConfig, isoTimestampOrUndefined, metewrightQuotaOverlay, reportMetewrightFailureAsync } from "./metewright.js";
-import { resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
@@ -2540,7 +2538,9 @@ export class PgStore implements IStore {
     const kind = classifyFailure(result);
     if (kind) {
       const env = (spec?.env ?? {}) as Record<string, unknown>;
-      reportMetewrightFailureAsync({
+      // gh-574: the registered capacity-plane reporter owns outward failure
+      // evidence (post + durable journal copy); no reporter → no-op.
+      reportJobFailure({
         provider,
         seat: seatKeyOfEnv(env),
         node: nodeId ?? job?.target_node_id ?? null,
@@ -2550,22 +2550,7 @@ export class PgStore implements IStore {
         job_id: jobId,
         attempt_id: typeof job?.attempt_id === "string" ? job.attempt_id : null,
         observed_at: isoTimestampOrUndefined(job?.finished_at),
-      });
-      // gh-516: also journal the classification through the ingest path —
-      // a durable local copy when no metewright endpoint is configured,
-      // deduped per job+class on its idempotency key.
-      if (getMetewrightCapacityConfig()) {
-        await this.ingestObservations({
-          node: nodeId ?? null, actor: "underwright-adapter",
-          observations: [buildFailureObservation({
-            provider, kind, jobId,
-            seat: seatKeyOfEnv(env) ?? "default",
-            node: nodeId ?? null,
-            resetsAt: parseResetAt(result ?? ""),
-            excerpt: boundNodeResult(result ?? ""),
-          })],
-        });
-      }
+      }, this);
     }
     if (kind === "rate_limit" || kind === "billing") {
       const resetsAt = parseResetAt(result ?? "")
@@ -2674,27 +2659,10 @@ export class PgStore implements IStore {
     return resolveCapacityProvider(loadPolicy()).applyToCapabilities(capabilitiesJson, await this.capacitySnapshot(now));
   }
 
-  /** gh-566: per-harness earliest future return-to-rotation ETA — see the
-   *  SqliteStore implementation for the push/pull source split. */
+  /** gh-566: per-harness earliest future return-to-rotation ETA — the
+   *  registered capacity provider owns both push and pull ETA sources. */
   private async seatReturnEtas(now = Date.now()): Promise<Map<string, string>> {
-    const m = new Map<string, string>();
-    const mw = getMetewrightCapacityConfig();
-    if (mw) {
-      const seats = await this.nodeQuery(
-        `SELECT s.provider, s.state, s.observed_at, e.returns_at
-         FROM seat_states s LEFT JOIN seat_return_estimates e
-           ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node`, [],
-      ) as { provider: string; state: string; observed_at: string; returns_at: string | null }[];
-      const estimates = await this.nodeQuery("SELECT provider, returns_at FROM seat_return_estimates", []) as { provider: string; returns_at: string | null }[];
-      for (const [p, eta] of seatReturnEtas(seats, estimates, mw.stale_after_minutes * 60_000, now)) m.set(p, eta);
-    }
-    for (const [harness, entry] of metewrightQuotaOverlay(undefined, now)) {
-      if (entry.state === "exhausted" && entry.resets_at && Date.parse(entry.resets_at) > now) {
-        const cur = m.get(harness);
-        if (!cur || Date.parse(entry.resets_at) < Date.parse(cur)) m.set(harness, entry.resets_at);
-      }
-    }
-    return m;
+    return resolveCapacityProvider(loadPolicy()).returnEtas?.(await this.capacitySnapshot(now), now) ?? new Map();
   }
 
   /** gh-489: today's invocation count for a billing-classed harness (UTC). */
