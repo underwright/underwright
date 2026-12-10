@@ -1,13 +1,12 @@
-/** gh-556: CapacityProvider — the single seam through which dispatch, the
- *  quota gate, and node seat inventory obtain capacity answers.
+/** gh-556/gh-574: CapacityProvider — the single seam through which dispatch,
+ *  the quota gate, and node seat inventory obtain capacity answers.
  *
- *  Metewright is the default implementation (gh-436/gh-516 evidence: polled
- *  fleet status plus pushed seat_states / quota windows, carried into the
- *  existing quotaAllows gate). A second local provider reads only underwright's
- *  own job-result evidence (provider_quota + billing daily caps + seat roster),
- *  proving the seam is real. Selection is by policy (`capacity.provider`); an
- *  unknown value fails closed at config load rather than silently dispatching
- *  on unvalidated capacity.
+ *  The OSS build ships `local` — a provider reading only underwright's own
+ *  job-result evidence (provider_quota + billing daily caps + seat roster).
+ *  The Metewright capacity plane moved to underwright-pro (ADR-0015):
+ *  pro registers its provider via `registerCapacityProvider` before policy
+ *  load; an unregistered id fails closed at resolution, never silently
+ *  falling back to a different capacity plane.
  *
  *  Facts always carry provenance + freshness. Implementations receive a
  *  snapshot of already-queried rows so the interface stays pure and both
@@ -15,14 +14,7 @@
  *  store concern.
  */
 import type { Policy } from "./policy.js";
-import { capacityProviderId, loadPolicy } from "./policy.js";
-import { seatGate } from "./metewright-adapter.js";
-import {
-  getMetewrightCapacityConfig,
-  mergeMetewrightQuota,
-  metewrightAdapterState,
-  type MetewrightCapacityConfig,
-} from "./metewright.js";
+import { capacityProviderId, loadPolicy, registerCapacityProviderId } from "./policy.js";
 import { mergeObservedQuota } from "./node-dispatch.js";
 
 export type CapacityState =
@@ -159,6 +151,10 @@ export interface CapacityProvider {
   quotaOverlay(snapshot: CapacitySnapshot): Map<string, QuotaOverlayEntry>;
   /** Apply this provider's capacity evidence onto an attested capabilities doc. */
   applyToCapabilities(capabilitiesJson: string, snapshot: CapacitySnapshot): string;
+  /** gh-566: earliest future return-to-rotation ETA per gated provider, or an
+   *  empty map when the provider carries no ETA evidence. Optional — the
+   *  local provider has no ETA source. */
+  returnEtas?(snapshot: CapacitySnapshot, now: number): Map<string, string>;
 }
 
 const FRESH_WINDOW_MS = 30 * 60_000;
@@ -170,17 +166,20 @@ const isoOrNull = (value: unknown): string | null => {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 };
 
-const parseMs = (value: unknown): number => {
+/** Pure provider-construction toolkit — exported for registered plugin
+ *  providers (ADR-0015: underwright-pro's metewright plane builds on these;
+ *  deep dist imports stay forbidden). */
+export const parseMs = (value: unknown): number => {
   if (value == null || value === "") return NaN;
   return value instanceof Date ? value.getTime() : Date.parse(String(value));
 };
 
-function freshness(observedAt: string | null | undefined, now: number, windowMs = FRESH_WINDOW_MS): boolean {
+export function freshness(observedAt: string | null | undefined, now: number, windowMs = FRESH_WINDOW_MS): boolean {
   const ms = parseMs(observedAt);
   return Number.isFinite(ms) && now - ms <= windowMs;
 }
 
-function provenance(
+export function provenance(
   id: string,
   source: string,
   observedAt: string | null | undefined,
@@ -191,17 +190,17 @@ function provenance(
   return { provider: id, source, observed_at: isoOrNull(observedAt), fresh, confidence: fresh ? confidence : Math.min(confidence, 0.2) };
 }
 
-function coarseAvailability(state: string): SeatAvailabilityLevel {
+export function coarseAvailability(state: string): SeatAvailabilityLevel {
   if (state === "available") return "usable";
   if (state === "constrained") return "constrained";
   return "unknown";
 }
 
-function asState(value: unknown): CapacityState {
+export function asState(value: unknown): CapacityState {
   return (typeof value === "string" ? value : "unknown") as CapacityState;
 }
 
-const matchesIdentity = (row: { provider: string; account?: string | null; seat?: string | null }, q: CapacityQuery): boolean =>
+export const matchesIdentity = (row: { provider: string; account?: string | null; seat?: string | null }, q: CapacityQuery): boolean =>
   row.provider === q.provider &&
   (q.account == null || row.account === q.account) &&
   (q.seat == null || row.seat === q.seat);
@@ -228,7 +227,7 @@ export function capacityRoster(policy: Policy): Record<string, string[]> {
 /** Local job-result evidence: provider_quota rows, the spent-roster rule, and
  *  billing daily caps. Shared by both providers — this is the evidence channel
  *  that predates Metewright and stays authoritative for its own marks. */
-function localQuotaOverlay(snapshot: CapacitySnapshot): Map<string, QuotaOverlayEntry> {
+export function localQuotaOverlay(snapshot: CapacitySnapshot): Map<string, QuotaOverlayEntry> {
   const out = new Map<string, QuotaOverlayEntry>();
   const seatMarks = new Map<string, QuotaOverlayEntry[]>();
   for (const row of snapshot.providerQuota) {
@@ -263,7 +262,9 @@ function localQuotaOverlay(snapshot: CapacitySnapshot): Map<string, QuotaOverlay
   return out;
 }
 
-function latestSeat(snapshot: CapacitySnapshot, query: CapacityQuery): CapacitySeatRow | null {
+/** Latest-observed seat row matching a query — the pushed-evidence read
+ *  plugin providers fall back to when their polled status has no row. */
+export function latestSeat(snapshot: CapacitySnapshot, query: CapacityQuery): CapacitySeatRow | null {
   let best: CapacitySeatRow | null = null;
   for (const row of snapshot.seats) {
     if (!matchesIdentity(row, query)) continue;
@@ -274,7 +275,7 @@ function latestSeat(snapshot: CapacitySnapshot, query: CapacityQuery): CapacityS
   return best;
 }
 
-function windowsFor(snapshot: CapacitySnapshot, id: string, query: CapacityQuery): QuotaWindow[] {
+export function windowsFor(snapshot: CapacitySnapshot, id: string, query: CapacityQuery): QuotaWindow[] {
   return snapshot.windows
     .filter(row => matchesIdentity(row, query))
     .map(row => ({
@@ -290,7 +291,7 @@ function windowsFor(snapshot: CapacitySnapshot, id: string, query: CapacityQuery
     }));
 }
 
-function allocationLeaseFor(id: string, task: { id: string }, seat: CapacityQuery, source: string): AllocationLease {
+export function allocationLeaseFor(id: string, task: { id: string }, seat: CapacityQuery, source: string): AllocationLease {
   const seatName = seat.seat ?? "default";
   const now = new Date().toISOString();
   return {
@@ -347,84 +348,83 @@ export const localCapacityProvider: CapacityProvider = {
   },
 };
 
-function metewrightAvailability(config: MetewrightCapacityConfig | null, snapshot: CapacitySnapshot, query: CapacityQuery): SeatAvailability {
-  const state = metewrightAdapterState();
-  const wanted = `${query.provider}\u0000${query.account ?? ""}\u0000${query.seat ?? "default"}`;
-  const row = state.seats[wanted];
-  if (row && state.fetched_at) {
-    const staleAfter = parseMs(row.freshness?.stale_after);
-    const fresh = Number.isFinite(staleAfter) ? staleAfter > snapshot.now : freshness(row.latest_observed_at, snapshot.now);
-    return {
-      provider: query.provider,
-      account: query.account ?? null,
-      seat: query.seat ?? row.identity.seat,
-      state: asState(row.state),
-      availability: coarseAvailability(row.state),
-      provenance: provenance("metewright", "metewright.status", row.latest_observed_at, snapshot.now, 1, fresh),
-    };
-  }
-  const pushed = latestSeat(snapshot, query);
-  if (pushed) {
-    const windowMs = (config?.stale_after_minutes ?? 30) * 60_000;
-    return {
-      provider: query.provider,
-      account: query.account ?? null,
-      seat: query.seat ?? pushed.seat,
-      state: asState(pushed.state),
-      availability: coarseAvailability(pushed.state),
-      provenance: provenance("metewright", "seat_states", pushed.observed_at, snapshot.now, 0.8, freshness(pushed.observed_at, snapshot.now, windowMs)),
-    };
-  }
-  return {
-    provider: query.provider,
-    account: query.account ?? null,
-    seat: query.seat ?? "default",
-    state: "unknown",
-    availability: "unknown",
-    provenance: provenance("metewright", "metewright.status", null, snapshot.now, 0, false),
-  };
+/** gh-574: provider registry. `local` is built in; pro plugins register
+ *  (id, factory) before policy load — `registerCapacityProvider` also
+ *  registers the id with policy validation so `capacity.provider` keeps
+ *  failing closed on unknown values at config load. */
+export type CapacityProviderFactory = (policy: Policy) => CapacityProvider;
+
+const capacityProviderFactories = new Map<string, CapacityProviderFactory>([
+  ["local", () => localCapacityProvider],
+]);
+
+export function registerCapacityProvider(id: string, factory: CapacityProviderFactory): void {
+  if (!id || id === "local") throw new Error(`cannot override the built-in capacity provider "${id}"`);
+  registerCapacityProviderId(id);
+  capacityProviderFactories.set(id, factory);
 }
 
-/** Metewright is the default: polled fleet status + pushed seat/quota evidence. */
-export function createMetewrightCapacityProvider(config: MetewrightCapacityConfig | null): CapacityProvider {
-  return {
-    id: "metewright",
-    seatAvailability(snapshot, query) {
-      return metewrightAvailability(config, snapshot, query);
-    },
-    quotaWindows(snapshot, query) {
-      return windowsFor(snapshot, "metewright", query);
-    },
-    allocationLease(task, seat) {
-      return allocationLeaseFor("metewright", task, seat, "metewright.status");
-    },
-    quotaOverlay(snapshot) {
-      const out = localQuotaOverlay(snapshot);
-      if (config && config.enabled) {
-        const staleMs = config.stale_after_minutes * 60_000;
-        // gh-566: return estimates union the reset pool — a seat dead until
-        // its ETA keeps gating, then the gate reopens on schedule.
-        const resets = [
-          ...snapshot.windows.map(w => ({ provider: w.provider, reset_at: w.reset_at })),
-          ...snapshot.returnEstimates.map(e => ({ provider: e.provider, reset_at: e.returns_at })),
-        ];
-        for (const [provider, gate] of seatGate(snapshot.seats, resets, staleMs, snapshot.now)) {
-          if (!out.has(provider)) out.set(provider, { state: "exhausted", resets_at: gate.resets_at, observed_at: null });
-        }
-      }
-      return out;
-    },
-    applyToCapabilities(capabilitiesJson, snapshot) {
-      const gated = mergeObservedQuota(capabilitiesJson, this.quotaOverlay(snapshot));
-      return mergeMetewrightQuota(gated, config, snapshot.now);
-    },
-  };
-}
-
-/** Resolve the configured provider. Unknown ids throw — fail closed, never
- *  silently fall back to a different capacity plane. */
+/** Resolve the configured provider. Unknown ids throw at policy load;
+ *  known-but-unregistered ids throw here — fail closed, never silently
+ *  fall back to a different capacity plane. */
 export function resolveCapacityProvider(policy: Policy = loadPolicy()): CapacityProvider {
   const id = capacityProviderId(policy);
-  if (id === "metewright") return createMetewrightCapacityProvider(getMetewrightCapacityConfig(policy));
-  return localCapacityProvider;
+  const factory = capacityProviderFactories.get(id);
+  if (!factory) {
+    throw new Error(
+      `capacity.provider "${id}" is selected but no provider is registered for it — ` +
+      `the OSS build ships "local"; a plugin (e.g. underwright-pro) must register its provider before serve`,
+    );
+  }
+  return factory(policy);
 }
+
+/** gh-574: job-failure evidence hook — the one place stores report a
+ *  classified execution failure outward. OSS default is no reporter (no-op);
+ *  the pro Metewright plane registers a reporter that posts the sanitized
+ *  observation upstream and journals a durable local copy through the
+ *  store's own ingest port. */
+export interface JobFailureReport {
+  provider: string;
+  seat: string | null;
+  node: string | null;
+  result: string | null;
+  kind: string;
+  reset_at: string | null;
+  job_id: string;
+  attempt_id: string | null;
+  observed_at?: string;
+}
+
+/** The slice of the store a reporter needs — the generic observation-ingest
+ *  port (`IStore.ingestObservations`). */
+export interface JobFailureReporterStore {
+  ingestObservations(batch: { node?: string | null; observations?: unknown[]; actor?: string }): unknown;
+}
+
+export type JobFailureReporter = (report: JobFailureReport, store: JobFailureReporterStore) => void;
+
+let jobFailureReporter: JobFailureReporter | null = null;
+
+export function registerJobFailureReporter(reporter: JobFailureReporter): void {
+  jobFailureReporter = reporter;
+}
+
+export function reportJobFailure(report: JobFailureReport, store: JobFailureReporterStore): void {
+  if (!jobFailureReporter) return;
+  try {
+    jobFailureReporter(report, store);
+  } catch (error) {
+    console.error("[underwright] job-failure reporter threw:", error instanceof Error ? error.message : error);
+  }
+}
+
+export function isoTimestampOrUndefined(value: unknown): string | undefined {
+  if (value === null || value === undefined) return undefined;
+  const date = value instanceof Date ? value : new Date(String(value));
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined;
+}
+
+/** Re-export: overlay control-plane-observed exhaustion onto attested
+ *  capabilities JSON — plugin providers need this for applyToCapabilities. */
+export { mergeObservedQuota } from "./node-dispatch.js";

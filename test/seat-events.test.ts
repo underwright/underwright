@@ -1,13 +1,12 @@
-// gh-487: seat.* outbox events — Metewright observation ingest, seat_state
-// transition classification, once-per-transition outbox emission, ship-retry
-// dedup, and the POST /v1/observations HTTP surface. SQLite always; Postgres
-// when UNDERWRIGHT_TEST_DATABASE_URL points at a dedicated test database.
+// gh-487: seat.* outbox events — observation ingest, seat_state transition
+// classification, once-per-transition outbox emission, ship-retry dedup.
+// The POST /v1/observations HTTP surface moved to underwright-pro (gh-574).
+// SQLite always; Postgres when UNDERWRIGHT_TEST_DATABASE_URL points at a
+// dedicated test database.
 import { describe, it, expect, beforeEach } from "vitest";
-import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
 import { rmSync } from "node:fs";
 import { SqliteStore } from "../src/store.js";
 import { PgStore } from "../src/pstore.js";
-import { handleObservationsHttp } from "../src/server.js";
 import { matchesEventFilter, outboxEventType } from "../src/outbox.js";
 import { seatTransitionAction } from "../src/seat-states.js";
 import type { IStore } from "../src/istore.js";
@@ -189,50 +188,5 @@ describe("seat.* webhook filter", () => {
     expect(matchesEventFilter(["seat.*"], "task.blocked")).toBe(false);
     expect(matchesEventFilter(["*"], "seat.recovered")).toBe(true);
     expect(matchesEventFilter([], "seat.recovered")).toBe(false);
-  });
-});
-
-describe("POST /v1/observations", () => {
-  const listen = async (store: IStore, token?: string) => {
-    const srv: Server = createServer((req: IncomingMessage, res: ServerResponse) =>
-      void handleObservationsHttp(store, req, res, token));
-    await new Promise<void>(r => srv.listen(0, "127.0.0.1", r));
-    const port = (srv.address() as any).port;
-    return { srv, url: `http://127.0.0.1:${port}/v1/observations` };
-  };
-  const post = (url: string, body: unknown, headers: Record<string, string> = {}) =>
-    fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
-
-  it("accepts a ship batch and reports counts", async () => {
-    const db = `/tmp/uw-seat-http-${process.pid}.db`;
-    for (const f of [db, `${db}-wal`, `${db}-shm`]) rmSync(f, { force: true });
-    const store = new SqliteStore(db);
-    const { srv, url } = await listen(store);
-    try {
-      const res = await post(url, {
-        schema_version: "metewright.observation-batch.v1", node: "minipc",
-        observations: [seatObs({ idempotency_key: "h-1" }), seatObs({ idempotency_key: "h-2", facts: { state: "expired" } })],
-      });
-      expect(res.status).toBe(200);
-      expect(await res.json()).toMatchObject({ status: "ok", accepted: 2, seat_events: 1 });
-      expect((await seatEvents(store))[0].type).toBe("seat.expired");
-    } finally { srv.close(); (store as any).close?.(); }
-  });
-
-  it("rejects malformed envelopes, wrong methods, and missing auth", async () => {
-    const db = `/tmp/uw-seat-http2-${process.pid}.db`;
-    for (const f of [db, `${db}-wal`, `${db}-shm`]) rmSync(f, { force: true });
-    const store = new SqliteStore(db);
-    const { srv, url } = await listen(store, "secret-token");
-    try {
-      expect((await fetch(url)).status).toBe(401); // auth precedes method check
-      expect((await fetch(url, { headers: { authorization: "Bearer secret-token" } })).status).toBe(405);
-      expect((await post(url, { schema_version: "metewright.observation-batch.v1" },
-        { authorization: "Bearer secret-token" })).status).toBe(422);
-      expect((await fetch(url, { method: "POST", headers: { authorization: "Bearer secret-token" }, body: "{bad json" })).status).toBe(400);
-      expect((await post(url, { schema_version: "metewright.observation-batch.v1", observations: [] })).status).toBe(401);
-      expect((await post(url, { schema_version: "metewright.observation-batch.v1", observations: [] },
-        { authorization: "Bearer secret-token" })).status).toBe(200);
-    } finally { srv.close(); (store as any).close?.(); }
   });
 });

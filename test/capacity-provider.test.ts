@@ -1,26 +1,21 @@
-// gh-556: the CapacityProvider seam — one interface, Metewright + local
-// implementations selectable by policy, unknown providers fail closed.
-import { describe, expect, it, afterEach } from "vitest";
+// gh-556/gh-574: the CapacityProvider seam — `local` is the OSS builtin,
+// plugins register via registerCapacityProvider before policy load, and an
+// unregistered id fails closed at resolution.
+import { describe, expect, it } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   capacityRoster,
-  createMetewrightCapacityProvider,
   localCapacityProvider,
+  registerCapacityProvider,
   resolveCapacityProvider,
+  type CapacityProvider,
   type CapacitySnapshot,
 } from "../src/capacity.js";
 import { capacityProviderId, loadPolicy, type Policy } from "../src/policy.js";
 import { mergeObservedQuota } from "../src/node-dispatch.js";
 import { quotaAllows } from "../src/node-protocol.js";
-import { resetMetewrightAdapter, updateMetewrightStatus } from "../src/metewright.js";
-
-const cleanup: (() => void)[] = [];
-afterEach(() => {
-  resetMetewrightAdapter();
-  cleanup.splice(0).reverse().forEach(f => f());
-});
 
 const future = (ms: number) => new Date(Date.now() + ms).toISOString();
 const past = (ms: number) => new Date(Date.now() - ms).toISOString();
@@ -33,6 +28,23 @@ function snapshot(over: Partial<CapacitySnapshot> = {}): CapacitySnapshot {
 const policy = (capacity: unknown): Policy => ({ dod: {}, enforcement: "observe", capacity }) as Policy;
 const caps = JSON.stringify({ harnesses: [{ id: "claude", installed: true, auth_status: "ready", quota: { state: "available" } }] });
 
+const stubProvider = (id: string): CapacityProvider => ({
+  id,
+  seatAvailability: (snap, query) => ({
+    provider: query.provider, account: query.account ?? null, seat: query.seat ?? "default",
+    state: "unknown", availability: "unknown",
+    provenance: { provider: id, source: "stub", observed_at: null, fresh: false, confidence: 0 },
+  }),
+  quotaWindows: () => [],
+  allocationLease: (task, seat) => ({
+    allocation_id: `uw-alloc:${task.id}`, task_id: task.id, provider: seat.provider,
+    account: seat.account ?? null, seat: seat.seat ?? "default",
+    provenance: { provider: id, source: "stub", observed_at: null, fresh: true, confidence: 1 },
+  }),
+  quotaOverlay: () => new Map(),
+  applyToCapabilities: (capsJson) => capsJson,
+});
+
 describe("capacity provider selection", () => {
   it("defaults to metewright only when capacity.metewright is enabled, else local", () => {
     expect(capacityProviderId(policy(undefined))).toBe("local");
@@ -41,22 +53,40 @@ describe("capacity provider selection", () => {
     expect(capacityProviderId(policy({ provider: "local", metewright: { enabled: true } }))).toBe("local");
   });
 
-  it("rejects an unregistered provider id instead of silently falling back", () => {
+  it("rejects an unknown provider id instead of silently falling back", () => {
     expect(() => capacityProviderId(policy({ provider: "bogus" }))).toThrow(/capacity\.provider/);
     expect(() => resolveCapacityProvider(policy({ provider: "bogus" }))).toThrow(/capacity\.provider/);
   });
 
   it("fails closed at policy load", () => {
     const dir = mkdtempSync(join(tmpdir(), "uw-cap-policy-"));
-    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-    const file = join(dir, "policy.json");
-    writeFileSync(file, JSON.stringify({ capacity: { provider: "bogus" } }));
-    expect(() => loadPolicy(file)).toThrow(/capacity\.provider/);
+    try {
+      const file = join(dir, "policy.json");
+      writeFileSync(file, JSON.stringify({ capacity: { provider: "bogus" } }));
+      expect(() => loadPolicy(file)).toThrow(/capacity\.provider/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("resolves the configured implementation", () => {
     expect(resolveCapacityProvider(policy({ provider: "local" })).id).toBe("local");
-    expect(resolveCapacityProvider(policy({ provider: "metewright", metewright: { enabled: true } })).id).toBe("metewright");
+  });
+
+  it("a registered plugin id resolves; an unregistered known id fails closed", () => {
+    // Explicit selection is rejected at policy validation; the implicit
+    // metewright.enabled default resolves an id that then fails at the registry.
+    expect(() => resolveCapacityProvider(policy({ provider: "metewright" }))).toThrow(/capacity\.provider/);
+    expect(() => resolveCapacityProvider(policy({ metewright: { enabled: true } }))).toThrow(/no provider is registered/);
+    registerCapacityProvider("metewright", () => stubProvider("metewright"));
+    expect(capacityProviderId(policy({ provider: "metewright" }))).toBe("metewright");
+    expect(resolveCapacityProvider(policy({ provider: "metewright" })).id).toBe("metewright");
+    expect(resolveCapacityProvider(policy({ metewright: { enabled: true } })).id).toBe("metewright");
+  });
+
+  it("refuses to override the built-in local provider", () => {
+    expect(() => registerCapacityProvider("local", () => stubProvider("local"))).toThrow(/built-in/);
+    expect(() => registerCapacityProvider("", () => stubProvider("x"))).toThrow();
   });
 });
 
@@ -108,48 +138,10 @@ describe("local provider", () => {
     expect(capacityRoster(policy({}) as Policy)).toEqual({});
   });
 
-  it("ignores pushed seat_states so it stays distinct from Metewright", () => {
+  it("ignores pushed seat_states so it stays distinct from a pushed-capacity plugin", () => {
     const obs = localCapacityProvider.quotaOverlay(snapshot({
       seats: [{ provider: "claude", account: "acct", seat: "s1", state: "expired", observed_at: new Date().toISOString() }],
     }));
     expect(obs.has("claude")).toBe(false);
-  });
-});
-
-describe("metewright provider", () => {
-  const config = {
-    enabled: true, url: null, read_token_env: "R", write_token_env: "W", timeout_ms: 750,
-    refresh_seconds: 30, cache_max_age_ms: 90_000, stale_after_minutes: 30, seats: {},
-  };
-
-  it("gates dispatch on fresh pushed seat_states and ignores stale ones", () => {
-    const provider = createMetewrightCapacityProvider(config);
-    const fresh = provider.quotaOverlay(snapshot({
-      seats: [{ provider: "claude", account: "acct", seat: "s1", state: "expired", observed_at: new Date().toISOString() }],
-    }));
-    expect(fresh.get("claude")?.state).toBe("exhausted");
-    const merged = JSON.parse(provider.applyToCapabilities(caps, snapshot({
-      seats: [{ provider: "claude", account: "acct", seat: "s1", state: "expired", observed_at: new Date().toISOString() }],
-    })));
-    expect(quotaAllows(merged.harnesses[0].quota)).toBe(false);
-
-    const stale = provider.quotaOverlay(snapshot({
-      seats: [{ provider: "claude", account: "acct", seat: "s1", state: "exhausted", observed_at: past(2 * 3_600_000) }],
-    }));
-    expect(stale.has("claude")).toBe(false);
-  });
-
-  it("reports polled status through seatAvailability with provenance", () => {
-    const provider = createMetewrightCapacityProvider(config);
-    updateMetewrightStatus({
-      schema_version: "metewright.status.v1",
-      seats: [{
-        identity: { provider: "claude", account: "acct", seat: "s1" }, state: "constrained", reset_at: null,
-        latest_observed_at: new Date().toISOString(), freshness: { fresh: true, stale_after: future(60_000) },
-      }],
-    });
-    const availability = provider.seatAvailability(snapshot(), { provider: "claude", account: "acct", seat: "s1" });
-    expect(availability).toMatchObject({ state: "constrained", availability: "constrained" });
-    expect(availability.provenance).toMatchObject({ provider: "metewright", source: "metewright.status", fresh: true });
   });
 });

@@ -20,7 +20,6 @@ import { startScheduler, type ScheduleHook } from "./scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry } from "./telemetry.js";
-import { startMetewrightAdapter } from "./metewright.js";
 import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
@@ -36,7 +35,23 @@ export interface ServeDeps {
   };
   /** gh-64: named hooks for policy `schedule` actions (e.g. a `groom` override). */
   scheduleHooks?: Record<string, ScheduleHook>;
+  /** gh-574: extra HTTP routes registered by plugins (e.g. pro's
+   *  /v1/observations ship ingest). Exact path match, query ignored;
+   *  matched before the dashboard/404 fallthrough. */
+  extraRoutes?: ExtraRoute[];
 }
+
+export interface ExtraRoute {
+  path: string;
+  handler: (store: IStore, req: IncomingMessage, res: ServerResponse, token: string | undefined) => Promise<void> | void;
+}
+
+// gh-574: the plugin surface pro builds on — capacity-plane registration +
+// the policy types providers parse. Also available as underwright/capacity.
+export { registerCapacityProvider, registerJobFailureReporter, localCapacityProvider, resolveCapacityProvider, isoTimestampOrUndefined } from "./capacity.js";
+export type { CapacityProvider, CapacityProviderFactory, CapacitySnapshot, CapacityQuery, JobFailureReport, JobFailureReporter, JobFailureReporterStore } from "./capacity.js";
+export { loadPolicy } from "./policy.js";
+export type { Policy } from "./policy.js";
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
@@ -420,43 +435,6 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
   }
 }
 
-const OBSERVATION_BATCH_SCHEMA = "metewright.observation-batch.v1";
-const OBSERVATIONS_BODY_LIMIT = 4_000_000;
-
-/** gh-487: POST /v1/observations — Metewright ship ingest. Bearer
- *  UNDERWRIGHT_TOKEN when configured. Validates the observation-batch
- *  envelope and folds seat_state transitions into seat.* outbox events via
- *  store.ingestObservations; idempotent on the observation idempotency_key. */
-export async function handleObservationsHttp(store: IStore, req: IncomingMessage, res: ServerResponse, token: string | undefined) {
-  const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
-    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers }).end(JSON.stringify(body));
-  if (token && !bearerMatches(req.headers.authorization, token)) {
-    json(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" }); return;
-  }
-  if (req.method !== "POST") { json(405, { error: "method not allowed" }, { allow: "POST" }); return; }
-  let body: any;
-  try {
-    let size = 0;
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      const buf = Buffer.from(chunk); size += buf.length;
-      if (size > OBSERVATIONS_BODY_LIMIT) { json(413, { error: "body too large" }); return; }
-      chunks.push(buf);
-    }
-    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch { json(400, { error: "invalid JSON body" }); return; }
-  if (body?.schema_version !== OBSERVATION_BATCH_SCHEMA || !Array.isArray(body?.observations)) {
-    json(422, { error: `expected ${OBSERVATION_BATCH_SCHEMA} envelope with an observations array` }); return;
-  }
-  try {
-    const result = await store.ingestObservations({ node: body.node ?? null, observations: body.observations });
-    json(200, { status: "ok", ...result });
-  } catch (error: any) {
-    console.error("[underwright] /v1/observations failed:", error);
-    json(500, { error: "observation ingest failed" });
-  }
-}
-
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
@@ -484,10 +462,9 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-64: declarative policy `schedule` cadences fire from inside the shared
   // control plane (like starvation, not per-agent stdio servers).
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
-  const stopMetewright = startMetewrightAdapter();
   // gh-558: harvest helper candidates from completed jobs, no human prompt.
   const stopHarvest = startHelperHarvest(store);
-  const stopAll = async () => { await stopHarvest(); await stopMetewright(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  const stopAll = async () => { await stopHarvest(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();
@@ -535,9 +512,12 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       await handleEventsHttp(store, req, res, token);
       return;
     }
-    if (req.url === "/v1/observations") {
-      await handleObservationsHttp(store, req, res, token);
-      return;
+    // gh-574: plugin-registered routes (e.g. pro's /v1/observations) match
+    // on the exact path before the dashboard/404 fallthrough.
+    if (deps.extraRoutes?.length) {
+      const routePath = req.url?.split("?")[0];
+      const route = deps.extraRoutes.find(r => r.path === routePath);
+      if (route) { await route.handler(store, req, res, token); return; }
     }
     if (token && req.url === "/mcp") {
       const auth = req.headers.authorization;
