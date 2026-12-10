@@ -895,6 +895,16 @@ export class SqliteStore implements IStore {
         try { spec = JSON.parse(job.node_spec || "{}"); } catch {}
         if (retry.max_attempts > 1 && retry.kinds.includes(spec.kind) && s.nodeRetryDepth(job.id) + 1 < retry.max_attempts) {
           successor = `job-${randomUUID().slice(0, 8)}`;
+        }
+        const reason = successor ? "lease_lost/requeued" : "lease_lost/outcome_unknown";
+        // Retire the original job first so the UNIQUE index on (target_node_id, dedupe_key)
+        // doesn't conflict when the successor is inserted below (index only covers
+        // status IN ('queued','running')).
+        s.nodeQuery(
+          `UPDATE jobs SET status='failed', finished_at=?, outcome_reason=?, lease_expires=NULL WHERE id=?`,
+          [now, reason, job.id],
+        );
+        if (successor) {
           s.nodeQuery(
             `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key,retry_of)
              VALUES (?,?,?,'node','',?,?,?,?)`,
@@ -902,11 +912,6 @@ export class SqliteStore implements IStore {
           );
           retried.push(successor);
         }
-        const reason = successor ? "lease_lost/requeued" : "lease_lost/outcome_unknown";
-        s.nodeQuery(
-          `UPDATE jobs SET status='failed', finished_at=?, outcome_reason=?, lease_expires=NULL WHERE id=?`,
-          [now, reason, job.id],
-        );
         s.log("job", job.id, "failed", "lease-sweeper", { reason, ...(successor ? { successor } : {}) });
       }
       return { expired: expired.map((row: any) => row.id as string), retried, graced };
