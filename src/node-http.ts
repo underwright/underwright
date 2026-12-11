@@ -11,6 +11,21 @@ function headerValue(value: string | string[] | undefined) {
   return Array.isArray(value) ? value[0] : value;
 }
 
+/** gh-272: store failures that are safe to retry — Postgres deadlock/
+ *  serialization/lock/shutdown/connection SQLSTATEs, postgres.js connection
+ *  errors, and SQLite busy/locked. Anything else is a real failure (500). */
+const TRANSIENT_STORE_CODES = /^(40P01|40001|55P03|57P0[0-9]|08[0-9A-Z]{3}|53300|CONNECTION_\w+|SQLITE_BUSY|SQLITE_BUSY_TIMEOUT|SQLITE_LOCKED)$/;
+export function isTransientStoreError(error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && TRANSIENT_STORE_CODES.test(code);
+}
+/** Names the failure for logs without leaking SQL text, params or credentials. */
+export function storeErrorDiagnostic(error: unknown) {
+  const name = error instanceof Error ? error.name : typeof error;
+  const code = (error as { code?: unknown } | null)?.code;
+  return `${name} code=${typeof code === 'string' ? code : 'none'}`.slice(0, 160);
+}
+
 function nodeAuthContext(req: IncomingMessage) {
   const userAgent = headerValue(req.headers['user-agent']);
   const presentedNodeId = headerValue(req.headers['x-underwright-node-id']);
@@ -108,7 +123,14 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       console.warn(`[underwright] node request schema rejection: ${req.method} ${req.url}`,
         error.issues.map(i => `${i.path.join('.')}: ${i.code} ${i.message}`.slice(0, 160)).slice(0, 8));
     }
-    reply(error instanceof z.ZodError || error instanceof SyntaxError ? 400 : 500, { error: 'node request failed' });
+    if (error instanceof z.ZodError || error instanceof SyntaxError) { reply(400, { error: 'node request failed' }); return; }
+    // gh-272: the bare 500 made every store fault indistinguishable. Log the
+    // route + error class + SQLSTATE so a postmortem names the cause, and map
+    // transient store failures to 503 so daemons back off rather than treat a
+    // momentary fault as a dead board.
+    console.warn(`[underwright] node request store error: ${req.method} ${req.url} ${storeErrorDiagnostic(error)}`.slice(0, 240));
+    if (isTransientStoreError(error)) { reply(503, { error: 'node store temporarily unavailable', retry_after: 3 }); return; }
+    reply(500, { error: 'node request failed' });
   } finally {
     clearTimeout(timeout);
     res.off('close', onClose);
