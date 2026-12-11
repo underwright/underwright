@@ -3132,3 +3132,12 @@ export async function openStore(dbPath: string): Promise<IStore> {
   if (url) return PgStore.connect(url);
   return new SqliteStore(dbPath);
 }
+
+/** Open a store at an explicit URL: postgres:// → Postgres, anything else →
+ *  SQLite at that path. Unlike openStore this never consults DATABASE_URL —
+ *  it's the public seam for callers (e.g. the Pro HA substrate, ADR-0015)
+ *  that must reach a specific database rather than the configured one. */
+export async function openStoreAt(url: string): Promise<IStore> {
+  if (/^postgres(?:ql)?:\/\//i.test(url)) return PgStore.connect(url);
+  return new SqliteStore(url);
+}
