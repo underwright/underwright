@@ -1900,6 +1900,19 @@ export class SqliteStore implements IStore {
     return rows.map(t => ({ ...t, ...batch.get(t.id) }))
       .filter(t => !status || t.status === status);
   }
+  listTasksWithEvidence(status?: TaskStatus): { id: string; title: string; status: string; estimate: string; ac_ids: string[]; claimed_by: string | null; evidence_count: number }[] {
+    const query = "SELECT t.id, t.title, t.status, t.estimate, t.ac_ids, c.agent_id AS claimed_by, (SELECT COUNT(*) FROM evidence e WHERE e.task_id = t.id) AS evidence_count FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at";
+    const rows = this.db.prepare(query).all() as any[];
+    return rows.map((r: any) => ({
+      id: r.id,
+      title: r.title,
+      status: r.status,
+      estimate: r.estimate ?? '',
+      ac_ids: JSON.parse(r.ac_ids || '[]'),
+      claimed_by: r.claimed_by ?? null,
+      evidence_count: r.evidence_count ?? 0,
+    })).filter(t => !status || t.status === status);
+  }
 
   /** Atomic claim with lease. Returns the claim or an error string. */
   claimTask(taskId: string, agentId: string, ttlSeconds = 1800, scope: object = {}) {
