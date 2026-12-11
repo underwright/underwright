@@ -8,6 +8,7 @@
 - [Metewright capacity adapter](metewright-adapter.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [GitHub webhook](webhook.md)
+- [Status page](status-page.md)
 - [Glossary](glossary.md)
 - [Engineering standards](engineering-standards.md)
 - [Architecture decisions](adr/README.md)

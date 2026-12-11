@@ -1,0 +1,36 @@
+# Upptime config for status.underwright.dev (gh-188).
+#
+# Copy this file to the root of a repo created from the upptime/upptime
+# template (e.g. underwright/status). Upptime runs on GitHub Actions and
+# publishes the status site to GitHub Pages — free for public repos.
+# Runbook: docs/status-page.md. Validator: scripts/validate/188.mjs.
+#
+# Monitor ONLY unauthenticated endpoints. /health is open on purpose
+# (SECURITY.md). Never add an Authorization header or token here: this file
+# and the generated history are world-readable.
+owner: underwright
+repo: status
+
+sites:
+  - name: Control plane
+    url: $UNDERWRIGHT_STATUS_URL/health
+    expectedStatusCodes:
+      - 200
+    maxResponseTime: 5000
+  - name: Docs
+    url: https://underwright.dev
+    expectedStatusCodes:
+      - 200
+
+status-website:
+  cname: status.underwright.dev
+  name: Underwright Status
+  introTitle: "Underwright service status"
+  introMessage: "Live uptime for the hosted Underwright control plane and docs."
+  navbar:
+    - title: Status
+      href: /
+    - title: GitHub
+      href: https://github.com/underwright/underwright
+
+assignees: []
