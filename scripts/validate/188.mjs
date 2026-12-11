@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { createServer } from "node:net";
+import { lintUpptime } from "./upptime-lint.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 let failures = 0;
@@ -27,18 +28,6 @@ const check = (name, ok, detail = "") => {
   console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` — ${detail}` : ""}`);
   if (!ok) failures++;
 };
-
-/** Lint an Upptime config (text). Returns a list of problems; empty = ok. */
-export function lintUpptime(text) {
-  const problems = [];
-  const body = text.split("\n").filter(l => !l.trim().startsWith("#")).join("\n");
-  if (!/url:\s*\S*\/health\s*$/m.test(body)) problems.push("no site probes /health");
-  if (!/expectedStatusCodes:\s*\n\s*-\s*200/m.test(body)) problems.push("no expectedStatusCodes 200");
-  if (!/cname:\s*status\.underwright\.dev\s*$/m.test(body)) problems.push("cname is not status.underwright.dev");
-  if (/authorization|bearer|uw_(node|worker)_|UNDERWRIGHT_TOKEN|[?&]token=/i.test(body)) problems.push("config carries a credential");
-  if (/url:\s*\S*\/(mcp|events|board|nodes\/|worker\/)/m.test(body)) problems.push("config probes an authenticated surface");
-  return problems;
-}
 
 // ---- config lint ----------------------------------------------------------
 const cfg = readFileSync(join(root, "docs/status-page/.upptimerc.yml"), "utf8");
