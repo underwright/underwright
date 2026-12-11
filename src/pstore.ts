@@ -1,5 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
+import { adminDedupeKey, adminFinishAudit, checkAdminOp } from "./node-admin.js";
+import { NODE_ADMIN_QUEUED_SQL } from "./node-protocol.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
@@ -354,7 +356,7 @@ export class PgStore implements IStore {
       let before: any = {};
       try { before = typeof node.policy_json === 'string' ? JSON.parse(node.policy_json) : node.policy_json ?? {}; } catch { before = {}; }
       await s.nodeQuery('UPDATE nodes SET policy_json=? WHERE id=?', [JSON.stringify(parsed.data), id]);
-      await s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types });
+      await s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types, allowed_admin_ops: { from: Array.isArray(before.allowed_admin_ops) ? before.allowed_admin_ops : [], to: parsed.data.allowed_admin_ops } });
       return { node_id: id, policy: parsed.data };
     });
   }
@@ -462,7 +464,7 @@ export class PgStore implements IStore {
       const expires_at = nodeExpiry(NODE_SESSION_SECONDS);
       await s.nodeQuery('UPDATE nodes SET session_epoch=?,session_expires_at=? WHERE id=?', [session_id, expires_at, principal.node_id]);
       await s.nodeAudit(principal.node_id, 'session_started');
-      return { policy: principal.policy, node_id: principal.node_id, session_id, expires_at, server_time: new Date().toISOString(), heartbeat_seconds: 15, lease_seconds: NODE_LEASE_SECONDS };
+      return { policy: principal.policy, node_id: principal.node_id, session_id, expires_at, server_time: new Date().toISOString(), heartbeat_seconds: 15, lease_seconds: NODE_LEASE_SECONDS, admin_channel: true };
     });
   }
 
@@ -488,11 +490,22 @@ export class PgStore implements IStore {
         if ("error" in checked) { await s.nodeAudit(args.target_node_id ?? "node", "config_push_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
         configPush = checked;
       }
+      let adminOp: { op: string; summary: Record<string, unknown> } | undefined;
+      if (spec.kind === "daemon-admin") {
+        const checked = checkAdminOp(spec, args.target_node_id, args.agent_id);
+        if ("error" in checked) { await s.nodeAudit(args.target_node_id ?? "node", "admin_op_denied", args.agent_id ?? "admin", { op: spec.payload?.op ?? null, reason: checked.error }); return checked; }
+        adminOp = checked;
+      }
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
-      const node = (await s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
+      // gh-252: a draining node is still remotely fixable over the admin channel.
+      const node = (await s.nodeQuery(spec.kind === "daemon-admin" ? "SELECT * FROM nodes WHERE id=? AND state IN ('approved','draining')" : "SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
       if (!node) return nodeError("node unavailable", 404);
       const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json) : node.policy_json;
       const capabilities = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
+      if (adminOp && !s.nodePolicyAllows(policy, spec, capabilities, node.capabilities_observed_at)) {
+        await s.nodeAudit(targetId, "admin_op_denied", args.agent_id ?? "admin", { op: adminOp.op, reason: "op not in allowed_admin_ops or daemon lacks the admin channel" });
+        return nodeError(`admin op ${adminOp.op} not permitted: add it to the node's allowed_admin_ops (set_node_policy) and run a daemon with the daemon-admin feature`, 403);
+      }
       if (!s.nodePolicyAllows(policy, spec, capabilities, node.capabilities_observed_at)) return nodeError(spec.kind === "launch-agent" ? "launch requires fresh ready capability and approved policy" : "operation not permitted", 403);
       if (spec.kind === 'launch-agent') {
         // gh-489: observed exhaustion (provider_quota + billing_daily_caps)
@@ -517,7 +530,9 @@ export class PgStore implements IStore {
             '\n\n' + spec.payload.prompt;
         }
       }
-      const dedupe = spec.kind === 'launch-agent' ? 'launch:' + nodeHash(args.task_id + ':' + args.agent_id) : args.dedupe_key ?? spec.idempotency_key ?? null;
+      const dedupe = spec.kind === 'launch-agent' ? 'launch:' + nodeHash(args.task_id + ':' + args.agent_id)
+        : spec.kind === 'daemon-admin' ? adminDedupeKey(args.dedupe_key ?? spec.idempotency_key ?? randomUUID())
+        : args.dedupe_key ?? spec.idempotency_key ?? null;
       if (dedupe) {
         const existing = (await s.nodeQuery(
           "SELECT * FROM jobs WHERE target_node_id=? AND dedupe_key=? AND status IN ('queued','running')",
@@ -551,6 +566,7 @@ export class PgStore implements IStore {
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) await s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
+      if (adminOp) await s.nodeAudit(targetId, "admin_op_submitted", args.agent_id ?? "admin", { job_id: id, op: adminOp.op, ...adminOp.summary });
       return { id, status: "queued", target_node_id: targetId };
     });
   }
@@ -739,11 +755,55 @@ export class PgStore implements IStore {
     });
   }
 
-  private async leaseNodeJob(token: string, sessionId: string, exclude: string[] = [], seededDispatchMeta?: PullThroughMatch): Promise<any> {
+  /** gh-252: lease the next queued daemon-admin job for this node, if any. */
+  private async leaseAdminNodeJob(nodeId: string, sessionId: string): Promise<any> {
+    const probe = (await this.nodeQuery("SELECT id FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' AND dedupe_key LIKE 'admin:%' LIMIT 1", [nodeId]))[0];
+    if (!probe) return undefined;
+    return this.sql.begin(async sql => {
+      const s = new PgStore(sql as unknown as postgres.Sql);
+      const node = (await s.nodeQuery("SELECT policy_json, capabilities_json, capabilities_observed_at, state, session_epoch, session_expires_at FROM nodes WHERE id=?", [nodeId]))[0];
+      if (!node || (node.state !== "approved" && node.state !== "draining") || node.session_epoch !== sessionId) return undefined;
+      const queued = (await s.nodeQuery(NODE_ADMIN_QUEUED_SQL + " FOR UPDATE SKIP LOCKED", [nodeId]))[0];
+      if (!queued) return undefined;
+      let spec: any = queued.node_spec;
+      if (typeof spec === "string") { try { spec = JSON.parse(spec); } catch { spec = {}; } }
+      const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json) : node.policy_json;
+      const capabilities = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
+      if (!s.nodePolicyAllows(policy, spec, capabilities, node.capabilities_observed_at)) {
+        await s.nodeQuery("UPDATE jobs SET status='failed', finished_at=now(), outcome_reason='policy_denied', lease_expires=NULL WHERE id=? AND status='queued'", [queued.id]);
+        await s.log("job", queued.id, "failed", nodeId, { reason: "policy_denied" });
+        await s.nodeAudit(nodeId, "admin_op_denied", nodeId, { job_id: queued.id, op: spec?.payload?.op ?? null, reason: "policy_denied_at_lease" });
+        return undefined;
+      }
+      const attempt_id = randomUUID();
+      const lease_token = randomUUID();
+      const lease_expires = nodeExpiry(NODE_LEASE_SECONDS);
+      const updated = await s.nodeQuery(
+        `UPDATE jobs SET status='running', started_at=now(), finished_at=NULL, result='',
+         runner_id=?, lease_token=?, lease_expires=?, attempt_id=?, session_id=?
+         WHERE id=? AND status='queued' RETURNING *`,
+        [nodeId, lease_token, lease_expires, attempt_id, sessionId, queued.id],
+      );
+      if (!updated[0]) return undefined;
+      await s.log("job", queued.id, "started", nodeId, { attempt_id, lease_expires });
+      return publicNodeJob(updated[0]);
+    });
+  }
+
+  private async leaseNodeJob(token: string, sessionId: string, exclude: string[] = [], seededDispatchMeta?: PullThroughMatch, adminOnly = false): Promise<any> {
     const lastSweep = this.lastJobSweep ?? 0;
     if (Date.now() - lastSweep >= 1000) { this.lastJobSweep = Date.now(); await this.sweepExpiredNodeJobs(); }
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
+
+    // gh-252: admin ops jump the queue and ignore slot capacity and dispatch —
+    // a node whose slots are wedged (or whose config is the broken thing) must
+    // still be remotely fixable. Policy is re-checked at lease time.
+    if (!seededDispatchMeta) {
+      const admin = await this.leaseAdminNodeJob(principal.node_id, sessionId);
+      if (admin) return admin;
+      if (adminOnly) return { empty: true, status_code: 204 };
+    }
 
     const maxConcurrencyOf = (node: any) => {
       let maxConcurrency = 1;
@@ -1210,14 +1270,14 @@ export class PgStore implements IStore {
     return true;
   }
 
-  async pollNodeJob(token: string, sessionId: string, waitSeconds = 0, signal?: AbortSignal, exclude: string[] = []) {
+  async pollNodeJob(token: string, sessionId: string, waitSeconds = 0, signal?: AbortSignal, exclude: string[] = [], adminOnly = false) {
     const waitMs = Math.max(0, Math.min(NODE_POLL_MAX_WAIT, waitSeconds)) * 1000;
     const deadline = Date.now() + waitMs;
     try {
       let emptyRetries = 0;
       while (true) {
         if (signal?.aborted) return nodeError("canceled", 499);
-        const leased = await this.leaseNodeJob(token, sessionId, exclude);
+        const leased = await this.leaseNodeJob(token, sessionId, exclude, undefined, adminOnly);
         if (!leased || !("empty" in leased)) return leased;
         if (Date.now() >= deadline) return leased;
         const backoff = Math.min(NODE_POLL_RETRY_MAX_MS, NODE_POLL_RETRY_MS * 2 ** Math.min(emptyRetries++, 3));
@@ -1298,6 +1358,7 @@ export class PgStore implements IStore {
       if (job.task_id) await s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
       let finishedSpec: any = job.node_spec;
       if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
+      if (finishedSpec?.kind === "daemon-admin") await s.nodeAudit(principal.node_id, status === "done" ? "admin_op_applied" : "admin_op_failed", principal.node_id, adminFinishAudit(jobId, finishedSpec, metaObj));
       if (finishedSpec?.kind === "configure-node") {
         const m = (metaObj ?? {}) as Record<string, unknown>;
         await s.nodeAudit(principal.node_id, status === "done" ? "config_push_applied" : "config_push_failed", principal.node_id, {
