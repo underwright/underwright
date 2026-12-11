@@ -4,6 +4,7 @@
 - [Process flow](process-flow.md)
 - [Node daemon](node-daemon.md)
 - [Node executors](node-executors.md)
+- [Node process reconciliation](node-process-reconciliation.md)
 - [Multi-harness](multi-harness.md)
 - [Metewright capacity adapter](metewright-adapter.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)

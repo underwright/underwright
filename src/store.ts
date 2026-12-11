@@ -1373,6 +1373,24 @@ export class SqliteStore implements IStore {
     return nodeError("job lease not owned or expired", 409);
   }
 
+  /** gh-299: read-only job state for the owning node's reconciliation loop.
+   *  Jobs belonging to other nodes are indistinguishable from missing ones. */
+  nodeJobStatus(token: string, jobId: string) {
+    const principal = this.authenticateNode(token);
+    if ("error" in principal) return principal;
+    const job = (this.nodeQuery(
+      "SELECT id,status,lease_expires FROM jobs WHERE id=? AND type='node' AND target_node_id=?",
+      [jobId, principal.node_id],
+    ))[0];
+    if (!job) return { id: jobId, state: "unknown" as const };
+    let state: "active" | "finished" | "failed" | "expired";
+    if (job.status === "done") state = "finished";
+    else if (job.status === "failed") state = "failed";
+    else if (job.status === "running" && (!job.lease_expires || job.lease_expires > new Date().toISOString())) state = "active";
+    else state = "expired";
+    return { id: jobId, state, lease_expires: job.lease_expires ?? null };
+  }
+
   finishNodeJob(token: string, sessionId: string, jobId: string, leaseToken: string, status: "done" | "failed", result: string, resultMetadata?: unknown) {
     const principal = this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;

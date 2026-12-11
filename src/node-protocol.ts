@@ -180,6 +180,9 @@ export const nodeInventorySchema = z.object({
   /** Optional feature tokens the daemon supports — lets the server ship newer
    *  spec fields only to daemons that can parse them (e.g. "launch-model-flag"). */
   features: z.array(z.string().max(64)).max(32).default([]),
+  /** gh-299: latest reconciliation pass counts (active/orphaned/hung/zombie
+   *  by classification and executor). Optional so older daemons attest clean. */
+  process_metrics: z.record(z.string(), z.unknown()).optional(),
 }).strict();
 export const nodeCapabilitiesSchema = z.object({
   session_id: z.string().min(1).max(64),
