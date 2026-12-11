@@ -88,7 +88,19 @@
     {
       "name": "groom-cadence",
       "interval": "1h",
-      "action": { "type": "groom", "to": "triage", "max_per_run": 10 }
+      "action": {
+        "type": "groom",
+        "to": "triage",
+        "max_per_run": 10
+      }
+    },
+    {
+      "name": "node-health",
+      "interval": "1h",
+      "action": {
+        "type": "node_health",
+        "to": "human"
+      }
     }
   ],
   "watch": {
