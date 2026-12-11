@@ -6,29 +6,15 @@
 // backends own the transitions (see completeTask / finishJob).
 
 import { parseCoverage, COVERAGE_METRICS, type CoverageSummary } from "./coverage.js";
-import { getRubric, type Policy, type RubricRule } from "./policy.js";
+import { getRubric, type Policy, type RubricRule, type ValidateCommand, type RubricValidate } from "./policy.js";
+
+export type { ValidateCommand, RubricValidate };
 import { reviewedHeadSha, shaMatches, HEAD_SHA_RE } from "./review-sha.js";
 
 export const RUBRIC_ACTOR = "rubric";
 export const VALIDATE_DEDUPE_PREFIX = "validate:";
 export const DEFAULT_VALIDATE_TIMEOUT_SECONDS = 900;
 export const DEFAULT_COVERAGE_TOLERANCE = 1;
-
-export interface ValidateCommand { name?: string; command: string }
-
-/** `rubrics.<repo>.validate`. `types` limits which task types are verified
- *  (default: all); `by_type[<type>]` overrides fields for one type. */
-export interface RubricValidate {
-  commands?: (string | ValidateCommand)[];
-  /** Per-command timeout (seconds). */
-  timeout_seconds?: number;
-  types?: string[];
-  /** Max allowed gap (percentage points) between reported and re-run coverage. */
-  coverage_tolerance?: number;
-  /** Pin validation jobs to a runner host. */
-  host?: string;
-  by_type?: Record<string, Omit<RubricValidate, "by_type" | "types">>;
-}
 
 export interface ResolvedValidation {
   repo: string | null;
