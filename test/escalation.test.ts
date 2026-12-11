@@ -98,7 +98,8 @@ describe("dashboard blocked surface", () => {
     expect(html).toContain("gh-38");
     const escalation = html.split("Blocked escalations")[1]?.split("<h2>")[0] ?? "";
     expect(escalation).toContain("gh-38");
-    expect(escalation).not.toContain("gh-1");
+    expect(escalation).toContain("gh-17");
+    expect(escalation).not.toContain("<code>gh-1</code>");
     expect(html).toContain('<tr class="blocked">');
     const events = html.split("Recent events")[1] ?? "";
     expect(events).toContain('<tr class="blocked">');
