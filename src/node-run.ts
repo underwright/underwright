@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, saveNodeCredential, secureDirectory } from "./node-client.js";
 import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, NODE_CREDENTIAL_RENEW_SECONDS, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
+import { omnigentSessionFrom, startJobTrace } from "./mlflow-trace.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
@@ -387,6 +388,14 @@ export async function runNode(opts: {
                 }, opts.renewMs ?? 10000);
                 const expiryTimer = setInterval(() => { if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort(); }, 100);
                 const execSpan = tel.span("job.execute", { job_id: job.id, task_id: job.task_id, attempt_id: job.attempt_id, slot });
+                // gh-225: optional MLflow trace (no-op unless UNDERWRIGHT_MLFLOW_URI is set).
+                const payload = job.node_spec?.payload ?? {};
+                const mlTrace = startJobTrace({
+                  job_id: job.id, task_id: job.task_id ?? null, attempt_id: job.attempt_id ?? null,
+                  node: cred.node_id, runner: 'node', task_type: job.node_spec?.kind ?? null,
+                  harness: payload.harness ?? null, model: payload.model ?? null, model_tier: payload.tier ?? job.tier ?? null,
+                  workspace: payload.workspace_id ?? job.node_spec?.workspace_id ?? null, telemetry_trace_id: execSpan.trace_id || null,
+                });
                 try {
                   finished = await execute(job, childAbort.signal);
                   // gh-332: keep executor metadata (outcome_reason: timeout/…) — it
@@ -395,6 +404,12 @@ export async function runNode(opts: {
                   execSpan.end(finished.status === 'done' ? 'ok' : 'error', undefined, { outcome: finished.status });
                 } catch (error) { execSpan.end("error", error); finished = { status: 'failed', result: 'executor failed/outcome_unknown' }; }
                 finally { clearInterval(timer); clearInterval(expiryTimer); sessionAbort.signal.removeEventListener('abort', stopChild); }
+                if (mlTrace.enabled && finished) {
+                  const m: Record<string, any> = finished.metadata ?? {};
+                  const omni = omnigentSessionFrom(finished.result, m);
+                  void mlTrace.end({ status: finished.status, outcome_reason: m.outcome_reason ?? null, exit_code: typeof m.exit_code === 'number' ? m.exit_code : null },
+                    { ...omni, backend: m.backend ?? (omni.omnigent_session ? 'omnigent' : 'raw'), branch: m.branch ?? null });
+                }
                 journal.write({ ...record, phase: 'finished', outcome: finished });
               }
               finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };

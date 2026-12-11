@@ -1,3 +1,4 @@
+import { omnigentSessionFrom, startJobTrace } from "./mlflow-trace.js";
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentBackend, AgentJobSpec } from "./istore.js";
@@ -111,6 +112,18 @@ export async function executeLeasedJob(job: any, call: JobCall, options: {
     } catch { /* no env on the spec */ }
   }
   if (options.signal?.aborted) return;
+  // gh-225: optional MLflow trace (no-op unless UNDERWRIGHT_MLFLOW_URI is set).
+  let agentSpec: any = {};
+  if (job.type === "agent") { try { agentSpec = typeof job.agent_spec === "string" ? JSON.parse(job.agent_spec) : job.agent_spec ?? {}; } catch { /* validated above */ } }
+  const mlTrace = startJobTrace({
+    job_id: job.id, task_id: job.task_id ?? null, attempt_id: job.attempt_id ?? null, agent_id: options.agentId,
+    node: options.host, runner: "uw-runner", task_type: job.type ?? null, backend: invocation.backend,
+    harness: "harness" in invocation ? invocation.harness : null, model: agentSpec.model ?? null,
+    model_tier: agentSpec.tier ?? agentSpec.model_tier ?? null,
+    omnigent_server: "server" in invocation ? invocation.server ?? null : null,
+  });
+  let traceOutcome: { status: "done" | "failed"; exit_code: number | null; outcome_reason: string | null } =
+    { status: "failed", exit_code: null, outcome_reason: "outcome_unknown" };
   const child = spawn(invocation.executable, invocation.args, {
     shell: job.type !== "agent", detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
     ...(env ? { env } : {}),
@@ -168,6 +181,7 @@ export async function executeLeasedJob(job: any, call: JobCall, options: {
         result = (result + `\nomnigent session: ${session}`).slice(-64000);
       }
     }
+    traceOutcome = { status: code === 0 && !stopped ? "done" : "failed", exit_code: code, outcome_reason: stopped ? "stopped" : null };
     // Retry completion while heartbeats keep ownership alive during transient outages.
     while (Date.now() < leaseDeadline && !leaseLost) {
       try {
@@ -186,6 +200,10 @@ export async function executeLeasedJob(job: any, call: JobCall, options: {
     if (killTimer) { kill("SIGKILL"); clearTimeout(killTimer); }
     options.signal?.removeEventListener("abort", abort);
     await heartbeat;
+    if (mlTrace.enabled) {
+      if (leaseLost) traceOutcome = { ...traceOutcome, status: "failed", outcome_reason: "lease_lost" };
+      void mlTrace.end(traceOutcome, invocation.backend === "omnigent" ? omnigentSessionFrom(result) : {});
+    }
   }
 }
 
