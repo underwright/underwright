@@ -96,6 +96,20 @@ CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id
 CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at);
 `;
 
+/** Durable reporting cursor, portable across SQLite and Postgres. */
+export const GITHUB_STATUS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS github_status (
+  repo TEXT NOT NULL,
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  state TEXT NOT NULL,
+  PRIMARY KEY (repo, task_id)
+);
+`;
+
+/** Per-task evidence lookups (intakeTasks counts, github-status actor scan).
+ * Applied after migrations: SQLite v1 rebuilds the evidence table. */
+export const EVIDENCE_INDEXES = `CREATE INDEX IF NOT EXISTS evidence_task_id ON evidence(task_id);`;
+
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
   id            TEXT PRIMARY KEY,
@@ -119,6 +133,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 ${TASK_DEPENDENCIES_SCHEMA}
+${GITHUB_STATUS_SCHEMA}
 
 CREATE TABLE IF NOT EXISTS claims (
   task_id        TEXT PRIMARY KEY REFERENCES tasks(id),

@@ -19,6 +19,7 @@ import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
+import { startGithubStatusLoop } from "./github-status.js";
 import { initTelemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
@@ -464,7 +465,9 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
   // gh-558: harvest helper candidates from completed jobs, no human prompt.
   const stopHarvest = startHelperHarvest(store);
-  const stopAll = async () => { await stopHarvest(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  // gh-62: opt-in board→GitHub issue status comments and digests.
+  const stopGithubStatus = startGithubStatusLoop(store);
+  const stopAll = async () => { await stopGithubStatus(); await stopHarvest(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();

@@ -230,5 +230,13 @@ export interface IStore {
   finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string): Awaitable<void>;
   /** Most recent receipt for a schedule name, or null. */
   lastScheduleFiring(name: string): Awaitable<{ name: string; slot: string; fired_at: string; status: string; detail: string | null } | null>;
+  /** gh-62: last reported GitHub status cursor (JSON) for a linked task. */
+  getGithubStatus(repo: string, taskId: string): Awaitable<string | null>;
+  putGithubStatus(repo: string, taskId: string, state: string): Awaitable<void>;
+  /** gh-62: every cursor for a repo, task_id → JSON state (one query per pass). */
+  githubStatusCursors(repo: string): Awaitable<Record<string, string>>;
+  /** gh-62: actor of the newest state-changing event for a task (status,
+   *  claim/release/expiry, completion, block, or evidence on it); null if none. */
+  lastTaskStateActor(taskId: string): Awaitable<string | null>;
   close(): Awaitable<void>;
 }

@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, GITHUB_STATUS_SCHEMA, EVIDENCE_INDEXES } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -1420,6 +1420,8 @@ export class PgStore implements IStore {
     await sql.unsafe(LEDGER_SCHEMA);
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql.unsafe(OUTBOX_SCHEMA_PG);
+    await sql.unsafe(GITHUB_STATUS_SCHEMA);
+    await sql.unsafe(EVIDENCE_INDEXES);
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
@@ -1822,6 +1824,7 @@ export class PgStore implements IStore {
         'UPDATE watches SET task_id=? WHERE task_id=?',
         'UPDATE node_workers SET task_id=? WHERE task_id=?',
         'UPDATE outbox_events SET task_id=? WHERE task_id=?',
+        'UPDATE github_status SET task_id=? WHERE task_id=?',
         'UPDATE tasks SET review_of=? WHERE review_of=?',
         "UPDATE events SET entity_id=? WHERE entity_type='task' AND entity_id=?",
       ]) await s.nodeQuery(sql, [newId, oldId]);
@@ -3085,6 +3088,30 @@ export class PgStore implements IStore {
     const locks = await this.sql`SELECT * FROM locks WHERE lease_expires > now() ORDER BY resource`;
     const jobs = await this.sql`SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC`;
     return { ...await this.board(), locks, jobs, events: await this.auditLog(eventsLimit) };
+  }
+
+  async getGithubStatus(repo: string, taskId: string): Promise<string | null> {
+    const rows = await this.sql`SELECT state FROM github_status WHERE repo=${repo} AND task_id=${taskId}`;
+    return rows[0]?.state ?? null;
+  }
+
+  async putGithubStatus(repo: string, taskId: string, state: string) {
+    await this.sql`INSERT INTO github_status (repo,task_id,state) VALUES (${repo},${taskId},${state})
+      ON CONFLICT(repo,task_id) DO UPDATE SET state=EXCLUDED.state`;
+    await this.log("github_status", taskId, "checkpoint", "github-status", { repo });
+  }
+
+  async githubStatusCursors(repo: string): Promise<Record<string, string>> {
+    const rows = await this.sql<{ task_id: string; state: string }[]>`SELECT task_id, state FROM github_status WHERE repo=${repo}`;
+    return Object.fromEntries(rows.map(r => [r.task_id, r.state]));
+  }
+
+  async lastTaskStateActor(taskId: string): Promise<string | null> {
+    const rows = await this.sql`SELECT actor FROM events
+      WHERE (entity_type='task' AND entity_id=${taskId} AND (action LIKE 'status:%' OR action IN ('claimed','released','lease_expired','completed','blocked','unblocked','reconciled')))
+         OR (entity_type='evidence' AND entity_id IN (SELECT id FROM evidence WHERE task_id=${taskId}))
+      ORDER BY id DESC LIMIT 1`;
+    return rows[0]?.actor ?? null;
   }
 
   async auditLog(limit = 50) {
