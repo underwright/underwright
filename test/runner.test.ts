@@ -10,6 +10,7 @@ import {
   executeLeasedJob,
   extractOmnigentSession,
   OMNIGENT_HARNESS_SUPPORT,
+  runLocalJobs,
   runSupervisor,
   type JobCall,
 } from "../src/runner.js";
@@ -185,6 +186,53 @@ describe("runner execution", () => {
     };
     await runSupervisor(shutdownCall, { agentId: "r", host: "A", signal: abort.signal, once: true });
     expect(store.getJob(j.id).status).toBe("failed");
+    expect(store.getJob(j.id).result).toContain("shutting down");
+  });
+});
+
+describe("local runner loop", () => {
+  const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+  it("drains and exits without --poll, and prints 'no queued jobs' once", async () => {
+    const { store } = fixture();
+    const logs: string[] = [];
+    const abort = new AbortController();
+    const ran = await runLocalJobs(store, { agentId: "r", host: "A", signal: abort.signal, log: m => logs.push(m) });
+    expect(ran).toBe(0);
+    expect(logs.filter(l => l.includes("no queued jobs"))).toHaveLength(1);
+  });
+
+  it("idles with --poll, picks up a job enqueued later, and exits promptly on abort", async () => {
+    const { store } = fixture();
+    const abort = new AbortController();
+    const logs: string[] = [];
+    const loop = runLocalJobs(store, {
+      agentId: "r", host: "A", signal: abort.signal, pollMs: 25,
+      log: m => logs.push(m), output: () => {},
+    });
+    // First poll finds an empty queue; the runner stays resident.
+    await sleep(100);
+    const j = store.submitJob({ agent_id: "a", type: "test", command: "echo late" });
+    for (let i = 0; i < 100 && store.getJob(j.id).status !== "done"; i++) await sleep(20);
+    expect(store.getJob(j.id).status).toBe("done");
+    expect(store.getJob(j.id).result).toContain("late");
+    // It went idle again after draining, logging once per idle period.
+    await sleep(100);
+    expect(logs.filter(l => l.includes("no queued jobs"))).toHaveLength(2);
+    const t0 = Date.now();
+    abort.abort();
+    await expect(loop).resolves.toBe(1);
+    expect(Date.now() - t0).toBeLessThan(1000);
+  });
+
+  it("stops a running job and returns on abort", async () => {
+    const { store } = fixture();
+    const abort = new AbortController();
+    const j = store.submitJob({ agent_id: "a", type: "test", command: "echo started; sleep 30" });
+    const loop = runLocalJobs(store, { agentId: "r", host: "A", signal: abort.signal, pollMs: 25, log: () => {}, output: () => {} });
+    for (let i = 0; i < 100 && !String(store.getJob(j.id).result ?? "").includes("started"); i++) await sleep(20);
+    abort.abort();
+    await expect(loop).resolves.toBe(1);
     expect(store.getJob(j.id).result).toContain("shutting down");
   });
 });

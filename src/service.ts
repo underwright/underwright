@@ -18,6 +18,7 @@ export interface ServiceOptions {
   url?: string;           // runner: control-plane MCP URL
   host?: string;          // runner: --host NAME (default machine hostname)
   agentId?: string;       // runner: --agent-id ID
+  pollMs?: number;        // run: --poll MS idle interval (default 5000)
   name?: string;          // unit name (default underwright[-node|-run])
   configDir?: string;     // override ~/.config/underwright
   system?: boolean;       // install into /etc/systemd/system instead of the user manager
@@ -85,7 +86,7 @@ function execLine(opts: ServiceOptions) {
     if (!opts.config) throw new Error('service install node requires --config FILE');
     return `${node} ${cli} node run --config ${systemdQuote(opts.config)}`;
   }
-  if (opts.target === 'run') return `${node} ${cli} run`;
+  if (opts.target === 'run') return `${node} ${cli} run --poll ${opts.pollMs ?? 5000}`;
   if (opts.target === 'runner') {
     const url = opts.url ?? process.env.UNDERWRIGHT_URL;
     if (!url) throw new Error('service install runner requires --url URL or UNDERWRIGHT_URL');
