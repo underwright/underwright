@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseCoverage, checkCoverage, type CoverageRequirement, type CoverageSummary } from "./coverage.js";
 import { parseSchedule, ScheduleConfigError } from "./schedule-policy.js";
+import type { RubricValidate } from "./rubric-validate.js";
 
 // Definition-of-Done policy: per task-type requirements evaluated at completion.
 // Enforcement is progressive: "observe" and "warn" annotate results; "block" refuses.
@@ -42,6 +43,9 @@ export interface RubricRule {
   dod?: RubricDodRule;
   review?: { auto?: boolean; types?: string[]; checklist?: string };
   enforcement?: "observe" | "warn" | "block";
+  /** task-3507c835: re-run these commands on the claimed head_sha at
+   *  complete_task and compare against the reported evidence (rubric-validate.ts). */
+  validate?: RubricValidate;
 }
 
 /** Resolve the rubric for a repo slug (owner/name) — repo wins over "*". */

@@ -194,6 +194,8 @@ export interface IStore {
     exit_code?: number; output?: string; ac_ids?: string[];
   }): Awaitable<any>;
   getEvidence(taskId: string): Awaitable<any[]>;
+  /** task-3507c835: mark evidence rejected (audit-logged); it stops proving ACs. */
+  rejectEvidence(evidenceId: string, actor: string, reason: string): Awaitable<any>;
   completeTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
   /** gh-558 reuse library: register/update a helper; content-hash dedupe
    *  rejects a body already in the library (returns duplicate_of). */
