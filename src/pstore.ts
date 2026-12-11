@@ -18,6 +18,7 @@ import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./work
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
+import { capabilityAllows, capabilityError, capabilityRouting, getCapabilities, orderByPreference } from "./capabilities.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
@@ -1882,6 +1883,13 @@ export class PgStore implements IStore {
       return { error: `task ${taskId} is not ready to claim: ${dor.missing.join("; ")}. Triage it first (update_task).` };
     }
 
+    // gh-94: work-class capability gate. A holder renewing its own claim is
+    // not re-gated, so a policy change never strands work in progress.
+    if (claim?.agent_id !== agentId) {
+      const denied = capabilityError(agentId, task, getCapabilities(loadPolicy()));
+      if (denied) return { error: `cannot claim task ${taskId}: ${denied}` };
+    }
+
     if (task.type === "review" && task.review_of && claim?.agent_id !== agentId) {
       const independence = reviewIndependenceError(agentId, await this.implementerOf(task.review_of), task.review_of);
       if (independence) return { error: independence };
@@ -2165,10 +2173,10 @@ export class PgStore implements IStore {
   }
 
   private async taskRouteMeta(id: string) {
-    const [row] = await this.sql<{ type: string; review_of: string | null; review_kind: string | null }[]>`
-      SELECT type, review_of, review_kind FROM tasks WHERE id=${id}`;
+    const [row] = await this.sql<{ type: string; review_of: string | null; review_kind: string | null; estimate: string | null }[]>`
+      SELECT type, review_of, review_kind, estimate FROM tasks WHERE id=${id}`;
     if (!row) return null;
-    return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null };
+    return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null, estimate: row.estimate ?? null };
   }
 
   private async implementerOf(subjectId: string): Promise<string | null> {
@@ -2191,8 +2199,10 @@ export class PgStore implements IStore {
 
   /** Assign the next open task. Review tasks go to a different harness than the implementer. */
   private async dispatchNext(agentId: string, excludeTaskId: string, trigger: "complete" | "release") {
-    const policy = getDispatcherPolicy(loadPolicy());
+    const fullPolicy = loadPolicy();
+    const policy = getDispatcherPolicy(fullPolicy);
     if (!policy.enabled) return null;
+    const caps = getCapabilities(fullPolicy);
     const workload = await this.agentWorkload(agentId);
     const capped = overCap(workload, policy.max_tasks_per_agent);
     if (capped) {
@@ -2201,12 +2211,12 @@ export class PgStore implements IStore {
       });
     }
     const candidates = await this.dispatchCandidates(excludeTaskId);
-    const normals: string[] = [];
+    const normals: { id: string; type: string; estimate: string | null }[] = [];
     let self: { task_id: string; agent_id: string } | null = null;
     for (const taskId of candidates) {
       const meta = await this.taskRouteMeta(taskId);
       if (meta?.type !== "review") {
-        normals.push(taskId);
+        if (meta && capabilityAllows(agentId, meta, caps)) normals.push({ id: taskId, ...meta });
         continue;
       }
       const reviewer = chooseReviewer({
@@ -2217,6 +2227,7 @@ export class PgStore implements IStore {
         preferStronger: policy.review.prefer_stronger,
         requireTierFloor: policy.review.require_tier_floor,
         designReview: meta.review_kind === "design",
+        ...capabilityRouting(meta, caps),
       });
       if (!reviewer || (self && reviewer === agentId)) continue;
       const claimed = await this.claimTaskAtomic(taskId, reviewer) as { error?: string };
@@ -2228,7 +2239,7 @@ export class PgStore implements IStore {
       if (reviewer === agentId) self = { task_id: taskId, agent_id: agentId };
     }
     if (self || capped) return self;
-    for (const taskId of normals) {
+    for (const { id: taskId } of orderByPreference(agentId, normals, caps)) {
       const claimed = await this.claimTaskAtomic(taskId, agentId) as { error?: string };
       if (claimed.error) continue;
       await this.sendMessage(agentId, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
@@ -2752,6 +2763,7 @@ export class PgStore implements IStore {
   private async sweepIdleAtomic(policy: DispatcherPolicy) {
     const reassigned: string[] = [];
     const logged: string[] = [];
+    const caps = getCapabilities(loadPolicy());
     for (const row of await this.staleNextTasks(policy.idle_minutes)) {
       const task = await this.rawClaim(row.taskId);
       const mark = async (reason: string, extra: object = {}) => {
@@ -2776,11 +2788,13 @@ export class PgStore implements IStore {
           preferStronger: policy.review.prefer_stronger,
           requireTierFloor: policy.review.require_tier_floor,
           designReview: meta.review_kind === "design",
+          ...capabilityRouting(meta, caps),
         })
         : chooseReassignAgent({
           assignee: row.assignee,
           agents: await this.knownAgentWorkloads(),
           max: policy.max_tasks_per_agent,
+          ...(meta ? capabilityRouting(meta, caps) : {}),
         });
       if (!next) { await mark("no_alternate_agent"); continue; }
       const claimed = await this.claimTaskAtomic(row.taskId, next) as { error?: string };

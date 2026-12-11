@@ -520,6 +520,60 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 Free tier does not mean unreviewed: free/low-tier implementations still
 need independent review evidence before merge (peer-review policy).
 
+## Capabilities — who may take which work (policy, gh-94)
+
+`harness_matrix` says *how* an agent launches and `model_routing` picks a
+model tier; `capabilities` says *which classes of work* an agent may take.
+Keys are an exact `agent_id`, a harness name, or `"*"` — exact id wins over
+harness, harness over `"*"`. An agent with no matching entry (and no `"*"`)
+is unrestricted, and with no `capabilities` block at all claim and dispatch
+behave exactly as before.
+
+```json
+"capabilities": {
+  "claude":         { "roles": ["review"], "review_kind": ["code"] },
+  "kimi":           { "roles": ["develop"], "types": ["feature", "bug"] },
+  "codex":          { "roles": ["develop", "design"], "estimates": ["S", "M", "L"],
+                      "prefer": { "roles": ["design"] } },
+  "devin":          { "roles": ["develop"], "cost_tier": "free", "types": ["feature"] },
+  "human":          {},
+  "*":              { "roles": ["triage", "groom"] }
+}
+```
+
+| Field | Kind | Meaning |
+|---|---|---|
+| `roles` | allow | lifecycle roles: `triage`, `design`, `develop`, `review`, `verify`, `groom` |
+| `types` | allow | task `type` values (`feature`, `bug`, `docs`, `review`, …). Applies to every role — include `review` if the agent also reviews |
+| `review_kind` | allow | for review tasks: `code` and/or `design` |
+| `estimates` | allow | estimate bands (`S`/`M`/`L`/…). Tasks with no estimate pass |
+| `cost_tier` | order | `free`/`low`/`high` (or 0–2); overrides the built-in harness tier |
+| `prefer` | order | `{ roles, types, estimates }` — matching tasks are offered first |
+
+Omitted lists mean "any"; `{}` is unrestricted. A task's role comes from its
+type: `review` → review, `architecture` → design, `triage` → triage,
+everything else → develop.
+
+**Allowed (hard gate).** `claim_task` refuses a task outside the agent's
+allowed classes with `cannot claim task <id>: agent <a> is not allowed role
+"<r>" … by policy capabilities (allowed: …)`. A holder renewing its own claim
+is not re-gated, so tightening the policy never strands in-flight work.
+System actors (dispatcher, sync) are not gated.
+
+**Dispatcher.** On complete/release the dispatcher only offers the agent
+tasks it is allowed, preferred tasks first (priority order within equal
+preference). Review routing and idle-sweep reassignment drop ineligible
+agents before choosing, then order the remainder by `cost_tier` (cheapest
+first) ahead of workload. Review stronger-first ordering
+(`dispatcher.review.prefer_stronger`) still wins for reviews, using the
+`cost_tier` override as the tier.
+
+**Independent review.** A reviewer must satisfy *both*
+`dispatcher.review.require_different_harness` *and* the `review` role (plus
+any `review_kind` limit). An agent absent from `review` can never take a
+review task, by claim or by dispatch; when nobody qualifies the review
+stays open rather than falling back to an ineligible agent.
+
 ## Subscription routing (policy)
 
 - **claude** — Aura/work projects ONLY (work subscription). Never dispatch claude to OSS boards.

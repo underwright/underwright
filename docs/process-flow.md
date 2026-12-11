@@ -100,9 +100,18 @@ quota-classified failure the control plane marks the dead seat
 untried seat, and only marks the whole provider exhausted when the roster
 is spent (gh-191) — a dead seat must not read as a dead provider.
 
-*Customize:* `dispatcher`, `model_routing.rules/models`, `watch` budget +
-seat fields, `harness_matrix` (which agent runs which backend; omnigent
-coverage table decides `omni run` vs raw CLI).
+Work-class capabilities (`policy.capabilities`, gh-94) decide *which*
+tasks an agent may take: per agent_id/harness/`"*"` allow-lists of roles
+(triage/design/develop/review/verify/groom), task types, review kinds and
+estimate bands, plus soft `prefer` sets and a `cost_tier`. `claim_task`
+refuses a task outside the agent's allowed classes; the dispatcher only
+offers allowed tasks (preferred first) and, when reassigning or routing a
+review, picks among eligible agents cheapest `cost_tier` first. See
+[multi-harness.md → Capabilities](multi-harness.md#capabilities--who-may-take-which-work-policy-gh-94).
+
+*Customize:* `dispatcher`, `capabilities`, `model_routing.rules/models`,
+`watch` budget + seat fields, `harness_matrix` (which agent runs which
+backend; omnigent coverage table decides `omni run` vs raw CLI).
 
 #### Node execution — pull-through dispatch ✅ (gh-126)
 
@@ -218,7 +227,8 @@ controls warn vs refuse).
 
 Completed work gets reviewed by a *different* harness family
 (`policy.dispatcher.review`: `require_different_harness`,
-`prefer_stronger`). Review tasks exist and the family-separation bug is
+`prefer_stronger`) that also holds the `review` role under
+`policy.capabilities` when that block is set (gh-94). Review tasks exist and the family-separation bug is
 fixed (gh-68) — but spawning them on completion is manual today.
 Auto-spawn as a pipeline stage: gh-90.
 
@@ -282,6 +292,7 @@ evidence-gate comment), post status comments + digests
 | Design/verify | `lifecycle` | enabled, `design_estimates`, per-type `pipelines` |
 | Completion/DoD | `dod` + `enforcement` | evidence kinds per type; warn vs refuse |
 | Dispatch | `dispatcher` | enabled, agent caps, idle timeout, review independence |
+| Capabilities | `capabilities` (gh-94) | per agent/harness allowed roles, types, review kinds, estimates; `prefer` ordering; `cost_tier` |
 | Model pick | `model_routing` | tier rules, tier→model per harness, flag per CLI |
 | Harness pick | `harness_matrix` | agent→backend, omnigent coverage |
 | Budget | `watch` | inflight cap, daily job cap, USD cap, codex seats, unblock rules |
