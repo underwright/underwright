@@ -4,6 +4,7 @@ import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXE
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
+import { resolveStoreSelection } from "./store-select.js";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
@@ -3125,10 +3126,13 @@ export class SqliteStore implements IStore {
   }
 }
 
-/** Open the configured backend. DATABASE_URL → Postgres/Lakebase;
- *  otherwise a local SQLite file. Backend selection is pure config. */
+/** Open the configured backend. UNDERWRIGHT_STORE declares it explicitly
+ *  (gh-274); unset falls back to DATABASE_URL → Postgres/Lakebase, else a
+ *  local SQLite file. A contradictory declaration refuses to start rather
+ *  than silently opening the other store (the gh-272 split-brain). */
 export async function openStore(dbPath: string): Promise<IStore> {
-  const url = process.env.DATABASE_URL;
-  if (url) return PgStore.connect(url);
+  const sel = resolveStoreSelection(process.env, dbPath);
+  if (!sel.ok) throw new Error(`store selection: ${sel.error}`);
+  if (sel.backend === "postgres") return PgStore.connect(process.env.DATABASE_URL!.trim());
   return new SqliteStore(dbPath);
 }

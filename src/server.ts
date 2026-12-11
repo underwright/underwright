@@ -1,4 +1,5 @@
 import { BUILD_INFO } from "./build-info.js";
+import { resolveStoreSelection } from "./store-select.js";
 import { assertPolicyConfigured, policyStatus } from "./policy.js";
 import { createWorkerServer } from './node-worker.js';
 import { handleNodeHttp } from "./node-http.js";
@@ -537,7 +538,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       return;
     }
     if (req.url === "/health") {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO, policy: policyStatus() }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO, policy: policyStatus(), store: storeStatus() }));
       return;
     }
     // Interactive dashboard: reads and form-posted mutations share the
@@ -619,4 +620,11 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   const boundPort = typeof bound === "object" && bound ? bound.port : port;
   console.error(`[underwright] MCP over HTTP at http://${host}:${boundPort}/mcp (stateless${token ? ", bearer-auth" : ", NO AUTH — set UNDERWRIGHT_TOKEN for shared use"}); GitHub webhook POST /github/webhook`);
   return http;
+}
+
+/** /health store self-report (gh-274): backend, whether it was declared via
+ *  UNDERWRIGHT_STORE, and a credential-free location. */
+function storeStatus() {
+  const sel = resolveStoreSelection(process.env, process.env.UNDERWRIGHT_DB ?? "underwright.db");
+  return sel.ok ? { backend: sel.backend, declared: sel.declared, location: sel.location } : { error: sel.error };
 }
