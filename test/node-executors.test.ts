@@ -119,6 +119,53 @@ describe('node executors', () => {
     expect(crashed.status).toBe('failed');
     expect(crashed.metadata).toMatchObject({ outcome_reason: 'exit_nonzero', exit_code: 3 });
   });
+  it('merges the worker server into a tracked .mcp.json without staging it (gh-493, gh-368)', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    writeFileSync(join(ws, '.mcp.json'), '{ "mcpServers": { "mine": {} } }\n');
+    execFileSync('git', ['-C', ws, 'add', '.mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked mcp']);
+    const t: NodeTask = { id: 'job-tracked', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-1', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'c'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.');
+    // job proceeds; the tracked file gains the underwright entry alongside the
+    // repo's own servers, and skip-worktree keeps the override unstaged
+    const merged = JSON.parse(readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
+    expect(merged.mcpServers.mine).toEqual({});
+    expect(merged.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(readFileSync(join(r.cwd, '.cursor', 'mcp.json'), 'utf8')).toContain('underwright');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8')).mcpServers.underwright.headers.Authorization).toContain('uw_worker_');
+    execFileSync('git', ['-C', r.cwd, 'add', '-A']);
+    const staged = execFileSync('git', ['-C', r.cwd, 'diff', '--cached', '--name-only'], { encoding: 'utf8' });
+    expect(staged).not.toMatch(/^\.mcp\.json$/m);
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.cursor/mcp.json']); // exit 0 = excluded
+    // the parent checkout's tracked file is untouched
+    expect(readFileSync(join(ws, '.mcp.json'), 'utf8')).toBe('{ "mcpServers": { "mine": {} } }\n');
+  });
+
+  it('merges into a tracked .cursor/mcp.json the same way (gh-493, gh-368)', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    mkdirSync(join(ws, '.cursor'), { recursive: true });
+    writeFileSync(join(ws, '.cursor', 'mcp.json'), '{}\n');
+    execFileSync('git', ['-C', ws, 'add', '.cursor/mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked cursor']);
+    const t: NodeTask = { id: 'job-t2', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-2', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'd'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.cursor', 'mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(JSON.parse(readFileSync(join(r.cwd, '.mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    execFileSync('git', ['-C', r.cwd, 'add', '-A']);
+    const staged = execFileSync('git', ['-C', r.cwd, 'diff', '--cached', '--name-only'], { encoding: 'utf8' });
+    expect(staged).not.toMatch(/^\.cursor\//m);
+  });
+
   it('runOnce drives a stub transport', async () => {
     const { reg } = setup();
     const finished: any[] = [];
@@ -227,6 +274,133 @@ describe('gh-447 workspace trust for unattended launches', () => {
   });
 });
 
+describe('prepareLaunchDir worker MCP config matrix', () => {
+  const gitRepo = async () => {
+    const { execFileSync } = await import('node:child_process');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'i']);
+    return { ws, execFileSync };
+  };
+  const launchTask = (harness: string, taskId = 'gh-368'): NodeTask => ({
+    id: 'job-' + harness,
+    type: 'launch-agent',
+    params: { harness },
+    worker: { UNDERWRIGHT_TASK_ID: taskId, UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) },
+  });
+
+  it('writes OpenCode config through OPENCODE_CONFIG with env-token indirection', async () => {
+    const { ws } = await gitRepo();
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const r = prepareLaunchDir(ws, launchTask('opencode'), '.');
+    const env = (r as any).env ?? {};
+    expect(env.OPENCODE_CONFIG).toBeTruthy();
+    const raw = (await import('node:fs')).readFileSync(env.OPENCODE_CONFIG, 'utf8');
+    const cfg = JSON.parse(raw);
+    expect(cfg.mcp.underwright).toMatchObject({ type: 'remote', url: 'http://x/worker/mcp', enabled: true, oauth: false });
+    expect(cfg.mcp.underwright.headers.Authorization).toBe('Bearer {env:UNDERWRIGHT_TOKEN}');
+    expect(raw).not.toContain('uw_worker_');
+  });
+
+  it('writes project Codex and Grok MCP config without embedding the worker token', async () => {
+    const { ws } = await gitRepo();
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const r = prepareLaunchDir(ws, launchTask('codex'), '.');
+    const read = async (rel: string) => (await import('node:fs')).readFileSync(join(r.cwd, rel), 'utf8');
+    const codex = await read('.codex/config.toml');
+    expect(codex).toContain('[mcp_servers.underwright]');
+    expect(codex).toContain('url = "http://x/worker/mcp"');
+    expect(codex).toContain('bearer_token_env_var = "UNDERWRIGHT_TOKEN"');
+    expect(codex).not.toContain('uw_worker_');
+    const grok = await read('.grok/config.toml');
+    expect(grok).toContain('[mcp_servers.underwright]');
+    expect(grok).toContain('Bearer ${UNDERWRIGHT_TOKEN}');
+    expect(grok).not.toContain('uw_worker_');
+  });
+
+  it('writes Cline config through CLINE_MCP_SETTINGS_PATH with an embedded token (no env interpolation)', async () => {
+    const { ws } = await gitRepo();
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const t = launchTask('cline');
+    const r = prepareLaunchDir(ws, t, '.');
+    const env = (r as any).env ?? {};
+    expect(env.CLINE_MCP_SETTINGS_PATH).toBeTruthy();
+    const raw = (await import('node:fs')).readFileSync(env.CLINE_MCP_SETTINGS_PATH, 'utf8');
+    const cfg = JSON.parse(raw);
+    expect(cfg.mcpServers.underwright).toMatchObject({ type: 'streamableHttp', url: 'http://x/worker/mcp', disabled: false });
+    // cline 3.0.74 performs no ${env:...} expansion in settings — the scoped
+    // token must be embedded like agy/antigravity
+    expect(cfg.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    expect(raw).not.toContain('${');
+  });
+
+  it('preserves pre-existing MCP servers while replacing only the underwright entry', async () => {
+    const { ws, execFileSync } = await gitRepo();
+    writeFileSync(join(ws, '.mcp.json'), JSON.stringify({ mcpServers: { other: { type: 'http', url: 'http://other' } } }));
+    mkdirSync(join(ws, '.codex'), { recursive: true });
+    writeFileSync(join(ws, '.codex', 'config.toml'), '[mcp_servers.other]\nurl = "http://other"\n');
+    execFileSync('git', ['-C', ws, 'add', '.mcp.json', '.codex/config.toml']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'preexisting mcp']);
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const r = prepareLaunchDir(ws, launchTask('claude'), '.');
+    const fs = await import('node:fs');
+    const mcp = JSON.parse(fs.readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
+    expect(mcp.mcpServers.other).toMatchObject({ url: 'http://other' });
+    expect(mcp.mcpServers.underwright).toMatchObject({ url: 'http://x/worker/mcp' });
+    const codex = fs.readFileSync(join(r.cwd, '.codex', 'config.toml'), 'utf8');
+    expect(codex).toContain('[mcp_servers.other]');
+    expect(codex).toContain('[mcp_servers.underwright]');
+  });
+
+  it('keeps a tracked .mcp.json override out of git add -A', async () => {
+    const { ws, execFileSync } = await gitRepo();
+    writeFileSync(join(ws, '.mcp.json'), '{"mcpServers":{}}\n');
+    execFileSync('git', ['-C', ws, 'add', '.mcp.json']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'mcp']);
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const r = prepareLaunchDir(ws, launchTask('claude'), '.');
+    expect(existsSync(join(r.cwd, '.mcp.json'))).toBe(true);
+    execFileSync('git', ['-C', r.cwd, 'add', '-A']);
+    const staged = execFileSync('git', ['-C', r.cwd, 'diff', '--cached', '--name-only'], { encoding: 'utf8' });
+    expect(staged).not.toMatch(/^\.mcp\.json$/m);
+    expect(staged).not.toMatch(/^\.claude\//m);
+    expect(staged).not.toMatch(/^\.cursor\//m);
+    expect(staged).not.toMatch(/^\.uw\//m);
+  });
+
+  it('protects Antigravity raw-token config from git add -A while keeping other configs token-free', async () => {
+    const { ws, execFileSync } = await gitRepo();
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const t = launchTask('agy');
+    const r = prepareLaunchDir(ws, t, '.');
+    const fs = await import('node:fs');
+    const secret = t.worker!.UNDERWRIGHT_TOKEN!;
+    const agy = fs.readFileSync(join(r.cwd, '.agents', 'mcp_config.json'), 'utf8');
+    expect(agy).toContain(secret);
+    // cline also embeds the token (no env interpolation in its settings)
+    const cline = fs.readFileSync(join(r.cwd, '.uw', 'mcp', 'cline_mcp_settings.json'), 'utf8');
+    expect(cline).toContain(secret);
+    for (const rel of ['.mcp.json', '.cursor/mcp.json', '.codex/config.toml', '.grok/config.toml', '.kimi-code/mcp.json', '.uw/mcp/opencode.json']) {
+      expect(fs.readFileSync(join(r.cwd, rel), 'utf8'), rel).not.toContain(secret);
+    }
+    execFileSync('git', ['-C', r.cwd, 'add', '-A']);
+    const staged = execFileSync('git', ['-C', r.cwd, 'diff', '--cached', '--name-only'], { encoding: 'utf8' });
+    expect(staged).not.toMatch(/^\.agents\//m);
+    expect(staged).not.toMatch(/^\.uw\//m);
+  });
+
+  it('passes harness-specific MCP config env through launch execution while worker identity still wins', async () => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = { opencode: { executable: node, args: ['-e', 'console.log(JSON.stringify({c:process.env.OPENCODE_CONFIG,t:process.env.UNDERWRIGHT_TOKEN?"set":"missing"}))'] } };
+    const worker = { UNDERWRIGHT_TASK_ID: 'gh-368', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'b'.repeat(64) };
+    const r = await createExecutorRegistry(policy, cfg).execute({ ...task('launch-agent', { workspace_id: 'w1', harness: 'opencode', prompt: 'P' }), worker });
+    expect(r.status).toBe('done');
+    const out = JSON.parse(r.result.trim().split('\n')[0]);
+    expect(out.c).toBeTruthy();
+    expect(out.t).toBe('set');
+  });
+});
+
 describe('prepareLaunchDir', () => {
   it('creates a git worktree on a task branch and writes worker MCP config', async () => {
     const { execFileSync } = await import('node:child_process');
@@ -242,9 +416,23 @@ describe('prepareLaunchDir', () => {
     expect(existsSync(join(r.cwd, '.mcp.json'))).toBe(true);
     const mcp = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
     expect(mcp.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(mcp.mcpServers.underwright.headers.Authorization).toBe('Bearer ${UNDERWRIGHT_TOKEN}');
     // worktree gitdir excludes the secret-bearing config files
     const gd = execFileSync('git', ['-C', r.cwd, 'rev-parse', '--git-dir'], { encoding: 'utf8' }).trim();
     const excl = (await import('node:fs')).readFileSync(join(resolve(r.cwd, gd), 'info', 'exclude'), 'utf8');
     expect(excl).toContain('.mcp.json');
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.mcp.json']); // exit 0 = excluded
+    // perplexity loads workspace MCP servers from .perplexity/settings.json
+    const pplx = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.perplexity', 'settings.json'), 'utf8'));
+    expect(pplx.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(pplx.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.perplexity/settings.json']);
+    // gh-491: copilot loads repo-scoped MCP from .copilot/mcp-config.json and
+    // requires a tools allowlist — ["*"] exposes the task-scoped server fully.
+    const cop = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.copilot', 'mcp-config.json'), 'utf8'));
+    expect(cop.mcpServers.underwright.url).toBe('http://x/worker/mcp');
+    expect(cop.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
+    expect(cop.mcpServers.underwright.tools).toEqual(['*']);
+    execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.copilot/mcp-config.json']);
   });
 });

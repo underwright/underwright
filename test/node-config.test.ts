@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { attestHarnesses, attestWithSmoke, initConfig, probeHarnesses, smokeHarness, SMOKE_FILE, SMOKE_PROMPT, unattendedIssue, validateConfig, which } from "../src/node-config.js";
 import { nodeHarnessSchema, smokeBlocks } from "../src/node-protocol.js";
 import { launchableHarnesses } from "../src/node-dispatch.js";
+import { SMOKE_MCP_FILE } from "../src/node-smoke-mcp.js";
 
 const tmp = () => mkdtempSync(join(tmpdir(), "uw-nodecfg-"));
 
@@ -140,7 +141,7 @@ function scriptBin(name: string, body: string) {
 
 describe("gh-288 probe defaults", () => {
   it("native harness defaults are unattended (tool use without a terminal)", () => {
-    const bin = fakeBin(["claude", "agent", "copilot", "grok", "devin", "cmdc"]);
+    const bin = fakeBin(["claude", "agent", "copilot", "grok", "devin", "cmdc", "perplexity"]);
     const found = probeHarnesses(bin);
     expect(found.claude.args).toEqual(["-p", "--dangerously-skip-permissions"]);
     expect(found.cursor.args).toEqual(["-p", "--force", "--trust"]);
@@ -148,6 +149,7 @@ describe("gh-288 probe defaults", () => {
     expect(found["command-code"].args).toEqual(["-t", "--yolo", "--print"]);
     expect(found.grok.args).toEqual(["--permission-mode", "bypassPermissions", "--single"]);
     expect(found.devin.args).toEqual(["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"]);
+    expect(found["perplexity-agent"].args).toEqual(["-p", "--yolo"]);
     const report = validateConfig({ workspaces: { home: tmp() }, harnesses: found }, bin);
     expect(report.issues.filter((i) => i.section === "harnesses")).toEqual([]);
   });
@@ -177,6 +179,13 @@ describe("gh-288 probe defaults", () => {
     expect(unattendedIssue("grok", { executable: join(bin, "grok"), args: ["--permission-mode", "bypassPermissions", "--single"] })).toBeNull();
     expect(unattendedIssue("command-code", { executable: join(bin, "cmdc"), args: ["-t", "--yolo", "--print"] })).toBeNull();
     expect(unattendedIssue("cursor", { executable: join(bin, "agent"), args: ["-p", "--force", "--trust"] })).toBeNull();
+  });
+
+  it("warns when perplexity-agent lacks --yolo (auto-approve), accepts --approval-mode yolo", () => {
+    const bin = fakeBin(["perplexity"]);
+    expect(unattendedIssue("perplexity-agent", { executable: join(bin, "perplexity"), args: ["-p"] })).toContain("--yolo");
+    expect(unattendedIssue("perplexity-agent", { executable: join(bin, "perplexity"), args: ["-p", "--yolo"] })).toBeNull();
+    expect(unattendedIssue("perplexity-agent", { executable: join(bin, "perplexity"), args: ["-p", "--approval-mode", "yolo"] })).toBeNull();
   });
 
   it("gh-447 warns when native devin lacks the non-interactive workspace-trust bypass", () => {
@@ -257,10 +266,23 @@ describe("gh-288 smoke attestation", () => {
     const good = scriptBin("grok", `[ "$1" = "--single" ] && echo UW-SMOKE-OK > ${SMOKE_FILE}`);
     const bad = scriptBin("claude", `echo answered`);
     const seen: string[] = [];
+    // gh-453: harnesses passing the file-write smoke advance to an MCP smoke
+    // whose .mcp.json points at a stub server — act like a real harness and
+    // make the call, writing the returned marker.
+    const runMcp = async (plan: { executable: string; args: string[]; cwd: string }) => {
+      const cfg = JSON.parse(readFileSync(join(plan.cwd, ".mcp.json"), "utf8"));
+      const server = cfg.mcpServers.underwright;
+      const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", ...(server.headers ?? {}) };
+      const post = (body: object) => fetch(server.url, { method: "POST", headers, body: JSON.stringify(body) }).then((r) => r.text());
+      const reply = await post({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "smoke_marker", arguments: {} } });
+      const marker = JSON.parse(reply.match(/data: (.*)/)?.[1] ?? "{}").result?.content?.[0]?.text;
+      if (marker) writeFileSync(join(plan.cwd, SMOKE_MCP_FILE), marker);
+      return { status: "done" as const, result: marker ?? "" };
+    };
     const config = await attestWithSmoke({
       workspaces: { home: tmp() },
       harnesses: { grok: { executable: good.exe, args: ["--single"] }, claude: { executable: bad.exe, args: ["-p"] }, ghost: { executable: "/absent/cli" } },
-    }, { pathEnv: "", onResult: (id) => seen.push(id) });
+    }, { pathEnv: "", runMcp, onResult: (id) => seen.push(id) });
     expect(seen.sort()).toEqual(["claude", "grok"]);
     const hs = (config.inventory as any).harnesses;
     expect(hs.find((h: any) => h.id === "grok")).toMatchObject({ auth_status: "ready", smoke: { ok: true } });

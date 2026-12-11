@@ -205,7 +205,10 @@ git push origin main --follow-tags
 | `post_artifact` | Specs, designs, handoffs, reviews, and blocked escalations — durable, searchable |
 | `import_speckit` | Import Spec Kit `constitution.md`/`spec.md`/`plan.md`/`tasks.md` as spec artifacts and link `ac_ids` |
 | `search_context` | FTS over helpers + artifacts — call before writing shared code |
-| `register_helper` | Publish a reusable util/pattern/config |
+| `register_helper` | Publish a reusable util/pattern/config (with `content`; duplicate bodies rejected by content hash) |
+| `get_helper` / `list_helpers` | Fetch helper source + metadata from the reuse library (see `docs/helper-library.md`) |
+| `curate_helper` | Move a helper candidate → curated → deprecated |
+| `harvest_helpers` | Propose candidate helpers from a job's changed files (also swept automatically) |
 | `report_evidence` | Attach test/CI/review proof citing acceptance criteria |
 | `complete_task` | Refuses unless every AC has cited evidence |
 | `submit_job` / `job_status` | Async job queue — wait on processes, not inference |
@@ -314,7 +317,7 @@ Agent jobs pass a prompt directly to a harness CLI without shell expansion:
   "agent": {
     "executable": "codex",
     "args": ["exec", "{{prompt}}"],
-    "prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, the endpoint is $UNDERWRIGHT_MCP_URL with bearer $UNDERWRIGHT_TOKEN). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
+    "prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, the endpoint is $UNDERWRIGHT_MCP_URL with bearer $UNDERWRIGHT_TOKEN). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
   }
 }
 ```

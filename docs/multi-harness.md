@@ -2,7 +2,7 @@
 
 One board, many harnesses. Underwright's store is a single SQLite file
 opened by one server process. Claude Code, Cursor, Cline, OpenCode, Codex,
-Kimi Code, Grok, Command Code (`cmdc`), and agy all talk to that process.
+Kimi Code, Grok, Command Code (`cmdc`), Perplexity (`perplexity-agent`), and agy all talk to that process.
 They do not each open the database.
 
 The shared server for this workspace is already running:
@@ -340,6 +340,38 @@ Build in the checkout you are editing (`npm install && npm run build`) so
 `dist/cli.js` exists if anything on that machine still uses stdio. HTTP
 clients do not need the server build locally; they need the URL and the token.
 
+## Fleet job MCP config generation
+
+For `launch-agent` node jobs the daemon writes a job-local MCP config set into
+the isolated worktree before spawning the harness. These configs point at the
+scoped `/worker/mcp` endpoint and prefer environment-variable indirection over
+embedding the `uw_worker_...` token:
+
+| harness | generated config | token handling |
+|---|---|---|
+| Claude / Command Code | `.mcp.json`, `.claude/settings.local.json` | `${UNDERWRIGHT_TOKEN}` |
+| Cursor | `.cursor/mcp.json` | `${env:UNDERWRIGHT_TOKEN}` |
+| OpenCode | `.uw/mcp/opencode.json` + `OPENCODE_CONFIG` | `{env:UNDERWRIGHT_TOKEN}` |
+| Cline | `.uw/mcp/cline_mcp_settings.json` + `CLINE_MCP_SETTINGS_PATH` | `${env:UNDERWRIGHT_TOKEN}` |
+| Codex | `.codex/config.toml` | `bearer_token_env_var` |
+| Grok | `.grok/config.toml` | `${UNDERWRIGHT_TOKEN}` |
+| Kimi | `.kimi-code/mcp.json` + `KIMI_CODE_TRUST_WORKSPACE=1` | `bearerTokenEnvVar` |
+| Antigravity | `.agents/mcp_config.json` | raw job-scoped token — Antigravity does not currently expand env vars in remote headers |
+
+The generated paths are excluded from git. If a path is already tracked (the
+repo's `.mcp.json` is the important example), the job worktree marks it
+`skip-worktree`, so a routine `git add -A` cannot commit the job override.
+This is leak prevention, not authorization to treat the files as safe: the
+Antigravity config necessarily contains a live job-scoped bearer while the job
+runs.
+
+Caveats: project-scoped Codex config is only loaded for trusted projects, and
+Kimi project MCP requires workspace trust (the daemon sets the documented
+headless trust variable for Kimi launches). Harnesses launched through another
+runner must pass the child environment through unchanged for
+`OPENCODE_CONFIG`, `CLINE_MCP_SETTINGS_PATH`, and `KIMI_CODE_TRUST_WORKSPACE`
+to work.
+
 ## Headless invocation
 
 Run these from the checkout, with `UNDERWRIGHT_TOKEN` exported and the HTTP
@@ -355,7 +387,7 @@ dispatched, is the same: work the board until idle — claim, implement,
 report evidence, complete, read inbox, repeat until no next task arrives.
 
 ```json
-"prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, the endpoint is $UNDERWRIGHT_MCP_URL with bearer $UNDERWRIGHT_TOKEN). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
+"prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, the endpoint is $UNDERWRIGHT_MCP_URL with bearer $UNDERWRIGHT_TOKEN). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
 ```
 
 ```bash
@@ -368,6 +400,8 @@ grok --single "You are grok@alandesktop. Read AGENTS.md and follow it. Work the 
 cmdc -p --yolo "You are cmdc@winbox. Read AGENTS.md and follow it. Work the board until idle."
 
 agy --print "You are agy@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
+
+perplexity -p --yolo "You are perplexity-agent@alandesktop. Read AGENTS.md and follow it. Work the board until idle."
 ```
 
 `claude -p` is Claude Code's non-interactive print mode.
@@ -412,6 +446,8 @@ which may override these defaults):
 | codex | yes | yes |
 | claude-sdk | yes | yes |
 | cmdc | pending the new support landing | yes (`cmdc -p --yolo`) |
+| perplexity-agent | not yet | yes (`perplexity -p --yolo`) |
+| copilot | not yet | yes (`copilot -p --allow-all-tools`) |
 | grok, agy, kimi, cline, opencode, cursor | not yet | yes |
 
 When omnigent drives the job, the runner captures the session it prints
@@ -479,7 +515,7 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 |---|---|---|
 | free | devin (swe-2), cmdc (command-code), opencode (free models) | devin@swe-2 has no marginal cost; cmdc/opencode have usable free tiers |
 | low | codex, grok | subscription/quota-bound |
-| high | claude, agy (Gemini), kimi | reserve for design/epics/review |
+| high | claude, agy (Gemini), kimi, copilot | reserve for design/epics/review |
 
 Free tier does not mean unreviewed: free/low-tier implementations still
 need independent review evidence before merge (peer-review policy).
@@ -546,3 +582,21 @@ stays open rather than falling back to an ineligible agent.
 
 Review tasks route to a different harness than the implementer, preferring
 a stronger tier. Design reviews prefer a high-tier harness.
+
+## Metewright capacity adapter
+
+Seat capacity can come from Metewright in two channels, both translating to
+the same `quotaAllows()` gate — see `docs/metewright-adapter.md` for the full
+design and boundary contract:
+
+- **Poll:** `capacity.metewright.url` set → the control plane polls
+  `GET /v1/status` and overlays fresh fleet rows (`src/metewright.ts`).
+- **Push (gh-516):** hosts run `metewright ship` → `POST /v1/observations` →
+  `seat_states`; `seatGate()` (`src/metewright-adapter.ts`) folds the freshest
+  row per seat into `observedExhaustedProviders` when
+  `capacity.metewright.enabled` is true, no `url` required. Every accepted
+  observation is journaled in `observation_journal`.
+
+Both channels share the degraded-mode rule: unreachable service, absent
+config, or evidence older than its freshness budget gates nothing — dispatch
+falls back to attested capability and local failure marks.

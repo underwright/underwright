@@ -37,6 +37,7 @@ describe("github_sync policy", () => {
       enabled: false,
       interval_minutes: 60,
       repos: [],
+      primary_repo: null,
     });
   });
 
@@ -49,7 +50,7 @@ describe("github_sync policy", () => {
         interval_minutes: 7,
         repos: [" acme/widgets ", "acme/widgets", "not-a-slug", 42 as unknown as string],
       },
-    })).toEqual({ enabled: true, interval_minutes: 7, repos: ["acme/widgets"] });
+    })).toEqual({ enabled: true, interval_minutes: 7, repos: ["acme/widgets"], primary_repo: null });
   });
 
   it("falls back to an hourly interval and stays off without valid repos", () => {
@@ -57,7 +58,7 @@ describe("github_sync policy", () => {
       dod: {},
       enforcement: "observe",
       github_sync: { enabled: true, interval_minutes: 0, repos: ["bad repo"] },
-    })).toEqual({ enabled: false, interval_minutes: 60, repos: [] });
+    })).toEqual({ enabled: false, interval_minutes: 60, repos: [], primary_repo: null });
   });
 });
 

@@ -70,6 +70,9 @@ export interface GithubLabelRule {
   type?: Record<string, string>;
   /** label prefix whose suffix becomes the task's cluster batching key (gh-85). */
   cluster_prefix?: string;
+  /** gh-568: derive ac_ids/estimate from the issue body + sp-N/est-N labels on
+   *  NEW task creation. Default true; set false to opt a repo out. */
+  derive_from_body?: boolean;
 }
 
 export const DEFAULT_GITHUB_LABEL_RULE: Required<GithubLabelRule> = {
@@ -77,6 +80,7 @@ export const DEFAULT_GITHUB_LABEL_RULE: Required<GithubLabelRule> = {
   priority: { p0: 0, p1: 1, p2: 2, p3: 3, p4: 4 },
   type: { bug: "bug", "tech-debt": "tech-debt", security: "security", docs: "docs", feature: "feature" },
   cluster_prefix: "cluster:",
+  derive_from_body: true,
 };
 
 /** Resolve the label mapping for a repo slug — repo entry wins over "*",
@@ -90,6 +94,7 @@ export function getGithubLabelRule(repo: string | null, policy: Policy = loadPol
     priority: entry.priority && typeof entry.priority === "object" ? entry.priority : DEFAULT_GITHUB_LABEL_RULE.priority,
     type: entry.type && typeof entry.type === "object" ? entry.type : DEFAULT_GITHUB_LABEL_RULE.type,
     cluster_prefix: typeof entry.cluster_prefix === "string" ? entry.cluster_prefix : DEFAULT_GITHUB_LABEL_RULE.cluster_prefix,
+    derive_from_body: typeof entry.derive_from_body === "boolean" ? entry.derive_from_body : DEFAULT_GITHUB_LABEL_RULE.derive_from_body,
   };
 }
 
@@ -138,6 +143,9 @@ export interface ReviewRoutingRule {
   require_different_harness?: boolean;
   /** Prefer a higher tier than the implementer. Default true. */
   prefer_stronger?: boolean;
+  /** gh-543: skip reviewer candidates whose tier is below the implementer's.
+   *  Default true — the automerge gate rejects such reviews anyway. */
+  require_tier_floor?: boolean;
 }
 
 /** Micro-manager. Absent or enabled:false leaves complete/release unchanged. */
@@ -151,11 +159,15 @@ export interface DispatcherRule {
   /** Opt-in requeue for node jobs lost to lease expiry. Absent/empty = deliberate
    *  retry_of only (side effects stay admin-approved). */
   node_retry?: { kinds?: string[]; max_attempts?: number };
+  /** gh-489: daily invocation caps for per-request-billing harnesses (e.g.
+   *  perplexity-agent/pplx). Absent or 0 = uncapped. */
+  billing_daily_caps?: Record<string, number>;
 }
 
 export interface ReviewRoutingPolicy {
   require_different_harness: boolean;
   prefer_stronger: boolean;
+  require_tier_floor: boolean;
 }
 
 export interface DispatcherPolicy {
@@ -166,11 +178,14 @@ export interface DispatcherPolicy {
   /** kinds: operation kinds eligible for automatic requeue; max_attempts:
    *  total executions including the original. kinds empty = retry off. */
   node_retry: { kinds: string[]; max_attempts: number };
+  /** gh-489: harness id -> max launch-agent invocations per UTC day. */
+  billing_daily_caps: Record<string, number>;
 }
 
 const DEFAULT_REVIEW_ROUTING: ReviewRoutingPolicy = {
   require_different_harness: true,
   prefer_stronger: true,
+  require_tier_floor: true,
 };
 
 function reviewRoutingFrom(raw: DispatcherRule | undefined): ReviewRoutingPolicy {
@@ -179,6 +194,7 @@ function reviewRoutingFrom(raw: DispatcherRule | undefined): ReviewRoutingPolicy
   return {
     require_different_harness: review.require_different_harness !== false,
     prefer_stronger: review.prefer_stronger !== false,
+    require_tier_floor: review.require_tier_floor !== false,
   };
 }
 
@@ -248,6 +264,11 @@ export interface DispatchRule {
   /** Backpressure: above this many in_review tasks, only review work
    *  dispatches — implementers wait for validators. 0 = gate off. */
   review_wip_limit?: number;
+  /** gh-490: park deferrable jobs when the routed seat is nearly spent and
+   *  its window resets soon. threshold = percent used (0-100 scale) that counts
+   *  as constrained; horizon_minutes = how far out a reset still defers;
+   *  urgent_below_priority = tasks with priority below this never defer. */
+  reset_deferral?: { threshold?: number; horizon_minutes?: number; urgent_below_priority?: number };
 }
 
 /** gh-175: weights for ranking eligible tasks at dispatch. Higher score
@@ -286,12 +307,117 @@ export interface GithubSyncRule {
   enabled?: boolean;
   interval_minutes?: number;
   repos?: string[];
+  /** gh-321: repo that owns bare `gh-N` task ids; other repos get gh-<slug>-N. */
+  primary_repo?: string;
 }
 
 export interface GithubSyncPolicy {
   enabled: boolean;
   interval_minutes: number;
   repos: string[];
+  primary_repo: string | null;
+}
+
+/** gh-526: Partyline queue → board bridge. See partyline-bridge.ts. */
+export interface PartylineBridgeRule {
+  enabled?: boolean;
+  /** Partyline queues (owner/name) to feed from. */
+  repos?: string[];
+  /** Selections fed per tick per repo, prerequisites included (default 3). */
+  max_feed_per_tick?: number;
+  /** Partyline agent id the fleet claims under (default "uw-fleet"). */
+  identity?: string;
+  /** Cap on bridge-fed tasks not yet done, across repos (0 = no cap). */
+  max_in_flight?: number;
+  /** Max prerequisite depth walked from a selection (default 2). */
+  dep_depth?: number;
+  /** Issue-body phrases that introduce dependency refs. */
+  dep_keywords?: string[];
+  /** Issues carrying any of these labels are never fed (privileged classes). */
+  skip_labels?: string[];
+  /** Board transition → partyline sprint event type; false disables one. */
+  events?: Partial<Record<PartylineTransition, string | false>>;
+  /** Hours after a task's last update during which write-back still looks at it (default 72). */
+  writeback_window_hours?: number;
+  /** partyline argv overrides; placeholders {repo} {number} {identity} {event}. */
+  commands?: Partial<Record<PartylineCommand, string[]>>;
+}
+
+export type PartylineCommand = "list" | "claim" | "event";
+
+export const DEFAULT_PARTYLINE_COMMANDS: Record<PartylineCommand, string[]> = {
+  list: ["queue", "list", "--queue", "{repo}", "--json"],
+  claim: ["claim-issue", "{number}", "--agent", "{identity}"],
+  event: ["sprint", "record-event", "--issue", "{number}", "--type", "{event}"],
+};
+
+export type PartylineTransition = "fed" | "claimed" | "done" | "blocked";
+
+export interface PartylineBridgePolicy {
+  enabled: boolean;
+  repos: string[];
+  max_feed_per_tick: number;
+  identity: string;
+  max_in_flight: number;
+  dep_depth: number;
+  dep_keywords: string[];
+  skip_labels: string[];
+  events: Record<PartylineTransition, string | false>;
+  writeback_window_hours: number;
+  commands: Record<PartylineCommand, string[]>;
+}
+
+export const DEFAULT_PARTYLINE_EVENTS: Record<PartylineTransition, string | false> = {
+  fed: "claimed",
+  claimed: "branch_created",
+  done: "validation_passed",
+  blocked: "validation_failed",
+};
+
+const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+const posInt = (v: unknown, dflt: number, min = 0) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n >= min ? Math.floor(n) : dflt;
+};
+
+/** Missing or malformed block → disabled. Bad values fall back to defaults. */
+export function getPartylineBridgePolicy(policy: Policy = loadPolicy()): PartylineBridgePolicy {
+  const raw = (policy.partyline_bridge && typeof policy.partyline_bridge === "object" ? policy.partyline_bridge : {}) as PartylineBridgeRule;
+  const repos = Array.isArray(raw.repos)
+    ? [...new Set(raw.repos.filter((r): r is string => typeof r === "string").map(r => r.trim()).filter(r => REPO_RE.test(r)))]
+    : [];
+  const strList = (v: unknown, dflt: string[]) => Array.isArray(v)
+    ? v.filter((s): s is string => typeof s === "string" && s.trim() !== "").map(s => s.trim().toLowerCase())
+    : dflt;
+  const events = { ...DEFAULT_PARTYLINE_EVENTS };
+  if (raw.events && typeof raw.events === "object") {
+    for (const k of Object.keys(events) as PartylineTransition[]) {
+      const v = (raw.events as Record<string, unknown>)[k];
+      if (v === false) events[k] = false;
+      else if (typeof v === "string" && /^[\w-]+$/.test(v)) events[k] = v;
+    }
+  }
+  const commands = { ...DEFAULT_PARTYLINE_COMMANDS };
+  if (raw.commands && typeof raw.commands === "object") {
+    for (const k of Object.keys(commands) as PartylineCommand[]) {
+      const v = (raw.commands as Record<string, unknown>)[k];
+      if (Array.isArray(v) && v.length && v.every(a => typeof a === "string")) commands[k] = v as string[];
+    }
+  }
+  const identity = typeof raw.identity === "string" && /^[\w.@:-]+$/.test(raw.identity.trim()) ? raw.identity.trim() : "uw-fleet";
+  return {
+    enabled: raw.enabled === true && repos.length > 0,
+    repos,
+    max_feed_per_tick: posInt(raw.max_feed_per_tick, 3, 1),
+    identity,
+    max_in_flight: posInt(raw.max_in_flight, 0),
+    dep_depth: posInt(raw.dep_depth, 2),
+    dep_keywords: strList(raw.dep_keywords, ["blocked by", "depends on", "child of"]),
+    skip_labels: strList(raw.skip_labels, []),
+    events,
+    writeback_window_hours: posInt(raw.writeback_window_hours, 72, 1),
+    commands,
+  };
 }
 
 export interface ModelRoutingRule {
@@ -335,6 +461,7 @@ export interface Policy {
   dispatcher?: DispatcherRule;
   dispatch?: DispatchRule;
   github_sync?: GithubSyncRule;
+  partyline_bridge?: PartylineBridgeRule;
   model_routing?: ModelRoutingRule;
   watch?: WatchRule;
   human_notify?: string | HumanNotifyRule;
@@ -360,6 +487,9 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** Optional capacity-advisory integrations. `capacity.metewright` is parsed
+   *  by metewright.ts; unknown consumers may define sibling blocks. */
+  capacity?: unknown;
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
@@ -402,11 +532,16 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
   const raw = policy.dispatcher;
   const review = reviewRoutingFrom(raw);
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: { kinds: [], max_attempts: 0 } };
+    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: { kinds: [], max_attempts: 0 }, billing_daily_caps: {} };
   }
   const max = Number(raw.max_tasks_per_agent);
   const idle = Number(raw.idle_minutes);
   const retry = raw.node_retry;
+  const caps: Record<string, number> = {};
+  for (const [harness, cap] of Object.entries(raw.billing_daily_caps ?? {})) {
+    const n = Number(cap);
+    if (Number.isFinite(n) && n > 0) caps[harness] = Math.floor(n);
+  }
   return {
     enabled: raw.enabled === true,
     max_tasks_per_agent: Number.isFinite(max) && max > 0 ? Math.floor(max) : 0,
@@ -416,13 +551,14 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
       kinds: Array.isArray(retry?.kinds) ? retry.kinds.filter(k => typeof k === "string") : [],
       max_attempts: Math.max(0, Math.floor(Number(retry?.max_attempts) || 0)),
     },
+    billing_daily_caps: caps,
   };
 }
 
 export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPolicy {
   const raw = policy.github_sync;
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, interval_minutes: 60, repos: [] };
+    return { enabled: false, interval_minutes: 60, repos: [], primary_repo: null };
   }
   const repos = Array.isArray(raw.repos)
     ? [...new Set(raw.repos
@@ -431,10 +567,13 @@ export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPo
         .filter(repo => /^[\w.-]+\/[\w.-]+$/.test(repo)))]
     : [];
   const minutes = Number(raw.interval_minutes);
+  const primary = typeof raw.primary_repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(raw.primary_repo.trim())
+    ? raw.primary_repo.trim() : null;
   return {
     enabled: raw.enabled === true && repos.length > 0,
     interval_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 60,
     repos,
+    primary_repo: primary,
   };
 }
 
@@ -533,9 +672,90 @@ export function getHumanNotifyPolicy(policy: Policy = loadPolicy()): HumanNotify
 
 export const getNotifyPolicy = getHumanNotifyPolicy;
 
+/** gh-556/gh-574: capacity-provider id registry. `local` is the OSS builtin;
+ *  plugins (e.g. underwright-pro's metewright plane) register their id before
+ *  policy load so `capacity.provider` keeps failing closed on unknown ids at
+ *  config load. When unset the presence of `capacity.metewright.enabled`
+ *  keeps today's default — resolution then fails closed if unregistered. */
+const registeredCapacityProviderIds = new Set<string>();
+
+export function registerCapacityProviderId(id: string): void {
+  if (typeof id !== "string" || !id.trim() || id === "local") return;
+  registeredCapacityProviderIds.add(id);
+}
+
+export function capacityProviderIds(): string[] {
+  return ["local", ...registeredCapacityProviderIds];
+}
+
+export type CapacityProviderId = string;
+
+export function capacityProviderId(policy: Policy): CapacityProviderId {
+  const capacity = (policy as { capacity?: { provider?: unknown; metewright?: { enabled?: unknown } } }).capacity;
+  const raw = capacity?.provider;
+  if (raw === undefined || raw === null || raw === "") {
+    return capacity?.metewright?.enabled === true ? "metewright" : "local";
+  }
+  const known = capacityProviderIds();
+  if (typeof raw !== "string" || !known.includes(raw)) {
+    throw new Error(
+      `capacity.provider must be one of ${known.join(", ")}; got ${JSON.stringify(raw)}`,
+    );
+  }
+  return raw;
+}
+
+/** gh-283: how the policy path was resolved — explicit argument,
+ *  UNDERWRIGHT_POLICY, or underwright.policy.json under process.cwd(). */
+export type PolicySource = "arg" | "env" | "cwd";
+
+export interface PolicyStatus {
+  /** True when a policy file was read; false when DEFAULT_POLICY is in force. */
+  loaded: boolean;
+  source: PolicySource;
+  path: string;
+  /** Problem summary when the file is missing or fails to load; null when loaded. */
+  warning: string | null;
+  dispatch_enabled: boolean;
+  dispatcher_enabled: boolean;
+  enforcement: Policy["enforcement"];
+  model_routing_enabled: boolean;
+}
+
+/** Thrown when an explicitly configured policy path (UNDERWRIGHT_POLICY)
+ *  does not exist — the operator asked for a config we cannot honour. */
+export class PolicyConfigError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PolicyConfigError";
+  }
+}
+
+function resolvePolicyPath(path?: string): { path: string; source: PolicySource } {
+  if (path) return { path, source: "arg" };
+  const env = process.env.UNDERWRIGHT_POLICY;
+  if (env) return { path: env, source: "env" };
+  return { path: resolve(process.cwd(), "underwright.policy.json"), source: "cwd" };
+}
+
+function missingPolicyMessage(path: string, source: PolicySource): string {
+  const what = source === "env" ? `UNDERWRIGHT_POLICY=${path}` : source === "cwd" ? `${path} (resolved from cwd; UNDERWRIGHT_POLICY unset)` : path;
+  return `policy file ${what} does not exist; running on DEFAULT_POLICY (dispatch disabled, enforcement observe, no model routing/templates/rubrics)`;
+}
+
+const warnedMissing = new Set<string>();
+
 export function loadPolicy(path?: string): Policy {
-  const p = path ?? process.env.UNDERWRIGHT_POLICY ?? resolve(process.cwd(), "underwright.policy.json");
-  if (!p || !existsSync(p)) return DEFAULT_POLICY;
+  const { path: p, source } = resolvePolicyPath(path);
+  if (!existsSync(p)) {
+    // gh-283: a missing policy silently disabled dispatch for days. Warn
+    // loudly (once per path — loadPolicy runs per request) instead.
+    if (source !== "arg" && !warnedMissing.has(p)) {
+      warnedMissing.add(p);
+      console.error(`[underwright] WARNING: ${missingPolicyMessage(p, source)}`);
+    }
+    return DEFAULT_POLICY;
+  }
   const parsed = JSON.parse(readFileSync(p, "utf8"));
   // gh-64: fail at load, naming every bad entry, rather than at first firing.
   try { parseSchedule(parsed?.schedule); }
@@ -543,11 +763,52 @@ export function loadPolicy(path?: string): Policy {
     if (error instanceof ScheduleConfigError) throw new ScheduleConfigError(error.problems.map(m => `${p}: ${m}`));
     throw error;
   }
+  // gh-556: an unknown capacity provider must reject here, not silently
+  // dispatch on whichever implementation happened to be registered.
+  try { capacityProviderId({ ...(parsed as Policy), capacity: parsed?.capacity }); }
+  catch (error) {
+    throw new Error(`${p}: ${error instanceof Error ? error.message : String(error)}`);
+  }
   return {
     ...parsed,
     dod: parsed.dod ?? {},
     enforcement: parsed.enforcement ?? "warn",
   };
+}
+
+/** gh-283: report which policy is in force and the flags that decide whether
+ *  the control plane actually forms work. Served on /health. */
+export function policyStatus(path?: string): PolicyStatus {
+  const { path: p, source } = resolvePolicyPath(path);
+  const exists = existsSync(p);
+  let policy: Policy;
+  let warning: string | null = exists ? null : missingPolicyMessage(p, source);
+  try { policy = loadPolicy(path); }
+  catch (error) {
+    // A malformed file must not take /health down with it — report it.
+    policy = DEFAULT_POLICY;
+    warning = `policy file ${p} failed to load: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  const loaded = policy !== DEFAULT_POLICY;
+  return {
+    loaded,
+    source,
+    path: p,
+    warning,
+    dispatch_enabled: getDispatchPolicy(policy).enabled,
+    dispatcher_enabled: getDispatcherPolicy(policy).enabled,
+    enforcement: policy.enforcement,
+    model_routing_enabled: getModelRouting(policy).enabled,
+  };
+}
+
+/** gh-283: startup gate for the shared control plane. An explicitly set
+ *  UNDERWRIGHT_POLICY that does not exist is a hard error; a missing cwd
+ *  policy is returned as a warning status for the caller to surface. */
+export function assertPolicyConfigured(): PolicyStatus {
+  const status = policyStatus();
+  if (!status.loaded && status.source === "env") throw new PolicyConfigError(`[underwright] ${status.warning}`);
+  return status;
 }
 
 /** Definition of Ready — mirror of DoD at intake. Policy "dor" block lists
@@ -781,10 +1042,27 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
   };
 }
 
+/** gh-436 Metewright adapter policy. Disabled when the block is absent —
+ *  capacity observations are ingested but never gate dispatch. */
+
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
+const RESET_DEFERRAL_DISABLED = { threshold: 0, horizon_minutes: 0, urgent_below_priority: 2 };
+
+function resetDeferralFrom(raw: DispatchRule["reset_deferral"]): { threshold: number; horizon_minutes: number; urgent_below_priority: number } {
+  if (!raw || typeof raw !== "object") return { ...RESET_DEFERRAL_DISABLED };
+  const threshold = Number(raw.threshold);
+  const horizon = Number(raw.horizon_minutes);
+  const urgent = Number(raw.urgent_below_priority);
+  return {
+    threshold: Number.isFinite(threshold) && threshold > 0 ? threshold : 0,
+    horizon_minutes: Number.isFinite(horizon) && horizon > 0 ? horizon : 360,
+    urgent_below_priority: Number.isFinite(urgent) ? Math.floor(urgent) : 2,
+  };
+}
+
 export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {} };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED } };
   const reviewFirst = d.review_first !== false;
   const scoring = dispatchScoring(d.scoring);
   if (!reviewFirst && d.scoring?.review_boost === undefined) scoring.review_boost = 0;
@@ -798,6 +1076,7 @@ export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<
     review_first: reviewFirst,
     review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
     timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
+    reset_deferral: resetDeferralFrom(d.reset_deferral),
   };
 }
 

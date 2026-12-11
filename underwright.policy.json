@@ -141,7 +141,8 @@
     "idle_minutes": 15,
     "review": {
       "require_different_harness": true,
-      "prefer_stronger": true
+      "prefer_stronger": true,
+      "require_tier_floor": true
     },
     "node_retry": {
       "kinds": [
@@ -192,7 +193,9 @@
       "pi": true,
       "grok": true,
       "cursor": true,
-      "cline": true
+      "cline": true,
+      "perplexity-agent": false,
+      "copilot": false
     }
   },
   "github_status": {
@@ -214,6 +217,15 @@
       {
         "review_kind": [
           "design"
+        ],
+        "tier": "heavy"
+      },
+      {
+        "type": [
+          "review"
+        ],
+        "review_kind": [
+          "code"
         ],
         "tier": "heavy"
       },
@@ -380,6 +392,13 @@
         ],
         "checklist": "Apply the underwright/underwright review rubric to the implementer's branch/PR on the linked task. Criteria: (1) AGENTS.md conventions \u2014 claimed before work, board updated, artifacts not side channels; (2) build+typecheck actually run \u2014 npm run build output quoted in evidence, UNVERIFIED counts as fail; (3) store-layer changes verified against BOTH SQLite and PostgreSQL semantics \u2014 no engine-only SQL in shared code, IStore methods used, both stores updated when the interface changed; (4) ESM/Node16 hygiene \u2014 .js import suffixes, no undeclared deps, no secrets or host-specific values committed; (5) git hygiene \u2014 feat branch off main, PR open and linked, no orphaned dirty files; (6) mutations through store methods with audit events. Post a review artifact giving each criterion PASS/FAIL/N/A with one-line evidence and an overall verdict, attach report_evidence kind=review citing ac1, then complete_task."
       }
+    }
+  },
+  "automerge": {
+    "underwright/underwright": {
+      "enabled": true,
+      "method": "merge",
+      "delete_branch": false
     }
   }
 }

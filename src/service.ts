@@ -4,7 +4,7 @@
 // units so they start at boot before any login session exists.
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, platform, userInfo } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +19,7 @@ export interface ServiceOptions {
   host?: string;          // runner: --host NAME (default machine hostname)
   agentId?: string;       // runner: --agent-id ID
   name?: string;          // unit name (default underwright[-node|-run])
+  configDir?: string;     // override ~/.config/underwright
   system?: boolean;       // install into /etc/systemd/system instead of the user manager
   runAs?: string;         // system units only: User=/Group= to run as
   envFile?: string;       // EnvironmentFile path for secrets (UNDERWRIGHT_TOKEN, ...)
@@ -37,6 +38,23 @@ export interface ServiceDeps {
 }
 
 const SECRET_ENV_KEYS = ['UNDERWRIGHT_TOKEN', 'UNDERWRIGHT_GITHUB_WEBHOOK_SECRET', 'GITHUB_WEBHOOK_SECRET'];
+
+/** Ensure UNDERWRIGHT_POLICY is always present in the environment, sourced from
+ *  the configured policy file. This prevents board drop-in `Environment=` entries
+ *  from being silently overridden by later `EnvironmentFile=` entries (gh-455).
+ *  The policy path is also written to the env file for fleet attestation.
+ */
+function ensurePolicyEnv(opts: ServiceOptions): { environment: Record<string, string>; policyPath: string | undefined } {
+  const baseEnv: Record<string, string> = {};
+  // Always include UNDERWRIGHT_POLICY if set in process env or configured policy
+  const policyPath = process.env.UNDERWRIGHT_POLICY
+    ? process.env.UNDERWRIGHT_POLICY
+    : (opts.configDir ? join(opts.configDir, 'underwright.policy.json') : undefined);
+  if (policyPath) {
+    baseEnv.UNDERWRIGHT_POLICY = policyPath;
+  }
+  return { environment: baseEnv, policyPath };
+}
 
 export function defaultServiceName(target: ServiceTarget) {
   return target === 'serve' ? 'underwright' : `underwright-${target}`;
@@ -101,8 +119,22 @@ export function renderUnit(opts: ServiceOptions): string {
   ];
   if (opts.system && opts.runAs) lines.push(`User=${opts.runAs}`, `Group=${opts.runAs}`);
   lines.push(`WorkingDirectory=${resolve(opts.cwd ?? process.cwd())}`);
-  for (const [key, value] of Object.entries(opts.environment ?? {})) {
-    if (!/^[A-Z_][A-Z0-9_]*$/i.test(key)) throw new Error(`invalid environment variable name "${key}"`);
+  // Include UNDERWRIGHT_POLICY as the first Environment= entry so it cannot be
+  // silently overridden by later EnvironmentFile= entries (gh-455).  Board drop-ins
+  // that also set UNDERWRIGHT_POLICY via Environment= will be explicit here; the
+  // envFile below also contains it for fleet attestation.
+  const envEntries: [string, string][] = [];
+  if (opts.environment) {
+    for (const [key, value] of Object.entries(opts.environment)) {
+      if (!/^[A-Z_][A-Z0-9_]*$/i.test(key)) throw new Error(`invalid environment variable name "${key}"`);
+      envEntries.push([key, value]);
+    }
+  }
+  // Always prepend UNDERWRIGHT_POLICY if present, before any other environment vars.
+  if (opts.environment?.UNDERWRIGHT_POLICY) {
+    envEntries.unshift(['UNDERWRIGHT_POLICY', opts.environment.UNDERWRIGHT_POLICY]);
+  }
+  for (const [key, value] of envEntries) {
     lines.push(`Environment=${key}=${envQuote(value)}`);
   }
   if (opts.envFile) lines.push(`EnvironmentFile=${resolve(opts.envFile)}`);
@@ -165,6 +197,10 @@ export function installService(opts: ServiceOptions, deps: ServiceDeps = {}): Se
     return { ok: false, actions, warnings: [`systemd is not available on ${os}; supervise the command with launchd or another init. Unit rendered for reference.`], unit: renderUnit(opts) };
   }
 
+  // Ensure UNDERWRIGHT_POLICY is explicitly set to prevent board drop-in
+  // Environment= from being silently overridden by later EnvironmentFile= entries (gh-455).
+  const { environment: policyEnv, policyPath } = ensurePolicyEnv(opts);
+
   // Secrets go in a 0600 EnvironmentFile, never inline in the world-readable unit.
   let envFile = opts.envFile ? resolve(opts.envFile) : undefined;
   if (!envFile) {
@@ -174,13 +210,35 @@ export function installService(opts: ServiceOptions, deps: ServiceDeps = {}): Se
       const configDir = deps.configDir ?? join(homedir(), '.config', 'underwright');
       mkdirSync(configDir, { recursive: true, mode: 0o700 });
       envFile = join(configDir, `${name}.env`);
-      writeFileSync(envFile, renderEnvFile(secrets), { mode: 0o600 });
+      // Always include UNDERWRIGHT_POLICY in the env file so it's the authoritative source.
+      const policyVars: Record<string, string> = {};
+      if (policyPath) policyVars.UNDERWRIGHT_POLICY = policyPath;
+      writeFileSync(envFile, renderEnvFile({ ...secrets, ...policyVars }), { mode: 0o600 });
       chmodSync(envFile, 0o600);
       actions.push(`wrote ${envFile}`);
       if (opts.system) warnings.push(`env file ${envFile} must stay readable by the service user${opts.runAs ? ` (${opts.runAs})` : ''}`);
+      // Warn if the envFile would override the policy set in the unit's Environment=
+      if (policyEnv.UNDERWRIGHT_POLICY && opts.envFile) {
+        warnings.push(`envFile ${opts.envFile} may override UNDERWRIGHT_POLICY set in unit Environment=; both are now set explicitly for clarity.`);
+      }
+    }
+  } else {
+    // envFile already exists; ensure UNDERWRIGHT_POLICY is present for gh-455 compliance.
+    const existing = readFileSync(envFile, 'utf8');
+    if (!existing.includes('UNDERWRIGHT_POLICY')) {
+      const policyPathVal = process.env.UNDERWRIGHT_POLICY ?? policyPath ?? undefined;
+      if (policyPathVal) {
+        // Append UNDERWRIGHT_POLICY to the existing env file.
+        writeFileSync(envFile, existing + `UNDERWRIGHT_POLICY=${policyPathVal}\n`, { mode: 0o600 });
+        chmodSync(envFile, 0o600);
+        actions.push(`appended UNDERWRIGHT_POLICY to ${envFile}`);
+        warnings.push(`added UNDERWRIGHT_POLICY to existing envFile ${envFile} for gh-455 compliance`);
+      }
     }
   }
-  return finalize(opts, exec, deps.unitDir, name, renderUnit({ ...opts, envFile }), envFile, actions, warnings);
+  // Render the unit with the policy environment included explicitly.
+  const unit = renderUnit({ ...opts, environment: { ...opts.environment, ...policyEnv }, envFile });
+  return finalize(opts, exec, deps.unitDir, name, unit, envFile, actions, warnings);
 }
 
 function finalize(opts: ServiceOptions, exec: Exec, unitDirOverride: string | undefined, name: string, unit: string, envFile: string | undefined, actions: string[], warnings: string[]): ServiceResult {

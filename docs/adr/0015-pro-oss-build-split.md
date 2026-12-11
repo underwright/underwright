@@ -38,15 +38,30 @@ code at all; gating lives entirely in the pro repo.
 
 - OSS (this repo, Apache-2.0): task registry, claims/leases, DoD engine,
   MCP surface (stdio + HTTP), SQLite store, `PgStore`, code index,
-  dashboard, GitHub adapter, nodes/executors, policy/dispatch.
+  dashboard, GitHub adapter, nodes/executors, policy/dispatch, the
+  `CapacityProvider` seam + built-in `local` provider (`./capacity`
+  export, gh-574), the seat-observation persistence port
+  (`seat_states`/`observation_keys` via `./istore`), and the
+  `ServeDeps.extraRoutes` plugin surface.
 - Pro (`underwright-pro`, private): HA/failover (gh-197), hosted
   multi-repo control plane, org-wide agent coordination, SSO/RBAC,
-  managed fleet runners, fleet analytics, compliance/audit reporting.
+  managed fleet runners, fleet analytics, compliance/audit reporting,
+  the Metewright capacity-plane provider + `/v1/observations` ship
+  endpoint (gh-574 — quota-window-aware dispatch is org-scale fleet
+  management, not single-workspace adoption).
 
 **Module boundary, enforced in CI.** The OSS package's public surface is
 declared in `package.json` `exports`: `.` (server factory + runtime:
 `createServer`, `openStore`, `serve`, `serveHttp`), `./istore` (the store
-port and its types), `./schema` (shared schema/types). The pro repo may
+port and its types), `./schema` (shared schema/types), `./capacity`
+(the `CapacityProvider` registry: `registerCapacityProvider`,
+`registerJobFailureReporter`, `resolveCapacityProvider`,
+`localCapacityProvider`, plus the pure provider-construction toolkit —
+`parseMs`, `freshness`, `provenance`, `latestSeat`, `windowsFor`,
+`allocationLeaseFor`, `localQuotaOverlay`, `mergeObservedQuota`,
+`coarseAvailability`, `asState`, `matchesIdentity`), `./seats` (seat-key
+normalization shared with `seatKeyOfEnv` — added by gh-574's amendment
+below). The pro repo may
 import only those entrypoints — never deep `underwright/dist/...` paths —
 and its CI runs dependency-cruiser with a forbidden rule for any
 `underwright` import outside the declared exports. This repo's CI keeps
