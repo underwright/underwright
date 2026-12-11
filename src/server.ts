@@ -1,5 +1,6 @@
 import { BUILD_INFO } from "./build-info.js";
-import { assertPolicyConfigured, policyStatus } from "./policy.js";
+import { assertPolicyConfigured, loadPolicy, policyStatus } from "./policy.js";
+import { lifecycleDefinition } from "./lifecycle.js";
 import { createWorkerServer } from './node-worker.js';
 import { handleNodeHttp } from "./node-http.js";
 import { nodePolicySchema, nodeSpecSchema } from "./node-protocol.js";
@@ -179,6 +180,15 @@ Rules of engagement:
   server.tool("get_task", "Get a task with its claim state and full detail.", {
     task_id: z.string(),
   }, async ({ task_id }) => text(await store.getTask(task_id) ?? { error: "not found" }));
+
+  server.tool("lifecycle_status", "gh-366: a task's lifecycle state as data — current stage, pipeline, next allowed transitions, unmet gates per transition, required evidence (unproven ac_ids, DoD gaps), and side-effect status from the audit log. Pass agent_id to evaluate actor-sensitive gates (claim ownership, review independence) as that agent.", {
+    task_id: z.string(),
+    agent_id: z.string().optional(),
+  }, async ({ task_id, agent_id }) => text(await store.lifecycleStatus(task_id, agent_id)));
+
+  server.tool("lifecycle_definition", "gh-366: the lifecycle as data — schema version, stages, built-in transitions (gates, effects), the gate/effect vocabulary, and policy pipelines resolved for an optional task type.", {
+    type: z.string().optional(),
+  }, async ({ type }) => text(lifecycleDefinition(loadPolicy(), type)));
 
   server.tool("task_usage", "Summed token/cost usage across a task's finished jobs (all attempts).", {
     task_id: z.string(),

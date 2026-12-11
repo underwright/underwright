@@ -195,6 +195,10 @@ export interface IStore {
   }): Awaitable<any>;
   getEvidence(taskId: string): Awaitable<any[]>;
   completeTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
+  /** gh-366: lifecycle view — stage, next allowed transitions, unmet gates,
+   *  required evidence, side-effect status. `actor` evaluates actor-sensitive
+   *  gates (claim ownership, review independence) as that agent. */
+  lifecycleStatus(taskId: string, actor?: string): Awaitable<any>;
   /** gh-558 reuse library: register/update a helper; content-hash dedupe
    *  rejects a body already in the library (returns duplicate_of). */
   registerHelper(a: RegisterHelperArgs, opts?: { harvest?: boolean }): Awaitable<any>;
