@@ -2438,14 +2438,18 @@ export class SqliteStore implements IStore {
 
     this.db.prepare("UPDATE tasks SET status='done', updated_at=datetime('now') WHERE id=?").run(taskId);
     this.db.prepare("DELETE FROM claims WHERE task_id=?").run(taskId);
-    this.log("task", taskId, "completed", agentId, { dod: dod.missing });
+    // gh-155: warn-severity rubric checks (e.g. evidence_match) land in
+    // dod.warnings — surface them so "warn annotates" is visible to the
+    // completer and in the audit log, not silently dropped.
+    const dodWarnings = [...new Set([...dod.missing, ...dod.warnings])];
+    this.log("task", taskId, "completed", agentId, { dod: dod.missing, ...(dod.warnings.length ? { dod_warnings: dod.warnings } : {}) });
     this.notifyWatchers(taskId, `task ${taskId} → done`);
     this.unblockDependents(taskId, agentId, task.status);
     this.spawnRubricReview(task, rubric);
     const dispatched = scoped ? undefined : this.dispatchNext(agentId, taskId, "complete");
     return {
       completed: taskId,
-      ...(dod.missing.length ? { warnings: dod.missing } : {}),
+      ...(dodWarnings.length ? { warnings: dodWarnings } : {}),
       ...(dispatched ? { dispatched } : {}),
       _notify: {
         event: "task_completed" as const,

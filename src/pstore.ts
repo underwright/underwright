@@ -2123,14 +2123,18 @@ export class PgStore implements IStore {
 
     await this.sql`UPDATE tasks SET status='done', updated_at=now() WHERE id=${taskId}`;
     await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
-    await this.log("task", taskId, "completed", agentId, { dod: dod.missing });
+    // gh-155: warn-severity rubric checks (e.g. evidence_match) land in
+    // dod.warnings — surface them so "warn annotates" is visible to the
+    // completer and in the audit log, not silently dropped.
+    const dodWarnings = [...new Set([...dod.missing, ...dod.warnings])];
+    await this.log("task", taskId, "completed", agentId, { dod: dod.missing, ...(dod.warnings.length ? { dod_warnings: dod.warnings } : {}) });
     await this.notifyWatchers(taskId, `task ${taskId} → done`);
     await this.unblockDependents(taskId, agentId, task.status);
     await this.spawnRubricReview(task, rubric);
     const dispatched = scoped ? undefined : await this.dispatchNext(agentId, taskId, "complete");
     return {
       completed: taskId,
-      ...(dod.missing.length ? { warnings: dod.missing } : {}),
+      ...(dodWarnings.length ? { warnings: dodWarnings } : {}),
       ...(dispatched ? { dispatched } : {}),
       _notify: {
         event: "task_completed" as const,
