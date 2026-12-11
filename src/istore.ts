@@ -22,6 +22,19 @@ export interface CreateTaskArgs {
   template?: string;   // task template id — expands AC scaffold, type, DoR checklist
   review_of?: string;  // subject task; creates a review task linked to it
   review_kind?: "code" | "design";
+  /** gh-58: live-fire acceptance spec {ac_id: {live, validators}}; frozen with ac_ids once in flight. */
+  acceptance?: unknown;
+  /** gh-58: tasks this one relates to (undirected relates_to links). */
+  relates_to?: string[];
+}
+
+/** gh-58: split adjacent work discovered mid-task into a new linked item. */
+export interface FileRelatedIssueArgs extends Omit<CreateTaskArgs, "relates_to" | "created_by" | "id"> {
+  /** the in-flight task the discovery came from */
+  task_id: string;
+  agent_id: string;
+  ac_ids: string[];
+  note?: string;
 }
 
 export type AgentBackend = "raw" | "omnigent";
@@ -194,6 +207,13 @@ export interface IStore {
     exit_code?: number; output?: string; ac_ids?: string[];
   }): Awaitable<any>;
   getEvidence(taskId: string): Awaitable<any[]>;
+  /** gh-58: write acceptance-runner results (one evidence row per AC). Only
+   *  the runner calls this; report_evidence refuses kind=acceptance. */
+  recordAcceptance(taskId: string, agentId: string, results: unknown): Awaitable<any>;
+  /** gh-58: undirected relates_to link between two tasks (idempotent, audited). */
+  relateTasks(taskId: string, relatedId: string, actor: string): Awaitable<any>;
+  /** gh-58: create a new task linked relates_to the origin and post a related_issue artifact on it. */
+  fileRelatedIssue(a: FileRelatedIssueArgs): Awaitable<any>;
   completeTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
   /** gh-558 reuse library: register/update a helper; content-hash dedupe
    *  rejects a body already in the library (returns duplicate_of). */

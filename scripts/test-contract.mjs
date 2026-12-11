@@ -290,8 +290,33 @@ async function matrix(token) {
     assert.equal((await call('inbox', { agent_id: other, unread_only: false })).length, 1);
     assert.equal((await call('watch_task', { agent_id: other, task_id })).watching, task_id);
 
+    // gh-58 enforced lifecycle over HTTP: mandatory ACs, related-issue flow,
+    // frozen ACs, and a live-fire acceptance run against this very server.
+    assert.match((await call('create_task', { title: 'No ACs' })).error, /at least one ac_id/);
+    const live = await call('create_task', { title: 'Live-fire HTTP task', ac_ids: ['health', 'unit'], created_by: agent,
+      acceptance: { health: { live: true, validators: [{ type: 'http', url: `${base}/health`, body_contains: '"ok":true' }] } } });
+    assert.equal(live.acceptance.health.live, true);
+    const related = await call('file_related_issue', { task_id: live.id, agent_id: agent, title: 'Adjacent HTTP work',
+      ac_ids: ['adj-ac'], note: 'found mid-task' });
+    assert.deepEqual(related.task.related, [live.id]);
+    assert((await call('get_task', { task_id: live.id }, second)).artifacts.some(a => a.kind === 'related_issue'));
+    const relatedPeer = await call('create_task', { title: 'Peer HTTP task', ac_ids: ['peer-ac'] });
+    assert.equal((await call('relate_tasks', { task_id: live.id, related_id: relatedPeer.id, actor: agent })).created, true);
+    assert.deepEqual((await call('board', {}, second)).tasks.find(t => t.id === live.id).related.sort(),
+      [related.task.id, relatedPeer.id].sort());
+    assert.equal((await call('claim_task', { task_id: live.id, agent_id: agent })).agent_id, agent);
+    const frozen = await call('update_task', { task_id: live.id, actor: agent, ac_ids: ['health'] });
+    assert.match(frozen.error, /frozen/);
+    assert((await call('audit_log', { limit: 100 })).some(e => e.entity_id === live.id && e.action === 'ac_change_refused'));
+    await call('report_evidence', { task_id: live.id, agent_id: agent, kind: 'test_run', command: 'vitest', exit_code: 0,
+      output: 'ok', ac_ids: ['health', 'unit'] });
+    assert.match((await call('complete_task', { task_id: live.id, agent_id: agent })).error, /no live-fire acceptance run for health/);
+    const fired = await call('report_evidence', { task_id: live.id, agent_id: agent, kind: 'acceptance' });
+    assert.deepEqual(fired.passed, ['health'], JSON.stringify(fired));
+    assert.equal((await call('complete_task', { task_id: live.id, agent_id: agent })).completed, live.id);
+
     // Dependency fields must survive MCP validation and be visible to another client.
-    const dependent = await call('create_task', { title: 'Dependent HTTP task', blocked_by: [task_id] });
+    const dependent = await call('create_task', { title: 'Dependent HTTP task', blocked_by: [task_id], ac_ids: ['dep-ac'] });
     assert.equal(dependent.status, 'blocked');
     assert.deepEqual(dependent.blocked_by, [task_id]);
     assert.deepEqual((await call('get_task', { task_id }, second)).blocks, [dependent.id]);

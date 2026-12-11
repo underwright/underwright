@@ -25,6 +25,9 @@ import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { foldHeadSha, HEAD_SHA_RE } from "./review-sha.js";
+import { acceptanceSpecSchema, requireAcIds } from "./lifecycle.js";
+import { reportAcceptance } from "./acceptance.js";
+import { expandTemplate, loadPolicy } from "./policy.js";
 
 /** Adapters wired by the entrypoint (cli.ts / pro serve) — the depcruise
  *  github-adapter-only rule keeps server.ts from importing github.ts. */
@@ -122,12 +125,15 @@ Rules of engagement:
     stale_hours: z.number().positive().optional().describe("idle threshold for fossilized tasks (default 24)"),
   }, async (a) => text(await intakeDigest(store, { stale_hours: a.stale_hours })));
 
-  server.tool("create_task", "Create a task on the board. Reference the spec and list its acceptance criterion ids.", {
+  server.tool("create_task", "Create a task on the board. Reference the spec and list its acceptance criterion ids — at least one ac_id is required (gh-58); ACs freeze once the task is claimed.", {
     title: z.string(),
     description: z.string().optional(),
     spec_ref: z.string().optional().describe("path or URI of the governing spec"),
     blocked_by: z.array(z.string()).optional().describe("task ids that must be done before claiming; update replaces the list, [] clears it"),
-    ac_ids: z.array(z.string()).optional().describe("acceptance criterion ids this task must prove"),
+    ac_ids: z.array(z.string()).optional().describe("acceptance criterion ids this task must prove (≥1 required, unless a template supplies them)"),
+    acceptance: acceptanceSpecSchema.optional()
+      .describe("live-fire acceptance spec {ac_id: {live, validators:[{type:http,url,expect_status?,body_contains?}|{type:board,task_id,expect_status?,expect_claimed?}|{type:process,match}]}}; live ACs gate complete_task"),
+    relates_to: z.array(z.string()).optional().describe("task ids this task relates to (undirected relates_to links)"),
     priority: z.number().int().min(0).max(4).optional(),
     ownership: z.object({ paths: z.array(z.string()).optional(), symbols: z.array(z.string()).optional() }).optional()
       .describe("file globs / symbols this task owns"),
@@ -144,7 +150,33 @@ Rules of engagement:
     template: z.string().optional()
       .describe("task template id — expands AC scaffold, type, and a DoR checklist (builtin: feature/bug/architecture/tdd, or policy-defined)"),
     created_by: z.string().optional(),
-  }, async (a) => text(await store.createTask(a)));
+  }, async (a) => {
+    // gh-58: ACs are mandatory up front; templates may supply the scaffold.
+    const expanded = expandTemplate(a, loadPolicy());
+    const missing = expanded.error ? null : requireAcIds(expanded.args.ac_ids);
+    if (missing) return text({ error: missing });
+    return text(await store.createTask(a));
+  });
+
+  server.tool("file_related_issue", "Split adjacent work discovered mid-task into a NEW linked task instead of folding it into the current one (gh-58). Creates the task (≥1 ac_id), links it relates_to the origin task, and posts a related_issue artifact on the origin.", {
+    task_id: z.string().describe("the task the discovery came from"),
+    agent_id: z.string(),
+    title: z.string(),
+    description: z.string().optional(),
+    ac_ids: z.array(z.string()).min(1).describe("acceptance criteria of the new item"),
+    acceptance: acceptanceSpecSchema.optional(),
+    spec_ref: z.string().optional(),
+    blocked_by: z.array(z.string()).optional(),
+    type: z.enum(["feature", "bug", "deploy", "architecture", "docs", "tdd", "triage", "review"]).optional(),
+    severity: z.enum(["low", "normal", "high", "critical"]).optional(),
+    estimate: z.enum(["S", "M", "L"]).optional(),
+    priority: z.number().int().min(0).max(4).optional(),
+    note: z.string().optional().describe("context appended to the related_issue artifact"),
+  }, async (a) => text(await store.fileRelatedIssue(a)));
+
+  server.tool("relate_tasks", "Link two existing tasks relates_to (undirected, idempotent, audited). Both tasks list each other under `related` in get_task and board.", {
+    task_id: z.string(), related_id: z.string(), actor: z.string(),
+  }, async (a) => text(await store.relateTasks(a.task_id, a.related_id, a.actor)));
 
   server.tool("list_templates", "List task templates (builtin + policy-defined) that seed a task's AC scaffold, type, and DoR checklist.", {},
     async () => text(await store.listTemplates()));
@@ -156,7 +188,8 @@ Rules of engagement:
     description: z.string().optional(),
     spec_ref: z.string().optional(),
     blocked_by: z.array(z.string()).optional().describe("task ids that must be done before claiming; update replaces the list, [] clears it"),
-    ac_ids: z.array(z.string()).optional(),
+    ac_ids: z.array(z.string()).optional().describe("refused (and audited) once the task is claimed/in_review — file a related issue instead"),
+    acceptance: acceptanceSpecSchema.optional().describe("live-fire acceptance spec; frozen with ac_ids once in flight"),
     type: z.enum(["feature", "bug", "deploy", "architecture", "docs", "tdd", "triage", "review"]).optional(),
     severity: z.enum(["low", "normal", "high", "critical"]).optional(),
     estimate: z.enum(["S", "M", "L"]).optional(),
@@ -228,10 +261,10 @@ Rules of engagement:
     agent_id: z.string(), task_id: z.string(),
   }, async (a) => text(await store.watchTask(a.agent_id, a.task_id)));
 
-  server.tool("post_artifact", "Post a durable artifact (spec, design, handoff, note, review, blocked) — the only inter-agent communication channel. kind blocked records an escalation after self-recovery fails.", {
+  server.tool("post_artifact", "Post a durable artifact (spec, design, handoff, note, review, blocked, related_issue) — the only inter-agent communication channel. kind blocked records an escalation after self-recovery fails; prefer file_related_issue over a bare related_issue artifact.", {
     task_id: z.string().optional(),
     agent_id: z.string(),
-    kind: z.enum(["spec", "design", "handoff", "note", "review", "blocked"]),
+    kind: z.enum(["spec", "design", "handoff", "note", "review", "blocked", "related_issue"]),
     title: z.string().optional(),
     content: z.string(),
   }, async (a) => text(await store.postArtifact(a)));
@@ -329,15 +362,18 @@ Rules of engagement:
   server.tool("report_evidence", "Attach proof of work to a task: a test run, CI check, review, or coverage result, citing which acceptance criteria it proves. Coverage output is parsed into structured lines/statements/branches/functions percentages.", {
     task_id: z.string(),
     agent_id: z.string(),
-    kind: z.enum(["test_run", "ci_check", "review", "coverage", "deploy", "contract_test", "security_scan", "smoke_test", "mutation"]),
+    kind: z.enum(["test_run", "ci_check", "review", "coverage", "deploy", "contract_test", "security_scan", "smoke_test", "mutation", "acceptance"])
+      .describe("acceptance: the server runs the task's declared live-fire validators and records pass/fail per ac_id (command/exit_code/output are ignored)"),
     command: z.string().optional(),
     exit_code: z.number().int().optional(),
     output: z.string().optional().describe("raw output; for kind=coverage pass the vitest text table or coverage-summary.json"),
-    ac_ids: z.array(z.string()).optional(),
+    ac_ids: z.array(z.string()).optional().describe("for kind=acceptance: which ACs to run (default: every AC with validators)"),
     head_sha: z.string().regex(HEAD_SHA_RE).optional().describe("for kind=review: the PR head commit you reviewed — the automerge gate only accepts reviews of the current head"),
-  }, async (a) => text(await store.reportEvidence(foldHeadSha(a))));
+  }, async (a) => text(a.kind === "acceptance"
+    ? await reportAcceptance(store, { task_id: a.task_id, agent_id: a.agent_id, ac_ids: a.ac_ids })
+    : await store.reportEvidence(foldHeadSha(a))));
 
-  server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence.", {
+  server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence, and every live-flagged AC has a passing live-fire acceptance run.", {
     task_id: z.string(), agent_id: z.string(),
   }, async ({ task_id, agent_id }) => text(await store.completeTask(task_id, agent_id)));
 

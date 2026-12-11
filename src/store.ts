@@ -1,6 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, isEvidenceKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, TASK_LIFECYCLE_COLUMNS, SQLITE_LIFECYCLE_KIND_MIGRATION } from "./schema.js";
+import { ACCEPTANCE_DIRECT_ERROR, acceptanceEvidenceRows, acceptanceResultsSchema, frozenAcRefusal, liveAcceptanceGate, parseAcceptance, relatedIssueArtifact, requireAcIds, validateAcceptanceSpec } from "./lifecycle.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
@@ -23,7 +24,7 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, CreateTaskArgs, FileRelatedIssueArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -927,6 +928,10 @@ export class SqliteStore implements IStore {
         case 'complete_task': return s.completeTask(w.task_id, w.agent_id, true);
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'report_evidence': return s.reportEvidence(foldHeadSha({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any) as any);
+        // gh-58: internal — reached only from createWorkerServer after it ran
+        // the validators server-side; never registered as an MCP tool name.
+        case '__record_acceptance': return s.recordAcceptance(w.task_id, w.agent_id, args.results);
+        case 'file_related_issue': return s.fileRelatedIssue({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
         case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined);
         case 'get_helper': return s.getHelper({ id: args.id as string | undefined, path: args.path as string | undefined, symbol: args.symbol as string | undefined });
@@ -1714,6 +1719,19 @@ export class SqliteStore implements IStore {
         if (!cols.has(name)) this.db.exec(`ALTER TABLE helpers ADD COLUMN ${name} ${ddl};`);
       this.db.exec("PRAGMA user_version = 14;");
     }
+    if (v < 15) {
+      // v15 (gh-58): enforced lifecycle — acceptance spec column, and kind
+      // CHECKs widened for related_issue artifacts / acceptance evidence.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('tasks')").all().map((r: any) => r.name)
+      );
+      for (const [name, ddl] of TASK_LIFECYCLE_COLUMNS)
+        if (!cols.has(name)) this.db.exec(`ALTER TABLE tasks ADD COLUMN ${name} ${ddl};`);
+      this.db.transaction(() => {
+        this.db.exec(SQLITE_LIFECYCLE_KIND_MIGRATION);
+        this.db.exec("PRAGMA user_version = 15;");
+      })();
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1901,19 +1919,25 @@ export class SqliteStore implements IStore {
     a = linked.args;
     const invalid = this.validateDependencies(id, a.blocked_by ?? []);
     if (invalid) return { error: invalid };
+    const acceptance = validateAcceptanceSpec(a.acceptance, a.ac_ids ?? []);
+    if (acceptance.error) return { error: acceptance.error };
+    const relInvalid = this.validateRelations(id, a.relates_to ?? []);
+    if (relInvalid) return { error: relInvalid };
     this.db
       .prepare(
-        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster, acceptance)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         id, a.title, a.description ?? "", a.spec_ref ?? null,
         JSON.stringify(a.ac_ids ?? []), a.priority ?? 2,
         JSON.stringify(a.ownership ?? {}), a.created_by ?? "human",
         a.type ?? "feature", a.severity ?? "normal", a.estimate ?? "",
-        linked.reviewOf, a.review_kind ?? null, a.cluster ?? ""
+        linked.reviewOf, a.review_kind ?? null, a.cluster ?? "",
+        JSON.stringify(acceptance.spec ?? {})
       );
     this.replaceDependencies(id, a.blocked_by ?? []);
+    for (const rel of new Set(a.relates_to ?? [])) this.insertRelation(id, rel, a.created_by ?? "human");
     this.log("task", id, "created", a.created_by ?? "human", a);
     return this.getTask(id);
   }
@@ -1929,6 +1953,8 @@ export class SqliteStore implements IStore {
     return {
       ...t, ...this.dependencies(id, t.status, t.type),
       ac_ids: JSON.parse(t.ac_ids), ownership: JSON.parse(t.ownership), claim,
+      acceptance: parseAcceptance(t.acceptance),
+      related: this.relatedIds(id),
       artifacts: this.listArtifacts(id),
       ledger: this.listLedger(id),
       reviews: this.reviewIds(id),
@@ -2014,12 +2040,24 @@ export class SqliteStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const raw = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as { status: TaskStatus };
     const hadUnfinished = (t.unfinished_blockers as string[]).length > 0;
+    // gh-58: ACs are frozen once a task is in flight — refuse and audit.
+    const frozen = frozenAcRefusal(t, patch);
+    if (frozen) {
+      this.log("task", id, "ac_change_refused", actor, { status: raw.status, claimed_by: t.claim?.agent_id ?? null, fields: frozen.fields, attempted: { ac_ids: patch.ac_ids, acceptance: patch.acceptance } });
+      return { error: frozen.error, refused_fields: frozen.fields };
+    }
     const sets: string[] = [];
     const vals: any[] = [];
     for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate", "priority", "cluster"] as const) {
       if (patch[k] !== undefined) { sets.push(`${k}=?`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push("ac_ids=?"); vals.push(JSON.stringify(patch.ac_ids)); }
+    if (patch.ac_ids !== undefined || patch.acceptance !== undefined) {
+      const acceptance = validateAcceptanceSpec(
+        patch.acceptance !== undefined ? patch.acceptance : t.acceptance, patch.ac_ids ?? t.ac_ids);
+      if (acceptance.error) return { error: acceptance.error };
+      if (patch.acceptance !== undefined) { sets.push("acceptance=?"); vals.push(JSON.stringify(acceptance.spec ?? {})); }
+    }
     if (patch.blocked_by !== undefined) {
       const invalid = this.validateDependencies(id, patch.blocked_by);
       if (invalid) return { error: invalid };
@@ -2365,7 +2403,76 @@ export class SqliteStore implements IStore {
     task_id: string; agent_id: string; kind: string; command?: string;
     exit_code?: number; output?: string; ac_ids?: string[];
   }) {
+    if (!isEvidenceKind(args.kind)) return { error: `unknown evidence kind ${args.kind}` };
+    if (args.kind === "acceptance") return { error: ACCEPTANCE_DIRECT_ERROR };
     return this.db.transaction(() => this.reportEvidenceAtomic(args)).immediate();
+  }
+
+  /** gh-58: persist acceptance-runner results, one evidence row per AC. */
+  recordAcceptance(taskId: string, agentId: string, results: unknown) {
+    const parsed = acceptanceResultsSchema.safeParse(results);
+    if (!parsed.success) return { error: `invalid acceptance results: ${parsed.error.issues[0]?.message}` };
+    return this.db.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM tasks WHERE id=?").get(taskId)) return { error: `task ${taskId} not found` };
+      const ids = acceptanceEvidenceRows(parsed.data).map(row =>
+        (this.reportEvidenceAtomic({ task_id: taskId, agent_id: agentId, ...row }) as { id: string }).id);
+      const passed = parsed.data.filter(r => r.pass).map(r => r.ac_id);
+      const failed = parsed.data.filter(r => !r.pass).map(r => r.ac_id);
+      this.log("task", taskId, "acceptance_run", agentId, { passed, failed, evidence_ids: ids });
+      return { evidence_ids: ids, passed, failed, results: parsed.data };
+    }).immediate();
+  }
+
+  private validateRelations(id: string, related: string[]): string | null {
+    for (const rel of related) {
+      if (rel === id) return `task ${id} cannot relate to itself`;
+      if (!this.db.prepare("SELECT 1 FROM tasks WHERE id=?").get(rel)) return `related task ${rel} not found`;
+    }
+    return null;
+  }
+
+  private insertRelation(taskId: string, relatedId: string, actor: string): boolean {
+    const exists = this.db.prepare(
+      "SELECT 1 FROM task_relations WHERE (task_id=? AND related_id=?) OR (task_id=? AND related_id=?)"
+    ).get(taskId, relatedId, relatedId, taskId);
+    if (exists) return false;
+    this.db.prepare("INSERT INTO task_relations (task_id, related_id, relation, created_by, created_at) VALUES (?,?,?,?,?)")
+      .run(taskId, relatedId, "relates_to", actor, new Date().toISOString());
+    this.log("task", taskId, "related", actor, { related_id: relatedId, relation: "relates_to" });
+    return true;
+  }
+
+  private relatedIds(id: string): string[] {
+    return (this.db.prepare(
+      "SELECT related_id AS id FROM task_relations WHERE task_id=? UNION SELECT task_id AS id FROM task_relations WHERE related_id=? ORDER BY id"
+    ).all(id, id) as { id: string }[]).map(r => r.id);
+  }
+
+  relateTasks(taskId: string, relatedId: string, actor: string) {
+    return this.db.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM tasks WHERE id=?").get(taskId)) return { error: `task ${taskId} not found` };
+      const invalid = this.validateRelations(taskId, [relatedId]);
+      if (invalid) return { error: invalid };
+      const created = this.insertRelation(taskId, relatedId, actor);
+      return { task_id: taskId, related_id: relatedId, created, related: this.relatedIds(taskId) };
+    }).immediate();
+  }
+
+  fileRelatedIssue(a: FileRelatedIssueArgs) {
+    const missingAc = requireAcIds(a.ac_ids);
+    if (missingAc) return { error: missingAc };
+    const { task_id: origin, agent_id, note, ...rest } = a;
+    const { args: seeded, error } = expandTemplate({ ...rest, created_by: agent_id } as CreateTaskArgs, loadPolicy());
+    if (error) return { error };
+    return this.db.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM tasks WHERE id=?").get(origin)) return { error: `task ${origin} not found` };
+      const created = this.createTaskAtomic({ ...seeded, relates_to: [origin] }) as any;
+      if (created?.error) return created;
+      const art = relatedIssueArtifact(origin, created, agent_id, note);
+      const artifact = this.postArtifactAtomic({ task_id: origin, agent_id, kind: "related_issue", title: art.title, content: art.content });
+      this.log("task", origin, "related_issue_filed", agent_id, { related_id: created.id, artifact_id: artifact.id });
+      return { origin: origin, task: created, artifact_id: artifact.id };
+    }).immediate();
   }
 
   private reportEvidenceAtomic(args: {
@@ -2421,6 +2528,9 @@ export class SqliteStore implements IStore {
       const gate = sweeperCompletionGate(task, task.ac_ids as string[]);
       if (gate) return { error: gate };
     }
+    // gh-58: ACs flagged live need a passing live-fire acceptance run.
+    const liveGate = liveAcceptanceGate(task.acceptance, rows);
+    if (liveGate) return { error: liveGate };
 
     const policy = loadPolicy();
     // gh-84: the DoR is the groom phase's exit gate — a groom task cannot
@@ -3028,8 +3138,13 @@ export class SqliteStore implements IStore {
          ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node
        ORDER BY s.provider, s.account_key, s.seat, s.node`, []);
     const dependenciesBatch = this.dependenciesBatch(tasks as any[]);
+    const related = new Map<string, string[]>();
+    for (const r of this.db.prepare("SELECT task_id, related_id FROM task_relations ORDER BY task_id, related_id").all() as { task_id: string; related_id: string }[]) {
+      related.set(r.task_id, [...(related.get(r.task_id) ?? []), r.related_id]);
+      related.set(r.related_id, [...(related.get(r.related_id) ?? []), r.task_id]);
+    }
     return {
-      tasks: (tasks as any[]).map(t => ({ ...t, ...dependenciesBatch.get(t.id) })),
+      tasks: (tasks as any[]).map(t => ({ ...t, ...dependenciesBatch.get(t.id), related: (related.get(t.id) ?? []).sort() })),
       job_counts: jobs,
       helpers_registered: helpers,
       nodes,

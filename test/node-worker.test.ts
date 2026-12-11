@@ -100,3 +100,21 @@ it('reserves task/agent launches despite client dedupe changes and denies stale/
   f.store.putNodeCapabilities(f.node.token, f.session.session_id, 2, { harnesses: [{ id: 'fixture', installed: true, auth_status: 'missing' }] });
   expect(f.store.submitNodeTask(next).error).toContain('fresh ready');
 });
+it('workers run live-fire acceptance server-side and file related issues (gh-58)', async () => {
+  const f = await fixture();
+  expect(f.store.updateTask('mine', { acceptance: { proof: { live: true, validators: [{ type: 'http', url: f.url + '/health', body_contains: '"ok":true' }] } } } as any, 'admin').acceptance.proof.live).toBe(true);
+  const c = await f.client();
+  const call = async (name: string, args: Record<string, unknown> = {}) => JSON.parse(((await c.callTool({ name, arguments: args })) as any).content[0].text);
+  const names = (await c.listTools()).tools.map(t => t.name);
+  expect(names).toContain('file_related_issue');
+  expect(names).not.toContain('__record_acceptance');
+  await call('claim_task');
+  await call('report_evidence', { kind: 'review', ac_ids: ['proof'], output: 'reviewed' });
+  expect((await call('complete_task')).error).toMatch(/no live-fire acceptance run for proof/);
+  const fired = await call('report_evidence', { kind: 'acceptance' });
+  expect(fired).toMatchObject({ passed: ['proof'], failed: [] });
+  const related = await call('file_related_issue', { title: 'adjacent', ac_ids: ['adj'] });
+  expect(related.task.related).toEqual(['mine']);
+  expect(f.store.getTask('mine').artifacts.some((a: any) => a.kind === 'related_issue')).toBe(true);
+  expect((await call('complete_task')).completed).toBe('mine');
+});
