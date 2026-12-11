@@ -52,6 +52,15 @@ const quotaObs = (used, resetAt, key) => ({
 
 const db = join(dir, "store.db");
 const store = new SqliteStore(db);
+const RealDate = Date;
+let clockOffset = 0;
+globalThis.Date = class extends RealDate {
+  constructor(...args) {
+    if (args.length) super(...args);
+    else super(RealDate.now() + clockOffset);
+  }
+  static now() { return RealDate.now() + clockOffset; }
+};
 try {
   const secret = randomBytes(32).toString("hex");
   const e = await store.createNodeEnrollment({ version: 1, name: "validator-node", device_secret_hash: hash(secret), platform: "linux", arch: "x64" });
@@ -65,7 +74,7 @@ try {
   check("node enrolled + harness attested", !caps.error, caps.error ?? "ready");
 
   // Case 1 (positive): deferrable task on a near-spent seat parks for reset.
-  const resetAt = new Date(Date.now() + 30 * 60_000).toISOString();
+  const resetAt = new Date(Date.now() + 10 * 60_000).toISOString();
   await store.ingestObservations(quotaObs(95, resetAt, "v490-1"));
   const task = await store.createTask({ title: "deferrable", estimate: "M", ac_ids: ["ac-1"], spec_ref: "https://github.com/underwright/underwright/issues/1" });
   const poll1 = await store.pollNodeJob(issued.token, session.session_id, 0);
@@ -77,25 +86,22 @@ try {
   // Case 2 (negative): urgent priority on the same seat dispatches anyway.
   const urgent = await store.createTask({ title: "urgent", estimate: "M", ac_ids: ["ac-1"], priority: 1, spec_ref: "https://github.com/underwright/underwright/issues/1" });
   // Free the task from its parked state first so only the urgent one is live.
-  await store.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
-  await store.nodeQuery("DELETE FROM jobs WHERE task_id=?", [urgent.id]);
+  await store.setTaskStatus(task.id, "blocked", "validator");
   const poll2 = await store.pollNodeJob(issued.token, session.session_id, 0);
-  check("urgent task dispatches despite constrained seat", poll2.task_id === urgent.id || poll2.task_id === task.id, `leased ${poll2.task_id}`);
+  check("urgent task dispatches despite constrained seat", poll2.task_id === urgent.id, `leased ${poll2.task_id}`);
   check("urgent lease carried no deferral", (await store.nodeQuery("SELECT COUNT(*) c FROM dispatch_deferrals WHERE task_id=?", [urgent.id]))[0].c === 0);
 
   // Case 3 (negative): a seat under threshold defers nothing.
-  await store.nodeQuery("DELETE FROM jobs", []);
-  await store.nodeQuery("DELETE FROM tasks", []);
-  await store.nodeQuery("DELETE FROM dispatch_deferrals", []);
-  await store.ingestObservations(quotaObs(40, resetAt, "v490-3"));
+  await store.finishNodeJob(issued.token, session.session_id, poll2.id, poll2.lease_token, "done", "validated urgent dispatch");
+  await store.setTaskStatus(urgent.id, "blocked", "validator");
+  await store.ingestObservations(quotaObs(20, resetAt, "v490-3"));
   const roomy = await store.createTask({ title: "roomy seat", estimate: "M", ac_ids: ["ac-1"], spec_ref: "https://github.com/underwright/underwright/issues/1" });
   const poll3 = await store.pollNodeJob(issued.token, session.session_id, 0);
   check("under-threshold seat dispatches (no deferral)", poll3.task_id === roomy.id, `skipped=${JSON.stringify(poll3.match?.skipped ?? {})}`);
 
   // Case 4 (positive): release after reset — expired park clears, job forms.
-  await store.nodeQuery("DELETE FROM jobs", []);
-  await store.nodeQuery("DELETE FROM tasks", []);
-  await store.nodeQuery("DELETE FROM dispatch_deferrals", []);
+  await store.finishNodeJob(issued.token, session.session_id, poll3.id, poll3.lease_token, "done", "validated headroom dispatch");
+  await store.setTaskStatus(roomy.id, "blocked", "validator");
   await store.ingestObservations(quotaObs(95, resetAt, "v490-4"));
   const waiting = await store.createTask({ title: "waits for reset", estimate: "M", ac_ids: ["ac-1"], spec_ref: "https://github.com/underwright/underwright/issues/1" });
   expect_empty: {
@@ -105,12 +111,19 @@ try {
   }
   // Seat reports a fresh window after reset; the parked deadline passes.
   await store.ingestObservations(quotaObs(2, new Date(Date.now() + 4 * 3600_000).toISOString(), "v490-5"));
-  await store.nodeQuery("UPDATE dispatch_deferrals SET defer_until=? WHERE task_id=?", [new Date(Date.now() - 1000).toISOString(), waiting.id]);
+  clockOffset = 10 * 60_000 + 1;
+  await store.putNodeCapabilities(issued.token, session.session_id, 1, {
+    protocol_version: 1, max_concurrency: 4, supported_operation_kinds: ["launch-agent"],
+    harnesses: [{ id: "claude", installed: true, auth_status: "ready", quota: { state: "available" } }],
+  });
   const poll5 = await store.pollNodeJob(issued.token, session.session_id, 0);
   check("post-reset task dispatches", poll5.task_id === waiting.id, `skipped=${JSON.stringify(poll5.match?.skipped ?? {})}`);
   check("expired deferral cleared + audited", (await store.nodeQuery("SELECT COUNT(*) c FROM dispatch_deferrals WHERE task_id=?", [waiting.id]))[0].c === 0
     && (await store.nodeQuery("SELECT 1 x FROM events WHERE action='deferral_expired' AND entity_id=?", [waiting.id])).length === 1);
+  const wakes = (await store.listOutboxEvents({ types: ["wait.resolved"] })).events;
+  check("reset publishes wait.resolved", wakes.some(e => e.task_id === waiting.id));
 } finally {
+  globalThis.Date = RealDate;
   try { store.close?.(); } catch {}
   rmSync(dir, { recursive: true, force: true });
 }
