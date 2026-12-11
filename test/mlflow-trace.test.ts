@@ -23,6 +23,7 @@ beforeEach(async () => {
       if (req.url!.startsWith("/api/2.0/mlflow/experiments/get-by-name")) return send(404, { error_code: "RESOURCE_DOES_NOT_EXIST" });
       if (req.url === "/api/2.0/mlflow/experiments/create") return send(200, { experiment_id: "42" });
       if (req.url === "/api/3.0/mlflow/traces") return v3Status === 200 ? send(200, { trace: { trace_info: body.trace.trace_info } }) : send(v3Status, {});
+      if (req.url === "/v1/traces") return send(200, {});
       if (req.method === "POST" && req.url === "/api/2.0/mlflow/traces") return send(200, { trace_info: { request_id: "tr-v2" } });
       if (req.method === "PATCH" && req.url === "/api/2.0/mlflow/traces/tr-v2") return send(200, { trace_info: { request_id: "tr-v2" } });
       send(404, {});
@@ -57,7 +58,7 @@ it("AC1/AC2/AC3: set URI emits one MLflow 3 trace with searchable job metadata +
     omnigentSessionFrom("work...\nomnigent session: https://omni.example/s/abc123\n"));
   expect(id).toMatch(/^tr-[0-9a-f]{32}$/);
   expect(reqs.map(r => `${r.method} ${r.path.split("?")[0]}`)).toEqual([
-    "GET /api/2.0/mlflow/experiments/get-by-name", "POST /api/2.0/mlflow/experiments/create", "POST /api/3.0/mlflow/traces"]);
+    "GET /api/2.0/mlflow/experiments/get-by-name", "POST /api/2.0/mlflow/experiments/create", "POST /api/3.0/mlflow/traces", "POST /v1/traces"]);
   const info = reqs[2].body.trace.trace_info;
   expect(info.trace_location.mlflow_experiment.experiment_id).toBe("42");
   expect(info.state).toBe("ERROR");
@@ -66,6 +67,12 @@ it("AC1/AC2/AC3: set URI emits one MLflow 3 trace with searchable job metadata +
       backend: "omnigent", model_tier: "heavy", outcome: "failed", outcome_reason: "timeout", exit_code: "137",
       omnigent_session: "https://omni.example/s/abc123", omnigent_session_url: "https://omni.example/s/abc123" });
   }
+  // Root AGENT span lands under the same trace id via OTLP/JSON.
+  const span = reqs[3].body.resourceSpans[0].scopeSpans[0].spans[0];
+  expect(`tr-${span.traceId}`).toBe(info.trace_id);
+  expect(span.status.code).toBe(2);
+  expect(span.attributes).toContainEqual({ key: "job_id", value: { stringValue: "job-1" } });
+  expect(span.attributes).toContainEqual({ key: "mlflow.spanType", value: { stringValue: '"AGENT"' } });
   // Transcripts never leave the node: previews carry ids/outcome only.
   expect(info.request_preview).not.toContain("work...");
   // Experiment id is cached across jobs.

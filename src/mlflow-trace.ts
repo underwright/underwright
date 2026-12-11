@@ -117,10 +117,10 @@ export class MlflowTracer {
   private experiment: Promise<string | null> | null = null;
   constructor(readonly config: MlflowConfig, private readonly fetchImpl: Fetch = fetch) {}
 
-  private async req(method: string, path: string, body?: unknown): Promise<{ status: number; json: any }> {
+  private async req(method: string, path: string, body?: unknown, extraHeaders: Record<string, string> = {}): Promise<{ status: number; json: any }> {
     const res = await this.fetchImpl(this.config.uri + path, {
       method,
-      headers: { "content-type": "application/json", ...(this.config.token ? { authorization: `Bearer ${this.config.token}` } : {}) },
+      headers: { "content-type": "application/json", ...(this.config.token ? { authorization: `Bearer ${this.config.token}` } : {}), ...extraHeaders },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: AbortSignal.timeout(this.config.timeoutMs),
     });
@@ -190,7 +190,28 @@ export class MlflowTracer {
         },
       },
     });
-    if (v3.status === 200) return v3.json?.trace?.trace_info?.trace_id ?? trace_id;
+    if (v3.status === 200) {
+      // Root AGENT span via the server's OTLP/JSON endpoint (MLflow ≥3.6), so
+      // the trace opens with span data in the UI and `search_traces` loads it.
+      // Same trace id → the span attaches to the trace created above. Older
+      // servers lack /v1/traces; the trace info alone still stands.
+      const otlp = await this.req("POST", "/v1/traces", {
+        resourceSpans: [{
+          resource: { attributes: [{ key: "service.name", value: { stringValue: "underwright" } }] },
+          scopeSpans: [{ scope: { name: "underwright" }, spans: [{
+            traceId: trace_id.slice(3), spanId: randomBytes(8).toString("hex"), name: `job ${meta.job_id}`, kind: 1,
+            startTimeUnixNano: `${startMs}000000`, endTimeUnixNano: `${endMs}000000`,
+            attributes: [
+              { key: "mlflow.spanType", value: { stringValue: JSON.stringify("AGENT") } },
+              ...Object.entries(kv).map(([key, v]) => ({ key, value: { stringValue: v } })),
+            ],
+            status: { code: state === "OK" ? 1 : 2, ...(outcome.outcome_reason ? { message: String(outcome.outcome_reason) } : {}) },
+          }] }],
+        }],
+      }, { "x-mlflow-experiment-id": experiment_id! });
+      if (otlp.status !== 200 && otlp.status !== 404) warnOnce(`MLflow OTLP span upload HTTP ${otlp.status}; trace info was recorded without spans`);
+      return v3.json?.trace?.trace_info?.trace_id ?? trace_id;
+    }
     if (v3.status !== 404 && v3.status !== 501) throw new Error(`StartTraceV3 HTTP ${v3.status}`);
     const pairs = (o: Record<string, string>) => Object.entries(o).map(([key, value]) => ({ key, value }));
     const start = await this.req("POST", "/api/2.0/mlflow/traces", {
