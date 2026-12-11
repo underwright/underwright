@@ -2,6 +2,7 @@
 // Auto-refreshes with a meta refresh so it works in any browser without assets.
 // Responsive: on phones/tablets tables collapse into labelled cards (MOBILE_CSS).
 import { createHash, timingSafeEqual } from "node:crypto";
+import { getGithubSyncPolicy, loadPolicy } from "./policy.js";
 
 const escapeHtml = (value: unknown): string =>
   String(value ?? "").replace(/[&<>"']/g, (ch) => (
@@ -20,9 +21,14 @@ function eventPayload(event: any): Record<string, unknown> {
   }
 }
 
-/** Dependency-blocked tasks and escalation artifacts (kind blocked) share one highlight. */
+/** Dependency-blocked tasks and escalation artifacts (kind blocked) share one highlight.
+ *  gh-603: blocked_artifacts counts every kind='blocked' artifact ever posted — no
+ *  resolution flag exists — so it only signals a *current* escalation while the task
+ *  is still in an active stage. A done/cancelled/in-review task's artifacts are
+ *  history; task status is the escalation-state proxy. */
+const ESCALATION_ACTIVE_STATUSES = new Set(["open", "claimed"]);
 function isBlockedTask(task: any): boolean {
-  return task?.status === "blocked" || Number(task?.blocked_artifacts) > 0;
+  return task?.status === "blocked" || (Number(task?.blocked_artifacts) > 0 && ESCALATION_ACTIVE_STATUSES.has(String(task?.status)));
 }
 
 function isBlockedEvent(event: any): boolean {
@@ -180,12 +186,15 @@ const field = (key: string, fallback?: string) => (item: any) => escapeHtml(item
 const idTitle = (titleKey: string) => (item: any) => `<code>${escapeHtml(item.id)}</code> <span class="title">${escapeHtml(item[titleKey])}</span>`;
 
 /** Server-rendered, dependency-free read-only view. Auto-refreshes via meta refresh. */
-export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string } } = {}): string {
+export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string }; repos?: string[] } = {}): string {
   const refresh = opts.refreshSeconds ?? 5;
   const allTasks = data.tasks ?? [];
+  // gh-602: title-level repo identity so per-domain boards are distinguishable.
+  const repos = (opts.repos ?? []).filter(Boolean);
+  const boardTitle = repos.length ? `Underwright board — ${repos.join(" · ")}` : "Underwright board";
   // Filter/sort controls are shown only when a task query is supplied (the /board route does).
   const tasks = opts.tasks ? filterSortTasks(allTasks, opts.tasks.query) : allTasks;
-  const escalations = tasks.filter((task) => Number(task.blocked_artifacts) > 0);
+  const escalations = tasks.filter((task) => isBlockedTask(task));
   const locks = data.locks ?? [];
   const jobs = data.jobs ?? [];
   const events = data.events ?? [];
@@ -201,7 +210,7 @@ export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: nu
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="${refresh}">
 ${PWA_META}
-<title>Underwright board</title>
+<title>${escapeHtml(boardTitle)}</title>
 <style>
 :root{color-scheme:dark}
 *{box-sizing:border-box}
@@ -249,7 +258,7 @@ ${MOBILE_CSS}
 <body>
 <main>
 <header>
-<h1>Underwright board</h1>
+<h1>${escapeHtml(boardTitle)}</h1>
 <p class="meta">read-only · auto-refresh ${refresh}s · rendered ${escapeHtml(new Date().toISOString())}</p>
 </header>
 <p class="meta">jobs: ${escapeHtml(jobSummary)} · tasks: ${tasks.length} · active locks: ${locks.length} · nodes: ${nodes.length}</p>
@@ -598,9 +607,13 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
   }
   if (path === "/" || path === "/board") {
     const data = await store.dashboard();
+    // gh-602: title-level repo identity — primary first, then other synced repos.
+    const sync = getGithubSyncPolicy(loadPolicy());
+    const repos = [...(sync.primary_repo ? [sync.primary_repo] : []), ...sync.repos.filter((r) => r !== sync.primary_repo)];
     const html = renderDashboard(data, {
       refreshSeconds: Number(url.searchParams.get("refresh") ?? 15),
       tasks: { query: parseTaskQuery(url), token },
+      repos,
     })
       .replace("<main>", `<main>
 <nav><a href="/chat${tok(token)}">chat</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
