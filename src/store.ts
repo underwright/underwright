@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, EVIDENCE_INDEXES } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
@@ -1543,6 +1543,7 @@ export class SqliteStore implements IStore {
     this.migrate();
     this.db.exec(JOBS_INDEXES);
     this.db.exec(HELPERS_INDEXES);
+    this.db.exec(EVIDENCE_INDEXES);
   }
 
   /** Schema versioning via PRAGMA user_version. */
@@ -2095,6 +2096,7 @@ export class SqliteStore implements IStore {
         'UPDATE watches SET task_id=? WHERE task_id=?',
         'UPDATE node_workers SET task_id=? WHERE task_id=?',
         'UPDATE outbox_events SET task_id=? WHERE task_id=?',
+        'UPDATE github_status SET task_id=? WHERE task_id=?',
         'UPDATE tasks SET review_of=? WHERE review_of=?',
         "UPDATE events SET entity_id=? WHERE entity_type='task' AND entity_id=?",
       ]) this.db.prepare(sql).run(newId, oldId);

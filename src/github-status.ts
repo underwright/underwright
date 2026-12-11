@@ -75,6 +75,8 @@ export interface GithubStatusOptions {
   nowMs?: number;
   poster?: IssuePoster;
   maxComments?: number;
+  /** Checked between tasks so shutdown does not wait out a full pass. */
+  shouldStop?: () => boolean;
 }
 
 /** One publisher per board. State lives in the store; GitHub failures retain
@@ -96,6 +98,7 @@ export async function publishGithubStatus(store: IStore, options: GithubStatusOp
   const cursors = await store.githubStatusCursors(repo);
   let attempts = 0;
   for (const task of tasks) {
+    if (options.shouldStop?.()) break;
     const number = issueRefFor(task, repo);
     if (!number) continue;
     const snapshot: Snapshot = { status: task.status, agent: task.claimed_by ?? null, evidence: Number(task.evidence_count ?? 0) };
@@ -146,12 +149,14 @@ export async function publishGithubStatus(store: IStore, options: GithubStatusOp
 /** Automatic publishing is opt-in and only runs on the HTTP control plane. */
 export function startGithubStatusLoop(store: IStore, policy: Policy = loadPolicy(), intervalMs = 60_000) {
   const cfg = policy.github;
-  if (!cfg?.repo || (!cfg.status_comments && !(Number(cfg.digest_hours) > 0))) return async () => {};
+  const digestHours = Number(cfg?.digest_hours ?? 0);
+  if (!cfg?.repo || (!cfg.status_comments && !(digestHours > 0))) return async () => {};
   let stopped = false;
   let pending: Promise<unknown> | null = null;
   const tick = () => {
     if (stopped || pending) return;
-    pending = publishGithubStatus(store, { repo: cfg.repo!, mode: cfg.status_comments ? "both" : "digest", digestHours: cfg.digest_hours ?? 0 })
+    pending = publishGithubStatus(store, { repo: cfg.repo!, mode: cfg.status_comments ? "both" : "digest", digestHours: Number.isFinite(digestHours) && digestHours > 0 ? digestHours : 0,
+      shouldStop: () => stopped })
       .then(result => { for (const error of result.errors) console.error("[github-status]", error); })
       .catch(error => console.error("[github-status]", error)).finally(() => { pending = null; });
   };

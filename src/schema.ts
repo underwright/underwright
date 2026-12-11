@@ -106,6 +106,10 @@ CREATE TABLE IF NOT EXISTS github_status (
 );
 `;
 
+/** Per-task evidence lookups (intakeTasks counts, github-status actor scan).
+ * Applied after migrations: SQLite v1 rebuilds the evidence table. */
+export const EVIDENCE_INDEXES = `CREATE INDEX IF NOT EXISTS evidence_task_id ON evidence(task_id);`;
+
 export const SCHEMA = `
 CREATE TABLE IF NOT EXISTS tasks (
   id            TEXT PRIMARY KEY,

@@ -199,4 +199,23 @@ else {
       await stop();
     } finally { error.mockRestore(); listing.mockRestore(); }
   });
+  it("renameTask carries the reporting cursor instead of tripping its foreign key", async () => {
+    store.createTask({ id: "gh-5", title: "Other repo issue", spec_ref: "https://github.com/org/repo/issues/5" });
+    expect((await run()).baselined).toBe(1);
+    const res = await store.renameTask("gh-5", "gh-org-repo-5", "test");
+    expect(res.error).toBeUndefined();
+    const cursors = await store.githubStatusCursors(repo);
+    expect(Object.keys(cursors)).toEqual(["gh-org-repo-5"]);
+  });
+
+  it("shouldStop ends a pass between tasks", async () => {
+    task("gh-1"); task("gh-2");
+    const result = await run({ shouldStop: () => true });
+    expect(result.baselined + result.posted + result.skipped).toBe(0);
+  });
+
+  it("creates the evidence(task_id) index", () => {
+    const row = (store as any).db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='evidence_task_id'").get();
+    expect(row?.name).toBe("evidence_task_id");
+  });
 });
