@@ -1,6 +1,6 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, EVIDENCE_REJECTION_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
@@ -19,6 +19,8 @@ import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
+import { getValidation, validationDecision, buildValidationScript, validationDedupeKey, parseDedupeKey, parseValidationRun, compareValidation, formatVerification, formatFindings, scriptCommandNames, isRejected, RUBRIC_ACTOR, type ResolvedValidation } from "./rubric-validate.js";
+import { shaMatches } from "./review-sha.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
@@ -1714,6 +1716,15 @@ export class SqliteStore implements IStore {
         if (!cols.has(name)) this.db.exec(`ALTER TABLE helpers ADD COLUMN ${name} ${ddl};`);
       this.db.exec("PRAGMA user_version = 14;");
     }
+    if (v < 15) {
+      // v15 (task-3507c835): rubric validation can reject evidence.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('evidence')").all().map((r: any) => r.name)
+      );
+      for (const [name, ddl] of EVIDENCE_REJECTION_COLUMNS)
+        if (!cols.has(name)) this.db.exec(`ALTER TABLE evidence ADD COLUMN ${name} ${ddl};`);
+      this.db.exec("PRAGMA user_version = 15;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -2408,7 +2419,8 @@ export class SqliteStore implements IStore {
     const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id=?").get(taskId) as any;
     if (claim && claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
 
-    const rows = this.getEvidence(taskId) as any[];
+    // Rejected evidence (rubric validation) proves nothing.
+    const rows = (this.getEvidence(taskId) as any[]).filter((r) => !isRejected(r));
     const proven = new Set(rows.flatMap((r) => JSON.parse(r.ac_ids)));
     const missing = (task.ac_ids as string[]).filter((ac) => !proven.has(ac));
     if (missing.length > 0) {
@@ -2436,12 +2448,34 @@ export class SqliteStore implements IStore {
       return { error: `definition of done not met (${task.type}): ${dod.missing.join("; ")}` };
     }
 
-    this.db.prepare("UPDATE tasks SET status='done', updated_at=datetime('now') WHERE id=?").run(taskId);
-    this.db.prepare("DELETE FROM claims WHERE task_id=?").run(taskId);
-    this.log("task", taskId, "completed", agentId, { dod: dod.missing });
-    this.notifyWatchers(taskId, `task ${taskId} → done`);
-    this.unblockDependents(taskId, agentId, task.status);
-    this.spawnRubricReview(task, rubric);
+    // task-3507c835: re-verify self-reported evidence on the claimed head.
+    const validation = getValidation(repoFromSpecRef(task.spec_ref), task.type, policy);
+    const validationWarnings: string[] = [];
+    if (validation) {
+      const decision = validationDecision(rows, validation);
+      if (decision.action === "refuse") return { error: decision.reason };
+      if (decision.action === "warn") validationWarnings.push(decision.reason);
+      if (decision.action === "submit") {
+        const job = this.submitValidationJob(task, validation, decision.sha, agentId);
+        if (validation.enforcement === "block") {
+          // Delivered but unverified: park in_review until the re-run lands;
+          // finishJob closes it on a match or reopens it on a mismatch.
+          this.db.prepare("UPDATE tasks SET status='in_review', updated_at=datetime('now') WHERE id=?").run(taskId);
+          this.db.prepare("DELETE FROM claims WHERE task_id=?").run(taskId);
+          this.log("task", taskId, "validation_pending", agentId, { job_id: job.id, head_sha: decision.sha });
+          this.notifyWatchers(taskId, `task ${taskId} → in_review (rubric validation ${job.id} on ${decision.sha})`);
+          return {
+            validation_pending: { job_id: job.id, head_sha: decision.sha },
+            status: "in_review",
+            note: "rubric validation queued; the task closes automatically when the re-run matches your evidence, or reopens with findings if it does not",
+          };
+        }
+        validationWarnings.push(`rubric validation queued post-hoc (job ${job.id}, head_sha ${decision.sha}); a mismatch is recorded as a warning`);
+      }
+    }
+
+    this.finalizeCompletion(task, agentId, dod.missing, rubric);
+    dod.missing.push(...validationWarnings);
     const dispatched = scoped ? undefined : this.dispatchNext(agentId, taskId, "complete");
     return {
       completed: taskId,
@@ -2454,6 +2488,91 @@ export class SqliteStore implements IStore {
         agent_id: agentId,
       },
     };
+  }
+
+  /** The done transition shared by complete_task and a passing rubric validation. */
+  private finalizeCompletion(task: any, agentId: string, dodMissing: string[], rubric: RubricRule | undefined) {
+    const taskId = task.id;
+    this.db.prepare("UPDATE tasks SET status='done', updated_at=datetime('now') WHERE id=?").run(taskId);
+    this.db.prepare("DELETE FROM claims WHERE task_id=?").run(taskId);
+    this.log("task", taskId, "completed", agentId, { dod: dodMissing });
+    this.notifyWatchers(taskId, `task ${taskId} → done`);
+    this.unblockDependents(taskId, agentId, task.status);
+    this.spawnRubricReview(task, rubric);
+  }
+
+  /** Queue (or reuse a live) validation job for task@sha. */
+  private submitValidationJob(task: any, cfg: ResolvedValidation, sha: string, completer: string): { id: string; deduped?: boolean } {
+    const key = validationDedupeKey(task.id, sha);
+    const live = this.db.prepare("SELECT id FROM jobs WHERE dedupe_key=? AND status IN ('queued','running') LIMIT 1").get(key) as { id: string } | undefined;
+    if (live) return { id: live.id, deduped: true };
+    const id = `job-${randomUUID().slice(0, 8)}`;
+    this.db.prepare(`INSERT INTO jobs (id,task_id,agent_id,type,command,host,dedupe_key,result_metadata)
+      VALUES (?,?,?,'test',?,?,?,?)`).run(id, task.id, RUBRIC_ACTOR, buildValidationScript(cfg, sha), cfg.host ?? null, key,
+        JSON.stringify({ completer, enforcement: cfg.enforcement, coverage_tolerance: cfg.coverage_tolerance }));
+    this.log("job", id, "submitted", RUBRIC_ACTOR, { type: "test", task_id: task.id, head_sha: sha, purpose: "rubric_validate", completer });
+    return { id };
+  }
+
+  /** Mark one evidence row rejected (audit-logged). Rejected rows stay visible
+   *  but no longer prove ACs or satisfy the DoD. */
+  rejectEvidence(evidenceId: string, actor: string, reason: string) {
+    return this.db.transaction(() => this.rejectEvidenceAtomic(evidenceId, actor, reason)).immediate();
+  }
+
+  private rejectEvidenceAtomic(evidenceId: string, actor: string, reason: string) {
+    const row = this.db.prepare("SELECT id, task_id, rejected_at FROM evidence WHERE id=?").get(evidenceId) as any;
+    if (!row) return { error: `evidence ${evidenceId} not found` };
+    if (row.rejected_at) return { id: evidenceId, rejected: true, already: true };
+    this.db.prepare("UPDATE evidence SET rejected_at=?, rejected_reason=? WHERE id=?").run(new Date().toISOString(), reason.slice(0, 2000), evidenceId);
+    this.log("evidence", evidenceId, "rejected", actor, { task_id: row.task_id, reason: reason.slice(0, 500) });
+    return { id: evidenceId, rejected: true };
+  }
+
+  /** finishJob hook for rubric validation jobs: record the re-run as ci_check
+   *  evidence (actor rubric), compare with the reported evidence, then close
+   *  (match) or reject + reopen (mismatch under block) / warn. */
+  private applyValidationResult(job: any, status: "done" | "failed", result: string) {
+    const key = parseDedupeKey(job.dedupe_key);
+    if (!key) return;
+    const task = this.getTask(key.task_id);
+    if (!task) return;
+    let meta: any = {};
+    try { meta = JSON.parse(job.result_metadata ?? "{}") ?? {}; } catch { /* keep defaults */ }
+    const policy = loadPolicy();
+    const rubric = getRubric(repoFromSpecRef(task.spec_ref), policy);
+    const enforcement: string = meta.enforcement ?? rubric?.enforcement ?? policy.enforcement;
+    const evidence = this.getEvidence(task.id) as any[];
+    const run = parseValidationRun({ commands: scriptCommandNames(job.command) }, result, status);
+    const cmp = compareValidation(evidence, run, typeof meta.coverage_tolerance === "number" ? meta.coverage_tolerance : undefined);
+    if (run.head && !shaMatches(run.head, key.sha)) {
+      cmp.ok = false;
+      cmp.findings.push({ message: `runner checked out ${run.head}, not the claimed ${key.sha}` });
+    }
+    const evId = `ev-${randomUUID().slice(0, 8)}`;
+    this.db.prepare("INSERT INTO evidence (id, task_id, agent_id, kind, command, exit_code, output, ac_ids, created_at) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(evId, task.id, RUBRIC_ACTOR, "ci_check", `rubric validate ${key.sha} (job ${job.id})`, cmp.ok ? 0 : 1,
+        formatVerification(key.sha, run, cmp, job.id, result), "[]", new Date().toISOString());
+    this.log("evidence", evId, "reported", RUBRIC_ACTOR, { task_id: task.id, kind: "ci_check", job_id: job.id, ok: cmp.ok });
+    if (cmp.ok) {
+      this.log("task", task.id, "validation_passed", RUBRIC_ACTOR, { job_id: job.id, head_sha: key.sha, evidence_id: evId });
+      if (task.status === "in_review" && enforcement === "block") {
+        this.finalizeCompletion(task, RUBRIC_ACTOR, [], rubric);
+      }
+      return;
+    }
+    const content = formatFindings(task.id, key.sha, cmp, enforcement, job.id);
+    if (enforcement === "block") {
+      for (const id of cmp.reject) this.rejectEvidenceAtomic(id, RUBRIC_ACTOR, `rubric validation ${job.id} mismatch at ${key.sha}`);
+      const moved = this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status IN ('in_review','claimed','open') RETURNING id").all(task.id);
+      if (moved.length) this.db.prepare("DELETE FROM claims WHERE task_id=?").run(task.id);
+      this.postArtifactAtomic({ task_id: task.id, agent_id: RUBRIC_ACTOR, kind: "review", title: "Rubric validation findings", content });
+      this.log("task", task.id, "validation_rejected", RUBRIC_ACTOR, { job_id: job.id, head_sha: key.sha, rejected: cmp.reject, reopened: moved.length > 0 });
+      this.notifyWatchers(task.id, `task ${task.id}: rubric validation failed at ${key.sha} — evidence rejected${moved.length ? ", task reopened" : ""}`);
+    } else {
+      this.postArtifactAtomic({ task_id: task.id, agent_id: RUBRIC_ACTOR, kind: "note", title: "Rubric validation warning", content });
+      this.log("task", task.id, "validation_warning", RUBRIC_ACTOR, { job_id: job.id, head_sha: key.sha, findings: cmp.findings.length });
+    }
   }
 
   /** gh-155: repo rubric review.auto — completing a task spawns a linked
@@ -2991,6 +3110,7 @@ export class SqliteStore implements IStore {
       const job = this.getJob(jobId) as any;
       this.observeProviderOutcome(jobId, job?.agent_id ?? agentId, status, result.slice(-64000));
       if (job?.task_id) this.notifyWatchers(job.task_id, `job ${jobId} (${job.type}) → ${status}`);
+      if (job && parseDedupeKey(job.dedupe_key)) this.applyValidationResult(job, status, result.slice(-64000));
       return { id: jobId, status };
     })();
   }

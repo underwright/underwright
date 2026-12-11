@@ -578,3 +578,10 @@ export const HELPERS_INDEXES = `
 CREATE UNIQUE INDEX IF NOT EXISTS helpers_content_hash ON helpers(content_hash) WHERE content_hash <> '';
 CREATE INDEX IF NOT EXISTS helpers_status ON helpers(status);
 `;
+
+/** task-3507c835: rubric validation can reject self-reported evidence. Rejected
+ *  rows stay visible (audit) but no longer prove an AC or satisfy the DoD. */
+export const EVIDENCE_REJECTION_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["rejected_at", "TEXT"],
+  ["rejected_reason", "TEXT"],
+];

@@ -37,11 +37,31 @@ export interface RubricDodRule extends DodRule {
  *  dod — merged over the type-scoped dod rule at completeTask;
  *  review.auto — completion spawns a linked review task (different-harness
  *  routed) carrying `checklist`; enforcement — overrides policy.enforcement. */
+/** task-3507c835: validation commands, see rubric-validate.ts. */
+export interface ValidateCommand { name?: string; command: string }
+
+/** `rubrics.<repo>.validate`. `types` limits which task types are verified
+ *  (default: all); `by_type[<type>]` overrides fields for one type. */
+export interface RubricValidate {
+  commands?: (string | ValidateCommand)[];
+  /** Per-command timeout (seconds). */
+  timeout_seconds?: number;
+  types?: string[];
+  /** Max allowed gap (percentage points) between reported and re-run coverage. */
+  coverage_tolerance?: number;
+  /** Pin validation jobs to a runner host. */
+  host?: string;
+  by_type?: Record<string, Omit<RubricValidate, "by_type" | "types">>;
+}
+
 export interface RubricRule {
   prompt?: string;
   dod?: RubricDodRule;
   review?: { auto?: boolean; types?: string[]; checklist?: string };
   enforcement?: "observe" | "warn" | "block";
+  /** task-3507c835: re-run these commands on the claimed head_sha at
+   *  complete_task and compare against the reported evidence (rubric-validate.ts). */
+  validate?: RubricValidate;
 }
 
 /** Resolve the rubric for a repo slug (owner/name) — repo wins over "*". */
