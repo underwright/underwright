@@ -994,10 +994,13 @@ export class PgStore implements IStore {
       // gh-490: parked until a constrained seat's reset passes — a timed
       // deferral, not a drop. Expired rows clear and the task dispatches.
       const parked = (await this.nodeQuery("SELECT defer_until FROM dispatch_deferrals WHERE task_id=?", [task.id]))[0] as { defer_until: string } | undefined;
+      const rd = dispatch.reset_deferral;
+      const rdThreshold = rd?.threshold ?? 0;
+      const deferrable = rdThreshold > 0 && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2);
       if (parked) {
-        if (Date.parse(String(parked.defer_until)) > Date.parse(now)) { skip("deferred_reset"); continue; }
+        if (deferrable && Date.parse(String(parked.defer_until)) > Date.parse(now)) { skip("deferred_reset"); continue; }
         await this.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
-        await this.log("task", task.id, "deferral_expired", "dispatch", { defer_until: String(parked.defer_until) });
+        await this.log("task", task.id, deferrable ? "deferral_expired" : "deferral_cancelled", "dispatch", { defer_until: String(parked.defer_until) });
       }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness (see store.ts).
@@ -1017,9 +1020,7 @@ export class PgStore implements IStore {
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
       // gh-490: a deferrable task routed to a near-spent seat whose window
       // resets soon gets parked until just-after reset.
-      const rd = dispatch.reset_deferral;
-      const rdThreshold = rd?.threshold ?? 0;
-      if (rdThreshold > 0 && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
+      if (deferrable) {
         const win = pickResetDeferral(
           await this.nodeQuery("SELECT percent_used, reset_at FROM seat_quota_windows WHERE provider=?", [m.harness]) as { percent_used: number | null; reset_at: string | null }[],
           rdThreshold, (rd?.horizon_minutes ?? 360) * 60_000, Date.parse(now));

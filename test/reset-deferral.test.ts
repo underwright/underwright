@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SqliteStore } from "../src/store.js";
 import { PgStore } from "../src/pstore.js";
 import { pickResetDeferral } from "../src/node-dispatch.js";
@@ -42,6 +42,7 @@ beforeEach(() => {
   process.env.UNDERWRIGHT_POLICY = policyFile;
 });
 afterEach(() => {
+  vi.useRealTimers();
   if (savedPolicy === undefined) delete process.env.UNDERWRIGHT_POLICY;
   else process.env.UNDERWRIGHT_POLICY = savedPolicy;
   cleanup.splice(0).reverse().forEach(f => f());
@@ -211,6 +212,41 @@ describe.each(backends)("reset-window deferral ($name)", (backend) => {
     expect(leased.task_id).toBe(t.id);
     expect(await store.nodeQuery("SELECT COUNT(*) c FROM dispatch_deferrals WHERE task_id=?", [t.id])).toEqual([{ c: 0 }]);
     expect((await store.nodeQuery("SELECT 1 x FROM events WHERE action='deferral_expired' AND entity_id=?", [t.id]))[0].x).toBe(1);
+  });
+
+  it.each(["urgent", "disabled"])("releases an existing park when %s", async (mode) => {
+    const store = await backend.open();
+    const node = await enrolled(store);
+    await attest(store, node);
+    await store.ingestObservations(quotaObs("claude", 95, new Date(Date.now() + 600_000).toISOString()));
+    const t = await store.createTask(task());
+    expect((await store.pollNodeJob(node.token, node.session.session_id, 0)).empty).toBe(true);
+    if (mode === "urgent") await store.updateTask(t.id, { priority: 1 }, "triager");
+    else setDispatch({ reset_deferral: undefined });
+    expect((await store.pollNodeJob(node.token, node.session.session_id, 0)).task_id).toBe(t.id);
+    expect(await store.nodeQuery("SELECT * FROM dispatch_deferrals WHERE task_id=?", [t.id])).toHaveLength(0);
+    const events = (await store.listOutboxEvents({ types: ["wait.resolved"] })).events;
+    expect(events).toHaveLength(1);
+    expect(events[0].task_id).toBe(t.id);
+  });
+
+  it("expires on simulated time without fresh quota evidence and publishes one wake event", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const store = await backend.open();
+    const node = await enrolled(store);
+    await attest(store, node);
+    const reset = Date.now() + 600_000;
+    await store.ingestObservations(quotaObs("claude", 95, new Date(reset).toISOString()));
+    const t = await store.createTask(task());
+    expect((await store.pollNodeJob(node.token, node.session.session_id, 0)).empty).toBe(true);
+    expect((await store.pollNodeJob(node.token, node.session.session_id, 0)).empty).toBe(true);
+    expect((await store.listOutboxEvents({ types: ["wait.scheduled"] })).events).toHaveLength(1);
+    vi.setSystemTime(reset + 1);
+    await attest(store, node);
+    expect((await store.pollNodeJob(node.token, node.session.session_id, 0)).task_id).toBe(t.id);
+    const events = (await store.listOutboxEvents({ types: ["wait.resolved"] })).events;
+    expect(events).toHaveLength(1);
+    expect(events[0].task_id).toBe(t.id);
   });
 
   it("deferral disabled without the policy block", async () => {

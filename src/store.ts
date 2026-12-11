@@ -1101,10 +1101,13 @@ export class SqliteStore implements IStore {
       // gh-490: parked until a constrained seat's reset passes — a timed
       // deferral, not a drop. Expired rows clear and the task dispatches.
       const parked = (s.nodeQuery("SELECT defer_until FROM dispatch_deferrals WHERE task_id=?", [task.id]))[0] as { defer_until: string } | undefined;
+      const rd = dispatch.reset_deferral;
+      const rdThreshold = rd?.threshold ?? 0;
+      const deferrable = rdThreshold > 0 && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2);
       if (parked) {
-        if (Date.parse(parked.defer_until) > Date.parse(now)) { skip("deferred_reset"); continue; }
+        if (deferrable && Date.parse(parked.defer_until) > Date.parse(now)) { skip("deferred_reset"); continue; }
         s.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
-        s.log("task", task.id, "deferral_expired", "dispatch", { defer_until: parked.defer_until });
+        s.log("task", task.id, deferrable ? "deferral_expired" : "deferral_cancelled", "dispatch", { defer_until: parked.defer_until });
       }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness. Unconstrained,
@@ -1128,9 +1131,7 @@ export class SqliteStore implements IStore {
       // gh-490: a deferrable task routed to a near-spent seat whose window
       // resets soon gets parked until just-after reset — urgent priorities
       // (below urgent_below_priority) and seats with headroom dispatch now.
-      const rd = dispatch.reset_deferral;
-      const rdThreshold = rd?.threshold ?? 0;
-      if (rdThreshold > 0 && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
+      if (deferrable) {
         const win = pickResetDeferral(
           s.nodeQuery("SELECT percent_used, reset_at FROM seat_quota_windows WHERE provider=?", [m.harness]) as { percent_used: number | null; reset_at: string | null }[],
           rdThreshold, (rd?.horizon_minutes ?? 360) * 60_000, Date.parse(now));

@@ -17,7 +17,7 @@ export const OUTBOX_EVENT_TYPES = [
   "task.created", "task.claimed", "task.released", "task.in_review", "task.completed",
   "task.blocked", "task.unblocked",
   "job.dispatched", "job.started", "job.finished",
-  "evidence.reported", "artifact.posted", "wait.resolved",
+  "evidence.reported", "artifact.posted", "wait.scheduled", "wait.resolved",
   "seat.exhausted", "seat.constrained", "seat.expired", "seat.disabled", "seat.recovered",
 ] as const;
 export type OutboxEventType = typeof OUTBOX_EVENT_TYPES[number];
@@ -78,6 +78,9 @@ const TASK_ACTIONS: Record<string, OutboxEventType> = {
   "status:blocked": "task.blocked",
   reconciled: "task.blocked",
   unblocked: "task.unblocked",
+  deferred_reset: "wait.scheduled",
+  deferral_expired: "wait.resolved",
+  deferral_cancelled: "wait.resolved",
 };
 const JOB_ACTIONS: Record<string, OutboxEventType> = {
   submitted: "job.dispatched",
