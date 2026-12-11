@@ -1,6 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_EVIDENCE_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, EVIDENCE_KIND_SQL, isArtifactKind, isEvidenceKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, TASK_LIFECYCLE_COLUMNS, TASK_RELATIONS_SCHEMA } from "./schema.js";
+import { ACCEPTANCE_DIRECT_ERROR, acceptanceEvidenceRows, acceptanceResultsSchema, frozenAcRefusal, liveAcceptanceGate, parseAcceptance, relatedIssueArtifact, requireAcIds, validateAcceptanceSpec } from "./lifecycle.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -24,7 +25,7 @@ import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotifica
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, FileRelatedIssueArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -60,6 +61,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   description TEXT NOT NULL DEFAULT '',
   spec_ref    TEXT,
   ac_ids      JSONB NOT NULL DEFAULT '[]',
+  acceptance  TEXT NOT NULL DEFAULT '{}',
   type        TEXT NOT NULL DEFAULT 'feature',
   severity    TEXT NOT NULL DEFAULT 'normal',
   estimate    TEXT NOT NULL DEFAULT '',
@@ -75,6 +77,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ${TASK_DEPENDENCIES_SCHEMA}
+${TASK_RELATIONS_SCHEMA}
 CREATE TABLE IF NOT EXISTS claims (
   task_id       TEXT PRIMARY KEY REFERENCES tasks(id),
   agent_id      TEXT NOT NULL,
@@ -95,7 +98,7 @@ CREATE TABLE IF NOT EXISTS evidence (
   id         TEXT PRIMARY KEY,
   task_id    TEXT NOT NULL REFERENCES tasks(id),
   agent_id   TEXT NOT NULL,
-  kind       TEXT NOT NULL CHECK (kind IN ('test_run','ci_check','review','coverage','deploy','contract_test','security_scan','smoke_test','mutation')),
+  kind       TEXT NOT NULL CHECK (kind IN (${EVIDENCE_KIND_SQL})),
   command    TEXT NOT NULL DEFAULT '',
   exit_code  INT,
   output     TEXT NOT NULL DEFAULT '',
@@ -159,7 +162,6 @@ CREATE INDEX IF NOT EXISTS helpers_search ON helpers USING gin(to_tsvector('engl
 CREATE INDEX IF NOT EXISTS artifacts_search ON artifacts USING gin(to_tsvector('english', title || ' ' || content));
 `;
 
-const EVIDENCE_KINDS = ["test_run","ci_check","review","coverage","deploy","contract_test","security_scan","smoke_test","mutation"];
 
 type PullThroughSelection = {
   id: string;
@@ -607,6 +609,10 @@ export class PgStore implements IStore {
         case 'complete_task': { const { _notify, ...result } = await s.completeTaskAtomic(w.task_id, w.agent_id, true) as any; return result; }
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'report_evidence': return s.reportEvidence(foldHeadSha({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any) as any);
+        // gh-58: internal — reached only from createWorkerServer after it ran
+        // the validators server-side; never registered as an MCP tool name.
+        case '__record_acceptance': return s.recordAcceptance(w.task_id, w.agent_id, args.results);
+        case 'file_related_issue': return s.fileRelatedIssue({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
         case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined);
         case 'get_helper': return s.getHelper({ id: args.id as string | undefined, path: args.path as string | undefined, symbol: args.symbol as string | undefined });
@@ -1416,6 +1422,7 @@ export class PgStore implements IStore {
     await sql.unsafe(NODES_SCHEMA);
     await sql.unsafe(PG_JOBS_MIGRATION);
     await sql.unsafe(PG_ARTIFACTS_MIGRATION);
+    await sql.unsafe(PG_EVIDENCE_MIGRATION);
     await sql.unsafe(PG_HARNESS_HEALTH_MIGRATION);
     await sql.unsafe(LEDGER_SCHEMA);
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
@@ -1426,6 +1433,7 @@ export class PgStore implements IStore {
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS cluster TEXT NOT NULL DEFAULT ''`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_of TEXT`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS review_kind TEXT`;
+    for (const [name, ddl] of TASK_LIFECYCLE_COLUMNS) await sql.unsafe(`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS ${name} ${ddl}`);
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS last_poll_at TEXT`;
     await sql`ALTER TABLE nodes ADD COLUMN IF NOT EXISTS active_job_ids TEXT`;
     // gh-560: seat projections keep parsed counters + the raw observation doc.
@@ -1641,13 +1649,19 @@ export class PgStore implements IStore {
     a = linked.args;
     const invalid = await this.validateDependencies(id, a.blocked_by ?? []);
     if (invalid) return { error: invalid };
+    const acceptance = validateAcceptanceSpec(a.acceptance, a.ac_ids ?? []);
+    if (acceptance.error) return { error: acceptance.error };
+    const relInvalid = await this.validateRelations(id, a.relates_to ?? []);
+    if (relInvalid) return { error: relInvalid };
     await this.sql`
-      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
+      INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster, acceptance)
       VALUES (${id},${a.title},${a.description ?? ""},${a.spec_ref ?? null},
               ${this.sql.json(a.ac_ids ?? [])},${a.priority ?? 2},
               ${this.sql.json(a.ownership ?? {})},${a.created_by ?? "human"},${a.type ?? "feature"},
-              ${a.severity ?? "normal"},${a.estimate ?? ""},${linked.reviewOf},${a.review_kind ?? null},${a.cluster ?? ""})`;
+              ${a.severity ?? "normal"},${a.estimate ?? ""},${linked.reviewOf},${a.review_kind ?? null},${a.cluster ?? ""},
+              ${JSON.stringify(acceptance.spec ?? {})})`;
     await this.replaceDependencies(id, a.blocked_by ?? []);
+    for (const rel of new Set(a.relates_to ?? [])) await this.insertRelation(id, rel, a.created_by ?? "human");
     await this.log("task", id, "created", a.created_by ?? "human", a);
     return this.getTask(id);
   }
@@ -1662,6 +1676,7 @@ export class PgStore implements IStore {
     const [claim] = await this.sql<any[]>`SELECT * FROM claims WHERE task_id = ${id}`;
     return {
       ...t, ac_ids: jsonbArray(t.ac_ids), ...await this.dependencies(id, t.status, t.type), claim: claim ?? null,
+      acceptance: parseAcceptance(t.acceptance), related: await this.relatedIds(id),
       artifacts: await this.listArtifacts(id), ledger: await this.listLedger(id), reviews: await this.reviewIds(id),
       usage: await this.taskUsage(id),
     };
@@ -1743,12 +1758,24 @@ export class PgStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const [raw] = await this.sql<{ status: TaskStatus }[]>`SELECT status FROM tasks WHERE id=${id}`;
     const hadUnfinished = (t.unfinished_blockers as string[]).length > 0;
+    // gh-58: ACs are frozen once a task is in flight — refuse and audit.
+    const frozen = frozenAcRefusal(t, patch);
+    if (frozen) {
+      await this.log("task", id, "ac_change_refused", actor, { status: raw.status, claimed_by: t.claim?.agent_id ?? null, fields: frozen.fields, attempted: { ac_ids: patch.ac_ids, acceptance: patch.acceptance } });
+      return { error: frozen.error, refused_fields: frozen.fields };
+    }
     const sets: string[] = [];
     const vals: any[] = [];
     for (const k of ["title", "description", "spec_ref", "type", "severity", "estimate", "priority", "cluster"] as const) {
       if (patch[k] !== undefined) { sets.push(`${k}=$${vals.length + 2}`); vals.push(patch[k]); }
     }
     if (patch.ac_ids !== undefined) { sets.push(`ac_ids=$${vals.length + 2}`); vals.push(JSON.stringify(patch.ac_ids)); }
+    if (patch.ac_ids !== undefined || patch.acceptance !== undefined) {
+      const acceptance = validateAcceptanceSpec(
+        patch.acceptance !== undefined ? patch.acceptance : t.acceptance, patch.ac_ids ?? t.ac_ids);
+      if (acceptance.error) return { error: acceptance.error };
+      if (patch.acceptance !== undefined) { sets.push(`acceptance=$${vals.length + 2}`); vals.push(JSON.stringify(acceptance.spec ?? {})); }
+    }
     if (patch.blocked_by !== undefined) {
       const invalid = await this.validateDependencies(id, patch.blocked_by);
       if (invalid) return { error: invalid };
@@ -2047,8 +2074,83 @@ export class PgStore implements IStore {
   }
 
   async reportEvidence(a: { task_id: string; agent_id: string; kind: string; command?: string; exit_code?: number; output?: string; ac_ids?: string[] }) {
-    if (!EVIDENCE_KINDS.includes(a.kind)) return { error: `unknown evidence kind ${a.kind}` };
+    if (!isEvidenceKind(a.kind)) return { error: `unknown evidence kind ${a.kind}` };
+    if (a.kind === "acceptance") return { error: ACCEPTANCE_DIRECT_ERROR };
     return this.atomic(tx => tx.reportEvidenceAtomic(a));
+  }
+
+  /** gh-58: persist acceptance-runner results, one evidence row per AC. */
+  async recordAcceptance(taskId: string, agentId: string, results: unknown) {
+    const parsed = acceptanceResultsSchema.safeParse(results);
+    if (!parsed.success) return { error: `invalid acceptance results: ${parsed.error.issues[0]?.message}` };
+    return this.atomic(async tx => {
+      const [exists] = await tx.sql`SELECT 1 FROM tasks WHERE id=${taskId}`;
+      if (!exists) return { error: `task ${taskId} not found` };
+      const ids: string[] = [];
+      for (const row of acceptanceEvidenceRows(parsed.data)) {
+        ids.push(((await tx.reportEvidenceAtomic({ task_id: taskId, agent_id: agentId, ...row })) as { id: string }).id);
+      }
+      const passed = parsed.data.filter(r => r.pass).map(r => r.ac_id);
+      const failed = parsed.data.filter(r => !r.pass).map(r => r.ac_id);
+      await tx.log("task", taskId, "acceptance_run", agentId, { passed, failed, evidence_ids: ids });
+      return { evidence_ids: ids, passed, failed, results: parsed.data };
+    });
+  }
+
+  private async validateRelations(id: string, related: string[]): Promise<string | null> {
+    for (const rel of related) {
+      if (rel === id) return `task ${id} cannot relate to itself`;
+      const [row] = await this.sql`SELECT 1 FROM tasks WHERE id=${rel}`;
+      if (!row) return `related task ${rel} not found`;
+    }
+    return null;
+  }
+
+  private async insertRelation(taskId: string, relatedId: string, actor: string): Promise<boolean> {
+    const [exists] = await this.sql`SELECT 1 FROM task_relations
+      WHERE (task_id=${taskId} AND related_id=${relatedId}) OR (task_id=${relatedId} AND related_id=${taskId})`;
+    if (exists) return false;
+    const inserted = await this.sql`INSERT INTO task_relations (task_id, related_id, relation, created_by, created_at)
+      VALUES (${taskId},${relatedId},'relates_to',${actor},${new Date().toISOString()}) ON CONFLICT DO NOTHING RETURNING task_id`;
+    if (!inserted.length) return false;
+    await this.log("task", taskId, "related", actor, { related_id: relatedId, relation: "relates_to" });
+    return true;
+  }
+
+  private async relatedIds(id: string): Promise<string[]> {
+    const rows = await this.sql<{ id: string }[]>`
+      SELECT related_id AS id FROM task_relations WHERE task_id=${id}
+      UNION SELECT task_id AS id FROM task_relations WHERE related_id=${id} ORDER BY id`;
+    return rows.map(r => r.id);
+  }
+
+  async relateTasks(taskId: string, relatedId: string, actor: string) {
+    return this.atomic(async tx => {
+      const [exists] = await tx.sql`SELECT 1 FROM tasks WHERE id=${taskId}`;
+      if (!exists) return { error: `task ${taskId} not found` };
+      const invalid = await tx.validateRelations(taskId, [relatedId]);
+      if (invalid) return { error: invalid };
+      const created = await tx.insertRelation(taskId, relatedId, actor);
+      return { task_id: taskId, related_id: relatedId, created, related: await tx.relatedIds(taskId) };
+    });
+  }
+
+  async fileRelatedIssue(a: FileRelatedIssueArgs) {
+    const missingAc = requireAcIds(a.ac_ids);
+    if (missingAc) return { error: missingAc };
+    const { task_id: origin, agent_id, note, ...rest } = a;
+    const { args: seeded, error } = expandTemplate({ ...rest, created_by: agent_id } as CreateTaskArgs, loadPolicy());
+    if (error) return { error };
+    return this.dependencyTransaction(async tx => {
+      const [exists] = await tx.sql`SELECT 1 FROM tasks WHERE id=${origin}`;
+      if (!exists) return { error: `task ${origin} not found` };
+      const created = await tx.createTaskAtomic({ ...seeded, relates_to: [origin] }) as any;
+      if (created?.error) return created;
+      const art = relatedIssueArtifact(origin, created, agent_id, note);
+      const artifact = await tx.postArtifactAtomic({ task_id: origin, agent_id, kind: "related_issue", title: art.title, content: art.content });
+      await tx.log("task", origin, "related_issue_filed", agent_id, { related_id: created.id, artifact_id: artifact.id });
+      return { origin, task: created, artifact_id: artifact.id };
+    });
   }
 
   private async reportEvidenceAtomic(a: { task_id: string; agent_id: string; kind: string; command?: string; exit_code?: number; output?: string; ac_ids?: string[] }) {
@@ -2104,6 +2206,9 @@ export class PgStore implements IStore {
       const gate = sweeperCompletionGate(task, acs);
       if (gate) return { error: gate };
     }
+    // gh-58: ACs flagged live need a passing live-fire acceptance run.
+    const liveGate = liveAcceptanceGate(task.acceptance, rows);
+    if (liveGate) return { error: liveGate };
 
     const policy = loadPolicy();
     // gh-84: the DoR is the groom phase's exit gate (see groom.ts).
@@ -3008,6 +3113,11 @@ export class PgStore implements IStore {
     const failures = await this.sql`SELECT agent_id, right(result,-800) AS result, finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at::timestamptz > now() - interval '6 hours'`;
     const counts = await this.sql`SELECT agent_id, status, COUNT(*)::int AS n FROM jobs WHERE type='node' AND created_at::timestamptz > now() - interval '6 hours' GROUP BY agent_id, status`;
     const dependencyInfo = await this.dependenciesMany(tasks as any);
+    const related = new Map<string, string[]>();
+    for (const r of await this.sql<{ task_id: string; related_id: string }[]>`SELECT task_id, related_id FROM task_relations ORDER BY task_id, related_id`) {
+      related.set(r.task_id, [...(related.get(r.task_id) ?? []), r.related_id]);
+      related.set(r.related_id, [...(related.get(r.related_id) ?? []), r.task_id]);
+    }
     // gh-566: seat roster with return-to-rotation ETAs — "kimi@host out,
     // returns ~17:40" instead of a flat dead marker.
     const seats = await this.nodeQuery(
@@ -3018,7 +3128,7 @@ export class PgStore implements IStore {
          ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node
        ORDER BY s.provider, s.account_key, s.seat, s.node`, []);
     return {
-      tasks: (tasks as any[]).map(t => ({ ...t, ...dependencyInfo.get(t.id) })),
+      tasks: (tasks as any[]).map(t => ({ ...t, ...dependencyInfo.get(t.id), related: (related.get(t.id) ?? []).sort() })),
       job_counts,
       helpers_registered: n,
       nodes,

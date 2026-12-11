@@ -1,14 +1,46 @@
 // Underwright control-plane schema. Local-first: one SQLite file per workspace.
 // Portable edge DDL used by both backends and applied on existing databases.
 
-/** Artifact kinds. `blocked` is an escalation record, not a dependency edge. */
-export const ARTIFACT_KINDS = ["spec", "design", "handoff", "note", "review", "blocked"] as const;
+/** Artifact kinds. `blocked` is an escalation record, not a dependency edge.
+ *  `related_issue` records adjacent work split out mid-task (gh-58). */
+export const ARTIFACT_KINDS = ["spec", "design", "handoff", "note", "review", "blocked", "related_issue"] as const;
 
 export const ARTIFACT_KIND_SQL = ARTIFACT_KINDS.map((kind) => `'${kind}'`).join(",");
 
 export function isArtifactKind(kind: string): boolean {
   return (ARTIFACT_KINDS as readonly string[]).includes(kind);
 }
+
+/** Evidence kinds. `acceptance` rows are written only by the live-fire
+ *  acceptance runner (gh-58) — report_evidence refuses them from callers. */
+export const EVIDENCE_KINDS = ["test_run", "ci_check", "review", "coverage", "deploy", "contract_test", "security_scan", "smoke_test", "mutation", "acceptance"] as const;
+
+export const EVIDENCE_KIND_SQL = EVIDENCE_KINDS.map((kind) => `'${kind}'`).join(",");
+
+export function isEvidenceKind(kind: string): boolean {
+  return (EVIDENCE_KINDS as readonly string[]).includes(kind);
+}
+
+/** gh-58: task columns added after the base tasks table. `acceptance` is a
+ *  JSON object {ac_id: {live, validators}} kept as TEXT on both backends. */
+export const TASK_LIFECYCLE_COLUMNS: [string, string][] = [
+  ["acceptance", "TEXT NOT NULL DEFAULT '{}'"],
+];
+
+/** gh-58: relates_to links between tasks — adjacent work split into its own
+ *  item instead of being folded into the current one. Undirected in reads. */
+export const TASK_RELATIONS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS task_relations (
+  task_id    TEXT NOT NULL REFERENCES tasks(id),
+  related_id TEXT NOT NULL REFERENCES tasks(id),
+  relation   TEXT NOT NULL DEFAULT 'relates_to',
+  created_by TEXT NOT NULL DEFAULT 'human',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (task_id, related_id),
+  CHECK (task_id <> related_id)
+);
+CREATE INDEX IF NOT EXISTS task_relations_related ON task_relations(related_id);
+`;
 
 export const LEDGER_STATUSES = ["started", "progress", "blocked", "done", "cancelled"] as const;
 
@@ -103,6 +135,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   description   TEXT NOT NULL DEFAULT '',
   spec_ref      TEXT,                    -- path/URI to the governing spec artifact
   ac_ids        TEXT NOT NULL DEFAULT '[]',  -- acceptance criterion ids from the spec
+  acceptance    TEXT NOT NULL DEFAULT '{}',  -- gh-58: {ac_id: {live, validators}} live-fire spec
   type          TEXT NOT NULL DEFAULT 'feature',  -- drives Definition-of-Done rules
   severity      TEXT NOT NULL DEFAULT 'normal',   -- low|normal|high|critical
   estimate      TEXT NOT NULL DEFAULT '',          -- S|M|L (agent-sessions); empty = unestimated
@@ -119,6 +152,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 
 ${TASK_DEPENDENCIES_SCHEMA}
+${TASK_RELATIONS_SCHEMA}
 
 CREATE TABLE IF NOT EXISTS claims (
   task_id        TEXT PRIMARY KEY REFERENCES tasks(id),
@@ -142,7 +176,7 @@ CREATE TABLE IF NOT EXISTS evidence (
   id          TEXT PRIMARY KEY,
   task_id     TEXT NOT NULL REFERENCES tasks(id),
   agent_id    TEXT NOT NULL,
-  kind        TEXT NOT NULL CHECK (kind IN ('test_run','ci_check','review','coverage','deploy','contract_test','security_scan','smoke_test','mutation')),
+  kind        TEXT NOT NULL CHECK (kind IN (${EVIDENCE_KIND_SQL})),
   command     TEXT NOT NULL DEFAULT '',
   exit_code   INTEGER,
   output      TEXT NOT NULL DEFAULT '',
@@ -295,6 +329,57 @@ BEGIN
   END LOOP;
 END $$;
 ALTER TABLE artifacts ADD CONSTRAINT artifacts_kind_check CHECK (kind IN (${ARTIFACT_KIND_SQL}));
+`;
+
+// gh-58: widen evidence.kind on databases created before the acceptance kind.
+export const PG_EVIDENCE_MIGRATION = `
+DO $$
+DECLARE r record;
+BEGIN
+  FOR r IN
+    SELECT con.conname
+    FROM pg_constraint con
+    JOIN pg_class rel ON rel.oid = con.conrelid
+    WHERE rel.relname = 'evidence' AND con.contype = 'c'
+      AND pg_get_constraintdef(con.oid) ILIKE '%kind%'
+  LOOP
+    EXECUTE format('ALTER TABLE evidence DROP CONSTRAINT %I', r.conname);
+  END LOOP;
+END $$;
+ALTER TABLE evidence ADD CONSTRAINT evidence_kind_check CHECK (kind IN (${EVIDENCE_KIND_SQL}));
+`;
+
+/** gh-58 SQLite v15: rebuild artifacts/evidence so their kind CHECKs accept
+ *  related_issue/acceptance (SQLite cannot alter a CHECK in place). */
+export const SQLITE_LIFECYCLE_KIND_MIGRATION = `
+CREATE TABLE artifacts_v15 (
+  id          TEXT PRIMARY KEY,
+  task_id     TEXT REFERENCES tasks(id),
+  agent_id    TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN (${ARTIFACT_KIND_SQL})),
+  title       TEXT NOT NULL DEFAULT '',
+  content     TEXT NOT NULL,
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+INSERT INTO artifacts_v15 (id, task_id, agent_id, kind, title, content, created_at)
+  SELECT id, task_id, agent_id, kind, title, content, created_at FROM artifacts;
+DROP TABLE artifacts;
+ALTER TABLE artifacts_v15 RENAME TO artifacts;
+CREATE TABLE evidence_v15 (
+  id          TEXT PRIMARY KEY,
+  task_id     TEXT NOT NULL REFERENCES tasks(id),
+  agent_id    TEXT NOT NULL,
+  kind        TEXT NOT NULL CHECK (kind IN (${EVIDENCE_KIND_SQL})),
+  command     TEXT NOT NULL DEFAULT '',
+  exit_code   INTEGER,
+  output      TEXT NOT NULL DEFAULT '',
+  ac_ids      TEXT NOT NULL DEFAULT '[]',
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+INSERT INTO evidence_v15 (id, task_id, agent_id, kind, command, exit_code, output, ac_ids, created_at)
+  SELECT id, task_id, agent_id, kind, command, exit_code, output, ac_ids, created_at FROM evidence;
+DROP TABLE evidence;
+ALTER TABLE evidence_v15 RENAME TO evidence;
 `;
 
 // gh-530: Add other_strikes column to harness_health for tracking unclassifiable instant failures.
