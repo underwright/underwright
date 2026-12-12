@@ -167,6 +167,9 @@ try {
   store.claimTask(live.id, "claude@live");
   writePolicy(caps);
   report(!store.claimTask(live.id, "claude@live").error, "positive: a live holder renews after the policy tightens");
+  const renewErr = store.renewLease(stale.id, "claude@stale").error ?? "";
+  report(/cannot renew expired lease .*not allowed role "develop"/.test(renewErr), "negative: renew_lease cannot revive a barred expired lease", renewErr);
+  report(!store.renewLease(live.id, "claude@live").error, "positive: renew_lease extends a live lease after the policy tightens");
   // Malformed allow-lists fail closed; a bare string is a one-item list.
   const strCaps = getCapabilities({ capabilities: { claude: { roles: "review" } } });
   report(capabilityError("claude@x", { type: "review", review_kind: "code" }, strCaps) === null,

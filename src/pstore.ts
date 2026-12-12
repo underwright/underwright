@@ -1989,8 +1989,15 @@ export class PgStore implements IStore {
   }
 
   async renewLease(taskId: string, agentId: string, ttlSeconds = 1800) {
-    const [claim] = await this.sql<any[]>`SELECT agent_id FROM claims WHERE task_id=${taskId}`;
+    const [claim] = await this.sql<any[]>`SELECT agent_id, lease_expires FROM claims WHERE task_id=${taskId}`;
     if (!claim || claim.agent_id !== agentId) return { error: `task ${taskId} not claimed by ${agentId}` };
+    // gh-94: reviving an expired lease is a fresh claim, so it passes the
+    // capability gate the same way claim_task does. A live lease renews freely.
+    if (new Date(claim.lease_expires) <= new Date()) {
+      const task = await this.getTask(taskId);
+      const denied = task && capabilityError(agentId, task, getCapabilities(loadPolicy()));
+      if (denied) return { error: `cannot renew expired lease on task ${taskId}: ${denied}` };
+    }
     const expires = new Date(Date.now() + ttlSeconds * 1000);
     await this.sql`UPDATE claims SET lease_expires=${expires} WHERE task_id=${taskId}`;
     return { task_id: taskId, lease_expires: expires.toISOString() };

@@ -68,12 +68,13 @@ export function roleOf(type: string | null | undefined): WorkRole {
 }
 
 /** An allow-list field. Absent (undefined/null) means "any". A bare string is
- *  a one-item list. Any other non-array value is malformed and fails closed
- *  (empty list = nothing allowed): a typo must never widen an active rule. */
+ *  a one-item list. Any other non-array value, or a list holding a non-string,
+ *  is malformed and fails closed (empty list = nothing allowed): a typo must
+ *  never widen or silently reshape an active rule. */
 function list(raw: unknown): string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (typeof raw === "string") raw = [raw];
-  if (!Array.isArray(raw)) return [];
+  if (!Array.isArray(raw) || raw.some(v => typeof v !== "string")) return [];
   return raw.filter((v): v is string => typeof v === "string").map(v => v.trim().toLowerCase()).filter(Boolean);
 }
 

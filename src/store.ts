@@ -2300,8 +2300,15 @@ export class SqliteStore implements IStore {
   }
 
   renewLease(taskId: string, agentId: string, ttlSeconds = 1800) {
-    const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId) as any;
+    const claim = this.db.prepare("SELECT agent_id, lease_expires FROM claims WHERE task_id = ?").get(taskId) as any;
     if (!claim || claim.agent_id !== agentId) return { error: `task ${taskId} not claimed by ${agentId}` };
+    // gh-94: reviving an expired lease is a fresh claim, so it passes the
+    // capability gate the same way claim_task does. A live lease renews freely.
+    if (claim.lease_expires <= new Date().toISOString()) {
+      const task = this.getTask(taskId);
+      const denied = task && capabilityError(agentId, task, getCapabilities(loadPolicy()));
+      if (denied) return { error: `cannot renew expired lease on task ${taskId}: ${denied}` };
+    }
     const expires = new Date(Date.now() + ttlSeconds * 1000).toISOString();
     this.db.prepare("UPDATE claims SET lease_expires=? WHERE task_id=?").run(expires, taskId);
     return { task_id: taskId, lease_expires: expires };

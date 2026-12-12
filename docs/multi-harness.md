@@ -551,8 +551,8 @@ behave exactly as before.
 | `prefer` | order | `{ roles, types, estimates }` — matching tasks are offered first |
 
 Omitted (or `null`) lists mean "any"; `{}` is unrestricted. A bare string is
-read as a one-item list (`"roles": "review"`). Any other non-list value is
-malformed and fails closed: it allows nothing for that field, so a typo can
+read as a one-item list (`"roles": "review"`). Any other non-list value, or a
+list with a non-string entry, is malformed and fails closed: it allows nothing for that field, so a typo can
 never widen an active rule. A task's role comes from its
 type: `review` → review, `architecture` → design, `triage` → triage,
 everything else → develop.
@@ -561,7 +561,8 @@ everything else → develop.
 allowed classes with `cannot claim task <id>: agent <a> is not allowed role
 "<r>" … by policy capabilities (allowed: …)`. A holder renewing its own *live*
 claim is not re-gated, so tightening the policy never strands in-flight work.
-Once the lease has expired the holder is gated like any other claimant.
+Once the lease has expired the holder is gated like any other claimant, on
+both `claim_task` and `renew_lease`.
 System actors (dispatcher, sync) are not gated.
 
 **Dispatcher.** On complete/release the dispatcher only offers the agent

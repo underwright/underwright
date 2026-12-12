@@ -50,6 +50,8 @@ describe("capabilities policy (pure)", () => {
         expect(capabilitySqlFilter(["claude@x"], c)?.sql, `${field} sql`).toContain("1=0");
       }
     }
+    // a list with a non-string entry is malformed as a whole (grok P2 on 8a08b14)
+    expect(capabilityError("claude@x", { type: "review" }, getCapabilities(policyWith({ claude: { roles: ["review", 1] } })))).toMatch(/allowed: none/);
     // null still means "no restriction" for that field
     expect(capabilityError("claude@x", { type: "feature" }, getCapabilities(policyWith({ claude: { roles: null } })))).toBeNull();
   });
@@ -291,6 +293,23 @@ for (const backend of ["sqlite", "postgres"] as const) {
       await store.claimTask(bug.id, "kimi@laptop", -60);
       writePolicy(MATRIX);
       expect(await store.claimTask(bug.id, "kimi@laptop")).toMatchObject({ agent_id: "kimi@laptop" });
+    });
+
+    it("renew_lease re-gates an expired lease but renews a live one (grok P1 on 8a08b14)", async () => {
+      const stale = await ready("stale");
+      const live = await ready("live");
+      await store.claimTask(stale.id, "claude@minipc", -60);
+      await store.claimTask(live.id, "claude@minipc");
+      writePolicy(MATRIX);
+      expect((await store.renewLease(stale.id, "claude@minipc") as any).error).toMatch(/cannot renew expired lease .*not allowed role "develop"/);
+      expect((await store.claimTask(stale.id, "claude@minipc") as any).error).toMatch(/not allowed role "develop"/);
+      expect(await store.renewLease(live.id, "claude@minipc")).toMatchObject({ task_id: live.id });
+      // an in-class agent may still revive its expired lease
+      writePolicy();
+      const bug = await ready("bug", { type: "bug" });
+      await store.claimTask(bug.id, "kimi@laptop", -60);
+      writePolicy(MATRIX);
+      expect(await store.renewLease(bug.id, "kimi@laptop")).toMatchObject({ task_id: bug.id });
     });
 
     it("dispatches only allowed tasks, preferred first", async () => {
