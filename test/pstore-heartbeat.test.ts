@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { PgStore } from "../src/pstore.js";
 
-/** gh-611: heartbeat must run its writes+read inside ONE transaction so a
- * burst of heartbeats takes one pool acquisition each, not ~6. */
+/** gh-611: heartbeat must be ONE statement — token check, nodes update, and
+ * audit write in a single data-modifying CTE — so a burst of heartbeats
+ * costs one pool acquisition and one round trip each, not ~6. */
 describe("PgStore nodeHeartbeat pool pressure", () => {
   const mkStore = () => {
     type Call = { query: string; tx: number; params: unknown[] };
@@ -22,7 +23,8 @@ describe("PgStore nodeHeartbeat pool pressure", () => {
     };
     sql.unsafe = (query: string, params: unknown[] = []) => {
       calls.push({ query, tx: txDepth, params });
-      if (query.startsWith("UPDATE nodes SET last_seen_at") || query.startsWith("SELECT * FROM nodes WHERE id=")) return Promise.resolve([node]);
+      if (query.startsWith("WITH t AS")) return Promise.resolve([node]);
+      if (query.startsWith("SELECT * FROM nodes WHERE id=")) return Promise.resolve([node]);
       return Promise.resolve([]);
     };
     sql.begin = async (work: any) => {
@@ -36,37 +38,47 @@ describe("PgStore nodeHeartbeat pool pressure", () => {
     return { store, calls, begins: () => begins };
   };
 
-  it("runs update + audit + select in a single transaction", async () => {
+  it("runs auth + update + audit in ONE statement (no transaction)", async () => {
     const { store, calls, begins } = mkStore();
-    const r = await store.nodeHeartbeat("tok", "sess-1", { capabilities_version: 3, active_job_ids: ["j1"] });
+    const r = await store.nodeHeartbeat("uw_node_" + "a".repeat(64), "sess-1", { capabilities_version: 3, active_job_ids: ["j1"] });
     expect(r.node_id).toBe("n1");
-    expect(begins()).toBe(1);
-    const updates = calls.filter(c => c.query.startsWith("UPDATE nodes SET last_seen_at"));
-    expect(updates).toHaveLength(1);
-    // all work inside the tx (tx=1), nothing outside after authenticate
-    expect(calls.every(c => c.tx === 1)).toBe(true);
-    expect(calls.some(c => c.query.includes("INSERT INTO events"))).toBe(true);
-    expect(updates[0].query).toContain("RETURNING *");
-    expect(calls.some(c => c.query.startsWith("SELECT * FROM nodes WHERE id="))).toBe(false);
+    expect(begins()).toBe(0);
+    expect(calls).toHaveLength(1);
+    const q = calls[0].query;
+    expect(q).toContain("UPDATE nodes n SET last_seen_at");
+    expect(q).toContain("INSERT INTO events");
+    expect(q).toContain("RETURNING n.*");
+    expect(q).toContain("FROM node_tokens");
   });
 
   it("consolidates the nodes writes into one UPDATE with guarded CASE sets", async () => {
     const { store, calls } = mkStore();
-    await store.nodeHeartbeat("tok", "sess-1", {});
-    const upd = calls.find(c => c.query.startsWith("UPDATE nodes SET last_seen_at"))!;
-    expect(upd.query).toContain("session_expires_at = CASE WHEN session_epoch=");
-    expect(upd.query).toContain("active_job_ids = CASE WHEN");
-    expect(upd.query).toContain("capabilities_observed_at = CASE WHEN");
+    await store.nodeHeartbeat("uw_node_" + "a".repeat(64), "sess-1", {});
+    const q = calls[0].query;
+    expect(q).toContain("session_expires_at = CASE WHEN n.session_epoch=");
+    expect(q).toContain("active_job_ids = CASE WHEN");
+    expect(q).toContain("capabilities_observed_at = CASE WHEN");
     // no claimed set, no capabilities echo → both CASE guards false
-    expect(upd.params).toContain(false);
+    expect(calls[0].params).toContain(false);
   });
 
   it("passes claimed jobs and capabilities version into the guarded set", async () => {
     const { store, calls } = mkStore();
-    await store.nodeHeartbeat("tok", "sess-1", { active_job_ids: ["j1", "j2"], capabilities_version: 3 });
-    const upd = calls.find(c => c.query.startsWith("UPDATE nodes SET last_seen_at"))!;
-    expect(upd.params).toContain(true);
-    expect(upd.params).toContain(JSON.stringify(["j1", "j2"]));
-    expect(upd.params).toContain(3);
+    await store.nodeHeartbeat("uw_node_" + "a".repeat(64), "sess-1", { active_job_ids: ["j1", "j2"], capabilities_version: 3 });
+    expect(calls[0].params).toContain(true);
+    expect(calls[0].params).toContain(JSON.stringify(["j1", "j2"]));
+    expect(calls[0].params).toContain(3);
+  });
+
+  it("falls back to authenticateNode for the denial reason on empty update", async () => {
+    const { store, calls } = mkStore();
+    // make the CTE return nothing (e.g. session_mismatch)
+    const sqlUnsafe = calls; // hint for reader; actual stub below
+    (store as any).nodeQuery = async () => [];
+    const denial = { error: "denied", reason: "session_mismatch" };
+    store.authenticateNode = async () => denial;
+    const r = await store.nodeHeartbeat("uw_node_" + "a".repeat(64), "sess-1", {});
+    expect(r).toBe(denial);
+    void sqlUnsafe;
   });
 });
