@@ -55,15 +55,18 @@ export type GateId = typeof BUILTIN_GATE_IDS[number] | typeof PIPELINE_GATE_IDS[
 export const ALL_GATE_IDS: readonly string[] = [...BUILTIN_GATE_IDS, ...PIPELINE_GATE_IDS];
 
 /** Declared side effects. Each names the audit actions that prove it ran,
- *  so side-effect status is read from the events table, not guessed. */
-export const EFFECTS: Record<string, { audit_actions: string[]; desc: string }> = {
+ *  so side-effect status is read from the events table, not guessed. `on`
+ *  says whose events carry them: the task itself (default) or the tasks it
+ *  blocks (data.blocker_id = this task). Empty audit_actions = untracked. */
+export const EFFECTS: Record<string, { audit_actions: string[]; desc: string; on?: "self" | "dependents" }> = {
   audit: { audit_actions: [], desc: "audit event for the transition itself (always)" },
   notify_watchers: { audit_actions: [], desc: "mailbox note to task watchers" },
   lock_ownership_paths: { audit_actions: [], desc: "claim resource locks for ownership.paths" },
   release_claim: { audit_actions: [], desc: "delete the claim row" },
-  unblock_dependents: { audit_actions: ["unblocked", "blocker_completed"], desc: "re-evaluate dependents; reopen blocked ones when policy allows; post blocker-resolved note" },
+  unblock_dependents: { audit_actions: ["unblocked", "blocker_completed"], on: "dependents", desc: "re-evaluate dependents; reopen blocked ones when policy allows; post blocker-resolved note" },
   spawn_rubric_review: { audit_actions: ["review_spawned", "review_spawn_failed"], desc: "repo rubric review.auto creates a linked review task" },
-  dispatch_next: { audit_actions: ["dispatched", "dispatch_capped"], desc: "dispatcher mails the actor its next task" },
+  // `dispatched` is audited on the *next* task, not this one — untracked here.
+  dispatch_next: { audit_actions: [], desc: "dispatcher mails the actor its next task (audited as `dispatched` on that task)" },
   notify_human: { audit_actions: [], desc: "human_notify webhook (task_completed / claim_reclaimed)" },
   post_note: { audit_actions: [], desc: "post a blocker-resolved note artifact" },
 };

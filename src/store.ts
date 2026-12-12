@@ -2513,6 +2513,9 @@ export class SqliteStore implements IStore {
       groom_subjects: task.type === "groom" ? groomSubjects(task).map(id => this.getTask(id)) : [],
       implementer: task.type === "review" && task.review_of ? this.implementerOf(task.review_of) : null,
       events, actor: actor ?? task.claim?.agent_id ?? null, policy,
+      dependent_events: groomSubjects(task).flatMap(id => this.db.prepare(
+        "SELECT action, actor, created_at, data FROM events WHERE entity_type='task' AND entity_id=? AND action IN ('unblocked','blocker_completed') ORDER BY id DESC LIMIT 20",
+      ).all(id) as any[]),
     };
   }
 

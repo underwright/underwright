@@ -36,6 +36,9 @@ export interface LifecycleContext {
   implementer: string | null;
   /** Recent task events, newest first: { action, actor, created_at, data }. */
   events: { action: string; actor: string; created_at: unknown; data?: unknown }[];
+  /** Events on the tasks this one blocks (dependents), newest first — where
+   *  effects such as unblock_dependents are audited. */
+  dependent_events?: { action: string; actor: string; created_at: unknown; data?: unknown }[];
   /** Who would perform the transition (defaults to the claim holder). */
   actor: string | null;
   policy: Policy;
@@ -62,6 +65,10 @@ const ts = (v: unknown) => { const n = normalizeTimestamp(v); return n ? Date.pa
 const repoOf = (specRef: unknown) => {
   const m = String(specRef ?? "").match(/github\.com\/([^/]+\/[^/#?]+)/);
   return m ? m[1] : null;
+};
+const eventData = (d: unknown): any => {
+  if (typeof d === "string") { try { return JSON.parse(d); } catch { return null; } }
+  return d ?? null;
 };
 const parseAcs = (v: unknown): string[] => {
   if (Array.isArray(v)) return v.map(String);
@@ -222,7 +229,9 @@ export function evaluateTransition(transitionId: string, ctx: LifecycleContext):
   const unmet: UnmetGate[] = [];
   for (const g of t.gates) { const u = gateVerdict(g, "builtin", ctx); if (u) unmet.push(u); }
   for (const g of pipelineGates[t.id] ?? []) { const u = gateVerdict(g, "pipeline", ctx); if (u) unmet.push(u); }
-  const applicable = stageMatches(t, ctx.stored_status) && ctx.stored_status !== t.to;
+  // A self-loop is only applicable when declared explicitly (claim lists
+  // "claimed": re-claim / expired-lease takeover); "*" never implies one.
+  const applicable = stageMatches(t, ctx.stored_status) && (ctx.stored_status !== t.to || t.from.includes(t.to));
   return {
     id: t.id, from: t.from, to: t.to, trigger: t.trigger, actor_class: t.actor_class,
     allowed: applicable && unmet.length === 0, applicable, unmet, effects: t.effects,
@@ -288,7 +297,10 @@ export function describeLifecycle(ctx: LifecycleContext): LifecycleStatus {
       seen.add(e);
       const actions = EFFECTS[e]?.audit_actions ?? [];
       if (!actions.length) { side_effects.push({ effect: e, transition: t.id, status: "untracked" }); continue; }
-      const ev = ctx.events.find(x => actions.includes(x.action));
+      const pool = EFFECTS[e]?.on === "dependents"
+        ? (ctx.dependent_events ?? []).filter(x => eventData(x.data)?.blocker_id === ctx.task.id)
+        : ctx.events;
+      const ev = pool.find(x => actions.includes(x.action));
       side_effects.push(ev
         ? { effect: e, transition: t.id, status: /failed/.test(ev.action) ? "failed" : "ran", last_action: ev.action, at: normalizeTimestamp(ev.created_at) }
         : { effect: e, transition: t.id, status: "not_observed" });

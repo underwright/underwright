@@ -2257,6 +2257,9 @@ export class PgStore implements IStore {
     const [raw] = await this.sql<{ status: string }[]>`SELECT status FROM tasks WHERE id=${task.id}`;
     const events = await this.sql<any[]>`
       SELECT action, actor, created_at, data FROM events WHERE entity_type='task' AND entity_id=${task.id} ORDER BY id DESC LIMIT 100`;
+    const dependent_events: any[] = [];
+    for (const id of groomSubjects(task)) dependent_events.push(...await this.sql<any[]>`
+      SELECT action, actor, created_at, data FROM events WHERE entity_type='task' AND entity_id=${id} AND action IN ('unblocked','blocker_completed') ORDER BY id DESC LIMIT 20`);
     const groom_subjects = [];
     if (task.type === "groom") for (const id of groomSubjects(task)) groom_subjects.push(await this.getTask(id));
     return {
@@ -2265,7 +2268,7 @@ export class PgStore implements IStore {
       artifacts: [...await this.listArtifacts(task.id)],
       groom_subjects,
       implementer: task.type === "review" && task.review_of ? await this.implementerOf(task.review_of) : null,
-      events: [...events], actor: actor ?? task.claim?.agent_id ?? null, policy,
+      events: [...events], actor: actor ?? task.claim?.agent_id ?? null, policy, dependent_events,
     };
   }
 
