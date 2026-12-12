@@ -1,6 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { parseSearchQuery, toTsQuery, searchKinds, SEARCH_LIMIT, SNIPPET_START, SNIPPET_STOP } from "./search-query.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_SEARCH_DOCS, PG_SEARCH_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -180,8 +181,6 @@ CREATE TABLE IF NOT EXISTS events (
   data        JSONB NOT NULL DEFAULT '{}',
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS helpers_search ON helpers USING gin(to_tsvector('english', path || ' ' || symbol || ' ' || summary));
-CREATE INDEX IF NOT EXISTS artifacts_search ON artifacts USING gin(to_tsvector('english', title || ' ' || content));
 `;
 
 const EVIDENCE_KINDS = ["test_run","ci_check","review","coverage","deploy","contract_test","security_scan","smoke_test","mutation"];
@@ -1499,6 +1498,7 @@ export class PgStore implements IStore {
     // gh-558: reuse-library columns + indexes, shared with SQLite via schema.ts.
     for (const [name, ddl] of HELPER_LIBRARY_COLUMNS) await sql.unsafe(`ALTER TABLE helpers ADD COLUMN IF NOT EXISTS ${name} ${ddl}`);
     await sql.unsafe(HELPERS_INDEXES);
+    await sql.unsafe(PG_SEARCH_INDEXES);
     return new PgStore(sql);
   }
 
@@ -2967,35 +2967,41 @@ export class PgStore implements IStore {
       ORDER BY finished_at LIMIT ${n}`;
   }
 
+  /** Same contract as SqliteStore.searchContext: shared query parse
+   *  (search-query.ts), the same documents (PG_SEARCH_DOCS ≙ search_idx
+   *  title+content), `>>>…<<<` snippets, SEARCH_LIMIT rows across kinds.
+   *  `symbol` hits come from the code index, which PgStore does not have yet
+   *  (task-83309c47) — the kind is accepted and contributes no rows. */
   async searchContext(query: string, kinds?: string[]) {
-    const want = new Set(kinds?.length ? kinds : ["helper", "artifact"]);
-    const q = query.trim().split(/\s+/).map((w) => w.replace(/[^\w]/g, "")).filter(Boolean).join(" & ");
-    if (!q) return [];
-    const out: any[] = [];
-    if (want.has("helper")) {
-      const helpers = await this.sql<any[]>`
-        SELECT 'helper' AS entity_type, id AS entity_id, coalesce(nullif(symbol,''), path) AS title,
-               summary AS snippet, status FROM helpers
-        WHERE status <> 'deprecated'
-          AND to_tsvector('english', path || ' ' || symbol || ' ' || summary) @@ to_tsquery('english', ${q})
-        LIMIT 15`;
-      out.push(...helpers.map((h) => ({ ...h, module: helperModuleSpecifier(h.entity_id) })));
+    const want = searchKinds(kinds);
+    const terms = parseSearchQuery(query);
+    if (!terms.length) return [];
+    const q = toTsQuery(terms);
+    const headline = `StartSel=${SNIPPET_START}, StopSel=${SNIPPET_STOP}, MaxWords=20, MinWords=5, MaxFragments=1, FragmentDelimiter=…`;
+    const sources: [string, string, string, string][] = [
+      // [kind, table, title expr, extra filter]
+      ["helper", "helpers", "coalesce(nullif(symbol,''), path)", "status <> 'deprecated'"],
+      ["artifact", "artifacts", "coalesce(nullif(title,''), kind)", "TRUE"],
+      ["evidence", "evidence", "kind", "TRUE"],
+    ];
+    const rows: any[] = [];
+    for (const [kind, table, title, filter] of sources) {
+      if (!want.has(kind)) continue;
+      const doc = PG_SEARCH_DOCS[kind as keyof typeof PG_SEARCH_DOCS];
+      // Rank + LIMIT first, headline only the survivors (ts_headline re-parses the text).
+      rows.push(...await this.sql.unsafe(
+        `SELECT '${kind}' AS entity_type, id AS entity_id, title, rank,
+                ts_headline('english', body, to_tsquery('english', $1), $2) AS snippet${kind === "helper" ? ", status" : ""}
+         FROM (SELECT id, ${title} AS title, ${doc} AS body${kind === "helper" ? ", status" : ""},
+                      ts_rank(to_tsvector('english', ${doc}), to_tsquery('english', $1)) AS rank
+               FROM ${table}
+               WHERE ${filter} AND to_tsvector('english', ${doc}) @@ to_tsquery('english', $1)
+               ORDER BY rank DESC, id LIMIT ${SEARCH_LIMIT}) hits`,
+        [q, headline]) as any[]);
     }
-    if (want.has("artifact")) {
-      out.push(...await this.sql`
-        SELECT 'artifact' AS entity_type, id AS entity_id, title,
-               left(content, 200) AS snippet FROM artifacts
-        WHERE to_tsvector('english', title || ' ' || content) @@ to_tsquery('english', ${q})
-        LIMIT 15`);
-    }
-    if (want.has("evidence")) {
-      out.push(...await this.sql`
-        SELECT 'evidence' AS entity_type, id AS entity_id, kind AS title,
-               left(output, 200) AS snippet FROM evidence
-        WHERE to_tsvector('english', kind || ' ' || output) @@ to_tsquery('english', ${q})
-        LIMIT 15`);
-    }
-    return out;
+    rows.sort((a, b) => b.rank - a.rank);
+    return rows.slice(0, SEARCH_LIMIT).map(({ rank: _rank, ...r }) =>
+      r.entity_type === "helper" ? { ...r, module: helperModuleSpecifier(r.entity_id) } : r);
   }
 
   async submitJob(a: SubmitJobArgs) {
