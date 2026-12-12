@@ -1360,34 +1360,52 @@ export class PgStore implements IStore {
   }
 
   async nodeHeartbeat(token: string, sessionId: string, body: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string } = {}) {
-    const principal = await this.authenticateNode(token, sessionId);
-    if ("error" in principal) return principal;
     const now = new Date().toISOString();
-    // gh-611: heartbeat writes+read in ONE transaction with a single
-    // UPDATE...RETURNING — one pool acquisition and the shortest possible
-    // nodes-row lock hold, instead of ~6 sequential checkouts.
+    // gh-611: the whole heartbeat is ONE statement — token validity, session
+    // check, nodes update, and the audit row all inside one data-modifying
+    // CTE. At ~140ms RTT to the pooler, per-statement round trips dominate
+    // latency, so the happy path costs a single round trip and holds the
+    // nodes-row lock for one statement only. An empty result means some auth
+    // check failed — fall back to authenticateNode for the precise denial
+    // reason + denial audit (rare; extra round trips don't matter there).
+    if (!/^uw_node_[a-f0-9]{64}$/.test(token)) return this.authenticateNode(token, sessionId);
     const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : undefined);
     const capVersion = typeof body.capabilities_version === "number" && body.capabilities_version > 0 ? body.capabilities_version : null;
-    const row = await this.atomic(async tx => {
-      // gh-333: slide the session so a heartbeating daemon never hits a hard
-      // hourly expiry (which 401s polls/renews and aborts every running job).
-      // The claimed-job set drives gh-192 sweeper grace: persist it whenever
-      // the heartbeat carries one (new daemons send the full list; old
-      // daemons send active_job_id only). Absent keys leave the last claim.
-      // capabilities_observed_at refreshes only when the echoed version
-      // still matches the stored attestation.
-      const [row] = await tx.nodeQuery(
-        `UPDATE nodes SET last_seen_at=?,
-           session_expires_at = CASE WHEN session_epoch=? THEN ? ELSE session_expires_at END,
-           active_job_ids = CASE WHEN ? THEN ? ELSE active_job_ids END,
-           capabilities_observed_at = CASE WHEN ? AND capabilities_version=? THEN ? ELSE capabilities_observed_at END
-         WHERE id=? RETURNING *`,
-        [now, sessionId, nodeExpiry(NODE_SESSION_SECONDS), claimed !== undefined, claimed === undefined ? null : JSON.stringify(claimed.slice(0, 32)), capVersion !== null, capVersion ?? 0, now, principal.node_id],
-      );
-      await tx.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
-      return row;
-    });
-    return { node_id: principal.node_id, server_time: now, ...projectNode(row) };
+    // gh-333: slide the session so a heartbeating daemon never hits a hard
+    // hourly expiry (which 401s polls/renews and aborts every running job).
+    // The claimed-job set drives gh-192 sweeper grace: persist it whenever
+    // the heartbeat carries one (new daemons send the full list; old
+    // daemons send active_job_id only). Absent keys leave the last claim.
+    // capabilities_observed_at refreshes only when the echoed version
+    // still matches the stored attestation.
+    const [row] = await this.nodeQuery(
+      `WITH t AS (
+         SELECT id AS token_id, node_id FROM node_tokens
+         WHERE secret_hash=? AND revoked_at IS NULL AND expires_at > ?
+       ), upd AS (
+         UPDATE nodes n SET last_seen_at=?,
+           session_expires_at = CASE WHEN n.session_epoch=? THEN ? ELSE n.session_expires_at END,
+           active_job_ids = CASE WHEN ? THEN ? ELSE n.active_job_ids END,
+           capabilities_observed_at = CASE WHEN ? AND n.capabilities_version=? THEN ? ELSE n.capabilities_observed_at END
+         FROM t
+         WHERE n.id=t.node_id AND n.state IN ('approved','draining')
+           AND n.session_epoch=? AND n.session_expires_at > ?
+         RETURNING n.*
+       ), ev AS (
+         INSERT INTO events (entity_type, entity_id, action, actor, data)
+         SELECT 'node', upd.id, 'heartbeat', upd.id, ? FROM upd
+       )
+       SELECT * FROM upd`,
+      [nodeHash(token), now,
+       now, sessionId, nodeExpiry(NODE_SESSION_SECONDS), claimed !== undefined, claimed === undefined ? null : JSON.stringify(claimed.slice(0, 32)), capVersion !== null, capVersion ?? 0, now,
+       sessionId, now,
+       JSON.stringify({ phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null })],
+    );
+    if (!row) {
+      const denial = await this.authenticateNode(token, sessionId);
+      return "error" in denial ? denial : nodeError();
+    }
+    return { node_id: row.id, server_time: now, ...projectNode(row) };
   }
 
   async putNodeCapabilities(token: string, sessionId: string, version: number, inventory: unknown) {
