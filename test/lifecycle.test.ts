@@ -319,6 +319,12 @@ for (const backend of ["sqlite", "postgres"] as const) {
       }
       await store.reportEvidence({ task_id: t.id, agent_id: "bob", kind: "review", exit_code: 0, output: "lgtm" });
       await agree(t.id, "complete", "bob", () => store.completeTask(t.id, "bob", true));
+      // Never claimed, no implementation evidence, synced creator: the implementer is
+      // unknowable, so even a review fails closed rather than counting as independent.
+      const orphan = await store.createTask({ title: "lc indep orphan", type: "feature", created_by: "github-sync" } as any);
+      await store.reportEvidence({ task_id: orphan.id, agent_id: "carol", kind: "review", exit_code: 0, output: "lgtm" });
+      const o = await agree(orphan.id, "complete", "carol", () => store.completeTask(orphan.id, "carol", true));
+      expect(o.res.error).toMatch(/cannot determine the implementer/);
     });
 
     it("observability: stage, next allowed, blockers, required evidence, side-effect status", async () => {

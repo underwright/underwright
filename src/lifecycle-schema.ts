@@ -231,14 +231,14 @@ export class LifecycleConfigError extends Error {
 
 const isStrList = (v: unknown) => Array.isArray(v) && v.every(x => typeof x === "string");
 
-/** Validate `policy.lifecycle`. Returns problem strings (empty = valid).
- *  Unknown gates, unknown transitions, malformed conditions and a future
- *  schema version are all rejected — a typo must not silently drop a gate. */
 /** Transitions whose pipeline `require` gates the stores enforce in v1.
  *  Gates on any other transition would be reported but never enforced, so
  *  the validator refuses them rather than letting the view lie. */
 export const ENFORCED_PIPELINE_TRANSITIONS: readonly string[] = ["claim", "complete"];
 
+/** Validate `policy.lifecycle`. Returns problem strings (empty = valid).
+ *  Unknown gates, unknown transitions, malformed conditions and a future
+ *  schema version are all rejected — a typo must not silently drop a gate. */
 export function validateLifecyclePolicy(raw: unknown): string[] {
   if (raw === undefined || raw === null) return [];
   if (typeof raw !== "object" || Array.isArray(raw)) return ["lifecycle must be an object"];

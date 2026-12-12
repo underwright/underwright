@@ -113,7 +113,8 @@ anyone may take over an expired lease. No other transition is a self-loop.
 - Pipeline gate vocabulary: `artifact {kind, min?}`,
   `evidence_kind {kind, exit_code?}`, `independent_evidence {kind?}` (evidence
   from someone other than the implementer: the claim holder, else the author
-  of non-review evidence, else an agent creator, and never the caller, so a
+  of non-review evidence, else the last claimant, else an agent creator, and
+  never the caller; it fails closed when no implementer is identifiable, so a
   sweeper or operator closing an unclaimed task cannot launder a self-review), and
   `field_set {field: estimate|description|spec_ref|cluster|severity}`. Every
   gate accepts `desc` (the unmet message) and `when`.

@@ -37,7 +37,8 @@ export async function collectReviews(store: IStore, task: any): Promise<ReviewRe
   return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
 }
 
-const NON_AUTHORS = new Set(["github-adapter", "github-pr-sync", "github-sync", "automerge-bot", "human", "cli", "rubric"]);
+/** Actors that never author implementation work (shared with lifecycle.ts). */
+export const NON_AUTHORS: ReadonlySet<string> = new Set(["github-adapter", "github-pr-sync", "github-sync", "automerge-bot", "human", "cli", "rubric"]);
 
 /** gh-543 review gate, in order: any passing review → missing_review; an
  *  independent one → self_review; reviewer tier ≥ implementer tier →
