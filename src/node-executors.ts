@@ -189,7 +189,12 @@ const exclude = (cwd: string, ...lines: string[]) => {
 
 /** info/exclude does not protect a path that is already tracked. Mark generated
  *  overrides skip-worktree in this worktree's index so `git add -A` cannot turn
- *  a job-scoped MCP config into repository content. */
+ *  a job-scoped MCP config into repository content. NOTE (gh-540): measured
+ *  via scripts/validate/gh-540.mjs — `git reset --hard` in the launch dir still
+ *  restores a tracked .mcp.json to HEAD content; skip-worktree alone does not
+ *  protect the generated config. The durable fix is writing worker MCP config
+ *  to an untracked path (e.g. the CLINE_MCP_SETTINGS_PATH-style env var
+ *  pointing outside tracked files). */
 const skipTracked = (cwd: string, ...paths: string[]) => {
   for (const path of paths) {
     try {
