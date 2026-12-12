@@ -192,11 +192,14 @@ key (gh-61). Empty polls return `match` metadata explaining starvation
 `harness_order` but skips any `harness@node` the `capabilities` matrix bars
 from the task's work class (gh-94), so a node never launches an agent that
 `claim_task` would refuse; `no_capability` means every ready harness was
-barred. The same gate fills the candidate pool and window. Barred rows are
-dropped before the 200-row pool and 25-row window cutoffs, so barred work
-ranked first cannot hide eligible tasks below it. The pool SQL keeps its
-`LIMIT 200` and doubles it only while barred rows leave the pool short, so a
-poll never scans the whole backlog.
+barred. The same gate fills the candidate pool and window. The pool SQL
+carries the gate in its WHERE clause (`capabilitySqlFilter`), so its single
+`LIMIT 200` applies to eligible rows only. Barred work ranked first cannot
+hide eligible tasks below it, and a poll never scans the whole backlog. A
+bounded count still reports barred rows as `no_capability`. The 25-row
+matcher window is a budget of rows walked: rows skipped on an active
+deferral (gh-490/gh-566) do not use it, so parked specialist work cannot
+starve launchable work ranked below it.
 
 Placement is policy-driven, not hard-coded: `dispatch` in
 `underwright.policy.json` carries `workspaces` (repo slug → workspace_id,

@@ -189,3 +189,58 @@ export function capabilityRouting(task: WorkClass, caps: Capabilities): {
     cost: (agentId) => costTierOf(agentId, caps),
   };
 }
+
+/** A portable SQL predicate over a `tasks` row plus its `?` params. */
+export interface CapabilitySql { sql: string; params: string[] }
+
+const inList = (expr: string, values: readonly string[], params: string[]): string => {
+  if (!values.length) return "1=0";
+  params.push(...values);
+  return `${expr} IN (${values.map(() => "?").join(",")})`;
+};
+
+/** gh-94: compile "at least one of `agents` may take this row" (capabilityError
+ *  for each agent, ORed together) into a WHERE fragment. The candidate-pool
+ *  query can then gate before its LIMIT, with no backlog scan and no paging.
+ *  Claimed rows always pass, because the matcher exempts the claim holder. It
+ *  uses only LOWER/UPPER/TRIM/COALESCE/NULLIF/IN, so it runs unchanged on
+ *  SQLite and Postgres. Returns null when no filter applies: no active matrix,
+ *  no agents, or some agent is unrestricted. */
+export function capabilitySqlFilter(agents: Iterable<string>, caps: Capabilities): CapabilitySql | null {
+  const ids = [...agents];
+  if (!caps.active || !ids.length) return null;
+  const type = "COALESCE(NULLIF(LOWER(TRIM(COALESCE(type,''))),''),'feature')";
+  const kind = "LOWER(TRIM(COALESCE(review_kind,'')))";
+  const est = "UPPER(TRIM(COALESCE(estimate,'')))";
+  const known = Object.keys(ROLE_OF_TYPE);
+  const typesOfRole = (roles: readonly string[]) => known.filter(t => roles.includes(ROLE_OF_TYPE[t]));
+  const params: string[] = [];
+  const perAgent: string[] = [];
+  for (const id of ids) {
+    const rule = isSystemActor(id) ? null : capabilityFor(id, caps);
+    if (!rule) return null; // unrestricted agent: every row qualifies
+    const and: string[] = [];
+    if (rule.roles) {
+      const p: string[] = [];
+      const either = [inList(type, typesOfRole(rule.roles), p)];
+      // Unknown types count as "develop" (roleOf).
+      if (rule.roles.includes("develop")) {
+        either.push(known.length ? `${type} NOT IN (${known.map(() => "?").join(",")})` : "1=1");
+        p.push(...known);
+      }
+      and.push(`(${either.join(" OR ")})`);
+      params.push(...p);
+    }
+    if (rule.types) and.push(inList(type, rule.types, params));
+    if (rule.review_kind) {
+      const reviewTypes = typesOfRole(["review"]);
+      const notReview = `NOT (${inList(type, reviewTypes, params)})`;
+      and.push(`(${notReview} OR ${inList(kind, rule.review_kind, params)})`);
+    }
+    if (rule.estimates) {
+      and.push(`(${est} = '' OR ${inList(est, rule.estimates.map(e => e.toUpperCase()), params)})`);
+    }
+    perAgent.push(and.length ? `(${and.join(" AND ")})` : "1=1");
+  }
+  return { sql: `(status='claimed' OR ${perAgent.join(" OR ")})`, params };
+}

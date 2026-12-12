@@ -11,10 +11,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../dist/store.js";
-import { getCapabilities, capabilityFor, capabilityError } from "../dist/capabilities.js";
+import { getCapabilities, capabilityFor, capabilityError, capabilitySqlFilter } from "../dist/capabilities.js";
+import Database from "better-sqlite3";
 import { loadPolicy } from "../dist/policy.js";
 import { nextTaskMessage } from "../dist/dispatcher.js";
-import { matchTaskToNode, capabilityWindow, capablePoolPage, nextPoolLimit, windowAgents, DISPATCH_CANDIDATE_POOL } from "../dist/node-dispatch.js";
+import { matchTaskToNode, capabilityWindow, windowAgents, DISPATCH_CANDIDATE_POOL } from "../dist/node-dispatch.js";
 
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 let failed = 0;
@@ -128,21 +129,24 @@ try {
   const win3 = capabilityWindow(ranked, agentsForeign, docsOnlyClaude);
   report(!agentsForeign.includes("claude@node") && win3.some(t => t.id === "t-feature"),
     "positive: a returning seat the node cannot launch does not starve the node's own work", `agents ${agentsForeign.join(",")}; docs in window: ${win3.filter(t => t.type === "docs").length}`);
-  // The SQL candidate pool is filled through the same gate, page by page:
-  // more barred rows than DISPATCH_CANDIDATE_POOL must not push eligible work past the cutoff.
-  const bigPage = [...Array.from({ length: DISPATCH_CANDIDATE_POOL + 5 }, (_, i) => ({ ...fleetTask("docs"), id: `docs-${i}` })), fleetTask("feature")];
-  let barredCount = 0;
-  const admitted = capablePoolPage(bigPage, ["claude@node", "codex@node"], featOnly, () => barredCount++);
-  report(admitted.length === 1 && admitted[0].id === "t-feature",
-    `positive: eligible work below ${DISPATCH_CANDIDATE_POOL}+ barred rows is admitted to the pool`, `admitted ${admitted.map(t => t.id).join(",")}`);
-  report(barredCount === DISPATCH_CANDIDATE_POOL + 5 && !admitted.some(t => t.type === "docs"),
-    "negative: barred rows are kept out of the pool and counted as no_capability", `barred ${barredCount}`);
-  // The pool fetch stays bounded: an eligible first page stops at LIMIT 200,
-  // and only a short, full page widens it.
+  // The SQL candidate pool is gated in its WHERE clause (capabilitySqlFilter),
+  // so one LIMIT-200 query admits eligible work below 200+ barred rows and
+  // never reads the whole backlog.
   const P = DISPATCH_CANDIDATE_POOL;
-  report(nextPoolLimit(P, P, P) === null, "positive: an eligible first page keeps the pool query at LIMIT 200 (no backlog scan)");
-  report(nextPoolLimit(P, P, 1) === 2 * P && nextPoolLimit(P, 37, 1) === null,
-    "negative: barred rows widen the fetch only while the table has more rows");
+  const mem = new Database(":memory:");
+  try {
+    mem.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY, type TEXT, review_kind TEXT, estimate TEXT, status TEXT, priority INTEGER)");
+    const ins = mem.prepare("INSERT INTO tasks VALUES (?,?,?,?,?,?)");
+    for (let i = 0; i < P + 250; i++) ins.run(`docs-${i}`, "docs", null, "M", "open", 0);
+    ins.run("t-feature", "feature", null, "M", "open", 4);
+    const gate = capabilitySqlFilter(["claude@node", "codex@node"], featOnly);
+    const admitted = mem.prepare(`SELECT id FROM tasks WHERE status='open' AND ${gate.sql} ORDER BY priority LIMIT ${P}`).all(...gate.params);
+    report(admitted.length === 1 && admitted[0].id === "t-feature",
+      `positive: eligible work below ${P + 250} barred rows is admitted by one LIMIT ${P} pool query`, `admitted ${admitted.map(r => r.id).join(",")}`);
+    const barred = mem.prepare(`SELECT COUNT(*) AS c FROM (SELECT 1 FROM tasks WHERE status='open' AND NOT ${gate.sql} LIMIT ${P}) b`).get(...gate.params);
+    report(barred.c === P && !admitted.some(r => r.id.startsWith("docs-")),
+      "negative: barred rows stay out of the pool; the no_capability count is bounded by the pool size", `barred counted ${barred.c}`);
+  } finally { mem.close(); }
   // A review_kind allow-list also refuses a standalone review with no kind.
   const kindCaps = getCapabilities({ capabilities: { claude: { roles: ["review"], review_kind: ["code"] } } });
   report(capabilityError("claude@x", { type: "review", review_kind: "code" }, kindCaps) === null,

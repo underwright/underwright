@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SqliteStore } from "../src/store.js";
-import { windowAgents, nextPoolLimit, DISPATCH_CANDIDATE_POOL } from "../src/node-dispatch.js";
+import { windowAgents, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW } from "../src/node-dispatch.js";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -943,19 +943,31 @@ it("gh-94: barred tasks beyond the SQL candidate pool (200) do not hide eligible
   expect(leased.task_id).toBe(ok.id);
 });
 
-it("gh-94: nextPoolLimit doubles only while barred rows leave the pool short and the fetch came back full", () => {
-  const P = DISPATCH_CANDIDATE_POOL;
-  expect(nextPoolLimit(P, P, P)).toBeNull();            // first page fully eligible: stop at the original LIMIT
-  expect(nextPoolLimit(P, 37, 2)).toBeNull();           // table exhausted
-  expect(nextPoolLimit(P, P, 5)).toBe(2 * P);           // barred rows: widen
-  expect(nextPoolLimit(4 * P, 4 * P, P)).toBeNull();    // pool filled on a wider page
-});
-
-it("gh-94: with an active matrix, an eligible first page keeps the pool query bounded at LIMIT 200 (no backlog scan)", async () => {
+it("gh-94: rows parked on an active deferral do not use the matcher window, so launchable work below them still dispatches", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
   await attest(store, node);
-  for (let i = 0; i < 250; i++) await store.createTask(task({ type: "feature", title: `ok ${i}`, priority: 2 }));
+  const later = new Date(Date.now() + 60 * 60_000).toISOString();
+  for (let i = 0; i < DISPATCH_CANDIDATE_WINDOW + 5; i++) {
+    const t = await store.createTask(task({ type: "docs", title: `parked ${i}`, priority: 0 }));
+    // seed fixture state: each docs task is already parked until a seat reset
+    store.nodeQuery("INSERT INTO dispatch_deferrals (task_id,harness,defer_until,reason,created_at) VALUES (?,?,?,?,?)",
+      [t.id, "claude", later, "reset:claude", new Date().toISOString()]);
+  }
+  const ok = await store.createTask(task({ type: "feature", title: "launchable", priority: 4 }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+});
+
+it("gh-94: with an active matrix the pool query is gated in SQL and stays bounded at LIMIT 200 (no backlog scan)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  // A large barred backlog ranked first: before, the gated fetch read every row (or doubled its LIMIT up to the backlog).
+  for (let i = 0; i < 450; i++) await store.createTask(task({ type: "docs", title: `barred ${i}`, priority: 0 }));
+  const ok = await store.createTask(task({ type: "feature", title: "eligible", priority: 4 }));
   setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
   const spy = vi.spyOn(store as any, "nodeQuery");
   const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
@@ -964,7 +976,7 @@ it("gh-94: with an active matrix, an eligible first page keeps the pool query bo
     .filter(q => q.includes("SELECT id,title,type,estimate") && q.includes("ORDER BY priority ASC, updated_at ASC"))
     .map(q => q.match(/LIMIT (\d+)\s*$/)?.[1] ?? "none");
   spy.mockRestore();
-  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
   expect(poolLimits).toEqual([String(DISPATCH_CANDIDATE_POOL)]);
 });
 

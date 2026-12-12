@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, capabilityWindow, capablePoolPage, nextPoolLimit, windowAgents, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, capabilityWindow, windowAgents, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -17,7 +17,7 @@ import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./work
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
-import { capabilityAllows, capabilityError, capabilityRouting, getCapabilities, orderByPreference } from "./capabilities.js";
+import { capabilityAllows, capabilityError, capabilityRouting, getCapabilities, orderByPreference, capabilitySqlFilter } from "./capabilities.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
@@ -1182,30 +1182,42 @@ export class SqliteStore implements IStore {
     const gateAgents = windowAgents(capabilitiesJson, dispatch, node.name ?? nodeId, Date.parse(now), avoid, seatEtas.keys(),
       node.capabilities_json ?? "{}");
     const gated = capsGate.active && gateAgents.length > 0;
-    // Bounded fetch: LIMIT starts at the pool size and doubles only while
-    // barred rows leave the pool short (nextPoolLimit), so it never reads
-    // the whole backlog.
-    const poolSql = (limit: number) =>
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
-       WHERE estimate<>'' AND ac_ids<>'[]' AND (
+    // The capability gate is compiled into the WHERE clause, so the LIMIT
+    // applies to eligible rows only: barred work ranked first cannot hide
+    // eligible work below the cutoff, and a poll never reads past 200 rows.
+    // The ORDER BY, and so the gh-255 FIFO tie order, is unchanged.
+    const gate = gated ? capabilitySqlFilter(gateAgents, capsGate) : null;
+    const poolWhere = `estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
-           : ""})
-       ORDER BY priority ASC, updated_at ASC LIMIT ${limit}`;
-    let poolLimit = DISPATCH_CANDIDATE_POOL;
-    let poolRows: DispatchTask[];
-    for (;;) {
-      poolRows = (s.nodeQuery(poolSql(poolLimit), [...myAgents])) as DispatchTask[];
-      if (!gated) break;
-      const next = nextPoolLimit(poolLimit, poolRows.length, capablePoolPage(poolRows, gateAgents, capsGate).length);
-      if (next === null) break;
-      poolLimit = next;
+           : ""})`;
+    const pool = (s.nodeQuery(
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
+       WHERE ${poolWhere}${gate ? ` AND ${gate.sql}` : ""}
+       ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
+      [...myAgents, ...(gate?.params ?? [])],
+    )) as DispatchTask[];
+    if (gate) {
+      // Keep the operator signal: barred rows the SQL gate dropped still
+      // count as no_capability. The count is bounded like the pool.
+      const barred = (s.nodeQuery(
+        `SELECT COUNT(*) AS c FROM (SELECT 1 FROM tasks WHERE ${poolWhere} AND NOT ${gate.sql} LIMIT ${DISPATCH_CANDIDATE_POOL}) b`,
+        [...myAgents, ...gate.params],
+      )) as Array<{ c: number | string }>;
+      const n = Number(barred[0]?.c ?? 0);
+      if (n) meta.skipped.no_capability = (meta.skipped.no_capability ?? 0) + n;
     }
-    const pool = capablePoolPage(poolRows, gateAgents, capsGate, () => skip("no_capability")).slice(0, DISPATCH_CANDIDATE_POOL);
     const ranked = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now));
-    const candidates = capabilityWindow(ranked, gateAgents, capsGate, () => skip("no_capability"));
-    meta.eligible = candidates.length;
+    // gh-94: the window is a budget of DISPATCH_CANDIDATE_WINDOW rows walked,
+    // and rows skipped on an active deferral do not use it. Otherwise parked
+    // specialist work ranked first (gh-490/gh-566) holds the whole window on
+    // every poll and starves launchable work below it.
+    const candidates = capabilityWindow(ranked, gateAgents, capsGate, () => skip("no_capability"), ranked.length);
+    meta.eligible = Math.min(candidates.length, DISPATCH_CANDIDATE_WINDOW);
+    let windowUsed = 0;
     for (const task of candidates) {
+      if (windowUsed >= DISPATCH_CANDIDATE_WINDOW) break;
+      windowUsed++;
       meta.considered++;
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
       if (claim && !myAgents.has(claim.agent_id)) { skip("claimed"); continue; }
@@ -1239,9 +1251,9 @@ export class SqliteStore implements IStore {
               s.nodeQuery("UPDATE dispatch_deferrals SET defer_until=?, reason=? WHERE task_id=?", [eta, `seat_return:${parked.harness} returns ${eta}`, task.id]);
               s.log("task", task.id, "deferral_revised", "dispatch", { harness: parked.harness, from: parked.defer_until, to: eta });
             }
-            skip("deferred_seat_return"); continue;
+            windowUsed--; skip("deferred_seat_return"); continue;
           }
-        } else if (Date.parse(parked.defer_until) > Date.parse(now)) { skip("deferred_reset"); continue; }
+        } else if (Date.parse(parked.defer_until) > Date.parse(now)) { windowUsed--; skip("deferred_reset"); continue; }
         else {
           s.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
           s.log("task", task.id, "deferral_expired", "dispatch", { defer_until: parked.defer_until });

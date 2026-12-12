@@ -92,38 +92,6 @@ export function capabilityWindow<T extends DispatchTask>(
   return out;
 }
 
-/** gh-94: admit candidate-pool rows the capability gate allows, before the
- *  pool cutoff — 200 barred docs tasks ranked first must not starve a
- *  feature-only node. The stores fetch the open set uncut when the gate is
- *  active and slice to DISPATCH_CANDIDATE_POOL after this filter. Claimed rows
- *  pass (the matcher exempts the holder). With no active matrix or no known
- *  agents every row is admitted. */
-export function capablePoolPage<T extends DispatchTask>(
-  rows: readonly T[],
-  agents: readonly string[],
-  caps: Capabilities,
-  onBarred: (task: T) => void = () => {},
-): T[] {
-  if (!caps.active || !agents.length) return [...rows];
-  const out: T[] = [];
-  for (const task of rows) {
-    if (task.status === "claimed" || agents.some(a => !capabilityError(a, task, caps))) out.push(task);
-    else onBarred(task);
-  }
-  return out;
-}
-
-/** gh-94: next LIMIT for the gated candidate-pool query, or null to stop.
- *  The store first runs the ungated query (LIMIT = pool size). It doubles
- *  the limit only while barred rows keep the admitted set short of a full
- *  pool and the last fetch came back full. Each round re-runs the same
- *  ORDER BY, so the FIFO tie order is unchanged (gh-255). The total rows
- *  read stay within about twice what is needed, never the whole backlog. */
-export function nextPoolLimit(limit: number, fetched: number, admitted: number): number | null {
-  if (admitted >= DISPATCH_CANDIDATE_POOL || fetched < limit) return null;
-  return limit * 2;
-}
-
 /** gh-175: rank eligible tasks by dependency fan-out, priority, age and
  *  review boost (weights from policy `dispatch.scoring`). Stable: equal
  *  scores keep priority ASC, updated_at ASC (FIFO) order. Blocked-task

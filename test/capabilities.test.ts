@@ -6,9 +6,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store.js";
 import { PgStore } from "../src/pstore.js";
+import Database from "better-sqlite3";
 import type { IStore } from "../src/istore.js";
 import {
-  capabilityError, capabilityFor, capabilityRouting, costTierOf, getCapabilities, orderByPreference, roleOf,
+  capabilityError, capabilityFor, capabilityRouting, capabilitySqlFilter, costTierOf, getCapabilities, orderByPreference, roleOf,
 } from "../src/capabilities.js";
 import { chooseReassignAgent, chooseReviewer, nextTaskMessage } from "../src/dispatcher.js";
 import type { Policy } from "../src/policy.js";
@@ -70,6 +71,42 @@ describe("capabilities policy (pure)", () => {
     expect(capabilityError("special@box", { type: "review", review_kind: null }, caps)).toBeNull();
     expect(capabilityError("codex@a", { type: "feature", estimate: null }, caps)).toBeNull();
     expect(capabilityError("grok@a", { type: "feature" }, caps)).toMatch(/not allowed role "develop"/);
+  });
+
+  it("capabilitySqlFilter selects exactly the rows the JS gate admits (pool gate before LIMIT)", () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, type TEXT, review_kind TEXT, estimate TEXT, status TEXT)");
+    const ins = db.prepare("INSERT INTO tasks (type, review_kind, estimate, status) VALUES (?,?,?,?)");
+    const rows: Array<{ id: number; type: string | null; review_kind: string | null; estimate: string | null; status: string }> = [];
+    for (const type of [null, "", "feature", " Bug ", "docs", "review", "REVIEW", "design", "architecture", "triage", "groom", "verify", "weird"])
+      for (const review_kind of [null, "", "code", " Design "])
+        for (const estimate of [null, "", "S", "m", "XL"])
+          for (const status of ["open", "claimed"]) {
+            const id = Number(ins.run(type, review_kind, estimate, status).lastInsertRowid);
+            rows.push({ id, type, review_kind, estimate, status });
+          }
+    const agentSets = [
+      ["claude@n"], ["kimi@n"], ["codex@n"], ["devin@n"], ["grok@n"], ["claude@n", "kimi@n"],
+      ["codex@n", "devin@n", "grok@n"], ["special@box"], ["claude@n", "special@box"],
+    ];
+    const matrices = [MATRIX, { claude: { roles: [] } }, { claude: { types: [], review_kind: [] } },
+      { claude: { roles: ["develop", "review"], review_kind: ["design"], estimates: ["s", "XL"] } }];
+    for (const m of matrices) {
+      const c = getCapabilities(policyWith(m));
+      for (const agents of agentSets) {
+        const expected = rows
+          .filter(r => r.status === "claimed" || agents.some(a => !capabilityError(a, r, c)))
+          .map(r => r.id);
+        const f = capabilitySqlFilter(agents, c);
+        const got = f
+          ? (db.prepare(`SELECT id FROM tasks WHERE ${f.sql} ORDER BY id`).all(...f.params) as Array<{ id: number }>).map(r => r.id)
+          : rows.map(r => r.id);
+        expect(got, `${JSON.stringify(m)} / ${agents.join(",")}`).toEqual(expected);
+      }
+    }
+    expect(capabilitySqlFilter(["claude@n"], getCapabilities(policyWith(undefined)))).toBeNull();
+    expect(capabilitySqlFilter([], caps)).toBeNull();
+    db.close();
   });
 
   it("orders preferred tasks first and keeps priority order otherwise", () => {
