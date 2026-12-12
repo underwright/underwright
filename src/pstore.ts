@@ -1363,27 +1363,31 @@ export class PgStore implements IStore {
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
-    await this.nodeQuery("UPDATE nodes SET last_seen_at=? WHERE id=?", [now, principal.node_id]);
-    // gh-333: slide the session so a heartbeating daemon never hits a hard
-    // hourly expiry (which 401s polls/renews and aborts every running job).
-    await this.nodeQuery("UPDATE nodes SET session_expires_at=? WHERE id=? AND session_epoch=?", [nodeExpiry(NODE_SESSION_SECONDS), principal.node_id, sessionId]);
-    // The claimed-job set drives gh-192 sweeper grace: persist it whenever the
-    // heartbeat carries one (new daemons send the full list; old daemons send
-    // active_job_id only). Absent keys leave the last claim in place.
-    if (body.active_job_ids !== undefined || body.active_job_id !== undefined) {
-      const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : []);
-      await this.nodeQuery("UPDATE nodes SET active_job_ids=? WHERE id=?", [JSON.stringify(claimed.slice(0, 32)), principal.node_id]);
-    }
-    // Liveness doubles as attestation freshness: when the heartbeat echoes
-    // the stored capabilities_version the node asserts that inventory is
-    // still current — refresh observed_at so quiet nodes don't go stale.
-    if (typeof body.capabilities_version === "number" && body.capabilities_version > 0)
-      await this.nodeQuery(
-        "UPDATE nodes SET capabilities_observed_at=? WHERE id=? AND capabilities_version=?",
-        [now, principal.node_id, body.capabilities_version],
+    // gh-611: all heartbeat writes+read in ONE transaction = one pool
+    // acquisition instead of ~6 sequential ones — this was the burst
+    // latency amplifier (5-conn pool × ~5 checkouts per heartbeat).
+    const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : undefined);
+    const capVersion = typeof body.capabilities_version === "number" && body.capabilities_version > 0 ? body.capabilities_version : null;
+    const row = await this.atomic(async tx => {
+      // gh-333: slide the session so a heartbeating daemon never hits a hard
+      // hourly expiry (which 401s polls/renews and aborts every running job).
+      // The claimed-job set drives gh-192 sweeper grace: persist it whenever
+      // the heartbeat carries one (new daemons send the full list; old
+      // daemons send active_job_id only). Absent keys leave the last claim.
+      // capabilities_observed_at refreshes only when the echoed version
+      // still matches the stored attestation.
+      await tx.nodeQuery(
+        `UPDATE nodes SET last_seen_at=?,
+           session_expires_at = CASE WHEN session_epoch=? THEN ? ELSE session_expires_at END,
+           active_job_ids = CASE WHEN ? THEN ? ELSE active_job_ids END,
+           capabilities_observed_at = CASE WHEN ? AND capabilities_version=? THEN ? ELSE capabilities_observed_at END
+         WHERE id=?`,
+        [now, sessionId, nodeExpiry(NODE_SESSION_SECONDS), claimed !== undefined, claimed === undefined ? null : JSON.stringify(claimed.slice(0, 32)), capVersion !== null, capVersion ?? 0, now, principal.node_id],
       );
-    await this.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
-    const [row] = await this.nodeQuery("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
+      await tx.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
+      const [row] = await tx.nodeQuery("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
+      return row;
+    });
     return { node_id: principal.node_id, server_time: now, ...projectNode(row) };
   }
 
@@ -1424,7 +1428,10 @@ export class PgStore implements IStore {
     // Notices (IF NOT EXISTS DDL fires one per object per connection) must not
     // reach stdout: CLI commands print JSON there and consumers parse it.
     const sql = pgClient(url, {
-      max: 5,
+      // gh-611: 5 conns was the burst bottleneck — 32-way node gate + MCP calls
+      // queued seconds per acquisition. 16 covers the gate with headroom; the
+      // pooler host terminates client conns cheaply. Override via UW_PG_POOL_MAX.
+      max: Math.max(1, Math.min(64, Number(process.env.UW_PG_POOL_MAX) || 16)),
       onnotice: (n) => console.error("pg notice:", n.message ?? n),
     });
     await sql.unsafe(DDL);
