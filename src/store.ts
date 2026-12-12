@@ -26,6 +26,7 @@ import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { OpsReadout } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -3140,6 +3141,15 @@ export class SqliteStore implements IStore {
   lastScheduleFiring(name: string) {
     return (this.db.prepare("SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=? ORDER BY fired_at DESC LIMIT 1")
       .get(name) as any) ?? null;
+  }
+
+  /** gh-601: read-only status rows; window filtering happens in status.ts so
+   *  mixed timestamp formats compare correctly. */
+  opsReadout(): OpsReadout {
+    const active = this.db.prepare("SELECT id, task_id, agent_id, type, status, target_node_id, outcome_reason, created_at, started_at, finished_at FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC LIMIT 500").all() as OpsReadout["jobs"];
+    const finished = this.db.prepare("SELECT id, task_id, agent_id, type, status, target_node_id, outcome_reason, created_at, started_at, finished_at FROM jobs WHERE status IN ('done','failed') AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1000").all() as OpsReadout["jobs"];
+    const seats = this.db.prepare("SELECT provider, account_key, seat, node, state, observed_at FROM seat_states ORDER BY provider, seat, node").all() as OpsReadout["seats"];
+    return { jobs: [...active, ...finished], seats };
   }
 
   fleetActivity(sinceIso: string): FleetActivity {

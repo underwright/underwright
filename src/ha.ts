@@ -565,3 +565,34 @@ export class HaController {
     `;
   }
 }
+
+/** gh-601: read-only fence picture for one member, straight from the
+ *  election tables — what `underwright status` reports when run beside the
+ *  store (no serve process to ask). A member admits writes only while it
+ *  holds an unexpired lease at its own epoch; otherwise uw_fenced_write
+ *  rejects them. */
+export async function readHaFence(url: string, domainId: string, instanceId: string, now = Date.now()) {
+  const sql = pgClient(url, { max: 1, onnotice: () => {} });
+  try {
+    const [lead] = await sql`
+      SELECT l.holder_id, l.generation, l.lease_expires_at, m.advertise_url AS holder_url
+      FROM uw_cp_leader l
+      LEFT JOIN uw_cp_members m ON m.domain_id = l.domain_id AND m.instance_id = l.holder_id
+      WHERE l.domain_id = ${checkName(domainId, "domain id")}`;
+    const [me] = await sql`SELECT epoch FROM uw_cp_members WHERE domain_id = ${domainId} AND instance_id = ${checkName(instanceId, "instance id")}`;
+    const generation = Number(lead?.generation ?? 0);
+    const epoch = me ? epochOf(String(me.epoch)) : null;
+    const leaseAt = lead?.lease_expires_at ? new Date(lead.lease_expires_at).getTime() : NaN;
+    const leaseAlive = Number.isFinite(leaseAt) && leaseAt > now;
+    const holder = (lead?.holder_id as string | null) ?? null;
+    const fenced = holder !== instanceId || !leaseAlive || isFenced(epoch, generation);
+    return {
+      ready: !fenced, holder_id: holder, generation, epoch,
+      lease_expires_at: Number.isFinite(leaseAt) ? new Date(leaseAt).toISOString() : null,
+      leader_url: (lead?.holder_url as string | null) ?? null,
+      reason: !fenced ? null : holder !== instanceId ? `holder is ${holder ?? "nobody"}` : !leaseAlive ? "lease expired" : `epoch ${epoch} != generation ${generation}`,
+    };
+  } finally {
+    await sql.end();
+  }
+}

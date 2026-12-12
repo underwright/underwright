@@ -17,8 +17,10 @@ import {
 import { runNode } from "./node-run.js";
 import { hostname } from "node:os";
 import { executeLeasedJob } from "./runner.js";
-import { openStore, serve, serveHttp, serveHa } from "./server.js";
-import { migrateHa } from "./ha.js";
+import { openStore, serve, serveHttp, serveHa, statusReport } from "./server.js";
+import { migrateHa, readHaFence } from "./ha.js";
+import { fetchRemoteStatus } from "./status-client.js";
+import { formatStatus, type HaInput, type StatusReport, type StatusThresholds } from "./status.js";
 import { startProxy } from "./proxy.js";
 import { formatInitResult, initWorkspace } from "./init.js";
 import {
@@ -398,6 +400,41 @@ switch (cmd) {
     break;
   }
 
+  case "status": {
+    // underwright status [--remote URL] [--json] [--silent-minutes N] [--window-hours N] [--seat-stale-minutes N]
+    // Read-only. Exit 1 when any section reports a fault, 2 when status itself could not be read.
+    const thresholds: Partial<StatusThresholds> = {};
+    for (const [f, k] of [["silent-minutes", "silent_minutes"], ["window-hours", "window_hours"], ["seat-stale-minutes", "seat_stale_minutes"]] as const) {
+      const v = flag(f);
+      if (v === undefined) continue;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n <= 0) { console.error(`--${f} must be a positive number`); process.exit(2); }
+      thresholds[k] = n;
+    }
+    const remote = flag("remote");
+    let report: StatusReport;
+    try {
+      if (remote) report = await fetchRemoteStatus(remote, thresholds, flag("token") ?? process.env.UNDERWRIGHT_TOKEN);
+      else {
+        const haDomain = flag("ha-domain") ?? process.env.UNDERWRIGHT_HA_DOMAIN;
+        const haInstance = flag("ha-instance") ?? process.env.UNDERWRIGHT_HA_INSTANCE;
+        const dbUrl = process.env.DATABASE_URL;
+        const ha = haDomain && haInstance && dbUrl
+          ? async (): Promise<HaInput> => ({ mode: "ha", source: "db", domain_id: haDomain, instance_id: haInstance, ...await readHaFence(dbUrl, haDomain, haInstance) })
+          : undefined;
+        const store = await openStore(dbPath);
+        try { report = await statusReport(store, thresholds, undefined, ha); }
+        finally { await store.close(); }
+      }
+    } catch (error) {
+      console.error(`status unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      process.exit(2);
+    }
+    console.log(args.includes("--json") ? JSON.stringify(report, null, 2) : formatStatus(report));
+    if (!report.ok) process.exitCode = 1;
+    break;
+  }
+
   case "digest": {
     // underwright digest [--since TIMESTAMP] [--to AGENT] [--from AGENT] [--text]
     // underwright digest --intake [--repo OWNER/NAME] [--stale-hours N] [--text]
@@ -625,6 +662,8 @@ Usage:
                                  [--system] [--no-start].
                                  status/uninstall/print too.
   underwright board              Print the task board.
+  underwright status             Fleet health: nodes, jobs, dispatch pool, seats, schedule, HA fence.
+                                 [--remote URL] reads an enrolled board over HTTP; [--json]; exits 1 on any fault.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
   underwright digest --intake    Intake lanes: unsynced issues (--repo O/N), untriaged and
                                  fossilized tasks (--stale-hours N, default 24) [--text].

@@ -103,6 +103,17 @@ export interface DigestResult {
   sent_to: string | null;
 }
 
+/** gh-601: raw job row from IStore.opsReadout (status CLI). */
+export interface OpsJobRow {
+  id: string; task_id: string | null; agent_id: string; type: string; status: string;
+  target_node_id: string | null; outcome_reason: string | null;
+  created_at: unknown; started_at: unknown; finished_at: unknown;
+}
+export interface OpsSeatRow {
+  provider: string; account_key: string; seat: string; node: string; state: string; observed_at: unknown;
+}
+export interface OpsReadout { jobs: OpsJobRow[]; seats: OpsSeatRow[] }
+
 /** gh-275: fleet activity facts the store can answer cheaply from the events table. */
 export interface FleetActivity {
   jobs_done: number;
@@ -230,5 +241,8 @@ export interface IStore {
   finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string): Awaitable<void>;
   /** Most recent receipt for a schedule name, or null. */
   lastScheduleFiring(name: string): Awaitable<{ name: string; slot: string; fired_at: string; status: string; detail: string | null } | null>;
+  /** gh-601: read-only rows for `underwright status` — active jobs, the most
+   *  recent finished jobs (bounded), and every seat_states row. */
+  opsReadout(): Awaitable<OpsReadout>;
   close(): Awaitable<void>;
 }
