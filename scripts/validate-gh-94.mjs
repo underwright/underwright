@@ -14,7 +14,7 @@ import { SqliteStore } from "../dist/store.js";
 import { getCapabilities, capabilityFor } from "../dist/capabilities.js";
 import { loadPolicy } from "../dist/policy.js";
 import { nextTaskMessage } from "../dist/dispatcher.js";
-import { matchTaskToNode, capabilityWindow } from "../dist/node-dispatch.js";
+import { matchTaskToNode, capabilityWindow, windowAgents } from "../dist/node-dispatch.js";
 
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 let failed = 0;
@@ -108,6 +108,18 @@ try {
   const win = capabilityWindow(ranked, ["claude@node", "codex@node"], featOnly);
   report(win.some(t => t.id === "t-feature"), "positive: eligible work below a window of barred tasks still reaches the matcher", `window ids ${win.map(t => t.id).slice(0, 3).join(",")}…`);
   report(!win.some(t => t.type === "docs"), "negative: barred tasks are dropped before the window", `docs in window: ${win.filter(t => t.type === "docs").length}`);
+  // Work only an exhausted specialist (no return ETA) may take must not hold the window either.
+  const exhaustedCaps = JSON.stringify({ harnesses: [
+    { id: "claude", installed: true, auth_status: "ready", quota: { state: "exhausted" } },
+    { id: "codex", installed: true, auth_status: "ready", quota: { state: "available" } },
+  ] });
+  const docsOnlyClaude = getCapabilities({ capabilities: { claude: { types: ["docs"] }, codex: { types: ["feature"] } } });
+  const agentsNow = windowAgents(exhaustedCaps, fleetDispatch, "node", Date.now(), new Set());
+  const win2 = capabilityWindow(ranked, agentsNow, docsOnlyClaude);
+  report(win2.some(t => t.id === "t-feature") && !win2.some(t => t.type === "docs"),
+    "positive: an exhausted specialist's work does not starve launchable work", `agents ${agentsNow.join(",")}; docs in window: ${win2.filter(t => t.type === "docs").length}`);
+  const agentsReturning = windowAgents(exhaustedCaps, fleetDispatch, "node", Date.now(), new Set(), ["claude"]);
+  report(agentsReturning.includes("claude@node"), "negative: a down seat with a return ETA stays in the window so its work can be parked", `agents ${agentsReturning.join(",")}`);
 } catch (error) {
   report(false, "scratch-store scenario threw", String(error?.stack ?? error));
 } finally {

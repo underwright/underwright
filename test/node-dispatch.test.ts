@@ -912,3 +912,18 @@ it("gh-94: barred tasks filling the candidate window do not starve eligible work
   expect(leased.empty).toBeUndefined();
   expect(leased.task_id).toBe(ok.id);
 });
+
+it("gh-94: work only an exhausted specialist may take does not hold the window against launchable work", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node, READY_CAPS([{ id: "claude", quota: { state: "exhausted" } }, { id: "codex" }]));
+  // 30 docs tasks only claude (quota-exhausted, no return ETA) may take, ranked above the feature.
+  for (let i = 0; i < 30; i++) await store.createTask(task({ type: "docs", title: `docs ${i}`, priority: 0 }));
+  setCapabilities({ claude: { types: ["docs"] }, codex: { types: ["feature"] } });
+  const ok = await store.createTask(task({ type: "feature", title: "launchable", priority: 4 }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+  expect(leased.agent_id).toBe("codex@node");
+});

@@ -38,6 +38,26 @@ export const DISPATCH_CANDIDATE_POOL = 200;
 /** How many ranked candidates the matcher walks per poll. */
 export const DISPATCH_CANDIDATE_WINDOW = 25;
 
+/** gh-94: agents the capability window filters against — harnesses this node
+ *  can launch now (quota, readiness, backoff applied, as the matcher sees them)
+ *  plus down seat pools with a return ETA, whose barred-elsewhere tasks the
+ *  matcher must still reach so gh-566 can park them on the return. An exhausted
+ *  specialist with no ETA is left out, so its work cannot hold the window. */
+export function windowAgents(
+  capabilitiesJson: string,
+  dispatch: { harness_order: string[]; free_fallback?: readonly string[] },
+  nodeName: string,
+  now: number,
+  avoid: ReadonlySet<string>,
+  returningSeats: Iterable<string> = [],
+): string[] {
+  const harnesses = new Set(
+    launchableHarnesses(capabilitiesJson, dispatch.harness_order, now, dispatch.free_fallback ?? []).filter(h => !avoid.has(h)),
+  );
+  for (const h of returningSeats) harnesses.add(h);
+  return [...harnesses].map(h => `${h}@${nodeName}`);
+}
+
 /** gh-94: take the matcher's window from ranked candidates that at least one of
  *  the node's ready agents may work under the capability matrix. A window cut
  *  before the gate lets the top ranks, all barred, hide eligible work below
