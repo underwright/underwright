@@ -1,5 +1,5 @@
 import { BUILD_INFO } from "./build-info.js";
-import { assertPolicyConfigured, policyStatus } from "./policy.js";
+import { assertPolicyConfigured, loadPolicy, policyStatus } from "./policy.js";
 import { createWorkerServer } from './node-worker.js';
 import { handleNodeHttp } from "./node-http.js";
 import { nodePolicySchema, nodeSpecSchema } from "./node-protocol.js";
@@ -25,6 +25,7 @@ import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { foldHeadSha, HEAD_SHA_RE } from "./review-sha.js";
+import { buildStatus, collectStatus, haFromReadiness, type CollectOptions, type StatusReadiness, type StatusThresholds } from "./status.js";
 
 /** Adapters wired by the entrypoint (cli.ts / pro serve) — the depcruise
  *  github-adapter-only rule keeps server.ts from importing github.ts. */
@@ -39,6 +40,9 @@ export interface ServeDeps {
    *  /v1/observations ship ingest). Exact path match, query ignored;
    *  matched before the dashboard/404 fallthrough. */
   extraRoutes?: ExtraRoute[];
+  /** gh-601: HA election picture for the `status` tool. Set by an HA serve
+   *  entrypoint (deploy line / pro); absent → single-node, ha section n/a. */
+  readiness?: () => StatusReadiness;
 }
 
 export interface ExtraRoute {
@@ -60,6 +64,17 @@ const isDashboardPath = (path: string | undefined): boolean => {
 
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
 export { openStore };
+
+/** gh-601: compose the status report over a store. `readiness` is the serve
+ *  process's HA picture; `ha` lets the CLI supply a db-read fence instead. */
+export async function statusReport(store: IStore, thresholds: Partial<StatusThresholds> = {},
+  readiness?: () => StatusReadiness, ha?: CollectOptions["ha"]) {
+  const inputs = await collectStatus(store, {
+    schedule: loadPolicy().schedule,
+    ha: ha ?? (readiness ? () => haFromReadiness(readiness()) : undefined),
+  });
+  return buildStatus(inputs, thresholds);
+}
 
 const text = (data: unknown) => ({
   content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
@@ -111,6 +126,12 @@ Rules of engagement:
 
   server.tool("board", "Show the task board: all tasks, who holds each claim, job counts.", {},
     async () => text(await store.board()));
+
+  server.tool("status", "Read-only fleet health in one call (gh-601): nodes, jobs, dispatch pool, seats, schedule, HA fence. ok=false and faults[] name the failing sections.", {
+    silent_minutes: z.number().positive().optional().describe("node heartbeat age that counts as silent (default 10)"),
+    window_hours: z.number().positive().optional().describe("job outcome rollup window (default 24)"),
+    seat_stale_minutes: z.number().positive().optional().describe("seat observation age that counts as fossilized (default 30)"),
+  }, async (a) => text(await statusReport(store, a, deps.readiness)));
 
   server.tool("digest", "Summarize board delta since a timestamp (standup digest) and optionally send the summary to an agent's mailbox.", {
     since: z.string().optional().describe("ISO8601 timestamp or relative window like 24h, 30m (default: 24h ago)"),
