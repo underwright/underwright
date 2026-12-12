@@ -15,6 +15,7 @@ import { groomExitGate } from "./groom.js";
 import { reviewIndependenceError } from "./dispatcher.js";
 import { SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { normalizeTimestamp } from "./digest.js";
+import { repoFromSpecRef } from "./node-dispatch.js";
 import {
   BUILTIN_GATE_IDS, BUILTIN_LIFECYCLE, EFFECTS, LIFECYCLE_SCHEMA_VERSION, PIPELINE_GATE_IDS,
   type GateRef, type LifecycleCondition, type LifecycleDefinition, type LifecyclePolicy, type LifecycleTransition,
@@ -62,10 +63,21 @@ export interface TransitionVerdict {
 }
 
 const ts = (v: unknown) => { const n = normalizeTimestamp(v); return n ? Date.parse(n) : NaN; };
-const repoOf = (specRef: unknown) => {
-  const m = String(specRef ?? "").match(/github\.com\/([^/]+\/[^/#?]+)/);
-  return m ? m[1] : null;
-};
+/** Same parser the stores use for rubric lookup, so view and enforcement agree. */
+const repoOf = (specRef: unknown) => repoFromSpecRef(specRef == null ? null : String(specRef));
+/** Who implemented the task — never the caller. Mirrors review-gate.ts:
+ *  claim holder, then the author of non-review evidence, then an agent
+ *  creator. A sweeper/operator closing an unclaimed task must not become
+ *  the "implementer" and so let the real implementer's self-review pass. */
+const NON_AUTHORS = new Set(["github-adapter", "github-pr-sync", "github-sync", "automerge-bot", "human", "cli", "rubric", SWEEPER_ACTOR]);
+function implementerOf(c: LifecycleContext): string | null {
+  if (c.task.claim?.agent_id) return c.task.claim.agent_id;
+  const ev = c.evidence.find(e => e.kind !== "review" && e.kind !== "ci_check" && e.agent_id && !NON_AUTHORS.has(e.agent_id));
+  if (ev) return ev.agent_id;
+  const cb = c.task.created_by;
+  if (cb && !NON_AUTHORS.has(cb)) return cb;
+  return c.actor && !NON_AUTHORS.has(c.actor) ? c.actor : null;
+}
 const eventData = (d: unknown): any => {
   if (typeof d === "string") { try { return JSON.parse(d); } catch { return null; } }
   return d ?? null;
@@ -175,8 +187,8 @@ const GATES: Record<string, GateFn> = {
     ? null : g.desc ?? `missing evidence kind: ${g.kind}${g.exit_code !== undefined ? ` with exit_code ${g.exit_code}` : ""}`,
   independent_evidence: (c, g) => {
     const kind = g.kind ?? "review";
-    const holder = c.task.claim?.agent_id ?? c.actor;
-    return c.evidence.some(e => e.kind === kind && e.agent_id !== holder)
+    const holder = implementerOf(c);
+    return c.evidence.some(e => e.kind === kind && e.agent_id && e.agent_id !== holder)
       ? null : g.desc ?? `missing ${kind} evidence from an agent other than ${holder ?? "the implementer"}`;
   },
   field_set: (c, g) => {
@@ -196,7 +208,8 @@ export function resolveLifecycle(policy: Policy, type: string | null | undefined
   const lc = ((policy as any).lifecycle ?? {}) as LifecyclePolicy;
   const pipes = lc.pipelines && typeof lc.pipelines === "object" ? lc.pipelines : {};
   const t = type || "default";
-  const key = pipes[t] ? t : pipes.default ? "default" : null;
+  const own = (k: string) => Object.prototype.hasOwnProperty.call(pipes, k) && !!(pipes as any)[k];
+  const key = own(t) ? t : own("default") ? "default" : null;
   const spec = lc.enabled === false || !key ? undefined : pipes[key];
   const pipelineGates: Record<string, GateRef[]> = {};
   for (const [tid, ts] of Object.entries(spec?.transitions ?? {})) {

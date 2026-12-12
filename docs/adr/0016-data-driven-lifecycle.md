@@ -100,17 +100,21 @@ anyone may take over an expired lease. No other transition is a self-loop.
 }
 ```
 
-- `pipelines.<type>` resolves by task type, then falls back to
+- `pipelines.<type>` resolves by task type (own keys only, so a type named
+  `constructor` cannot shadow the lookup), then falls back to
   `pipelines.default`. A type with neither runs the built-in lifecycle only.
 - `transitions.<id>.require` lists **extra** gates for a built-in
   transition. The store enforces them after every built-in gate passes, and
   refuses with `lifecycle gate not met (<pipeline> pipeline, <transition>): <reason>`.
-  Agent-path transitions (`claim`, `complete`) are enforced today. Gates on
-  system transitions are reported by `lifecycle_status` but are not yet
-  enforced.
+  v1 enforces pipeline gates on `claim` and `complete` only
+  (`ENFORCED_PIPELINE_TRANSITIONS`). `loadPolicy` rejects a `require` on any
+  other transition, so `lifecycle_status` never reports a gate the store
+  would ignore.
 - Pipeline gate vocabulary: `artifact {kind, min?}`,
   `evidence_kind {kind, exit_code?}`, `independent_evidence {kind?}` (evidence
-  from someone other than the claim holder), and
+  from someone other than the implementer: the claim holder, else the author
+  of non-review evidence, else an agent creator, and never the caller, so a
+  sweeper or operator closing an unclaimed task cannot launder a self-review), and
   `field_set {field: estimate|description|spec_ref|cluster|severity}`. Every
   gate accepts `desc` (the unmet message) and `when`.
 - `when` is a flat condition. All present keys must match, and list keys

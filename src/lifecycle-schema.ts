@@ -234,6 +234,11 @@ const isStrList = (v: unknown) => Array.isArray(v) && v.every(x => typeof x === 
 /** Validate `policy.lifecycle`. Returns problem strings (empty = valid).
  *  Unknown gates, unknown transitions, malformed conditions and a future
  *  schema version are all rejected — a typo must not silently drop a gate. */
+/** Transitions whose pipeline `require` gates the stores enforce in v1.
+ *  Gates on any other transition would be reported but never enforced, so
+ *  the validator refuses them rather than letting the view lie. */
+export const ENFORCED_PIPELINE_TRANSITIONS: readonly string[] = ["claim", "complete"];
+
 export function validateLifecyclePolicy(raw: unknown): string[] {
   if (raw === undefined || raw === null) return [];
   if (typeof raw !== "object" || Array.isArray(raw)) return ["lifecycle must be an object"];
@@ -254,6 +259,7 @@ export function validateLifecyclePolicy(raw: unknown): string[] {
     for (const [tid, tspec] of Object.entries(spec.transitions)) {
       const tat = `${at}.transitions.${tid}`;
       if (!known.has(tid)) { problems.push(`${tat}: unknown transition (known: ${[...known].join(", ")})`); continue; }
+      if (!ENFORCED_PIPELINE_TRANSITIONS.includes(tid)) { problems.push(`${tat}: pipeline gates are only enforced on ${ENFORCED_PIPELINE_TRANSITIONS.join(", ")} in schema v${LIFECYCLE_SCHEMA_VERSION}`); continue; }
       const req = (tspec as any)?.require;
       if (!Array.isArray(req)) { problems.push(`${tat}.require must be an array`); continue; }
       req.forEach((g: any, i: number) => {

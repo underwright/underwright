@@ -78,6 +78,9 @@ describe("lifecycle schema (pure)", () => {
     expect(bad.join("\n")).toMatch(/when\.colour: unknown condition/);
     expect(bad.join("\n")).toMatch(/min must be a positive integer/);
     expect(bad.join("\n")).toMatch(/groom must be boolean/);
+    // Gates on transitions the stores don't enforce would make the view lie — refuse them.
+    const unenforced = validateLifecyclePolicy({ pipelines: { bug: { transitions: { release: { require: [{ gate: "artifact", kind: "spec" }] } } } } });
+    expect(unenforced.join("\n")).toMatch(/release: pipeline gates are only enforced on claim, complete/);
   });
 
   it("loadPolicy refuses an invalid lifecycle at load time", () => {
@@ -100,6 +103,11 @@ describe("lifecycle schema (pure)", () => {
     expect(feature.transitions.every(t => t.pipeline_gates.length === 0)).toBe(true);
     const off = lifecycleDefinition({ lifecycle: { ...BUG_PIPELINE.lifecycle, enabled: false } } as any, "bug");
     expect(off.pipeline).toBeNull();
+    // Types named like Object.prototype members must not shadow the default pipeline.
+    const withDefault = { lifecycle: { pipelines: { default: BUG_PIPELINE.lifecycle.pipelines.bug } } } as any;
+    for (const t of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      expect(lifecycleDefinition(withDefault, t).pipeline).toBe("default");
+    }
   });
 });
 
@@ -294,6 +302,23 @@ for (const backend of ["sqlite", "postgres"] as const) {
       setPolicy({ lifecycle: { ...BUG_PIPELINE.lifecycle, enabled: false } });
       const bug2 = await store.createTask({ title: "lc bug off", type: "bug", ac_ids: ["z"] });
       expect((await store.claimTask(bug2.id, "alice")).error).toBeUndefined();
+    });
+
+    it("independent_evidence: the implementer's own review never passes, even when someone else closes", async () => {
+      setPolicy({ lifecycle: { pipelines: { feature: { transitions: { complete: { require: [{ gate: "independent_evidence", kind: "review" }] } } } } } });
+      const t = await store.createTask({ title: "lc indep", type: "feature", ac_ids: ["x"] });
+      await store.claimTask(t.id, "alice");
+      await prove(t.id, "alice", ["x"]);
+      await store.reportEvidence({ task_id: t.id, agent_id: "alice", kind: "review", exit_code: 0, output: "lgtm (self)" });
+      await store.releaseTask(t.id, "alice");
+      // Unclaimed now: the closer (bob / sweeper) must not become the "implementer".
+      for (const closer of ["bob", "sweeper"]) {
+        const r = await agree(t.id, "complete", closer, () => store.completeTask(t.id, closer, true));
+        expect(r.v.allowed).toBe(false);
+        expect(r.res.error).toMatch(/independent_evidence|other than alice/);
+      }
+      await store.reportEvidence({ task_id: t.id, agent_id: "bob", kind: "review", exit_code: 0, output: "lgtm" });
+      await agree(t.id, "complete", "bob", () => store.completeTask(t.id, "bob", true));
     });
 
     it("observability: stage, next allowed, blockers, required evidence, side-effect status", async () => {
