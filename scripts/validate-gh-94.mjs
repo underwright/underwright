@@ -14,7 +14,7 @@ import { SqliteStore } from "../dist/store.js";
 import { getCapabilities, capabilityFor } from "../dist/capabilities.js";
 import { loadPolicy } from "../dist/policy.js";
 import { nextTaskMessage } from "../dist/dispatcher.js";
-import { matchTaskToNode, capabilityWindow, windowAgents } from "../dist/node-dispatch.js";
+import { matchTaskToNode, capabilityWindow, capablePoolPage, windowAgents, DISPATCH_CANDIDATE_POOL } from "../dist/node-dispatch.js";
 
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 let failed = 0;
@@ -120,6 +120,15 @@ try {
     "positive: an exhausted specialist's work does not starve launchable work", `agents ${agentsNow.join(",")}; docs in window: ${win2.filter(t => t.type === "docs").length}`);
   const agentsReturning = windowAgents(exhaustedCaps, fleetDispatch, "node", Date.now(), new Set(), ["claude"]);
   report(agentsReturning.includes("claude@node"), "negative: a down seat with a return ETA stays in the window so its work can be parked", `agents ${agentsReturning.join(",")}`);
+  // The SQL candidate pool is filled through the same gate, page by page:
+  // more barred rows than DISPATCH_CANDIDATE_POOL must not push eligible work past the cutoff.
+  const bigPage = [...Array.from({ length: DISPATCH_CANDIDATE_POOL + 5 }, (_, i) => ({ ...fleetTask("docs"), id: `docs-${i}` })), fleetTask("feature")];
+  let barredCount = 0;
+  const admitted = capablePoolPage(bigPage, ["claude@node", "codex@node"], featOnly, () => barredCount++);
+  report(admitted.length === 1 && admitted[0].id === "t-feature",
+    `positive: eligible work below ${DISPATCH_CANDIDATE_POOL}+ barred rows is admitted to the pool`, `admitted ${admitted.map(t => t.id).join(",")}`);
+  report(barredCount === DISPATCH_CANDIDATE_POOL + 5 && !admitted.some(t => t.type === "docs"),
+    "negative: barred rows are kept out of the pool and counted as no_capability", `barred ${barredCount}`);
 } catch (error) {
   report(false, "scratch-store scenario threw", String(error?.stack ?? error));
 } finally {

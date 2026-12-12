@@ -927,3 +927,17 @@ it("gh-94: work only an exhausted specialist may take does not hold the window a
   expect(leased.task_id).toBe(ok.id);
   expect(leased.agent_id).toBe("codex@node");
 });
+
+it("gh-94: barred tasks beyond the SQL candidate pool (200) do not hide eligible work below the cutoff", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  // More barred tasks than DISPATCH_CANDIDATE_POOL, all ranked above the eligible one.
+  for (let i = 0; i < 205; i++) await store.createTask(task({ type: "docs", title: `barred ${i}`, priority: 0 }));
+  const ok = await store.createTask(task({ type: "feature", title: "eligible", priority: 4 }));
+  setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+});

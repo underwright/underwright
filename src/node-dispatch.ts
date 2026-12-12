@@ -84,6 +84,28 @@ export function capabilityWindow<T extends DispatchTask>(
   return out;
 }
 
+/** gh-94: fill the scoring pool page by page with rows the capability gate
+ *  admits, so barred work above the SQL cutoff cannot hide eligible tasks
+ *  below it (200 barred docs tasks must not starve a feature-only node).
+ *  `admit` is one SQL page's rows → the admitted subset. Paging stops once
+ *  `pool` rows are admitted or a short page shows the table is exhausted.
+ *  With no active matrix or no known agents every row is admitted, so this is
+ *  the same single LIMIT query as before. */
+export function capablePoolPage<T extends DispatchTask>(
+  rows: readonly T[],
+  agents: readonly string[],
+  caps: Capabilities,
+  onBarred: (task: T) => void = () => {},
+): T[] {
+  if (!caps.active || !agents.length) return [...rows];
+  const out: T[] = [];
+  for (const task of rows) {
+    if (task.status === "claimed" || agents.some(a => !capabilityError(a, task, caps))) out.push(task);
+    else onBarred(task);
+  }
+  return out;
+}
+
 /** gh-175: rank eligible tasks by dependency fan-out, priority, age and
  *  review boost (weights from policy `dispatch.scoring`). Stable: equal
  *  scores keep priority ASC, updated_at ASC (FIFO) order. Blocked-task

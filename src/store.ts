@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, capabilityWindow, windowAgents, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, capabilityWindow, capablePoolPage, windowAgents, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -1144,15 +1144,6 @@ export class SqliteStore implements IStore {
       ? Number((s.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const pool = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
-       WHERE estimate<>'' AND ac_ids<>'[]' AND (
-         status='open'${myAgents.size
-           ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
-           : ""})
-       ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
-      [...myAgents],
-    ) as DispatchTask[];
     // gh-175: rank by fan-out (unfinished dependents), priority, age, review boost.
     const edges = s.nodeQuery(
       "SELECT d.task_id, d.blocker_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id WHERE t.status<>'done'", [],
@@ -1183,10 +1174,26 @@ export class SqliteStore implements IStore {
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    // gh-94: page the candidate SQL and keep only rows some ready agent may
+    // work, so barred tasks above the pool cutoff cannot hide eligible ones.
+    const capsGate = getCapabilities(loadPolicy());
+    const gateAgents = windowAgents(capabilitiesJson, dispatch, node.name ?? nodeId, Date.parse(now), avoid, seatEtas.keys());
+    const pool: DispatchTask[] = [];
+    for (let offset = 0; pool.length < DISPATCH_CANDIDATE_POOL; offset += DISPATCH_CANDIDATE_POOL) {
+      const page = s.nodeQuery(
+        `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
+       WHERE estimate<>'' AND ac_ids<>'[]' AND (
+         status='open'${myAgents.size
+           ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
+           : ""})
+       ORDER BY priority ASC, updated_at ASC, id ASC LIMIT ${DISPATCH_CANDIDATE_POOL} OFFSET ${offset}`,
+        [...myAgents],
+      ) as DispatchTask[];
+      pool.push(...capablePoolPage(page, gateAgents, capsGate, () => skip("no_capability")));
+      if (page.length < DISPATCH_CANDIDATE_POOL) break;
+    }
     const ranked = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now));
-    const candidates = capabilityWindow(ranked,
-      windowAgents(capabilitiesJson, dispatch, node.name ?? nodeId, Date.parse(now), avoid, seatEtas.keys()),
-      undefined, () => skip("no_capability"));
+    const candidates = capabilityWindow(ranked, gateAgents, capsGate, () => skip("no_capability"));
     meta.eligible = candidates.length;
     for (const task of candidates) {
       meta.considered++;
