@@ -9,6 +9,7 @@ import { arch, platform } from "node:os";
 import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, saveNodeCredential, secureDirectory } from "./node-client.js";
 import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, NODE_CREDENTIAL_RENEW_SECONDS, type NodeCredential } from "./node-protocol.js";
+import { NodeError } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
@@ -161,6 +162,11 @@ export async function runNode(opts: {
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
     await sleep(wait * 1000, sig);
   };
+  // After N consecutive bootstrap failures the daemon should stop retrying
+  // and surface a broken state so the fleet can flag it. A single transient
+  // failure followed by a reachable session must not trip the breaker.
+  const MAX_BOOTSTRAP_FAILURES = 5;
+
   let sessionFailures = 0;
   let credentialFingerprint = nodeCredentialFingerprint(cred.token);
   try {
@@ -196,6 +202,23 @@ export async function runNode(opts: {
         const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
         if (session.error || !session.session_id) {
           sessionFailures += 1;
+          // If we've had MAX_BOOTSTRAP_FAILURES consecutive identical failures,
+          // stop tight-looping and surface the broken state.
+          if (sessionFailures >= MAX_BOOTSTRAP_FAILURES) {
+            const unreachableUrl = new URL(cred.url).origin;
+            // Emit the unreachable telemetry marker so the failure is visible
+            // without requiring journalctl access. The fleet inventory will also
+            // surface this via the harness_health table on the next authenticated
+            // session (health-monitor loop), but we surface it immediately here.
+            tel.event("node.unreachable", {
+              node_id: cred.node_id,
+              target_url: unreachableUrl,
+              failure_count: sessionFailures,
+            });
+            // Throw so runNode exits and the daemon process terminates.
+            // The CLI will map this to a distinct exit code.
+            throw new Error(`bootstrap unreachable after ${sessionFailures} failures: ${unreachableUrl}`);
+          }
           const waitMs = nodeAuthBackoffMs(sessionFailures, Number(session.retry_after) || 0);
           console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying in ${Math.ceil(waitMs / 1000)}s failure=${sessionFailures} node=${cred.node_id} credential=${credentialFingerprint}`);
           tel.event("session.denied", {
