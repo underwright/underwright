@@ -74,17 +74,37 @@ decides.
 on, off for review/groom/triage/retro); `lifecycle.enabled: false` turns the
 exit gate off; action `{"mode":"report"}` keeps the producer report-only.
 
-### 3. Design — pipeline-required for heavy work ✅
+### 3. Lifecycle — per-type pipelines as data ✅ (gh-366)
 
-The lifecycle state machine (`policy.lifecycle`, `src/lifecycle.ts`) maps
-SDLC phases onto task statuses with per-type `pipelines`. By default,
-`architecture` requires a design artifact and any task estimated `L`
-forces the design phase (`design_estimates`). Bugs require reproduction
-evidence; docs skip verification entirely.
+The lifecycle is declared as data (`src/lifecycle-schema.ts`) and evaluated
+by a pure evaluator (`src/lifecycle.ts`); see
+[ADR-0016](adr/0016-data-driven-lifecycle.md). The built-in lifecycle is
+today's store behaviour written down exactly — stages `open, claimed,
+in_review, blocked, done` and the claim/complete/release/review/reopen/
+reconcile/lease-expiry transitions with their gates and effects.
+`policy.lifecycle.pipelines.<type>.transitions.<id>.require` adds gates per
+task type (additive only — the evidence, claim, dependency and DoR/DoD
+invariants cannot be removed), for example a bug needing a reproduction
+`spec` artifact before claim and a passing `smoke_test` before done:
 
-*Customize:* `policy.lifecycle.pipelines` per task type — add/remove
-`design`, `review`, `verify`, `reproduction` requirements;
-`design_estimates` controls which sizes force design.
+```json
+"lifecycle": { "version": 1, "pipelines": { "bug": { "transitions": {
+  "claim":    { "require": [{ "gate": "artifact", "kind": "spec" }] },
+  "complete": { "require": [{ "gate": "evidence_kind", "kind": "smoke_test", "exit_code": 0 }] }
+} } } }
+```
+
+`lifecycle_status {task_id}` (MCP, worker scope, `underwright lifecycle
+<id>`) shows the stage, next allowed transitions, unmet gates, required
+evidence and side-effect status; `lifecycle_definition` /
+`underwright lifecycle --definition --type bug` shows the resolved lifecycle.
+
+*Customize:* gates `artifact`, `evidence_kind`, `independent_evidence`,
+`field_set`, each with an optional flat `when` condition (types, estimates,
+severities, repos, actors, …). Unknown gates/transitions fail at policy load.
+Design sub-stages and `design_estimates` enforcement are not built yet
+(ADR-0016 *Evolution*); require a `design` artifact with an `artifact` gate
+meanwhile.
 
 ### 4. Dispatch — who gets the work ✅
 
@@ -279,7 +299,7 @@ evidence-gate comment), post status comments + digests
 | Stage | Policy key | What it controls |
 |---|---|---|
 | Triage/DoR | `dor` | required fields before claimable; groom phase exit gate |
-| Design/verify | `lifecycle` | enabled, `design_estimates`, per-type `pipelines` |
+| Lifecycle | `lifecycle` | `enabled`, `version`, per-type `pipelines.<type>.transitions.<id>.require` (ADR-0016) |
 | Completion/DoD | `dod` + `enforcement` | evidence kinds per type; warn vs refuse |
 | Dispatch | `dispatcher` | enabled, agent caps, idle timeout, review independence |
 | Model pick | `model_routing` | tier rules, tier→model per harness, flag per CLI |

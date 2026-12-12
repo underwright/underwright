@@ -6,7 +6,7 @@
  *  no imports so policy.ts can validate `lifecycle` at load time without an
  *  import cycle. The evaluator lives in lifecycle.ts.
  *
- *  Safety model (see docs/adr/0002-data-driven-lifecycle.md): policy is data,
+ *  Safety model (see docs/adr/0016-data-driven-lifecycle.md): policy is data,
  *  never code. Gates and effects are a closed vocabulary of named, built-in
  *  predicates/actions with typed params; conditions are flat AND-of-ORs over
  *  task fields. A pipeline may only ADD gates to a built-in transition — it
