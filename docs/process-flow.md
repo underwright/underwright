@@ -86,6 +86,43 @@ evidence; docs skip verification entirely.
 `design`, `review`, `verify`, `reproduction` requirements;
 `design_estimates` controls which sizes force design.
 
+### 3b. Review — a pipeline stage, spawned on completion ✅ (gh-90)
+
+Finishing a task, either via `complete_task` or delivery into `in_review` by
+a dispatch job, spawns a linked `type: review` task (`review_of: <task>`) in
+the same transaction. The audit log records `review_spawned` (or
+`review_spawn_failed`) with `review_kind`. Rules (`completionReview` in
+`src/policy.ts`):
+
+- The stage is on when the policy has a `lifecycle` block with
+  `enabled !== false`. A repo rubric with `review.auto` (gh-155) still opts
+  its repo in when the stage is off.
+- Process tasks never spawn a review: `review`, `groom`, `triage`, `retro`
+  and `deploy`.
+- The kind is `design` for `architecture`/`design` work and `code` for
+  everything else.
+- The stage is idempotent: one review per (task, `review_kind`). Any existing
+  review of that kind satisfies it, whether manual or spawned, open or done.
+  Retries and reopen/recomplete cycles do not double-spawn. A gh-543
+  stale-head respawn is a separate mechanism.
+- Harness separation: when `dispatcher.review.require_different_harness` is
+  set (the default), the review never routes to the implementer's harness
+  family. This holds for mailbox dispatch (`chooseReviewer`) and for
+  pull-through node dispatch (`reviewAvoidHarnesses`). Families fold aliases:
+  `claude-code`/`claude-sdk` → `claude`, `command-code` → `cmdc`,
+  `antigravity` → `agy`.
+
+```json
+"lifecycle": {
+  "enabled": true,
+  "pipelines": { "docs": { "review": false }, "spike": { "review_kind": "design" } }
+}
+```
+
+*Customize:* `lifecycle.pipelines.<type>.review` (`true`/`false`) and
+`.review_kind` (`code`/`design`), with `pipelines.default` as the fallback.
+Set `lifecycle.enabled: false` to turn the stage off.
+
 ### 4. Dispatch — who gets the work ✅
 
 `policy.dispatcher` (`enabled`, `max_tasks_per_agent`, `idle_minutes`,
@@ -290,6 +327,7 @@ evidence-gate comment), post status comments + digests
 | Status mirror | `github_status` | issue comments, digest cadence |
 | Ceremonies | `sdlc` | retro days, grooming interval/staleness |
 | Rubrics 📐 | `rubrics` (gh-89) | per-type quality criteria at PR stage |
+| Review stage | `lifecycle.pipelines.<type>.review` / `.review_kind`, `dispatcher.review` | auto-spawned review per completion, kind, family separation |
 | Groom | `lifecycle.groom`, `lifecycle.pipelines.<type>.groom`, `schedule[]` action `groom` | staleness windows, per-type stage, cadence |
 | Nodes | node policy per device | op kinds, workspace_ids, repository_ids |
 

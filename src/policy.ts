@@ -44,6 +44,67 @@ export interface RubricRule {
   enforcement?: "observe" | "warn" | "block";
 }
 
+/** gh-90: task types that are process steps, not deliverables — finishing
+ *  one never spawns a review (and a review never reviews itself). */
+export const NO_COMPLETION_REVIEW_TYPES: readonly string[] = ["review", "groom", "triage", "retro", "deploy"];
+const DESIGN_REVIEW_TYPES = new Set(["architecture", "design"]);
+
+export interface CompletionReviewPlan {
+  kind: "code" | "design";
+  /** `pipeline` = lifecycle review stage; `rubric` = gh-155 repo rubric review.auto. */
+  source: "pipeline" | "rubric";
+}
+
+/** gh-90: review is a pipeline stage. Decide whether finishing `task` spawns a
+ *  linked review and of which kind. The stage is on when the policy has a
+ *  `lifecycle` block with `enabled !== false`; `lifecycle.pipelines.<type>`
+ *  (else `.default`) can set `review: false|true` and `review_kind`. A repo
+ *  rubric with `review.auto` still opts its repo in when the stage is off.
+ *  Kind defaults to design for architecture/design work, code otherwise. */
+export function completionReview(
+  task: { type?: string | null; review_of?: string | null },
+  policy: Policy,
+  rubric?: RubricRule,
+): CompletionReviewPlan | null {
+  const type = task.type || "default";
+  if (task.review_of || NO_COMPLETION_REVIEW_TYPES.includes(type)) return null;
+  const lc = (policy as any).lifecycle;
+  const pipes = lc && typeof lc.pipelines === "object" && lc.pipelines ? lc.pipelines : {};
+  const own = pipes[type] && typeof pipes[type] === "object" ? pipes[type] : {};
+  const dflt = pipes.default && typeof pipes.default === "object" ? pipes.default : {};
+  const flag = typeof own.review === "boolean" ? own.review : typeof dflt.review === "boolean" ? dflt.review : undefined;
+  const kindOver = [own.review_kind, dflt.review_kind].find(k => k === "code" || k === "design") as "code" | "design" | undefined;
+  const kind = kindOver ?? (DESIGN_REVIEW_TYPES.has(type) ? "design" : "code");
+  const stageOn = !!lc && typeof lc === "object" && lc.enabled !== false && flag !== false;
+  if (stageOn) return { kind, source: "pipeline" };
+  const auto = rubric?.review;
+  if (auto?.auto && (!auto.types || auto.types.includes(type))) return { kind, source: "rubric" };
+  return null;
+}
+
+/** createTask args for the review completionReview planned. Shared by both
+ *  stores so the spawned task is identical on SQLite and Postgres. */
+export function completionReviewArgs(
+  task: { id: string; title?: string | null; spec_ref?: string | null },
+  plan: CompletionReviewPlan,
+  rubric?: RubricRule,
+) {
+  const what = plan.kind === "design" ? "the design/architecture decisions" : "the code change (PR diff, tests, evidence)";
+  return {
+    title: `${plan.kind === "design" ? "Design" : "Code"} review: ${String(task.title ?? task.id)}`.slice(0, 200),
+    description: rubric?.review?.checklist ??
+      `Independent ${plan.kind} review of ${task.id}: check ${what} against its acceptance criteria and the repo rubric. ` +
+      `Post a review artifact with a per-criterion verdict and attach review evidence citing the reviewed head_sha.`,
+    spec_ref: task.spec_ref ?? undefined,
+    type: "review" as const,
+    review_of: task.id,
+    review_kind: plan.kind,
+    estimate: "M" as const,
+    ac_ids: ["ac1"],
+    created_by: plan.source === "rubric" ? "rubric" : "pipeline",
+  };
+}
+
 /** Resolve the rubric for a repo slug (owner/name) — repo wins over "*". */
 export function getRubric(repo: string | null, policy: Policy = loadPolicy()): RubricRule | undefined {
   const table = policy.rubrics;

@@ -85,6 +85,31 @@ export function harnessOf(agentId: string): string {
   return name.trim().toLowerCase();
 }
 
+/** Harness ids that are the same product under another name. Separation
+ *  rules compare families, so `claude-code@x` cannot review `claude@y`. */
+const HARNESS_FAMILY_ALIASES: Readonly<Record<string, string>> = {
+  "claude-code": "claude",
+  "claude-sdk": "claude",
+  "command-code": "cmdc",
+  antigravity: "agy",
+};
+
+/** `claude-code@box` → `claude`. Unknown harnesses are their own family. */
+export function harnessFamily(agentIdOrHarness: string): string {
+  const h = harnessOf(agentIdOrHarness);
+  return HARNESS_FAMILY_ALIASES[h] ?? h;
+}
+
+/** The subset of `harnesses` in the implementer's family — the set a review
+ *  dispatch must avoid. Empty when the implementer is unknown. */
+export function familyHarnesses(implementer: string | null | undefined, harnesses: Iterable<string>): Set<string> {
+  const out = new Set<string>();
+  if (!implementer) return out;
+  const fam = harnessFamily(implementer);
+  for (const h of harnesses) if (h && harnessFamily(h) === fam) out.add(h);
+  return out;
+}
+
 export function tierOf(agentId: string): number {
   const tier = HARNESS_TIERS[harnessOf(agentId)];
   return tier === undefined ? 1 : tier;
@@ -179,11 +204,11 @@ export function chooseReviewer(args: {
   requireTierFloor?: boolean;
 }): string | null {
   const impl = args.implementer;
-  const implHarness = impl ? harnessOf(impl) : null;
+  const implHarness = impl ? harnessFamily(impl) : null;
   const implTier = impl ? tierOf(impl) : 0;
   const eligible = args.agents.filter((a) =>
     a.id && !isSystemActor(a.id) && a.id !== impl && !overCap(a.workload, args.max));
-  const differentHarness = eligible.filter((a) => !implHarness || harnessOf(a.id) !== implHarness);
+  const differentHarness = eligible.filter((a) => !implHarness || harnessFamily(a.id) !== implHarness);
   if (args.requireDifferentHarness && implHarness && differentHarness.length === 0) return null;
   let pool = args.requireDifferentHarness && differentHarness.length ? differentHarness : eligible;
   if (args.requireTierFloor && impl) {
