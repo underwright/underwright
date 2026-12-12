@@ -1,35 +1,18 @@
 /** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
 import { BUILD_INFO } from "./build-info.js";
-import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult } from './node-executors.js';
+import { configHash, createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult } from './node-executors.js';
 import { applyNodeConfig } from './node-config.js';
-import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE } from './node-protocol.js';
+import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE, NODE_FEATURE_ADMIN } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { acquireDaemonLock, adminPayloadSchema, clearDaemonLock, recentLogLines, systemdUnit } from './node-admin.js';
 import { arch, platform } from "node:os";
 import { join } from "node:path";
-import { nodeStateDirectory, readNodeCredential, saveNodeCredential, secureDirectory } from "./node-client.js";
+import { nodeStateDirectory, readNodeCredential, saveNodeCredential } from "./node-client.js";
 import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, NODE_CREDENTIAL_RENEW_SECONDS, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
-
-function acquireDaemonLock(dir: string) {
-  secureDirectory(dir);
-  const path = join(dir, "daemon.lock");
-  if (existsSync(path)) {
-    const pid = Number(readFileSync(path, "utf8").trim());
-    if (pid && !Number.isNaN(pid)) {
-      try { process.kill(pid, 0); throw new Error("node daemon already running"); }
-      catch (error: any) { if (error?.code !== "ESRCH") throw error instanceof Error && error.message.includes("already running") ? error : new Error("node daemon already running"); }
-    }
-    try { unlinkSync(path); } catch { /* replaced */ }
-  }
-  const fd = openSync(path, "wx", 0o600);
-  writeFileSync(fd, String(process.pid));
-  closeSync(fd);
-  return () => { try { unlinkSync(path); } catch { /* shutdown */ } };
-}
 
 async function nodeCall(cred: NodeCredential, path: string, body: unknown, method = "POST", signal?: AbortSignal) {
   const controller = new AbortController();
@@ -107,6 +90,15 @@ function configSupportedKinds(config: ExecutorConfig): string[] {
   return kinds;
 }
 
+/** How runNode ended. `restart` = a restart-self admin op asked the caller to
+ *  come back (the lock is already released): the CLI exits non-zero under
+ *  systemd (Restart= brings the unit back) or re-execs itself otherwise. */
+export interface NodeRunOutcome { restart: boolean }
+
+/** Fallback for an unreachable repointed origin: the first session attempt at
+ *  the new url failing reverts to the previous one. */
+const NODE_REPOINT_GRACE_FAILURES = 3;
+
 export async function runNode(opts: {
   dir?: string;
   signal?: AbortSignal;
@@ -123,7 +115,7 @@ export async function runNode(opts: {
   heartbeatMs?: number;
   capabilitiesMs?: number;
   sleep?: typeof sleepSignal;
-} = {}) {
+} = {}): Promise<NodeRunOutcome> {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
   const release = acquireDaemonLock(dir);
@@ -142,11 +134,17 @@ export async function runNode(opts: {
   const probe = opts.probe ?? (() => ({ ...defaultInventoryProbe(), ...(config?.inventory as object | undefined) }));
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const capabilitiesMs = opts.capabilitiesMs ?? 60_000;
+  // `signal` is the daemon's lifetime: the caller's shutdown OR a restart-self
+  // admin op (gh-252), which aborts it from inside after the receipt lands.
   const abort = new AbortController();
-  const signal = opts.signal ?? abort.signal;
-  if (signal.aborted) abort.abort();
+  const external = opts.signal ?? new AbortController().signal;
+  const signal = abort.signal;
+  if (external.aborted) abort.abort();
   const onAbort = () => abort.abort();
-  signal.addEventListener("abort", onAbort);
+  external.addEventListener("abort", onAbort);
+  let restartRequested = false;
+  // gh-252 re-enroll: a repointed origin that never accepts a session reverts.
+  let repoint: { previous: string; failures: number } | undefined;
   let session_id = "";
   let capabilities_version = 0;
   // gh-91: N parallel worker loops. The jobs themselves already run as child
@@ -163,6 +161,7 @@ export async function runNode(opts: {
   };
   let sessionFailures = 0;
   let credentialFingerprint = nodeCredentialFingerprint(cred.token);
+  let lastAttestation: { version: number; status: number; error?: string; at: string } | undefined;
   try {
     // gh-110: re-session loop. A 401/409 means the server-side session died —
     // abort the current loop set, re-authenticate, and start fresh loops
@@ -178,8 +177,8 @@ export async function runNode(opts: {
         // Fires at session start AND on the capabilities tick: sessions are
         // sliding and can outlive the credential, so session-start alone
         // would never run inside the window on a long-lived session.
-        const maybeRotate = async () => {
-          if (Date.parse(cred.expires_at) - Date.now() >= NODE_CREDENTIAL_RENEW_SECONDS * 1000) return;
+        const maybeRotate = async (force = false): Promise<boolean> => {
+          if (!force && Date.parse(cred.expires_at) - Date.now() >= NODE_CREDENTIAL_RENEW_SECONDS * 1000) return false;
           try {
             const rotated = await nodeCall(cred, "/nodes/v1/credential/rotate", { version: 1 }, "POST", sessionAbort.signal);
             if (!rotated.error && rotated.token) {
@@ -188,13 +187,22 @@ export async function runNode(opts: {
               saveNodeCredential(cred, dir);
               credentialFingerprint = nodeCredentialFingerprint(cred.token);
               console.error(`[underwright-node] credential rotated; new expiry ${rotated.expires_at}`);
-              tel.event("credential.rotated", { expires_at: rotated.expires_at });
+              tel.event("credential.rotated", { expires_at: rotated.expires_at, forced: force });
+              return true;
             }
           } catch { /* best-effort — the session attempt below still runs */ }
+          return false;
         };
         await maybeRotate();
         const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
         if (session.error || !session.session_id) {
+          if (repoint && ++repoint.failures >= NODE_REPOINT_GRACE_FAILURES) {
+            console.error(`[underwright-node] repointed origin ${cred.url} refused ${repoint.failures} session(s); reverting to ${repoint.previous}`);
+            tel.event("admin.repoint_reverted", { url: cred.url, previous: repoint.previous });
+            cred.url = repoint.previous;
+            saveNodeCredential(cred, dir);
+            repoint = undefined;
+          }
           sessionFailures += 1;
           const waitMs = nodeAuthBackoffMs(sessionFailures, Number(session.retry_after) || 0);
           console.error(`[underwright-node] session denied (${session.status ?? "unknown"}); retrying in ${Math.ceil(waitMs / 1000)}s failure=${sessionFailures} node=${cred.node_id} credential=${credentialFingerprint}`);
@@ -210,7 +218,10 @@ export async function runNode(opts: {
           continue;
         }
         sessionFailures = 0;
+        repoint = undefined;
         session_id = session.session_id;
+        // gh-252: servers that predate the admin channel reject admin_only polls.
+        const adminChannel = session.admin_channel === true;
         const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
           if (!config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
@@ -253,7 +264,7 @@ export async function runNode(opts: {
             probed.supported_operation_kinds = configSupportedKinds(config);
             probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
           }
-          const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
+          const features = ["launch-model-flag", "worktree-mcp", NODE_FEATURE_ADMIN, ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
           const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
           capabilities_version += 1;
           let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
@@ -272,6 +283,7 @@ export async function runNode(opts: {
           // node looking healthy (the 19h stale-capability incident).
           else if (result.error || (result.status ?? 0) >= 400)
             console.error(`[underwright-node] capabilities PUT v${capabilities_version} rejected (${result.status ?? "?"}): ${result.error ?? "unknown"}`);
+          lastAttestation = { version: capabilities_version, status: result.status ?? 200, error: result.error ? String(result.error).slice(0, 200) : undefined, at: new Date().toISOString() };
           return { version: capabilities_version, status: result.status ?? 200, error: result.error, inventory };
         };
         const attest = () => {
@@ -307,6 +319,83 @@ export async function runNode(opts: {
             metadata: { config_applied: true, config_hash: applied.config_hash, ...base, backup_path: applied.backup_path, restart_required, attestation },
           };
         };
+        // gh-252: daemon-admin ops run in-process against the daemon itself —
+        // never through the executor registry — so they work while the
+        // executor config, harnesses or workspaces are what is broken.
+        // Post-receipt actions (restart, repoint) wait for the finish to land.
+        const afterReceipt = new Map<string, () => void>();
+        const runAdmin = async (job: any): Promise<NodeResult> => {
+          const parsed = adminPayloadSchema.safeParse(job.node_spec?.payload);
+          if (!parsed.success) return { status: "failed", result: `invalid daemon-admin payload: ${JSON.stringify(parsed.error.issues.slice(0, 5))}`, metadata: { admin_op: String(job.node_spec?.payload?.op ?? "unknown") } };
+          const p = parsed.data;
+          tel.event("admin.op", { job_id: job.id, op: p.op });
+          console.error(`[underwright-node] admin op ${p.op} (job ${job.id})`);
+          if (p.op === "update-config") {
+            if (!opts.configPath) return { status: "failed", result: "denied: daemon started without a config path; cannot persist a pushed config", metadata: { admin_op: p.op, config_applied: false } };
+            const applied = await applyPushedConfig({ config: p.config, hash: configHash(p.config) });
+            return { ...applied, metadata: { admin_op: p.op, ...applied.metadata } };
+          }
+          if (p.op === "restart-self") {
+            const unit = systemdUnit();
+            afterReceipt.set(job.id, () => { restartRequested = true; abort.abort(); });
+            return { status: "done", result: `restarting ${unit ? `systemd unit ${unit}` : "via re-exec"} after receipt (pid ${process.pid})`, metadata: { admin_op: p.op, unit, pid: process.pid } };
+          }
+          if (p.op === "re-enroll") {
+            const meta: Record<string, unknown> = { admin_op: p.op };
+            const notes: string[] = [];
+            if (p.rotate) {
+              const before = nodeCredentialFingerprint(cred.token);
+              if (!await maybeRotate(true)) return { status: "failed", result: "credential rotation refused by the control plane", metadata: { ...meta, rotated: false } };
+              meta.rotated = true; meta.previous_fingerprint = before; meta.credential_fingerprint = credentialFingerprint; meta.expires_at = cred.expires_at;
+              notes.push(`credential rotated ${before} → ${credentialFingerprint}`);
+            }
+            if (p.url) {
+              const target = new URL(p.url);
+              if (target.protocol !== "https:" && !cred.insecure_transport) return { status: "failed", result: `denied: ${target.origin} is not https and this credential was not enrolled with --allow-insecure`, metadata: { ...meta, repointed: false } };
+              let reachable = false;
+              try { reachable = (await fetch(target.origin + "/health", { redirect: "error", signal: AbortSignal.timeout(10_000) })).ok; } catch { reachable = false; }
+              if (!reachable) return { status: "failed", result: `denied: ${target.origin}/health unreachable from this node; credential left on ${cred.url}`, metadata: { ...meta, repointed: false } };
+              const previous = cred.url;
+              afterReceipt.set(job.id, () => {
+                cred.url = target.origin;
+                saveNodeCredential(cred, dir);
+                repoint = { previous, failures: 0 };
+                tel.event("admin.repointed", { url: target.origin, previous });
+                console.error(`[underwright-node] repointed ${previous} → ${target.origin}; re-authenticating`);
+                sessionAbort.abort();
+              });
+              meta.repointed = true; meta.url = target.origin; meta.previous_url = previous;
+              notes.push(`repointing ${previous} → ${target.origin} after receipt (reverts after ${NODE_REPOINT_GRACE_FAILURES} refused sessions)`);
+            }
+            return { status: "done", result: notes.join("; "), metadata: meta };
+          }
+          if (p.op === "clear-lock") {
+            const r = clearDaemonLock(dir);
+            const owner = (i: typeof r.before) => i.exists ? `pid ${i.owner?.pid ?? "?"} (${i.reason})` : "absent";
+            return {
+              status: r.action === "refused" ? "failed" : "done",
+              result: `daemon.lock ${r.action}: before ${owner(r.before)}, after ${owner(r.after)}`,
+              metadata: { admin_op: p.op, action: r.action, before_pid: r.before.owner?.pid ?? null, before_reason: r.before.reason, after_reason: r.after.reason },
+            };
+          }
+          // report
+          const unit = systemdUnit();
+          const logs = recentLogLines(unit, join(dir, "telemetry.jsonl"), p.journal_lines);
+          const liveConfig = config ? Object.fromEntries(Object.entries(config).filter(([, v]) => typeof v !== "function")) : undefined;
+          const report = {
+            node_id: cred.node_id, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time ?? null,
+            pid: process.pid, uptime_s: Math.round(process.uptime()), node: process.version, platform: platform(), arch: arch(),
+            unit, state_dir: dir, control_plane: cred.url, credential_fingerprint: credentialFingerprint, credential_expires_at: cred.expires_at,
+            config_path: opts.configPath ?? null, config_hash: liveConfig ? configHash(liveConfig) : null,
+            supported_operation_kinds: config ? configSupportedKinds(config) : [], max_concurrency: maxConcurrency,
+            active_job_ids: [...activeJobs], capabilities: { version: capabilities_version, last_attestation: lastAttestation ?? null },
+            logs: { source: logs.source, lines: logs.lines.map(l => redact(l).slice(0, 1000)) },
+          };
+          return {
+            status: "done", result: redact(JSON.stringify(report, null, 2)).slice(-64000),
+            metadata: { admin_op: p.op, daemon_version: report.daemon_version, config_hash: report.config_hash, unit, uptime_s: report.uptime_s, log_source: logs.source, log_lines: logs.lines.length },
+          };
+        };
         const caps = async () => {
           while (!sessionAbort.signal.aborted) {
             try {
@@ -317,9 +406,9 @@ export async function runNode(opts: {
             await sleep(capabilitiesMs, sessionAbort.signal).catch(() => undefined);
           }
         };
-        const work = async (slot: number) => {
+        const work = async (slot: number, adminOnly = false) => {
           // Stagger slot starts so a fleet restart doesn't stampede the poll endpoint.
-          if (slot) await sleep((slot * 250) + Math.floor(Math.random() * 250), sessionAbort.signal).catch(() => undefined);
+          if (slot && !adminOnly) await sleep((slot * 250) + Math.floor(Math.random() * 250), sessionAbort.signal).catch(() => undefined);
           // gh-379: consecutive HTTP-error polls back off exponentially
           // (1s doubling, jittered, retry-after honoured). Reset on any
           // healthy response — a held 204 empty re-polls with no added delay.
@@ -328,7 +417,7 @@ export async function runNode(opts: {
             let job: any;
             let held = false;
             try {
-              job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
+              job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs].slice(0, NODE_MAX_CONCURRENCY), ...(adminOnly ? { admin_only: true } : {}) }, "POST", sessionAbort.signal);
               if ([401, 409].includes(job.status)) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
               // Error responses (500 store stalls, 429 load-shedding, 400,
               // 503) have no job id — treating them as empty polls hot-spun
@@ -388,7 +477,7 @@ export async function runNode(opts: {
                 const expiryTimer = setInterval(() => { if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort(); }, 100);
                 const execSpan = tel.span("job.execute", { job_id: job.id, task_id: job.task_id, attempt_id: job.attempt_id, slot });
                 try {
-                  finished = await execute(job, childAbort.signal);
+                  finished = job.node_spec?.kind === "daemon-admin" ? await runAdmin(job) : await execute(job, childAbort.signal);
                   // gh-332: keep executor metadata (outcome_reason: timeout/…) — it
                   // was dropped here, so timeout kills looked like crashes.
                   finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000), ...(finished.metadata ? { metadata: finished.metadata } : {}) };
@@ -403,6 +492,7 @@ export async function runNode(opts: {
                 result_metadata: boundMetadata(finished.metadata),
               });
               if (receipt.error) { if ([401, 409].includes(receipt.status)) sessionAbort.abort(); else throw new Error('finish failed'); }
+              else { const after = afterReceipt.get(job.id); afterReceipt.delete(job.id); after?.(); }
             } catch (error) {
               if (sessionAbort.signal.aborted) return;
               await backoff(error, sessionAbort.signal);
@@ -411,7 +501,9 @@ export async function runNode(opts: {
             }
           }
         };
-        const loops = [beat, caps, ...Array.from({ length: maxConcurrency }, (_v, i) => () => work(i))]
+        // gh-252: the admin loop is a dedicated poller for daemon-admin jobs, so
+        // the channel stays open while every worker slot is busy or wedged.
+        const loops = [beat, caps, ...Array.from({ length: maxConcurrency }, (_v, i) => () => work(i)), ...(adminChannel ? [() => work(maxConcurrency, true)] : [])]
           .map(async (loop, li) => { try { await loop(); } catch (error) { tel.event("loop.exit", { loop: li, error: error instanceof Error ? error.message : String(error) }); sessionAbort.abort(); throw error; } });
         const settled = await Promise.allSettled(loops);
         const failure = settled.find(r => r.status === 'rejected');
@@ -427,8 +519,9 @@ export async function runNode(opts: {
       }
     }
   } finally {
-    signal.removeEventListener("abort", onAbort);
+    external.removeEventListener("abort", onAbort);
     abort.abort();
     release();
   }
+  return { restart: restartRequested };
 }

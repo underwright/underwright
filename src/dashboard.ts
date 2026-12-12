@@ -290,6 +290,9 @@ ${section("Nodes", nodes, [
   { label: "Current job", render: field("current_job_id", "—") },
   { label: "Capabilities", render: field("capabilities_freshness") },
   { label: "Harnesses", render: (n) => escapeHtml((n.harnesses ?? []).map((h: any) => h.id).join(", ") || "—") },
+  // gh-252: failsafe admin channel — open ops, or why it is closed.
+  { label: "Admin", render: (n) => !n.admin_channel ? `<span class="muted">no channel</span>`
+      : (n.allowed_admin_ops ?? []).length ? escapeHtml(n.allowed_admin_ops.join(", ")) : `<span class="muted">closed (policy)</span>` },
 ])}
 
 ${section("Providers", providers, [

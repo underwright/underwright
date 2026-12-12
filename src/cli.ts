@@ -137,7 +137,42 @@ switch (cmd) {
         if (!report.ok) throw new Error(`node config invalid: ${report.issues.filter(i => i.level === 'error').length} error(s) — fix ${configPath} or run 'underwright node config validate --config ${configPath}'`);
         // gh-151: hand the daemon its config path so configure-node pushes can
         // be persisted (atomic + .bak) and hot-reloaded.
-        await runNode({ signal: shutdown.signal, config, configPath: resolve(configPath), dir: nodeDir });
+        const outcome = await runNode({ signal: shutdown.signal, config, configPath: resolve(configPath), dir: nodeDir });
+        if (outcome.restart) {
+          // gh-252 restart-self: the lock is already released. Under systemd
+          // exit non-zero so Restart=on-failure brings the unit back (picking
+          // up a new binary/unit); otherwise re-exec the same argv detached.
+          if (process.env.INVOCATION_ID) {
+            console.error("[underwright-node] restart-self: exiting for systemd restart");
+            process.exit(75);
+          }
+          const { spawn } = await import("node:child_process");
+          const child = spawn(process.execPath, [...process.execArgv, ...process.argv.slice(1)], { detached: true, stdio: "inherit", env: process.env });
+          child.unref();
+          console.error(`[underwright-node] restart-self: re-exec'd as pid ${child.pid}`);
+          process.exit(0);
+        }
+      } else if (args[0] === "admin") {
+        // gh-252: queue a daemon-admin op for a node (operator side).
+        const nodeId = args[1];
+        const op = flag("op");
+        if (!nodeId || nodeId.startsWith("--") || !op) throw new Error("usage: underwright node admin <node_id> --op update-config --config FILE | restart-self | re-enroll [--rotate] [--url ORIGIN] | clear-lock | report [--lines N]");
+        const payload: Record<string, unknown> = { op };
+        if (op === "update-config") {
+          const file = flag("config");
+          if (!file) throw new Error("node admin --op update-config requires --config FILE (the node-executors.json to push)");
+          payload.config = JSON.parse(readFileSync(file, "utf8"));
+        } else if (op === "re-enroll") {
+          if (args.includes("--rotate")) payload.rotate = true;
+          if (flag("url")) payload.url = flag("url");
+        } else if (op === "report" && flag("lines")) payload.journal_lines = Number(flag("lines"));
+        const store = await openStore(dbPath);
+        const result = await store.submitNodeTask({
+          target_node_id: nodeId, agent_id: "admin",
+          node_spec: { version: 1, kind: "daemon-admin", payload, ...(flag("key") ? { idempotency_key: flag("key") } : {}) },
+        });
+        console.log(JSON.stringify(result, null, 2));
+        if (result?.error) process.exitCode = 1;
       } else if (args[0] === "config") {
         const sub = args[1];
         const configPath = resolve(flag("config") ?? DEFAULT_NODE_CONFIG_PATH);
@@ -256,7 +291,7 @@ switch (cmd) {
           save(config);
           console.log(`${id} auth_status = ${status}${quota ? ` quota = ${quota}` : ""}${resetsAt ? ` resets_at = ${resetsAt}` : ""}`);
         } else throw new Error("usage: underwright node config validate|init|set|add|remove|attest [--smoke [--harness ID]... [--timeout SECS]]|set-auth [--config FILE]");
-      } else throw new Error("usage: underwright node enroll --url ORIGIN --name NAME [--allow-insecure] [--dir STATE_DIR] | node status [--dir] | node run --config FILE [--dir] | node config <cmd>");
+      } else throw new Error("usage: underwright node enroll --url ORIGIN --name NAME [--allow-insecure] [--dir STATE_DIR] | node status [--dir] | node run --config FILE [--dir] | node admin <node_id> --op OP | node config <cmd>");
     } catch (error) { console.error(error instanceof Error ? error.message : "node command failed"); process.exitCode = 1; }
     break;
   }
@@ -526,6 +561,9 @@ Usage:
   underwright node status        Show local credential identity/expiry without secrets. --dir selects the state dir.
   underwright node run           Outbound daemon: session, poll, heartbeat and capability inventory. --dir selects the state dir.
                                    (UNDERWRIGHT_NODE_DIR also selects the state dir — one daemon per board per host.)
+  underwright node admin <id>    Queue a failsafe daemon-admin op (gh-252): --op update-config --config FILE |
+                                 restart-self | re-enroll [--rotate] [--url ORIGIN] | clear-lock | report [--lines N].
+                                 The op must be in the node's allowed_admin_ops (set_node_policy).
   underwright node config        Manage node-executors.json: validate|init|set|add|remove|attest [--smoke]|set-auth
                                  [--config FILE] (default ~/.config/underwright/node-executors.json).
   underwright service install    Install a systemd unit for autostart on reboot:

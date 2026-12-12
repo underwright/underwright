@@ -2,7 +2,18 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 export const NODE_SCOPES = ['session', 'poll', 'heartbeat', 'capabilities', 'renew', 'finish'] as const;
-export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node'] as const;
+export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node', 'daemon-admin'] as const;
+/** gh-252: ops a daemon executes against itself over the admin channel. Each
+ *  must be opted in per node via policy.allowed_admin_ops. */
+export const NODE_ADMIN_OPS = ['update-config', 'restart-self', 're-enroll', 'clear-lock', 'report'] as const;
+export type NodeAdminOp = (typeof NODE_ADMIN_OPS)[number];
+/** Daemon feature token: this daemon runs the daemon-admin channel. */
+export const NODE_FEATURE_ADMIN = 'daemon-admin';
+/** dedupe_key prefix that marks a queued job as an admin op: leased ahead of
+ *  any other queued work and regardless of slot capacity (gh-252). */
+export const NODE_ADMIN_DEDUPE_PREFIX = 'admin:';
+/** Next queued admin op for a node (portable SQL; both stores). */
+export const NODE_ADMIN_QUEUED_SQL = "SELECT * FROM jobs WHERE type='node' AND target_node_id=? AND status='queued' AND dedupe_key LIKE 'admin:%' ORDER BY created_at,id LIMIT 1";
 /** Kinds a daemon advertises in supported_operation_kinds. configure-node is
  *  gated by policy.allow_remote_config + the "configure-node" feature token
  *  instead, so older servers keep accepting newer daemons' inventories. */
@@ -15,6 +26,9 @@ export const nodePolicySchema = z.object({
    *  config controls workspace roots and the script allowlist (= arbitrary
    *  code execution on the node), so this defaults to false. */
   allow_remote_config: z.boolean().default(false),
+  /** gh-252: daemon-admin ops this node accepts. Empty (default) = the admin
+   *  channel is closed; each op is a separate opt-in. */
+  allowed_admin_ops: z.array(z.enum(NODE_ADMIN_OPS)).max(NODE_ADMIN_OPS.length).default([]),
 }).strict();
 export type NodePolicy = z.input<typeof nodePolicySchema>;
 export const nodeEnrollmentSchema = z.object({
@@ -53,7 +67,7 @@ export const nodeSpecSchema = z.object({
   payload: z.record(z.string(), z.unknown()).default({}),
 }).strict().superRefine((value, ctx) => {
   // configure-node carries a whole node-executors.json; everything else stays small.
-  if (JSON.stringify(value.payload).length > (value.kind === 'configure-node' ? NODE_CONFIG_PAYLOAD_LIMIT : 8192)) {
+  if (JSON.stringify(value.payload).length > (value.kind === 'configure-node' || value.kind === 'daemon-admin' ? NODE_CONFIG_PAYLOAD_LIMIT : 8192)) {
     ctx.addIssue({ code: 'custom', message: 'payload too large', path: ['payload'] });
   }
 });
@@ -67,6 +81,10 @@ export const nodePollSchema = z.object({
    *  re-delivering held jobs the caller is already running, so idle slots
    *  wait for real work instead of livelock-looping on a held job. */
   held_job_ids: z.array(z.string().max(64)).max(NODE_MAX_CONCURRENCY).default([]),
+  /** gh-252: the daemon's dedicated admin loop. Leases only queued
+   *  daemon-admin jobs (never dispatches board work), so a node whose worker
+   *  slots are all wedged is still remotely fixable. */
+  admin_only: z.boolean().default(false),
 }).strict();
 export const nodeRenewSchema = z.object({
   session_id: z.string().min(1).max(64),
@@ -193,6 +211,12 @@ export function nodePresence(lastSeenAt: unknown, now = Date.now()) {
   if (age <= NODE_STALE_MS) return 'stale';
   return 'offline';
 }
+function nodePolicyAdminOps(policyJson: unknown): string[] {
+  try {
+    const p = typeof policyJson === 'string' ? JSON.parse(policyJson) : policyJson;
+    return Array.isArray(p?.allowed_admin_ops) ? p.allowed_admin_ops.filter((o: unknown) => typeof o === 'string') : [];
+  } catch { return []; }
+}
 export function projectNode(node: any, now = Date.now()) {
   const last_seen_at = isoTimestamp(node.last_seen_at);
   const last_poll_at = isoTimestamp(node.last_poll_at);
@@ -229,6 +253,9 @@ export function projectNode(node: any, now = Date.now()) {
     daemon_version: inventory.daemon_version ?? 'unknown', build_time: inventory.build_time ?? null,
     supported_operation_kinds: inventory.supported_operation_kinds ?? [],
     harnesses,
+    // gh-252: admin-channel state for the operator pane.
+    admin_channel: Array.isArray(inventory.features) && inventory.features.includes(NODE_FEATURE_ADMIN),
+    allowed_admin_ops: nodePolicyAdminOps(node.policy_json),
   };
 }
 /** gh-288: a recorded smoke failure that is not a quota condition means the
@@ -307,6 +334,17 @@ export function nodeSpecAllowed(
   observedAt?: unknown,
   now = Date.now(),
 ): boolean {
+  if (spec.kind === 'daemon-admin') {
+    // gh-252: never auto-routed; the op must be opted in on this node and the
+    // daemon must attest that it runs the admin channel. Deliberately
+    // independent of harness, workspace and quota state.
+    const op = spec.payload?.op;
+    if (typeof op !== 'string' || !(policy.allowed_admin_ops ?? []).includes(op as NodeAdminOp)) return false;
+    try {
+      const features = JSON.parse(capabilitiesJson || "{}").features;
+      return Array.isArray(features) && features.includes(NODE_FEATURE_ADMIN);
+    } catch { return false; }
+  }
   if (spec.kind === 'configure-node') {
     // gh-151: never auto-routed and never implied by allowed_task_types —
     // only an explicit per-node opt-in plus a daemon that can apply it.

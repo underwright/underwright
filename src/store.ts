@@ -1,5 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
+import { adminDedupeKey, adminFinishAudit, checkAdminOp } from "./node-admin.js";
+import { NODE_ADMIN_QUEUED_SQL } from "./node-protocol.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
@@ -656,7 +658,7 @@ export class SqliteStore implements IStore {
       let before: any = {};
       try { before = typeof node.policy_json === 'string' ? JSON.parse(node.policy_json) : node.policy_json ?? {}; } catch { before = {}; }
       s.nodeQuery('UPDATE nodes SET policy_json=? WHERE id=?', [JSON.stringify(parsed.data), id]);
-      s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types });
+      s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types, allowed_admin_ops: { from: Array.isArray(before.allowed_admin_ops) ? before.allowed_admin_ops : [], to: parsed.data.allowed_admin_ops } });
       return { node_id: id, policy: parsed.data };
     });
   }
@@ -764,7 +766,7 @@ export class SqliteStore implements IStore {
       const expires_at = nodeExpiry(NODE_SESSION_SECONDS);
       s.nodeQuery('UPDATE nodes SET session_epoch=?,session_expires_at=? WHERE id=?', [session_id, expires_at, principal.node_id]);
       s.nodeAudit(principal.node_id, 'session_started');
-      return { policy: principal.policy, node_id: principal.node_id, session_id, expires_at, server_time: new Date().toISOString(), heartbeat_seconds: 15, lease_seconds: NODE_LEASE_SECONDS };
+      return { policy: principal.policy, node_id: principal.node_id, session_id, expires_at, server_time: new Date().toISOString(), heartbeat_seconds: 15, lease_seconds: NODE_LEASE_SECONDS, admin_channel: true };
     });
   }
 
@@ -787,10 +789,21 @@ export class SqliteStore implements IStore {
         if ("error" in checked) { s.nodeAudit(args.target_node_id ?? "node", "config_push_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
         configPush = checked;
       }
+      let adminOp: { op: string; summary: Record<string, unknown> } | undefined;
+      if (spec.kind === "daemon-admin") {
+        const checked = checkAdminOp(spec, args.target_node_id, args.agent_id);
+        if ("error" in checked) { s.nodeAudit(args.target_node_id ?? "node", "admin_op_denied", args.agent_id ?? "admin", { op: spec.payload?.op ?? null, reason: checked.error }); return checked; }
+        adminOp = checked;
+      }
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
-      const node = (s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
+      // gh-252: a draining node is still remotely fixable over the admin channel.
+      const node = (s.nodeQuery(spec.kind === "daemon-admin" ? "SELECT * FROM nodes WHERE id=? AND state IN ('approved','draining')" : "SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
       if (!node) return nodeError("node unavailable", 404);
       const policy = JSON.parse(node.policy_json) as NodePolicy;
+      if (adminOp && !s.nodePolicyAllows(policy, spec, node.capabilities_json, node.capabilities_observed_at)) {
+        s.nodeAudit(targetId, "admin_op_denied", args.agent_id ?? "admin", { op: adminOp.op, reason: "op not in allowed_admin_ops or daemon lacks the admin channel" });
+        return nodeError(`admin op ${adminOp.op} not permitted: add it to the node's allowed_admin_ops (set_node_policy) and run a daemon with the daemon-admin feature`, 403);
+      }
       if (!s.nodePolicyAllows(policy, spec, node.capabilities_json, node.capabilities_observed_at)) return nodeError(spec.kind === "launch-agent" ? "launch requires fresh ready capability and approved policy" : "operation not permitted", 403);
       if (spec.kind === 'launch-agent') {
         // gh-489: observed exhaustion (provider_quota + billing_daily_caps)
@@ -814,7 +827,9 @@ export class SqliteStore implements IStore {
             '\n\n' + spec.payload.prompt;
         }
       }
-      const dedupe = spec.kind === 'launch-agent' ? 'launch:' + nodeHash(args.task_id + ':' + args.agent_id) : args.dedupe_key ?? spec.idempotency_key ?? null;
+      const dedupe = spec.kind === 'launch-agent' ? 'launch:' + nodeHash(args.task_id + ':' + args.agent_id)
+        : spec.kind === 'daemon-admin' ? adminDedupeKey(args.dedupe_key ?? spec.idempotency_key ?? randomUUID())
+        : args.dedupe_key ?? spec.idempotency_key ?? null;
       if (dedupe) {
         const existing = (s.nodeQuery(
           "SELECT * FROM jobs WHERE target_node_id=? AND dedupe_key=? AND status IN ('queued','running')",
@@ -846,6 +861,7 @@ export class SqliteStore implements IStore {
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
+      if (adminOp) s.nodeAudit(targetId, "admin_op_submitted", args.agent_id ?? "admin", { job_id: id, op: adminOp.op, ...adminOp.summary });
       return { id, status: "queued", target_node_id: targetId };
     });
   }
@@ -1034,7 +1050,7 @@ export class SqliteStore implements IStore {
     });
   }
 
-  private leaseNodeJob(token: string, sessionId: string, exclude: string[] = []) {
+  private leaseNodeJob(token: string, sessionId: string, exclude: string[] = [], adminOnly = false) {
     // The dedicated sweeper ticks every 60s — this per-poll sweep is bonus
     // cleanup. Cap it: the expired-lease scan ran every poll retry (~28/s
     // fleet-wide) and cost ~15ms each before the index existed.
@@ -1053,6 +1069,42 @@ export class SqliteStore implements IStore {
       }
       const node = (s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=?", [principal.node_id]))[0];
       if (!node || (node.state !== "approved" && node.state !== "draining")) return nodeError();
+      const leaseQueued = (queued: any) => {
+        const attempt_id = randomUUID();
+        const lease_token = randomUUID();
+        const lease_expires = nodeExpiry(NODE_LEASE_SECONDS);
+        const updated = s.nodeQuery(
+          `UPDATE jobs SET status='running', started_at=?, finished_at=NULL, result='',
+           runner_id=?, lease_token=?, lease_expires=?, attempt_id=?, session_id=?
+           WHERE id=? AND status='queued' RETURNING *`,
+          [now, principal.node_id, lease_token, lease_expires, attempt_id, sessionId, queued.id],
+        );
+        if (!updated[0]) return { empty: true, status_code: 204 };
+        s.log("job", queued.id, "started", principal.node_id, { attempt_id, lease_expires });
+        return publicNodeJob(updated[0]);
+      };
+      const denyQueued = (queued: any) => {
+        s.nodeQuery(
+          "UPDATE jobs SET status='failed', finished_at=?, outcome_reason='policy_denied', lease_expires=NULL WHERE id=? AND status='queued'",
+          [now, queued.id],
+        );
+        s.log("job", queued.id, "failed", principal.node_id, { reason: "policy_denied" });
+        return { empty: true, status_code: 204 };
+      };
+      // gh-252: admin ops jump the queue and ignore slot capacity — a node
+      // whose slots are wedged (or whose config is the broken thing) must
+      // still be remotely fixable. Policy is re-checked at lease time.
+      const admin = (s.nodeQuery(NODE_ADMIN_QUEUED_SQL, [principal.node_id]))[0];
+      if (admin) {
+        let adminSpec: any = {};
+        try { adminSpec = JSON.parse(admin.node_spec || "{}"); } catch { adminSpec = {}; }
+        if (!s.nodePolicyAllows(JSON.parse(node.policy_json), adminSpec, node.capabilities_json, node.capabilities_observed_at)) {
+          s.nodeAudit(principal.node_id, "admin_op_denied", principal.node_id, { job_id: admin.id, op: adminSpec?.payload?.op ?? null, reason: "policy_denied_at_lease" });
+          return denyQueued(admin);
+        }
+        return leaseQueued(admin);
+      }
+      if (adminOnly) return { empty: true, status_code: 204 };
       // gh-91: capacity is the node's attested max_concurrency, not 1. Running
       // jobs from any session on this node count against it.
       const running = s.nodeQuery(
@@ -1094,26 +1146,8 @@ export class SqliteStore implements IStore {
       if (!queued) return { empty: true, status_code: 204 };
       let spec: any = {};
       try { spec = JSON.parse(queued.node_spec || "{}"); } catch { spec = {}; }
-      if (!s.nodePolicyAllows(JSON.parse(node.policy_json), spec, node.capabilities_json, node.capabilities_observed_at)) {
-        s.nodeQuery(
-          "UPDATE jobs SET status='failed', finished_at=?, outcome_reason='policy_denied', lease_expires=NULL WHERE id=? AND status='queued'",
-          [now, queued.id],
-        );
-        s.log("job", queued.id, "failed", principal.node_id, { reason: "policy_denied" });
-        return { empty: true, status_code: 204 };
-      }
-      const attempt_id = randomUUID();
-      const lease_token = randomUUID();
-      const lease_expires = nodeExpiry(NODE_LEASE_SECONDS);
-      const updated = s.nodeQuery(
-        `UPDATE jobs SET status='running', started_at=?, finished_at=NULL, result='',
-         runner_id=?, lease_token=?, lease_expires=?, attempt_id=?, session_id=?
-         WHERE id=? AND status='queued' RETURNING *`,
-        [now, principal.node_id, lease_token, lease_expires, attempt_id, sessionId, queued.id],
-      );
-      if (!updated[0]) return { empty: true, status_code: 204 };
-      s.log("job", queued.id, "started", principal.node_id, { attempt_id, lease_expires });
-      return publicNodeJob(updated[0]);
+      if (!s.nodePolicyAllows(JSON.parse(node.policy_json), spec, node.capabilities_json, node.capabilities_observed_at)) return denyQueued(queued);
+      return leaseQueued(queued);
     });
   }
 
@@ -1324,14 +1358,14 @@ export class SqliteStore implements IStore {
     return meta;
   }
 
-  async pollNodeJob(token: string, sessionId: string, waitSeconds = 0, signal?: AbortSignal, exclude: string[] = []) {
+  async pollNodeJob(token: string, sessionId: string, waitSeconds = 0, signal?: AbortSignal, exclude: string[] = [], adminOnly = false) {
     const waitMs = Math.max(0, Math.min(NODE_POLL_MAX_WAIT, waitSeconds)) * 1000;
     const deadline = Date.now() + waitMs;
     try {
       let emptyRetries = 0;
       while (true) {
         if (signal?.aborted) return nodeError("canceled", 499);
-        const leased = this.leaseNodeJob(token, sessionId, exclude);
+        const leased = this.leaseNodeJob(token, sessionId, exclude, adminOnly);
         if (!leased || !("empty" in leased)) return leased;
         if (Date.now() >= deadline) return leased;
         const backoff = Math.min(NODE_POLL_RETRY_MAX_MS, NODE_POLL_RETRY_MS * 2 ** Math.min(emptyRetries++, 3));
@@ -1412,6 +1446,7 @@ export class SqliteStore implements IStore {
       if (job.task_id) s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
       let finishedSpec: any = job.node_spec;
       if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
+      if (finishedSpec?.kind === "daemon-admin") s.nodeAudit(principal.node_id, status === "done" ? "admin_op_applied" : "admin_op_failed", principal.node_id, adminFinishAudit(jobId, finishedSpec, metaObj));
       if (finishedSpec?.kind === "configure-node") {
         const m = (metaObj ?? {}) as Record<string, unknown>;
         s.nodeAudit(principal.node_id, status === "done" ? "config_push_applied" : "config_push_failed", principal.node_id, {
