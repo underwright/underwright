@@ -14,6 +14,7 @@ import { SqliteStore } from "../dist/store.js";
 import { getCapabilities, capabilityFor } from "../dist/capabilities.js";
 import { loadPolicy } from "../dist/policy.js";
 import { nextTaskMessage } from "../dist/dispatcher.js";
+import { matchTaskToNode } from "../dist/node-dispatch.js";
 
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 let failed = 0;
@@ -79,6 +80,27 @@ try {
   store.sweepIdleDispatches();
   const owner = store.getTask(orphan.id).claim?.agent_id;
   report(owner === "devin@swe", "positive: reassignment prefers the free cost_tier within the allowed set", `got ${owner}`);
+
+  // Fleet pull-through dispatch: the node matcher must not pick a harness the
+  // matrix bars (it would be refused at claim_task). claude is first in
+  // harness_order but review-only, so a feature goes to codex.
+  const fleetNode = {
+    name: "node", policy: { allowed_task_types: ["launch-agent"], workspace_ids: ["ws"], repository_ids: [] },
+    capabilitiesJson: JSON.stringify({
+      protocol_version: 1, max_concurrency: 1, supported_operation_kinds: ["launch-agent"],
+      harnesses: ["claude", "codex"].map(id => ({ id, installed: true, auth_status: "ready", quota: { state: "available" } })),
+    }),
+    capabilitiesObservedAt: new Date().toISOString(),
+  };
+  const fleetDispatch = { enabled: true, default_workspace: "ws", workspaces: {}, harness_order: ["claude", "codex"], free_fallback: [] };
+  const routing = { enabled: false, default_tier: "standard", rules: [], models: {}, flags: {} };
+  const fleetTask = (type) => ({ id: `t-${type}`, title: type, type, estimate: "S", ac_ids: '["ac"]', spec_ref: null, priority: 2, updated_at: "" });
+  const capsNow = getCapabilities(loadPolicy());
+  const fm = matchTaskToNode(fleetTask("feature"), fleetNode, fleetDispatch, routing, Date.now(), new Set(), capsNow);
+  report(fm.match?.agent_id === "codex@node", "positive: fleet dispatch skips review-only claude and launches codex for a feature", `got ${JSON.stringify(fm.match?.agent_id ?? fm.skip)}`);
+  const fd = matchTaskToNode(fleetTask("docs"), fleetNode, fleetDispatch, routing, Date.now(), new Set(),
+    getCapabilities({ capabilities: { claude: { roles: ["review"] }, codex: { roles: ["design"] } } }));
+  report(fd.skip === "no_capability", "negative: fleet dispatch forms no launch when every ready harness is barred", `got ${JSON.stringify(fd.match?.agent_id ?? fd.skip)}`);
 } catch (error) {
   report(false, "scratch-store scenario threw", String(error?.stack ?? error));
 } finally {

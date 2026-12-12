@@ -188,7 +188,11 @@ from `model_routing` rules (type/estimate/min-ac/review-kind → tier, then
 node-side — which is both the dispatch decision and the usage-attribution
 key (gh-61). Empty polls return `match` metadata explaining starvation
 (eligible count + skip reasons: `no_workspace`, `blocked_deps`, `live_job`,
-`no_harness`) instead of bare empty.
+`no_harness`, `no_capability`) instead of bare empty. Fleet matching walks
+`harness_order` but skips any `harness@node` the `capabilities` matrix bars
+from the task's work class (gh-94), so a node never launches an agent that
+`claim_task` would refuse; `no_capability` means every ready harness was
+barred.
 
 Placement is policy-driven, not hard-coded: `dispatch` in
 `underwright.policy.json` carries `workspaces` (repo slug → workspace_id,

@@ -1039,7 +1039,7 @@ export class PgStore implements IStore {
         // than re-skipping every poll. Ordinary matching already ran, so live
         // fallback capacity wins first; the re-match opens only the returning
         // gates and asks which of them the task would take.
-        if (result.skip === "no_harness" && seatEtas.size
+        if ((result.skip === "no_harness" || result.skip === "no_capability") && seatEtas.size
             && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
           const rawCaps = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
           const openCaps = reopenSeatGates(capsJson, rawCaps, new Set(seatEtas.keys()));

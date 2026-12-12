@@ -843,3 +843,41 @@ it("poll injects blocker-resolution resume context into launch prompt on re-disp
   expect(prompt).toContain(blocker.id);
   expect(prompt).toContain(blockedArt.id);
 });
+
+// gh-94: fleet pull-through dispatch honors the capability matrix — a node
+// never launches an agent that claim_task would refuse for the work class.
+function setCapabilities(capabilities: unknown) {
+  const p = JSON.parse(readFileSync(policyFile, "utf8"));
+  p.capabilities = capabilities;
+  writeFileSync(policyFile, JSON.stringify(p));
+}
+
+it("gh-94: fleet dispatch skips a harness the capability matrix bars and launches the next eligible one", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  setCapabilities({ claude: { roles: ["review"] }, codex: { roles: ["develop"] } });
+  const t = await store.createTask(task({ type: "feature" }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(t.id);
+  expect(leased.agent_id).toBe("codex@node");            // claude is first in harness_order but review-only
+  expect(leased.node_spec.payload.harness).toBe("codex");
+  // the launched agent can actually claim its assignment
+  const claimed = await store.claimTask(t.id, "codex@node");
+  expect(claimed.error).toBeUndefined();
+});
+
+it("gh-94: fleet dispatch forms no job when every ready harness is barred (no_capability)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  setCapabilities({ claude: { roles: ["review"] }, codex: { roles: ["design"] } });
+  await store.createTask(task({ type: "feature" }));
+
+  const polled = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(polled.empty).toBe(true);
+  expect(polled.match.skipped.no_capability).toBe(1);
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE type='node'")[0].c).toBe(0);
+});

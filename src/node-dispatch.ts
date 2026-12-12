@@ -12,6 +12,7 @@ import {
   type DispatchScoring,
 } from "./policy.js";
 import { nodeSpecAllowed, quotaAllows, smokeBlocks } from "./node-protocol.js";
+import { capabilityError, getCapabilities, type Capabilities } from "./capabilities.js";
 
 export interface DispatchTask {
   id: string;
@@ -86,7 +87,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "no_capability";
 
 export interface DispatchMeta {
   eligible: number;
@@ -333,6 +334,7 @@ export function matchTaskToNode(
   routing = getModelRouting(loadPolicy()),
   now = Date.now(),
   avoidHarnesses: ReadonlySet<string> = new Set(),
+  caps: Capabilities = getCapabilities(loadPolicy()),
 ): { match: DispatchMatch } | { skip: SkipReason } {
   const workspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace);
   if (!workspace || !((node.policy as { workspace_ids?: string[] })?.workspace_ids ?? []).includes(workspace)) {
@@ -353,10 +355,16 @@ export function matchTaskToNode(
     { type: task.type, estimate: task.estimate, ac_count: acCount, review_kind: task.review_kind ?? undefined },
     routing,
   );
+  // gh-94: a harness whose agent the capability matrix bars from this work
+  // class would be refused at claim_task — never launch it; fall through to
+  // the next eligible harness instead.
+  let capabilityAllowed = 0;
   for (const harness of ready) {
+    const agent_id = `${harness}@${node.name}`;
+    if (capabilityError(agent_id, task, caps)) continue;
+    capabilityAllowed++;
     const resolved = modelForHarness(routing, harness, tier);
     const { model, model_flag } = modelFlagOk ? resolved : { model: undefined, model_flag: undefined };
-    const agent_id = `${harness}@${node.name}`;
     // probe spec: harness+workspace decide admissibility; prompt/model don't
     // affect nodeSpecAllowed
     const probe = {
@@ -369,5 +377,7 @@ export function matchTaskToNode(
       return { match: { task, workspace, harness, agent_id, tier, model, model_flag } };
     }
   }
-  return { skip: "no_harness" };
+  // no_capability only when the matrix alone emptied the field; an allowed
+  // harness that failed node policy is an ordinary no_harness.
+  return { skip: ready.length && !capabilityAllowed ? "no_capability" : "no_harness" };
 }
