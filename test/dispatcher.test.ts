@@ -434,5 +434,60 @@ for (const backend of ["sqlite", "postgres"] as const) {
       expect(sweep.reassigned).toEqual([review.id]);
       expect((await store.getTask(review.id)).claim.agent_id).toBe("claude@minipc");
     });
+
+    it("gh-443: mirror tasks are never dispatched as next-task assignments", async () => {
+      const mirror = await ready("mirror", {
+        priority: 0,
+        spec_ref: "uw-mirror:kraftina:task-abc123",
+        description: "Mirror of /home/alan/code/kraftina task task-abc123 — work happens on the source board.",
+      });
+      const normal = await ready("normal", { priority: 1 });
+      const done = await ready("done", { priority: 2 });
+
+      const result = await finish(done.id);
+      // the mirror outranks everything yet is skipped; the normal task wins
+      expect(result.dispatched).toEqual({ task_id: normal.id, agent_id: "agent-A" });
+      expect((await store.getTask(mirror.id)).claim).toBeNull();
+      const mail = (await store.inbox("agent-A")) as any[];
+      expect(mail.some(m => m.task_id === mirror.id)).toBe(false);
+    });
+
+    it("gh-443: a mirror-only candidate set produces no dispatch and no mail", async () => {
+      await ready("mirror-only", {
+        priority: 0,
+        spec_ref: "uw-mirror:kraftina:task-def456",
+      });
+      const done = await ready("done", { priority: 2 });
+      const result = await finish(done.id);
+      expect(result.dispatched).toBeUndefined();
+      expect((await store.inbox("agent-A")) as any[]).toHaveLength(0);
+    });
+
+    it("gh-443: submitJob refuses agent jobs for mirror tasks with an audit event", async () => {
+      const mirror = await ready("mirror", { spec_ref: "uw-mirror:kraftina:task-ghi789" });
+      const refused = await store.submitJob({
+        task_id: mirror.id, agent_id: "uw-watch", type: "agent",
+        agent: { executable: "claude", prompt: "do it" },
+      } as any);
+      expect(refused).toHaveProperty("error");
+      expect(String((refused as any).error)).toMatch(/mirror/);
+      // no job row materialized
+      const board = await store.board();
+      expect((board.job_counts as any[]).every(j => j.status !== "queued")).toBe(true);
+      // exactly one mirror_route_skip audit event for the rejection
+      const events = (await store.auditLog(50)) as any[];
+      const skips = events.filter(e => e.action === "mirror_route_skip" && e.entity_id === mirror.id);
+      expect(skips).toHaveLength(1);
+    });
+
+    it("gh-443 positive: submitJob still accepts agent jobs for ordinary tasks", async () => {
+      const normal = await ready("normal");
+      const accepted = await store.submitJob({
+        task_id: normal.id, agent_id: "uw-watch", type: "agent",
+        agent: { executable: "claude", prompt: "do it" },
+      } as any);
+      expect(accepted).not.toHaveProperty("error");
+      expect(accepted).toMatchObject({ status: "queued" });
+    });
   });
 }
