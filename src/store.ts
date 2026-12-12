@@ -1239,7 +1239,7 @@ export class SqliteStore implements IStore {
         policy,
         capabilitiesJson,
         capabilitiesObservedAt: node.capabilities_observed_at,
-      }, matchDispatch, routing, Date.parse(now), avoid);
+      }, matchDispatch, routing, Date.parse(now), avoid, undefined, claim?.agent_id);
       if ("skip" in result) {
         // gh-566: nothing launchable — but if the only blocker is a down seat
         // pool with a return ETA, park the task on the earliest return rather
@@ -1252,7 +1252,7 @@ export class SqliteStore implements IStore {
           const hypo = matchTaskToNode(task, {
             name: node.name ?? nodeId, policy,
             capabilitiesJson: openCaps, capabilitiesObservedAt: node.capabilities_observed_at,
-          }, matchDispatch, routing, Date.parse(now), avoid);
+          }, matchDispatch, routing, Date.parse(now), avoid, undefined, claim?.agent_id);
           const eta = "match" in hypo ? seatEtas.get(hypo.match.harness) : undefined;
           if (eta && "match" in hypo) {
             s.nodeQuery(

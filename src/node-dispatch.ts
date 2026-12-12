@@ -335,6 +335,9 @@ export function matchTaskToNode(
   now = Date.now(),
   avoidHarnesses: ReadonlySet<string> = new Set(),
   caps: Capabilities = getCapabilities(loadPolicy()),
+  /** Live claim holder. Like claim_task renewal, the holder is not re-gated —
+   *  a policy tightened mid-flight must not strand its in-progress work. */
+  claimHolder?: string,
 ): { match: DispatchMatch } | { skip: SkipReason } {
   const workspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace);
   if (!workspace || !((node.policy as { workspace_ids?: string[] })?.workspace_ids ?? []).includes(workspace)) {
@@ -361,7 +364,7 @@ export function matchTaskToNode(
   let capabilityAllowed = 0;
   for (const harness of ready) {
     const agent_id = `${harness}@${node.name}`;
-    if (capabilityError(agent_id, task, caps)) continue;
+    if (agent_id !== claimHolder && capabilityError(agent_id, task, caps)) continue;
     capabilityAllowed++;
     const resolved = modelForHarness(routing, harness, tier);
     const { model, model_flag } = modelFlagOk ? resolved : { model: undefined, model_flag: undefined };

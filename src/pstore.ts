@@ -1032,7 +1032,7 @@ export class PgStore implements IStore {
         policy,
         capabilitiesJson: capsJson,
         capabilitiesObservedAt: node.capabilities_observed_at,
-      }, matchDispatch, routing, Date.parse(now), avoid);
+      }, matchDispatch, routing, Date.parse(now), avoid, undefined, claim?.agent_id);
       if ("skip" in result) {
         // gh-566: nothing launchable — but if the only blocker is a down seat
         // pool with a return ETA, park the task on the earliest return rather
@@ -1046,7 +1046,7 @@ export class PgStore implements IStore {
           const hypo = matchTaskToNode(task, {
             name: node.name ?? nodeId, policy,
             capabilitiesJson: openCaps, capabilitiesObservedAt: node.capabilities_observed_at,
-          }, matchDispatch, routing, Date.parse(now), avoid);
+          }, matchDispatch, routing, Date.parse(now), avoid, undefined, claim?.agent_id);
           const eta = "match" in hypo ? seatEtas.get(hypo.match.harness) : undefined;
           if (eta && "match" in hypo) {
             await this.nodeQuery(
@@ -1164,7 +1164,7 @@ export class PgStore implements IStore {
       policy,
       capabilitiesJson: capsJson,
       capabilitiesObservedAt: node.capabilities_observed_at,
-    }, matchDispatch, routing, Date.parse(now), avoid);
+    }, matchDispatch, routing, Date.parse(now), avoid, undefined, claim?.agent_id);
     if (!("match" in fresh) || fresh.match.agent_id !== selection.match.agent_id || fresh.match.workspace !== selection.match.workspace) return false;
     if (fresh.match.model !== selection.match.model || fresh.match.model_flag !== selection.match.model_flag) return false;
 

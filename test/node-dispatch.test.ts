@@ -881,3 +881,20 @@ it("gh-94: fleet dispatch forms no job when every ready harness is barred (no_ca
   expect(polled.match.skipped.no_capability).toBe(1);
   expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE type='node'")[0].c).toBe(0);
 });
+
+it("gh-94: a fleet claim holder is relaunched after capabilities tighten (holder exemption, like claim renewal)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task({ type: "feature" }));
+  expect((await store.claimTask(t.id, "claude@node")).error).toBeUndefined();
+  setCapabilities({ claude: { roles: ["review"] }, codex: { roles: ["develop"] } });
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(t.id);
+  expect(leased.agent_id).toBe("claude@node");
+  // a newcomer is still gated
+  const other = await store.createTask(task({ type: "feature", title: "fresh" }));
+  expect((await store.claimTask(other.id, "claude@elsewhere")).error).toMatch(/not allowed role "develop"/);
+});
