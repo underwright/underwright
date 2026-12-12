@@ -1760,6 +1760,17 @@ export class PgStore implements IStore {
     }
     await this.sql`UPDATE tasks SET status=${status}, updated_at=now() WHERE id=${id}`;
     await this.log("task", id, `status:${status}`, actor);
+    // velocity metric — the audit log already records the transition, but a
+    // structured metric lets telemetry.jsonl feed a live velocity readout
+    // (scripts/velocity-report.mjs) without re-querying events. Estimate
+    // buckets mirror issue-derive.ts pointsToEstimate.
+    if (status === "done" && raw.status !== "done") {
+      const points = { S: 2, M: 5, L: 8 }[t.estimate as "S" | "M" | "L"] ?? 1;
+      telemetry().metric("task.points_closed", points, {
+        task_id: id, actor, estimate: t.estimate || "none", task_type: t.type ?? "",
+        cycle_days: t.created_at ? Math.round((Date.now() - Date.parse(t.created_at)) / 864000) / 10 : 0,
+      });
+    }
     await this.notifyWatchers(id, `task ${id} → ${status}`);
     if ((status === "done" || status === "in_review") && raw.status !== status) {
       await this.unblockDependents(id, actor, raw.status);
