@@ -765,8 +765,10 @@ export class PgStore implements IStore {
       if (!node || (node.state !== "approved" && node.state !== "draining") || node.session_epoch !== sessionId) return undefined;
       const queued = (await s.nodeQuery(NODE_ADMIN_QUEUED_SQL + " FOR UPDATE SKIP LOCKED", [nodeId]))[0];
       if (!queued) return undefined;
-      let spec: any = queued.node_spec;
+      // Same semantics as SqliteStore: a missing/unparseable spec is denied, never crashes the poll.
+      let spec: any = queued.node_spec ?? {};
       if (typeof spec === "string") { try { spec = JSON.parse(spec); } catch { spec = {}; } }
+      if (!spec || typeof spec !== "object") spec = {};
       const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json) : node.policy_json;
       const capabilities = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
       if (!s.nodePolicyAllows(policy, spec, capabilities, node.capabilities_observed_at)) {
@@ -960,8 +962,10 @@ export class PgStore implements IStore {
         }
         return { empty: true, status_code: 204 };
       }
-      let spec: any = queued.node_spec;
+      // Same semantics as SqliteStore: a missing/unparseable spec is denied, never crashes the poll.
+      let spec: any = queued.node_spec ?? {};
       if (typeof spec === "string") { try { spec = JSON.parse(spec); } catch { spec = {}; } }
+      if (!spec || typeof spec !== "object") spec = {};
       const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json) : node.policy_json;
       const capabilities = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
       if (!s.nodePolicyAllows(policy, spec, capabilities, node.capabilities_observed_at)) {
