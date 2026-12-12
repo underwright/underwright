@@ -375,6 +375,30 @@ switch (cmd) {
     break;
   }
 
+  case "call": {
+    // underwright call TOOL [JSON-ARGS] — invoke any board MCP tool over HTTP.
+    // The fallback for sessions whose MCP client didn't load (gh-637):
+    // dispatched jobs carry UNDERWRIGHT_MCP_URL + UNDERWRIGHT_TOKEN in env.
+    //   underwright call send_message '{"to":"human","from":"agent-id","body":"..."}'
+    const tool = args[0];
+    const mcpUrl = process.env.UNDERWRIGHT_MCP_URL;
+    if (!tool || !mcpUrl) {
+      console.error("usage: UNDERWRIGHT_MCP_URL=... underwright call TOOL '{\"arg\":\"value\"}'  (tool args as a single JSON object; UNDERWRIGHT_TOKEN for auth)");
+      process.exit(1);
+    }
+    let toolArgs: Record<string, unknown> = {};
+    if (args[1]) {
+      try { toolArgs = JSON.parse(args[1]); } catch {
+        console.error(`could not parse args as JSON: ${args[1].slice(0, 120)}`);
+        process.exit(1);
+      }
+    }
+    const { callTool } = await import("./mcp-call.js");
+    const out = await callTool(mcpUrl, process.env.UNDERWRIGHT_TOKEN, tool, toolArgs);
+    console.log(JSON.stringify(out, null, 2));
+    break;
+  }
+
   case "templates": {
     const store = await openStore(dbPath);
     console.log(JSON.stringify(await store.listTemplates(), null, 2));
