@@ -2164,7 +2164,7 @@ export class SqliteStore implements IStore {
   }
 
   listTasks(status?: TaskStatus) {
-    const rows = this.db.prepare("SELECT id, title, status, type, priority FROM tasks ORDER BY priority, created_at").all() as any[];
+    const rows = this.db.prepare("SELECT id, title, status, type, priority, spec_ref FROM tasks ORDER BY priority, created_at").all() as any[];
     const batch = this.dependenciesBatch(rows);
     return rows.map(t => ({ ...t, ...batch.get(t.id) }))
       .filter(t => !status || t.status === status);

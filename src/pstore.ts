@@ -1367,6 +1367,12 @@ export class PgStore implements IStore {
           await s.log("task", job.task_id, next, principal.node_id, undelivered
             ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
             : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
+          if (undelivered) {
+            telemetry().event("dispatch.blocked_no_evidence", {
+              task_id: job.task_id, job_id: jobId, agent_id: job.agent_id ?? null,
+              node_id: principal.node_id, escalated,
+            });
+          }
           if (!undelivered) {
             await s.unblockDependents(job.task_id, principal.node_id, "open");
             taskForReview = job.task_id;
@@ -1930,7 +1936,7 @@ export class PgStore implements IStore {
   }
 
   async listTasks(status?: TaskStatus) {
-    const rows = await this.sql`SELECT id, title, status, priority FROM tasks ORDER BY priority, created_at`;
+    const rows = await this.sql`SELECT id, title, status, priority, spec_ref FROM tasks ORDER BY priority, created_at`;
     const tasks = await Promise.all(rows.map(async t => ({ ...t, ...await this.dependencies(t.id, t.status, t.type) })));
     return tasks.filter(t => !status || t.status === status);
   }
