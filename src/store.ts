@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, capabilityWindow, windowAgents, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -17,6 +17,7 @@ import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./work
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
+import { capabilityAllows, capabilityError, capabilityRouting, getCapabilities, orderByPreference, capabilitySqlFilter } from "./capabilities.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
@@ -1143,21 +1144,10 @@ export class SqliteStore implements IStore {
       ? Number((s.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const pool = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
-       WHERE estimate<>'' AND ac_ids<>'[]' AND (
-         status='open'${myAgents.size
-           ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
-           : ""})
-       ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
-      [...myAgents],
-    ) as DispatchTask[];
     // gh-175: rank by fan-out (unfinished dependents), priority, age, review boost.
     const edges = s.nodeQuery(
       "SELECT d.task_id, d.blocker_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id WHERE t.status<>'done'", [],
     ) as DependencyEdge[];
-    const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now)).slice(0, DISPATCH_CANDIDATE_WINDOW);
-    meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
     const policy = JSON.parse(node.policy_json || "{}");
     // Provider-level exhaustion observed from job results folds into the
@@ -1184,7 +1174,50 @@ export class SqliteStore implements IStore {
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    // gh-94: with an active capability matrix, barred rows are dropped before
+    // the pool cutoff — otherwise 200 barred tasks ranked first hide eligible
+    // work below them on every poll. The ordering (and its FIFO tie order) is
+    // unchanged; only the cutoff moves after the gate.
+    const capsGate = getCapabilities(loadPolicy());
+    const gateAgents = windowAgents(capabilitiesJson, dispatch, node.name ?? nodeId, Date.parse(now), avoid, seatEtas.keys(),
+      node.capabilities_json ?? "{}");
+    const gated = capsGate.active && gateAgents.length > 0;
+    // The capability gate is compiled into the WHERE clause, so the LIMIT
+    // applies to eligible rows only: barred work ranked first cannot hide
+    // eligible work below the cutoff, and a poll never reads past 200 rows.
+    // The ORDER BY, and so the gh-255 FIFO tie order, is unchanged.
+    const gate = gated ? capabilitySqlFilter(gateAgents, capsGate, now) : null;
+    const poolWhere = `estimate<>'' AND ac_ids<>'[]' AND (
+         status='open'${myAgents.size
+           ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
+           : ""})`;
+    const pool = (s.nodeQuery(
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
+       WHERE ${poolWhere}${gate ? ` AND ${gate.sql}` : ""}
+       ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
+      [...myAgents, ...(gate?.params ?? [])],
+    )) as DispatchTask[];
+    if (gate) {
+      // Keep the operator signal: barred rows the SQL gate dropped still
+      // count as no_capability. The count is bounded like the pool.
+      const barred = (s.nodeQuery(
+        `SELECT COUNT(*) AS c FROM (SELECT 1 FROM tasks WHERE ${poolWhere} AND NOT ${gate.sql} LIMIT ${DISPATCH_CANDIDATE_POOL}) b`,
+        [...myAgents, ...gate.params],
+      )) as Array<{ c: number | string }>;
+      const n = Number(barred[0]?.c ?? 0);
+      if (n) meta.skipped.no_capability = (meta.skipped.no_capability ?? 0) + n;
+    }
+    const ranked = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now));
+    // gh-94: the window is a budget of DISPATCH_CANDIDATE_WINDOW rows walked,
+    // and rows skipped on an active deferral do not use it. Otherwise parked
+    // specialist work ranked first (gh-490/gh-566) holds the whole window on
+    // every poll and starves launchable work below it.
+    const candidates = capabilityWindow(ranked, gateAgents, capsGate, () => skip("no_capability"), ranked.length);
+    meta.eligible = Math.min(candidates.length, DISPATCH_CANDIDATE_WINDOW);
+    let windowUsed = 0;
     for (const task of candidates) {
+      if (windowUsed >= DISPATCH_CANDIDATE_WINDOW) break;
+      windowUsed++;
       meta.considered++;
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
       if (claim && !myAgents.has(claim.agent_id)) { skip("claimed"); continue; }
@@ -1218,9 +1251,9 @@ export class SqliteStore implements IStore {
               s.nodeQuery("UPDATE dispatch_deferrals SET defer_until=?, reason=? WHERE task_id=?", [eta, `seat_return:${parked.harness} returns ${eta}`, task.id]);
               s.log("task", task.id, "deferral_revised", "dispatch", { harness: parked.harness, from: parked.defer_until, to: eta });
             }
-            skip("deferred_seat_return"); continue;
+            windowUsed--; skip("deferred_seat_return"); continue;
           }
-        } else if (Date.parse(parked.defer_until) > Date.parse(now)) { skip("deferred_reset"); continue; }
+        } else if (Date.parse(parked.defer_until) > Date.parse(now)) { windowUsed--; skip("deferred_reset"); continue; }
         else {
           s.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
           s.log("task", task.id, "deferral_expired", "dispatch", { defer_until: parked.defer_until });
@@ -1238,20 +1271,20 @@ export class SqliteStore implements IStore {
         policy,
         capabilitiesJson,
         capabilitiesObservedAt: node.capabilities_observed_at,
-      }, matchDispatch, routing, Date.parse(now), avoid);
+      }, matchDispatch, routing, Date.parse(now), avoid, undefined, claim?.agent_id);
       if ("skip" in result) {
         // gh-566: nothing launchable — but if the only blocker is a down seat
         // pool with a return ETA, park the task on the earliest return rather
         // than re-skipping every poll. Ordinary matching already ran, so live
         // fallback capacity wins first; the re-match opens only the returning
         // gates and asks which of them the task would take.
-        if (result.skip === "no_harness" && seatEtas.size
+        if ((result.skip === "no_harness" || result.skip === "no_capability") && seatEtas.size
             && (task.priority ?? 0) >= (rd?.urgent_below_priority ?? 2)) {
           const openCaps = reopenSeatGates(capabilitiesJson, node.capabilities_json ?? "{}", new Set(seatEtas.keys()));
           const hypo = matchTaskToNode(task, {
             name: node.name ?? nodeId, policy,
             capabilitiesJson: openCaps, capabilitiesObservedAt: node.capabilities_observed_at,
-          }, matchDispatch, routing, Date.parse(now), avoid);
+          }, matchDispatch, routing, Date.parse(now), avoid, undefined, claim?.agent_id);
           const eta = "match" in hypo ? seatEtas.get(hypo.match.harness) : undefined;
           if (eta && "match" in hypo) {
             s.nodeQuery(
@@ -2159,6 +2192,15 @@ export class SqliteStore implements IStore {
       return { error: `task ${taskId} is not ready to claim: ${dor.missing.join("; ")}. Triage it first (update_task).` };
     }
 
+    // gh-94: work-class capability gate. A holder renewing its own live claim
+    // is not re-gated, so a policy change never strands work in progress. An
+    // expired row is not a live holder: it is gated like any other claim.
+    const liveHolder = !!existing && existing.agent_id === agentId && existing.lease_expires > now;
+    if (!liveHolder) {
+      const denied = capabilityError(agentId, task, getCapabilities(loadPolicy()));
+      if (denied) return { error: `cannot claim task ${taskId}: ${denied}` };
+    }
+
     if (task.type === "review" && task.review_of && existing?.agent_id !== agentId) {
       const independence = reviewIndependenceError(agentId, this.implementerOf(task.review_of), task.review_of);
       if (independence) return { error: independence };
@@ -2258,8 +2300,15 @@ export class SqliteStore implements IStore {
   }
 
   renewLease(taskId: string, agentId: string, ttlSeconds = 1800) {
-    const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id = ?").get(taskId) as any;
+    const claim = this.db.prepare("SELECT agent_id, lease_expires FROM claims WHERE task_id = ?").get(taskId) as any;
     if (!claim || claim.agent_id !== agentId) return { error: `task ${taskId} not claimed by ${agentId}` };
+    // gh-94: reviving an expired lease is a fresh claim, so it passes the
+    // capability gate the same way claim_task does. A live lease renews freely.
+    if (claim.lease_expires <= new Date().toISOString()) {
+      const task = this.getTask(taskId);
+      const denied = task && capabilityError(agentId, task, getCapabilities(loadPolicy()));
+      if (denied) return { error: `cannot renew expired lease on task ${taskId}: ${denied}` };
+    }
     const expires = new Date(Date.now() + ttlSeconds * 1000).toISOString();
     this.db.prepare("UPDATE claims SET lease_expires=? WHERE task_id=?").run(expires, taskId);
     return { task_id: taskId, lease_expires: expires };
@@ -2479,10 +2528,10 @@ export class SqliteStore implements IStore {
   }
 
   private taskRouteMeta(id: string) {
-    const row = this.db.prepare("SELECT type, review_of, review_kind FROM tasks WHERE id=?").get(id) as
-      { type: string; review_of: string | null; review_kind: string | null } | undefined;
+    const row = this.db.prepare("SELECT type, review_of, review_kind, estimate FROM tasks WHERE id=?").get(id) as
+      { type: string; review_of: string | null; review_kind: string | null; estimate: string | null } | undefined;
     if (!row) return null;
-    return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null };
+    return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null, estimate: row.estimate ?? null };
   }
 
   private implementerOf(subjectId: string): string | null {
@@ -2508,8 +2557,10 @@ export class SqliteStore implements IStore {
 
   /** Assign the next open task. Review tasks go to a different harness than the implementer. */
   private dispatchNext(agentId: string, excludeTaskId: string, trigger: "complete" | "release") {
-    const policy = getDispatcherPolicy(loadPolicy());
+    const fullPolicy = loadPolicy();
+    const policy = getDispatcherPolicy(fullPolicy);
     if (!policy.enabled) return null;
+    const caps = getCapabilities(fullPolicy);
     const workload = this.agentWorkload(agentId);
     const capped = overCap(workload, policy.max_tasks_per_agent);
     if (capped) {
@@ -2518,12 +2569,12 @@ export class SqliteStore implements IStore {
       });
     }
     const candidates = this.dispatchCandidates(excludeTaskId);
-    const normals: string[] = [];
+    const normals: { id: string; type: string; estimate: string | null }[] = [];
     let self: { task_id: string; agent_id: string } | null = null;
     for (const taskId of candidates) {
       const meta = this.taskRouteMeta(taskId);
       if (meta?.type !== "review") {
-        normals.push(taskId);
+        if (meta && capabilityAllows(agentId, meta, caps)) normals.push({ id: taskId, ...meta });
         continue;
       }
       const reviewer = chooseReviewer({
@@ -2534,6 +2585,7 @@ export class SqliteStore implements IStore {
         preferStronger: policy.review.prefer_stronger,
         requireTierFloor: policy.review.require_tier_floor,
         designReview: meta.review_kind === "design",
+        ...capabilityRouting(meta, caps),
       });
       if (!reviewer || (self && reviewer === agentId)) continue;
       const claimed = this.claimTaskAtomic(taskId, reviewer) as { error?: string };
@@ -2545,7 +2597,7 @@ export class SqliteStore implements IStore {
       if (reviewer === agentId) self = { task_id: taskId, agent_id: agentId };
     }
     if (self || capped) return self;
-    for (const taskId of normals) {
+    for (const { id: taskId } of orderByPreference(agentId, normals, caps)) {
       const claimed = this.claimTaskAtomic(taskId, agentId) as { error?: string };
       if (claimed.error) continue;
       this.sendMessage(agentId, DISPATCHER_AGENT, nextTaskMessage(taskId), taskId);
@@ -2661,6 +2713,7 @@ export class SqliteStore implements IStore {
   private sweepIdleAtomic(policy: DispatcherPolicy) {
     const reassigned: string[] = [];
     const logged: string[] = [];
+    const caps = getCapabilities(loadPolicy());
     for (const row of this.staleNextTasks(policy.idle_minutes)) {
       const task = this.rawClaim(row.taskId);
       const mark = (reason: string, extra: object = {}) => {
@@ -2685,11 +2738,13 @@ export class SqliteStore implements IStore {
           preferStronger: policy.review.prefer_stronger,
           requireTierFloor: policy.review.require_tier_floor,
           designReview: meta.review_kind === "design",
+          ...capabilityRouting(meta, caps),
         })
         : chooseReassignAgent({
           assignee: row.assignee,
           agents: this.knownAgentWorkloads(),
           max: policy.max_tasks_per_agent,
+          ...(meta ? capabilityRouting(meta, caps) : {}),
         });
       if (!next) { mark("no_alternate_agent"); continue; }
       const claimed = this.claimTaskAtomic(row.taskId, next) as { error?: string };
