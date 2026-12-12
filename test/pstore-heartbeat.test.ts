@@ -22,7 +22,7 @@ describe("PgStore nodeHeartbeat pool pressure", () => {
     };
     sql.unsafe = (query: string, params: unknown[] = []) => {
       calls.push({ query, tx: txDepth, params });
-      if (query.startsWith("SELECT * FROM nodes WHERE id=")) return Promise.resolve([node]);
+      if (query.startsWith("UPDATE nodes SET last_seen_at") || query.startsWith("SELECT * FROM nodes WHERE id=")) return Promise.resolve([node]);
       return Promise.resolve([]);
     };
     sql.begin = async (work: any) => {
@@ -46,7 +46,8 @@ describe("PgStore nodeHeartbeat pool pressure", () => {
     // all work inside the tx (tx=1), nothing outside after authenticate
     expect(calls.every(c => c.tx === 1)).toBe(true);
     expect(calls.some(c => c.query.includes("INSERT INTO events"))).toBe(true);
-    expect(calls.some(c => c.query.startsWith("SELECT * FROM nodes WHERE id="))).toBe(true);
+    expect(updates[0].query).toContain("RETURNING *");
+    expect(calls.some(c => c.query.startsWith("SELECT * FROM nodes WHERE id="))).toBe(false);
   });
 
   it("consolidates the nodes writes into one UPDATE with guarded CASE sets", async () => {

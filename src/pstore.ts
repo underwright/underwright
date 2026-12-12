@@ -1346,9 +1346,9 @@ export class PgStore implements IStore {
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const now = new Date().toISOString();
-    // gh-611: all heartbeat writes+read in ONE transaction = one pool
-    // acquisition instead of ~6 sequential ones — this was the burst
-    // latency amplifier (5-conn pool × ~5 checkouts per heartbeat).
+    // gh-611: heartbeat writes+read in ONE transaction with a single
+    // UPDATE...RETURNING — one pool acquisition and the shortest possible
+    // nodes-row lock hold, instead of ~6 sequential checkouts.
     const claimed = body.active_job_ids ?? (body.active_job_id ? [body.active_job_id] : undefined);
     const capVersion = typeof body.capabilities_version === "number" && body.capabilities_version > 0 ? body.capabilities_version : null;
     const row = await this.atomic(async tx => {
@@ -1359,16 +1359,15 @@ export class PgStore implements IStore {
       // daemons send active_job_id only). Absent keys leave the last claim.
       // capabilities_observed_at refreshes only when the echoed version
       // still matches the stored attestation.
-      await tx.nodeQuery(
+      const [row] = await tx.nodeQuery(
         `UPDATE nodes SET last_seen_at=?,
            session_expires_at = CASE WHEN session_epoch=? THEN ? ELSE session_expires_at END,
            active_job_ids = CASE WHEN ? THEN ? ELSE active_job_ids END,
            capabilities_observed_at = CASE WHEN ? AND capabilities_version=? THEN ? ELSE capabilities_observed_at END
-         WHERE id=?`,
+         WHERE id=? RETURNING *`,
         [now, sessionId, nodeExpiry(NODE_SESSION_SECONDS), claimed !== undefined, claimed === undefined ? null : JSON.stringify(claimed.slice(0, 32)), capVersion !== null, capVersion ?? 0, now, principal.node_id],
       );
       await tx.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
-      const [row] = await tx.nodeQuery("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
       return row;
     });
     return { node_id: principal.node_id, server_time: now, ...projectNode(row) };
