@@ -74,7 +74,10 @@ export const HARNESS_TIERS: Readonly<Record<string, number>> = {
 
 const HIGH_TIER = 2;
 
-const NOT_IMPLEMENTERS = new Set(["human", "github-sync", "sync", "underwright"]);
+/** Actors that touch a task without doing its work. "sweeper" closes delivered
+ *  in_review work (SWEEPER_ACTOR); "pipeline"/"rubric" spawn reviews (gh-90).
+ *  Treating any of them as the implementer would void harness separation. */
+const NOT_IMPLEMENTERS = new Set(["human", "github-sync", "sync", "underwright", "sweeper", "pipeline", "rubric"]);
 
 export type ReviewKind = "code" | "design";
 
@@ -128,11 +131,16 @@ export function reviewerMeetsTierFloor(reviewer: string, implementer: string | n
   return tierOf(reviewer) >= tierOf(implementer);
 }
 
-/** Prefer the agent who finished the subject, then whoever holds or last held it. */
+/** Prefer the agent who finished the subject, then the agent whose dispatch job
+ *  delivered it, then whoever holds or last held it, then who reported its
+ *  evidence. gh-90: a delivered task may have no claim and be closed by the
+ *  sweeper, so the dispatch job and evidence author are the real record. */
 export function implementerFromRecords(args: {
   completedBy?: string | null;
+  deliveredBy?: string | null;
   claimAgent?: string | null;
   lastClaimedBy?: string | null;
+  evidenceAuthor?: string | null;
   artifactAuthor?: string | null;
   createdBy?: string | null;
 }): string | null {
@@ -144,8 +152,10 @@ export function implementerFromRecords(args: {
   };
   return (
     pick(args.completedBy) ??
+    pick(args.deliveredBy) ??
     pick(args.claimAgent) ??
     pick(args.lastClaimedBy) ??
+    pick(args.evidenceAuthor) ??
     pick(args.artifactAuthor) ??
     pick(args.createdBy)
   );

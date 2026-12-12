@@ -13,6 +13,10 @@
 //   negative: a node with only claude-family harnesses (claude, claude-code)
 //             never takes that review.
 //   negative: lifecycle.enabled=false spawns nothing.
+//   positive/negative (delivery path): a claude worker delivers a task with
+//             evidence but no claim/complete_task; the sweeper closes it.
+//             A claude-only node never takes its review; a mixed node takes
+//             it as codex (the sweeper is never treated as the implementer).
 // Requirements: `npm run build` first (imports dist/). No network, no shared
 // state; the temp dir is removed on exit. Prints PASS/FAIL per case and exits
 // non-zero on any failure.
@@ -120,6 +124,25 @@ try {
   store.reportEvidence({ task_id: rid, agent_id: "codex@mixedbox", kind: "review", output: "LGTM", exit_code: 0, ac_ids: ["ac1"] });
   store.completeTask(rid, "codex@mixedbox");
   check("negative: completing a review spawns no review-of-review", reviews(store, rid).length === 0);
+  store.close();
+
+  // ── delivery path: unclaimed delivery, sweeper close ─────────
+  store = new SqliteStore(join(dir, "c.db"));
+  const implNode = await node(store, "implbox", ["claude"]);
+  const d = store.createTask({ title: `gh-90 probe ${++n}`, spec_ref: SPEC, type: "feature", estimate: "M", ac_ids: ["ac1"] });
+  const dj = await store.pollNodeJob(implNode.token, implNode.sid, 0);
+  store.reportEvidence({ task_id: d.id, agent_id: dj.agent_id, kind: "test_run", output: "ok", exit_code: 0, ac_ids: ["ac1"] });
+  await store.finishNodeJob(implNode.token, implNode.sid, dj.id, dj.lease_token, "done", "delivered");
+  store.completeTask(d.id, "sweeper", true);
+  const [drid] = store.getTask(d.id).reviews ?? [];
+  const claudeOnly = await node(store, "claudeonly", ["claude", "claude-code"]);
+  const cj = await store.pollNodeJob(claudeOnly.token, claudeOnly.sid, 0);
+  check("harness-separation (negative, delivery): claude-only node never takes the review of a claude-delivered, sweeper-closed task",
+    !!drid && cj.task_id !== drid, `delivered_by=${dj.agent_id} review=${drid} took=${cj.task_id ?? "nothing"}`);
+  const mixed2 = await node(store, "mixedbox2", ["claude", "claude-code", "codex"]);
+  const mj = await store.pollNodeJob(mixed2.token, mixed2.sid, 0);
+  check("harness-separation (positive, delivery): mixed node launches that review as codex",
+    mj.task_id === drid && mj.node_spec?.payload?.harness === "codex", `task=${mj.task_id} harness=${mj.node_spec?.payload?.harness}`);
   store.close();
 
   // ── stage off ────────────────────────────────────────────────

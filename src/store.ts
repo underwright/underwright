@@ -2489,7 +2489,13 @@ export class SqliteStore implements IStore {
     const completed = this.db.prepare(
       "SELECT actor FROM events WHERE entity_type='task' AND entity_id=? AND action='completed' ORDER BY id DESC LIMIT 1"
     ).get(subjectId) as { actor?: string } | undefined;
+    const delivered = this.db.prepare(
+      "SELECT agent_id FROM jobs WHERE task_id=? AND status='done' AND dedupe_key LIKE 'dispatch:%' ORDER BY finished_at DESC, created_at DESC LIMIT 1"
+    ).get(subjectId) as { agent_id?: string } | undefined;
     const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id=?").get(subjectId) as { agent_id?: string } | undefined;
+    const evidence = this.db.prepare(
+      "SELECT agent_id FROM evidence WHERE task_id=? AND kind<>'review' ORDER BY created_at DESC LIMIT 1"
+    ).get(subjectId) as { agent_id?: string } | undefined;
     const claimed = this.db.prepare(
       "SELECT actor FROM events WHERE entity_type='task' AND entity_id=? AND action='claimed' ORDER BY id DESC LIMIT 1"
     ).get(subjectId) as { actor?: string } | undefined;
@@ -2499,8 +2505,10 @@ export class SqliteStore implements IStore {
     const created = this.db.prepare("SELECT created_by FROM tasks WHERE id=?").get(subjectId) as { created_by?: string } | undefined;
     return implementerFromRecords({
       completedBy: completed?.actor,
+      deliveredBy: delivered?.agent_id,
       claimAgent: claim?.agent_id,
       lastClaimedBy: claimed?.actor,
+      evidenceAuthor: evidence?.agent_id,
       artifactAuthor: artifact?.agent_id,
       createdBy: created?.created_by,
     });

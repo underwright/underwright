@@ -2205,7 +2205,11 @@ export class PgStore implements IStore {
   private async implementerOf(subjectId: string): Promise<string | null> {
     const [completed] = await this.sql<{ actor: string }[]>`
       SELECT actor FROM events WHERE entity_type='task' AND entity_id=${subjectId} AND action='completed' ORDER BY id DESC LIMIT 1`;
+    const [delivered] = await this.sql<{ agent_id: string }[]>`
+      SELECT agent_id FROM jobs WHERE task_id=${subjectId} AND status='done' AND dedupe_key LIKE 'dispatch:%' ORDER BY finished_at DESC, created_at DESC LIMIT 1`;
     const [claim] = await this.sql<{ agent_id: string }[]>`SELECT agent_id FROM claims WHERE task_id=${subjectId}`;
+    const [evidence] = await this.sql<{ agent_id: string }[]>`
+      SELECT agent_id FROM evidence WHERE task_id=${subjectId} AND kind<>'review' ORDER BY created_at DESC LIMIT 1`;
     const [claimed] = await this.sql<{ actor: string }[]>`
       SELECT actor FROM events WHERE entity_type='task' AND entity_id=${subjectId} AND action='claimed' ORDER BY id DESC LIMIT 1`;
     const [artifact] = await this.sql<{ agent_id: string }[]>`
@@ -2213,8 +2217,10 @@ export class PgStore implements IStore {
     const [created] = await this.sql<{ created_by: string }[]>`SELECT created_by FROM tasks WHERE id=${subjectId}`;
     return implementerFromRecords({
       completedBy: completed?.actor,
+      deliveredBy: delivered?.agent_id,
       claimAgent: claim?.agent_id,
       lastClaimedBy: claimed?.actor,
+      evidenceAuthor: evidence?.agent_id,
       artifactAuthor: artifact?.agent_id,
       createdBy: created?.created_by,
     });

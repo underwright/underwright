@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store.js";
 import { PgStore } from "../src/pstore.js";
-import { chooseReviewer, familyHarnesses, harnessFamily } from "../src/dispatcher.js";
+import { chooseReviewer, familyHarnesses, harnessFamily, implementerFromRecords } from "../src/dispatcher.js";
+import { SWEEPER_ACTOR } from "../src/delivery.js";
 import { completionReview, type Policy } from "../src/policy.js";
 
 // gh-90: completion auto-spawns a linked review task (pipeline stage),
@@ -333,5 +334,52 @@ describe("delivery retry (gh-90 review finding)", () => {
     expect((await store.getTask(t.id)).reviews).toHaveLength(1);
     const spawned = (store as any).db.prepare("SELECT 1 FROM events WHERE entity_id=? AND action='review_spawned'").all(t.id);
     expect(spawned).toHaveLength(1);
+  });
+});
+
+describe("implementer identity on the delivery path (gh-90 round-4 review)", () => {
+  it("pure: sweeper/pipeline actors are never the implementer; the delivering job and evidence author are", () => {
+    expect(implementerFromRecords({ completedBy: SWEEPER_ACTOR, deliveredBy: "claude@box" })).toBe("claude@box");
+    expect(implementerFromRecords({ completedBy: "pipeline", evidenceAuthor: "claude-code@box", createdBy: "github-sync" })).toBe("claude-code@box");
+    expect(implementerFromRecords({ completedBy: "rubric", createdBy: "human" })).toBeNull();
+    // A real completer still wins over the delivering job.
+    expect(implementerFromRecords({ completedBy: "codex@x", deliveredBy: "claude@box" })).toBe("codex@x");
+  });
+
+  async function deliveredBySweeper(store: any) {
+    writePolicy({ ...BASE_POLICY, dispatcher: { ...BASE_POLICY.dispatcher, enabled: false } });
+    // Implementer node: claude only. The worker reports evidence but never claims or completes.
+    const impl = await enrolled(store, ["claude"]);
+    const t = await store.createTask({ title: "deliver-unclaimed", spec_ref: SPEC, type: "feature", estimate: "M", ac_ids: ["ac1"] });
+    const job = await store.pollNodeJob(impl.token, impl.session_id, 0);
+    expect(job.task_id).toBe(t.id);
+    expect(harnessFamily(job.agent_id)).toBe("claude");
+    await store.reportEvidence({ task_id: t.id, agent_id: job.agent_id, kind: "test_run", output: "ok", exit_code: 0, ac_ids: ["ac1"] });
+    await store.finishNodeJob(impl.token, impl.session_id, job.id, job.lease_token, "done", "delivered");
+    expect((await store.getTask(t.id)).status).toBe("in_review");
+    const [rid] = (await store.getTask(t.id)).reviews;
+    return { t, rid: rid as string };
+  }
+
+  it("positive: an unclaimed delivered task's review routes away from the delivering family, before and after the sweeper closes it", async () => {
+    const store = await sqlite();
+    const { t, rid } = await deliveredBySweeper(store);
+    const res = await store.completeTask(t.id, SWEEPER_ACTOR, true);
+    expect(res.error).toBeUndefined();
+    expect((await store.getTask(t.id)).status).toBe("done");
+    const mixed = await enrolled(store, ["claude", "claude-code", "codex"]);
+    const job = await store.pollNodeJob(mixed.token, mixed.session_id, 0);
+    expect(job.task_id).toBe(rid);
+    expect(job.node_spec.payload.harness).toBe("codex");
+  });
+
+  it("negative: a claude-only node never takes the review of a claude-delivered task (no claim, sweeper-closed)", async () => {
+    const store = await sqlite();
+    const { t, rid } = await deliveredBySweeper(store);
+    await store.completeTask(t.id, SWEEPER_ACTOR, true);
+    const claudeOnly = await enrolled(store, ["claude", "claude-code"]);
+    const job = await store.pollNodeJob(claudeOnly.token, claudeOnly.session_id, 0);
+    expect(job.empty).toBe(true);
+    expect((await store.getTask(rid)).status).toBe("open");
   });
 });
