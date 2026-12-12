@@ -4,32 +4,15 @@ import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan,
 import { applyNodeConfig } from './node-config.js';
 import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
 import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, saveNodeCredential, secureDirectory } from "./node-client.js";
 import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, NODE_CREDENTIAL_RENEW_SECONDS, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
+import { acquireDaemonLock as acquireLockFile } from "./node-lock.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
-
-function acquireDaemonLock(dir: string) {
-  secureDirectory(dir);
-  const path = join(dir, "daemon.lock");
-  if (existsSync(path)) {
-    const pid = Number(readFileSync(path, "utf8").trim());
-    if (pid && !Number.isNaN(pid)) {
-      try { process.kill(pid, 0); throw new Error("node daemon already running"); }
-      catch (error: any) { if (error?.code !== "ESRCH") throw error instanceof Error && error.message.includes("already running") ? error : new Error("node daemon already running"); }
-    }
-    try { unlinkSync(path); } catch { /* replaced */ }
-  }
-  const fd = openSync(path, "wx", 0o600);
-  writeFileSync(fd, String(process.pid));
-  closeSync(fd);
-  return () => { try { unlinkSync(path); } catch { /* shutdown */ } };
-}
 
 async function nodeCall(cred: NodeCredential, path: string, body: unknown, method = "POST", signal?: AbortSignal) {
   const controller = new AbortController();
@@ -126,7 +109,8 @@ export async function runNode(opts: {
 } = {}) {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
-  const release = acquireDaemonLock(dir);
+  secureDirectory(dir);
+  const release = acquireLockFile(dir);
   const sleep = opts.sleep ?? sleepSignal;
   let journal: AttemptJournal;
   try { journal = new AttemptJournal(join(dir, 'attempts')); journal.reconcile(); }
