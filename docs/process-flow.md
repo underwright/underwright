@@ -304,6 +304,7 @@ evidence-gate comment), post status comments + digests
 | Completion/DoD | `dod` + `enforcement` | evidence kinds per type; warn vs refuse |
 | Dispatch | `dispatcher` | enabled, agent caps, idle timeout, review independence |
 | Capabilities | `capabilities` (gh-94) | per agent/harness allowed roles, types, review kinds, estimates; `prefer` ordering; `cost_tier` |
+| Seat coverage | `seat_coverage` (gh-96) | required roles keep ≥1 usable seat; remediate (launch-agent) first, then warn with cooldown and restoration notice |
 | Model pick | `model_routing` | tier rules, tier→model per harness, flag per CLI |
 | Harness pick | `harness_matrix` | agent→backend, omnigent coverage |
 | Budget | `watch` | inflight cap, daily job cap, USD cap, codex seats, unblock rules |

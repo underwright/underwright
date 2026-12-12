@@ -22,6 +22,7 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { foldHeadSha } from "./review-sha.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
+import { COVERAGE_EVENTS_SQL, COVERAGE_NODES_SQL, COVERAGE_TASKS_SQL, coverageEventRow, coverageNodeRow, rawCapabilities, type SeatCoverageSnapshot } from "./seat-coverage.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
@@ -3159,6 +3160,19 @@ export class SqliteStore implements IStore {
   lastScheduleFiring(name: string) {
     return (this.db.prepare("SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=? ORDER BY fired_at DESC LIMIT 1")
       .get(name) as any) ?? null;
+  }
+
+  /** gh-96: seat-coverage inputs (see IStore). Capacity overlay is the one
+   *  dispatch applies, so "usable" here means what the matcher would launch. */
+  seatCoverageSnapshot(): SeatCoverageSnapshot {
+    const now = Date.now();
+    const nodes = (this.nodeQuery(COVERAGE_NODES_SQL, []) as any[]).map(row =>
+      coverageNodeRow(row, mergeObservedQuota(this.capacityCapabilities(rawCapabilities(row), now), this.observedBrokenHarnesses(row.id, now)), now));
+    const open = this.nodeQuery(COVERAGE_TASKS_SQL, []) as any[];
+    const deps = this.dependenciesBatch(open);
+    const tasks = open.filter(t => !(deps.get(t.id)?.unfinished_blockers ?? []).length);
+    const events = (this.nodeQuery(COVERAGE_EVENTS_SQL, []) as any[]).map(coverageEventRow);
+    return { nodes, tasks, events };
   }
 
   fleetActivity(sinceIso: string): FleetActivity {

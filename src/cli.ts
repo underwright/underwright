@@ -29,6 +29,7 @@ import {
   listOpenIssues,
 } from "./github.js";
 import { intakeDigest } from "./intake.js";
+import { withCoverage } from "./seat-coverage.js";
 import { execFileSync } from "node:child_process";
 import { partylineBridgeTick, type BridgeDeps, type BridgeIssue } from "./partyline-bridge.js";
 import type { ScheduleHook } from "./scheduler.js";
@@ -308,7 +309,7 @@ switch (cmd) {
 
   case "board": {
     const store = await openStore(dbPath);
-    console.log(JSON.stringify(await store.board(), null, 2));
+    console.log(JSON.stringify(await withCoverage(store, await store.board()), null, 2));
     await store.close();
     break;
   }

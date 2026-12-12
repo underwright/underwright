@@ -23,6 +23,7 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { foldHeadSha } from "./review-sha.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
+import { COVERAGE_EVENTS_SQL, COVERAGE_NODES_SQL, COVERAGE_TASKS_SQL, coverageEventRow, coverageNodeRow, rawCapabilities, type SeatCoverageSnapshot } from "./seat-coverage.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
@@ -3190,6 +3191,22 @@ export class PgStore implements IStore {
   async lastScheduleFiring(name: string) {
     const rows = await this.sql`SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=${name} ORDER BY fired_at DESC LIMIT 1`;
     return (rows[0] as any) ?? null;
+  }
+
+  /** gh-96: seat-coverage inputs (see IStore) — same SQL and overlay as SQLite. */
+  async seatCoverageSnapshot(): Promise<SeatCoverageSnapshot> {
+    const now = Date.now();
+    const nodes: SeatCoverageSnapshot["nodes"] = [];
+    for (const row of await this.nodeQuery(COVERAGE_NODES_SQL, [])) {
+      const caps = mergeObservedQuota(await this.capacityCapabilities(rawCapabilities(row), now), await this.observedBrokenHarnesses(row.id, now));
+      nodes.push(coverageNodeRow(row, caps, now));
+    }
+    const tasks: SeatCoverageSnapshot["tasks"] = [];
+    for (const t of await this.nodeQuery(COVERAGE_TASKS_SQL, [])) {
+      if (!(await this.dependencies(t.id, t.status, t.type)).unfinished_blockers.length) tasks.push(t);
+    }
+    const events = (await this.nodeQuery(COVERAGE_EVENTS_SQL, [])).map(coverageEventRow);
+    return { nodes, tasks, events };
   }
 
   async fleetActivity(sinceIso: string): Promise<FleetActivity> {
