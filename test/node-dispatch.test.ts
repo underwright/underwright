@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SqliteStore } from "../src/store.js";
-import { windowAgents } from "../src/node-dispatch.js";
+import { windowAgents, nextPoolLimit, DISPATCH_CANDIDATE_POOL } from "../src/node-dispatch.js";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -941,6 +941,31 @@ it("gh-94: barred tasks beyond the SQL candidate pool (200) do not hide eligible
   const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(leased.empty).toBeUndefined();
   expect(leased.task_id).toBe(ok.id);
+});
+
+it("gh-94: nextPoolLimit doubles only while barred rows leave the pool short and the fetch came back full", () => {
+  const P = DISPATCH_CANDIDATE_POOL;
+  expect(nextPoolLimit(P, P, P)).toBeNull();            // first page fully eligible: stop at the original LIMIT
+  expect(nextPoolLimit(P, 37, 2)).toBeNull();           // table exhausted
+  expect(nextPoolLimit(P, P, 5)).toBe(2 * P);           // barred rows: widen
+  expect(nextPoolLimit(4 * P, 4 * P, P)).toBeNull();    // pool filled on a wider page
+});
+
+it("gh-94: with an active matrix, an eligible first page keeps the pool query bounded at LIMIT 200 (no backlog scan)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  for (let i = 0; i < 250; i++) await store.createTask(task({ type: "feature", title: `ok ${i}`, priority: 2 }));
+  setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
+  const spy = vi.spyOn(store as any, "nodeQuery");
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const poolLimits = spy.mock.calls
+    .map(c => String(c[0]))
+    .filter(q => q.includes("SELECT id,title,type,estimate") && q.includes("ORDER BY priority ASC, updated_at ASC"))
+    .map(q => q.match(/LIMIT (\d+)\s*$/)?.[1] ?? "none");
+  spy.mockRestore();
+  expect(leased.empty).toBeUndefined();
+  expect(poolLimits).toEqual([String(DISPATCH_CANDIDATE_POOL)]);
 });
 
 it("gh-94: a returning seat joins the window agents only when this node could launch it once reopened", () => {

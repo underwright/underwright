@@ -8,7 +8,7 @@ import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLa
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, capabilityWindow, capablePoolPage, windowAgents, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, capabilityWindow, capablePoolPage, nextPoolLimit, windowAgents, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFileSync } from "node:child_process";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
@@ -981,15 +981,26 @@ export class PgStore implements IStore {
     const gateAgents = windowAgents(capsJson, dispatch, node.name ?? nodeId, Date.parse(now), avoid, seatEtas.keys(),
       typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {}));
     const gated = capsGate.active && gateAgents.length > 0;
-    const pool = capablePoolPage((await this.nodeQuery(
+    // Bounded fetch: LIMIT starts at the pool size and doubles only while
+    // barred rows leave the pool short (nextPoolLimit), so it never reads
+    // the whole backlog.
+    const poolSql = (limit: number) =>
       `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
            : ""})
-       ORDER BY priority ASC, updated_at ASC${gated ? "" : ` LIMIT ${DISPATCH_CANDIDATE_POOL}`}`,
-      [...myAgents],
-    )) as DispatchTask[], gateAgents, capsGate, () => skip("no_capability")).slice(0, DISPATCH_CANDIDATE_POOL);
+       ORDER BY priority ASC, updated_at ASC LIMIT ${limit}`;
+    let poolLimit = DISPATCH_CANDIDATE_POOL;
+    let poolRows: DispatchTask[];
+    for (;;) {
+      poolRows = (await this.nodeQuery(poolSql(poolLimit), [...myAgents])) as DispatchTask[];
+      if (!gated) break;
+      const next = nextPoolLimit(poolLimit, poolRows.length, capablePoolPage(poolRows, gateAgents, capsGate).length);
+      if (next === null) break;
+      poolLimit = next;
+    }
+    const pool = capablePoolPage(poolRows, gateAgents, capsGate, () => skip("no_capability")).slice(0, DISPATCH_CANDIDATE_POOL);
     const ranked = rankDispatchCandidates(pool, edges, dispatch.scoring);
     const candidates = capabilityWindow(ranked, gateAgents, capsGate, () => skip("no_capability"));
     meta.eligible = candidates.length;

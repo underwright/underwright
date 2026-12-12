@@ -545,7 +545,7 @@ behave exactly as before.
 |---|---|---|
 | `roles` | allow | lifecycle roles: `triage`, `design`, `develop`, `review`, `verify`, `groom` |
 | `types` | allow | task `type` values (`feature`, `bug`, `docs`, `review`, …). Applies to every role — include `review` if the agent also reviews |
-| `review_kind` | allow | for review tasks: `code` and/or `design` |
+| `review_kind` | allow | for review tasks: `code` and/or `design`. When set, a review task with no `review_kind` is refused |
 | `estimates` | allow | estimate bands (`S`/`M`/`L`/…). Tasks with no estimate pass |
 | `cost_tier` | order | `free`/`low`/`high` (or 0–2); overrides the built-in harness tier |
 | `prefer` | order | `{ roles, types, estimates }` — matching tasks are offered first |

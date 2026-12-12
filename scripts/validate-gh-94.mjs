@@ -11,10 +11,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../dist/store.js";
-import { getCapabilities, capabilityFor } from "../dist/capabilities.js";
+import { getCapabilities, capabilityFor, capabilityError } from "../dist/capabilities.js";
 import { loadPolicy } from "../dist/policy.js";
 import { nextTaskMessage } from "../dist/dispatcher.js";
-import { matchTaskToNode, capabilityWindow, capablePoolPage, windowAgents, DISPATCH_CANDIDATE_POOL } from "../dist/node-dispatch.js";
+import { matchTaskToNode, capabilityWindow, capablePoolPage, nextPoolLimit, windowAgents, DISPATCH_CANDIDATE_POOL } from "../dist/node-dispatch.js";
 
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 let failed = 0;
@@ -137,6 +137,19 @@ try {
     `positive: eligible work below ${DISPATCH_CANDIDATE_POOL}+ barred rows is admitted to the pool`, `admitted ${admitted.map(t => t.id).join(",")}`);
   report(barredCount === DISPATCH_CANDIDATE_POOL + 5 && !admitted.some(t => t.type === "docs"),
     "negative: barred rows are kept out of the pool and counted as no_capability", `barred ${barredCount}`);
+  // The pool fetch stays bounded: an eligible first page stops at LIMIT 200,
+  // and only a short, full page widens it.
+  const P = DISPATCH_CANDIDATE_POOL;
+  report(nextPoolLimit(P, P, P) === null, "positive: an eligible first page keeps the pool query at LIMIT 200 (no backlog scan)");
+  report(nextPoolLimit(P, P, 1) === 2 * P && nextPoolLimit(P, 37, 1) === null,
+    "negative: barred rows widen the fetch only while the table has more rows");
+  // A review_kind allow-list also refuses a standalone review with no kind.
+  const kindCaps = getCapabilities({ capabilities: { claude: { roles: ["review"], review_kind: ["code"] } } });
+  report(capabilityError("claude@x", { type: "review", review_kind: "code" }, kindCaps) === null,
+    "positive: a code review passes a review_kind [code] allow-list");
+  const noKind = capabilityError("claude@x", { type: "review", review_kind: null }, kindCaps);
+  report(typeof noKind === "string" && /no review_kind/.test(noKind),
+    "negative: a review with no review_kind is refused by a review_kind allow-list", String(noKind));
 } catch (error) {
   report(false, "scratch-store scenario threw", String(error?.stack ?? error));
 } finally {

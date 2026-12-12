@@ -113,6 +113,17 @@ export function capablePoolPage<T extends DispatchTask>(
   return out;
 }
 
+/** gh-94: next LIMIT for the gated candidate-pool query, or null to stop.
+ *  The store first runs the ungated query (LIMIT = pool size). It doubles
+ *  the limit only while barred rows keep the admitted set short of a full
+ *  pool and the last fetch came back full. Each round re-runs the same
+ *  ORDER BY, so the FIFO tie order is unchanged (gh-255). The total rows
+ *  read stay within about twice what is needed, never the whole backlog. */
+export function nextPoolLimit(limit: number, fetched: number, admitted: number): number | null {
+  if (admitted >= DISPATCH_CANDIDATE_POOL || fetched < limit) return null;
+  return limit * 2;
+}
+
 /** gh-175: rank eligible tasks by dependency fan-out, priority, age and
  *  review boost (weights from policy `dispatch.scoring`). Stable: equal
  *  scores keep priority ASC, updated_at ASC (FIFO) order. Blocked-task

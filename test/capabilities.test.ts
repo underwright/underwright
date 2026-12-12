@@ -63,6 +63,11 @@ describe("capabilities policy (pure)", () => {
     expect(capabilityError("kimi@a", { type: "review", review_kind: "code" }, caps)).toMatch(/role "review"/);
     expect(capabilityError("claude@a", { type: "review", review_kind: "design" }, caps)).toMatch(/review_kind "design"/);
     expect(capabilityError("codex@a", { type: "feature", estimate: "XL" }, caps)).toMatch(/estimate "XL"/);
+    // a review_kind allow-list also refuses a standalone review with no kind (codex P2 on e3fb39f)
+    expect(capabilityError("claude@a", { type: "review", review_kind: null }, caps)).toMatch(/review with no review_kind.*allowed: code/);
+    expect(capabilityError("claude@a", { type: "review" }, caps)).toMatch(/no review_kind/);
+    expect(capabilityError("claude@a", { type: "review", review_kind: null }, getCapabilities(policyWith({ claude: { review_kind: [] } })))).toMatch(/allowed: none/);
+    expect(capabilityError("special@box", { type: "review", review_kind: null }, caps)).toBeNull();
     expect(capabilityError("codex@a", { type: "feature", estimate: null }, caps)).toBeNull();
     expect(capabilityError("grok@a", { type: "feature" }, caps)).toMatch(/not allowed role "develop"/);
   });

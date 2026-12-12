@@ -128,8 +128,10 @@ export function capabilityError(agentId: string, task: WorkClass, caps: Capabili
   if (rule.roles && !rule.roles.includes(role)) return deny(`role "${role}" (task type ${type})`, rule.roles);
   if (rule.types && !rule.types.includes(type)) return deny(`task type "${type}"`, rule.types);
   const kind = lc(task.review_kind);
-  if (role === "review" && kind && rule.review_kind && !rule.review_kind.includes(kind)) {
-    return deny(`review_kind "${kind}"`, rule.review_kind);
+  // A review_kind allow-list also rejects a review with no kind. Otherwise a
+  // standalone review created without review_kind would bypass the restriction.
+  if (role === "review" && rule.review_kind && !rule.review_kind.includes(kind)) {
+    return deny(kind ? `review_kind "${kind}"` : "a review with no review_kind", rule.review_kind);
   }
   const est = lc(task.estimate).toUpperCase();
   if (est && rule.estimates && !rule.estimates.map(e => e.toUpperCase()).includes(est)) {
