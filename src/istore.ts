@@ -36,6 +36,8 @@ export interface AgentJobSpec {
   backend?: AgentBackend;
   /** Remote omnigent server URL, passed as `omni run --server`. */
   server?: string;
+  /** Working directory for the spawned process (task's repo workspace). */
+  cwd?: string;
 }
 export interface SubmitJobArgs {
   task_id?: string; agent_id: string; type: string; command?: string;
