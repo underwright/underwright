@@ -73,6 +73,29 @@ describe("task list filters + sorting", () => {
     expect(ids(filterSortTasks(tasks, q({ status: "blocked" }))).sort()).toEqual(["task-c", "task-d"]);
   });
 
+  it("gh-603: resolved escalations do not leak into the blocked view", () => {
+    const stale = [
+      ...tasks,
+      { id: "task-stale-done", title: "Finished but escalated", status: "done", priority: 1, claimed_by: null, updated_at: "2026-01-06 00:00:00", blocked_artifacts: 3 },
+      { id: "task-stale-review", title: "In review with old escalation", status: "in_review", priority: 1, claimed_by: null, updated_at: "2026-01-07 00:00:00", blocked_artifacts: 1 },
+      { id: "task-stale-cancel", title: "Cancelled with old escalation", status: "cancelled", priority: 1, claimed_by: null, updated_at: "2026-01-08 00:00:00", blocked_artifacts: 1 },
+    ];
+    expect(ids(filterSortTasks(stale, q({ status: "blocked" }))).sort()).toEqual(["task-c", "task-d"]);
+    const html = renderDashboard({ tasks: stale }, { tasks: { query: q({ status: "blocked" }) } });
+    expect(html).not.toContain("Finished but escalated");
+    expect(html).not.toContain("In review with old escalation");
+    expect(html).not.toContain("Cancelled with old escalation");
+  });
+
+  it("gh-602: board title names the synced repos and falls back without them", () => {
+    const html = renderDashboard({ tasks }, { repos: ["underwright/underwright", "alandennis1024/kraftina"] });
+    expect(html).toContain("<title>Underwright board — underwright/underwright · alandennis1024/kraftina</title>");
+    expect(html).toContain("<h1>Underwright board — underwright/underwright · alandennis1024/kraftina</h1>");
+    const plain = renderDashboard({ tasks });
+    expect(plain).toContain("<title>Underwright board</title>");
+    expect(plain).toContain("<h1>Underwright board</h1>");
+  });
+
   it("searches id and title case-insensitively and combines with the status filter", () => {
     expect(ids(filterSortTasks(tasks, q({ q: "DASHBOARD" })))).toEqual(["task-b"]);
     expect(ids(filterSortTasks(tasks, q({ q: "task-a" })))).toEqual(["task-a"]);

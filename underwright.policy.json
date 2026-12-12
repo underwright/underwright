@@ -84,6 +84,25 @@
       "reset_estimates": false
     }
   },
+  "schedule": [
+    {
+      "name": "groom-cadence",
+      "interval": "1h",
+      "action": {
+        "type": "groom",
+        "to": "triage",
+        "max_per_run": 10
+      }
+    },
+    {
+      "name": "node-health",
+      "interval": "1h",
+      "action": {
+        "type": "node_health",
+        "to": "human"
+      }
+    }
+  ],
   "watch": {
     "max_inflight": 14,
     "max_agent_jobs_per_day": 1000,
