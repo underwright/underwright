@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseCoverage, checkCoverage, type CoverageRequirement, type CoverageSummary } from "./coverage.js";
 import { parseSchedule, ScheduleConfigError } from "./schedule-policy.js";
+import type { CapabilityRule } from "./capabilities.js";
 
 // Definition-of-Done policy: per task-type requirements evaluated at completion.
 // Enforcement is progressive: "observe" and "warn" annotate results; "block" refuses.
@@ -480,6 +481,9 @@ export interface Policy {
   /** Per-agent preferred harness+backend for agent jobs, plus the omnigent
    *  coverage table. Exact agent_id wins over "*". */
   harness_matrix?: HarnessMatrixRule;
+  /** gh-94: per agent_id / harness / "*" allowed + preferred work classes,
+   *  enforced at claim_task and dispatch — see capabilities.ts. */
+  capabilities?: Record<string, CapabilityRule>;
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;

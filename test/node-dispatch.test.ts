@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SqliteStore } from "../src/store.js";
+import { windowAgents, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW } from "../src/node-dispatch.js";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -842,4 +843,173 @@ it("poll injects blocker-resolution resume context into launch prompt on re-disp
   expect(prompt).toContain("RESUMING AFTER BLOCKER RESOLVED:");
   expect(prompt).toContain(blocker.id);
   expect(prompt).toContain(blockedArt.id);
+});
+
+// gh-94: fleet pull-through dispatch honors the capability matrix — a node
+// never launches an agent that claim_task would refuse for the work class.
+function setCapabilities(capabilities: unknown) {
+  const p = JSON.parse(readFileSync(policyFile, "utf8"));
+  p.capabilities = capabilities;
+  writeFileSync(policyFile, JSON.stringify(p));
+}
+
+it("gh-94: fleet dispatch skips a harness the capability matrix bars and launches the next eligible one", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  setCapabilities({ claude: { roles: ["review"] }, codex: { roles: ["develop"] } });
+  const t = await store.createTask(task({ type: "feature" }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(t.id);
+  expect(leased.agent_id).toBe("codex@node");            // claude is first in harness_order but review-only
+  expect(leased.node_spec.payload.harness).toBe("codex");
+  // the launched agent can actually claim its assignment
+  const claimed = await store.claimTask(t.id, "codex@node");
+  expect(claimed.error).toBeUndefined();
+});
+
+it("gh-94: fleet dispatch forms no job when every ready harness is barred (no_capability)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  setCapabilities({ claude: { roles: ["review"] }, codex: { roles: ["design"] } });
+  await store.createTask(task({ type: "feature" }));
+
+  const polled = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(polled.empty).toBe(true);
+  expect(polled.match.skipped.no_capability).toBe(1);
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE type='node'")[0].c).toBe(0);
+});
+
+it("gh-94: a fleet claim holder is relaunched after capabilities tighten (holder exemption, like claim renewal)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task({ type: "feature" }));
+  expect((await store.claimTask(t.id, "claude@node")).error).toBeUndefined();
+  setCapabilities({ claude: { roles: ["review"] }, codex: { roles: ["develop"] } });
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(t.id);
+  expect(leased.agent_id).toBe("claude@node");
+  // a newcomer is still gated
+  const other = await store.createTask(task({ type: "feature", title: "fresh" }));
+  expect((await store.claimTask(other.id, "claude@elsewhere")).error).toMatch(/not allowed role "develop"/);
+});
+
+it("gh-94: barred tasks filling the candidate window do not starve eligible work ranked below them", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  // More barred tasks than the matcher window (25), all ranked above the eligible one.
+  for (let i = 0; i < 30; i++) await store.createTask(task({ type: "docs", title: `barred ${i}`, priority: 0 }));
+  const ok = await store.createTask(task({ type: "feature", title: "eligible", priority: 4 }));
+  setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+});
+
+it("gh-94: work only an exhausted specialist may take does not hold the window against launchable work", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node, READY_CAPS([{ id: "claude", quota: { state: "exhausted" } }, { id: "codex" }]));
+  // 30 docs tasks only claude (quota-exhausted, no return ETA) may take, ranked above the feature.
+  for (let i = 0; i < 30; i++) await store.createTask(task({ type: "docs", title: `docs ${i}`, priority: 0 }));
+  setCapabilities({ claude: { types: ["docs"] }, codex: { types: ["feature"] } });
+  const ok = await store.createTask(task({ type: "feature", title: "launchable", priority: 4 }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+  expect(leased.agent_id).toBe("codex@node");
+});
+
+it("gh-94: barred tasks beyond the SQL candidate pool (200) do not hide eligible work below the cutoff", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  // More barred tasks than DISPATCH_CANDIDATE_POOL, all ranked above the eligible one.
+  for (let i = 0; i < 205; i++) await store.createTask(task({ type: "docs", title: `barred ${i}`, priority: 0 }));
+  const ok = await store.createTask(task({ type: "feature", title: "eligible", priority: 4 }));
+  setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+});
+
+it("gh-94: rows parked on an active deferral do not use the matcher window, so launchable work below them still dispatches", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const later = new Date(Date.now() + 60 * 60_000).toISOString();
+  for (let i = 0; i < DISPATCH_CANDIDATE_WINDOW + 5; i++) {
+    const t = await store.createTask(task({ type: "docs", title: `parked ${i}`, priority: 0 }));
+    // seed fixture state: each docs task is already parked until a seat reset
+    store.nodeQuery("INSERT INTO dispatch_deferrals (task_id,harness,defer_until,reason,created_at) VALUES (?,?,?,?,?)",
+      [t.id, "claude", later, "reset:claude", new Date().toISOString()]);
+  }
+  const ok = await store.createTask(task({ type: "feature", title: "launchable", priority: 4 }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+});
+
+it("gh-94: with an active matrix the pool query is gated in SQL and stays bounded at LIMIT 200 (no backlog scan)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  // A large barred backlog ranked first: before, the gated fetch read every row (or doubled its LIMIT up to the backlog).
+  for (let i = 0; i < 450; i++) await store.createTask(task({ type: "docs", title: `barred ${i}`, priority: 0 }));
+  const ok = await store.createTask(task({ type: "feature", title: "eligible", priority: 4 }));
+  setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
+  const spy = vi.spyOn(store as any, "nodeQuery");
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  const poolLimits = spy.mock.calls
+    .map(c => String(c[0]))
+    .filter(q => q.includes("SELECT id,title,type,estimate") && q.includes("ORDER BY priority ASC, updated_at ASC"))
+    .map(q => q.match(/LIMIT (\d+)\s*$/)?.[1] ?? "none");
+  spy.mockRestore();
+  expect(leased.task_id).toBe(ok.id);
+  expect(poolLimits).toEqual([String(DISPATCH_CANDIDATE_POOL)]);
+});
+
+it("gh-94: a returning seat joins the window agents only when this node could launch it once reopened", () => {
+  const dispatch = { harness_order: ["claude", "codex"], free_fallback: [] as string[] };
+  const h = (id: string, state: string) => ({ id, installed: true, auth_status: "ready", quota: { state } });
+  const raw = JSON.stringify({ harnesses: [h("claude", "available"), h("codex", "available")] });
+  const overlaid = JSON.stringify({ harnesses: [h("claude", "exhausted"), h("codex", "available")] });
+  // claude runs here and is down with a return ETA — kept so gh-566 can park its work
+  expect(windowAgents(overlaid, dispatch, "node", Date.now(), new Set(), ["claude"], raw)).toEqual(["codex@node", "claude@node"]);
+  // codex-only node: a fleet-wide returning claude seat is not this node's to wait on
+  const codexOnly = JSON.stringify({ harnesses: [h("codex", "available")] });
+  expect(windowAgents(codexOnly, dispatch, "node", Date.now(), new Set(), ["claude"], codexOnly)).toEqual(["codex@node"]);
+  // a returning seat in dispatch backoff stays out too
+  expect(windowAgents(overlaid, dispatch, "node", Date.now(), new Set(["claude"]), ["claude"], raw)).toEqual(["codex@node"]);
+});
+
+it("gh-94: expired claims on barred work do not hold the window against eligible work (holder exemption needs a live lease)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  // More barred tasks than the matcher window, each claimed by this node's agent,
+  // ranked above the eligible one. The leases then expire before any sweep.
+  for (let i = 0; i < DISPATCH_CANDIDATE_WINDOW + 5; i++) {
+    const t = await store.createTask(task({ type: "docs", title: `stale ${i}`, priority: 0 }));
+    expect((await store.claimTask(t.id, "claude@node")).error).toBeUndefined();
+  }
+  // seed fixture state: every lease has expired but the sweeper has not run
+  store.nodeQuery("UPDATE claims SET lease_expires=?", [new Date(Date.now() - 60_000).toISOString()]);
+  setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
+  const ok = await store.createTask(task({ type: "feature", title: "eligible", priority: 4 }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
 });

@@ -12,6 +12,7 @@ import {
   type DispatchScoring,
 } from "./policy.js";
 import { nodeSpecAllowed, quotaAllows, smokeBlocks } from "./node-protocol.js";
+import { capabilityError, getCapabilities, type Capabilities } from "./capabilities.js";
 
 export interface DispatchTask {
   id: string;
@@ -21,6 +22,8 @@ export interface DispatchTask {
   ac_ids: string;
   spec_ref: string | null;
   review_kind?: string | null;
+  /** 'open' or 'claimed' (claimed rows are held by one of the polling node's agents). */
+  status?: string;
   priority: number;
   updated_at: string;
 }
@@ -34,6 +37,61 @@ export interface DependencyEdge { task_id: string; blocker_id: string }
 export const DISPATCH_CANDIDATE_POOL = 200;
 /** How many ranked candidates the matcher walks per poll. */
 export const DISPATCH_CANDIDATE_WINDOW = 25;
+
+/** gh-94: agents the capability window filters against — harnesses this node
+ *  can launch now (quota, readiness, backoff applied, as the matcher sees them)
+ *  plus down seat pools with a return ETA, whose barred-elsewhere tasks the
+ *  matcher must still reach so gh-566 can park them on the return. A returning
+ *  seat counts only when this node could launch it once its gate reopens (the
+ *  same reopenSeatGates rematch gh-566 parks with) — a seat this node does not
+ *  run cannot fill the window. An exhausted specialist with no ETA is left
+ *  out, so its work cannot hold the window. */
+export function windowAgents(
+  capabilitiesJson: string,
+  dispatch: { harness_order: string[]; free_fallback?: readonly string[] },
+  nodeName: string,
+  now: number,
+  avoid: ReadonlySet<string>,
+  returningSeats: Iterable<string> = [],
+  /** The node's raw attestation, before capacity overlays — what a reopened gate reverts to. */
+  rawCapabilitiesJson: string = capabilitiesJson,
+): string[] {
+  const launchable = (caps: string) =>
+    launchableHarnesses(caps, dispatch.harness_order, now, dispatch.free_fallback ?? []).filter(h => !avoid.has(h));
+  const harnesses = new Set(launchable(capabilitiesJson));
+  const seats = new Set(returningSeats);
+  if (seats.size)
+    for (const h of launchable(reopenSeatGates(capabilitiesJson, rawCapabilitiesJson, seats)))
+      if (seats.has(h)) harnesses.add(h);
+  return [...harnesses].map(h => `${h}@${nodeName}`);
+}
+
+/** gh-94: take the matcher's window from ranked candidates that at least one of
+ *  the node's ready agents may work under the capability matrix. A window cut
+ *  before the gate lets the top ranks, all barred, hide eligible work below
+ *  them on every poll. Claimed rows are kept: the pool admits them only when
+ *  the claim holder is one of this node's agents, and its SQL gate admits a
+ *  barred claimed row only while its lease is live (the matcher exempts only a
+ *  live holder). With no agents known (unreadable caps) or no active
+ *  matrix, this is a plain slice and the matcher decides. */
+export function capabilityWindow<T extends DispatchTask>(
+  ranked: readonly T[],
+  agents: Iterable<string>,
+  caps: Capabilities = getCapabilities(loadPolicy()),
+  /** Called per barred task passed over, so poll meta still reports no_capability. */
+  onBarred: (task: T) => void = () => {},
+  window = DISPATCH_CANDIDATE_WINDOW,
+): T[] {
+  const ids = [...agents];
+  if (!caps.active || !ids.length) return ranked.slice(0, window);
+  const out: T[] = [];
+  for (const task of ranked) {
+    if (out.length >= window) break;
+    if (task.status === "claimed" || ids.some(a => !capabilityError(a, task, caps))) out.push(task);
+    else onBarred(task);
+  }
+  return out;
+}
 
 /** gh-175: rank eligible tasks by dependency fan-out, priority, age and
  *  review boost (weights from policy `dispatch.scoring`). Stable: equal
@@ -86,7 +144,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "no_capability";
 
 export interface DispatchMeta {
   eligible: number;
@@ -333,6 +391,10 @@ export function matchTaskToNode(
   routing = getModelRouting(loadPolicy()),
   now = Date.now(),
   avoidHarnesses: ReadonlySet<string> = new Set(),
+  caps: Capabilities = getCapabilities(loadPolicy()),
+  /** Live claim holder. Like claim_task renewal, the holder is not re-gated —
+   *  a policy tightened mid-flight must not strand its in-progress work. */
+  claimHolder?: string,
 ): { match: DispatchMatch } | { skip: SkipReason } {
   const workspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace);
   if (!workspace || !((node.policy as { workspace_ids?: string[] })?.workspace_ids ?? []).includes(workspace)) {
@@ -353,10 +415,16 @@ export function matchTaskToNode(
     { type: task.type, estimate: task.estimate, ac_count: acCount, review_kind: task.review_kind ?? undefined },
     routing,
   );
+  // gh-94: a harness whose agent the capability matrix bars from this work
+  // class would be refused at claim_task — never launch it; fall through to
+  // the next eligible harness instead.
+  let capabilityAllowed = 0;
   for (const harness of ready) {
+    const agent_id = `${harness}@${node.name}`;
+    if (agent_id !== claimHolder && capabilityError(agent_id, task, caps)) continue;
+    capabilityAllowed++;
     const resolved = modelForHarness(routing, harness, tier);
     const { model, model_flag } = modelFlagOk ? resolved : { model: undefined, model_flag: undefined };
-    const agent_id = `${harness}@${node.name}`;
     // probe spec: harness+workspace decide admissibility; prompt/model don't
     // affect nodeSpecAllowed
     const probe = {
@@ -369,5 +437,7 @@ export function matchTaskToNode(
       return { match: { task, workspace, harness, agent_id, tier, model, model_flag } };
     }
   }
-  return { skip: "no_harness" };
+  // no_capability only when the matrix alone emptied the field; an allowed
+  // harness that failed node policy is an ordinary no_harness.
+  return { skip: ready.length && !capabilityAllowed ? "no_capability" : "no_harness" };
 }
