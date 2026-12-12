@@ -378,6 +378,11 @@ export class SqliteStore implements IStore {
       }, this);
     }
     if (kind === "rate_limit" || kind === "billing") {
+      // gh-248: capacity, not work failure — stamp the job so accounting,
+      // the per-node avoid set, and forensics can tell a quota window from
+      // a task-level loss. The task itself is never touched: it stays in
+      // the dispatchable pool for the next eligible harness/seat.
+      this.nodeQuery("UPDATE jobs SET outcome_reason='quota_exhausted' WHERE id=? AND status='failed'", [jobId]);
       const resetsAt = parseResetAt(result ?? "")
         ?? new Date(Date.now() + (kind === "billing" ? 24 : 1.5) * 3_600_000).toISOString();
       const roster = seatRosterFor(provider, loadPolicy());
@@ -1180,7 +1185,7 @@ export class SqliteStore implements IStore {
     // bad node-local config) and only execution reveals it.
     const avoid = new Set(
       (s.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-15 minutes')",
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND COALESCE(outcome_reason,'') <> 'quota_exhausted' AND datetime(finished_at) > datetime('now','-15 minutes')",
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
