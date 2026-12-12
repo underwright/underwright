@@ -20,7 +20,7 @@ import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
-import { initTelemetry } from "./telemetry.js";
+import { initTelemetry, telemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
@@ -475,6 +475,9 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
     res.on("finish", () => {
       const ms = Date.now() - reqStart;
       if (ms > 3000) console.error(`[underwright] slow request: ${req.method} ${req.url} ${ms}ms`);
+      // per-request latency into telemetry — this is what "detect it as it
+      // happens" needs; journal grep only finds the >3s tail after the fact.
+      telemetry().metric("http.request_ms", ms, { method: req.method ?? "", path: (req.url ?? "").split("?")[0], status: res.statusCode });
     });
     if (req.url?.startsWith("/nodes/")) {
       if (nodeRequests >= 32) { res.writeHead(429, { "retry-after": "3" }).end(); return; }
