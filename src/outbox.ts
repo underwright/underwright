@@ -16,6 +16,9 @@ import type { Policy } from "./policy.js";
 export const OUTBOX_EVENT_TYPES = [
   "task.created", "task.claimed", "task.released", "task.in_review", "task.completed",
   "task.blocked", "task.unblocked",
+  // gh-305: canonical transitions emitted by external automation.
+  "task.validation_started", "task.validation_passed", "task.validation_failed",
+  "task.pr_opened", "task.pr_merged", "task.handoff",
   "job.dispatched", "job.started", "job.finished",
   "evidence.reported", "artifact.posted", "wait.resolved",
   "seat.exhausted", "seat.constrained", "seat.expired", "seat.disabled", "seat.recovered",
@@ -79,6 +82,12 @@ const TASK_ACTIONS: Record<string, OutboxEventType> = {
   "status:blocked": "task.blocked",
   reconciled: "task.blocked",
   unblocked: "task.unblocked",
+  validation_started: "task.validation_started",
+  validation_passed: "task.validation_passed",
+  validation_failed: "task.validation_failed",
+  pr_opened: "task.pr_opened",
+  pr_merged: "task.pr_merged",
+  handoff: "task.handoff",
 };
 const JOB_ACTIONS: Record<string, OutboxEventType> = {
   submitted: "job.dispatched",

@@ -22,6 +22,7 @@ import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv }
 import { initTelemetry, telemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
+import { EMIT_ACTIONS } from "./emit.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { foldHeadSha, HEAD_SHA_RE } from "./review-sha.js";
@@ -245,6 +246,14 @@ Rules of engagement:
     operation_id: z.string().max(64).optional().describe("idempotency key — reuse to retry a write safely"),
   }, async (a) => text(await store.recordProgress(a)));
 
+  server.tool("emit_event", "Record a canonical state transition emitted by the tool performing it (validation_started/passed/failed, pr_opened/merged, blocked/unblocked/handoff). Idempotent on idempotency_key: a repeat key is a no-op success returning the original event. Validation events may cite an evidence record via payload.evidence_id. Not for narrative — use post_artifact.", {
+    task_id: z.string(),
+    action: z.enum(EMIT_ACTIONS),
+    actor: z.string().optional().describe("who emitted it (agent id, workflow, script)"),
+    idempotency_key: z.string().min(1).max(200).optional().describe("dedupe key — reuse on retry; same key twice = exactly one event"),
+    payload: z.record(z.string(), z.unknown()).optional().describe("action fields: validation_* {validation_command,result,evidence_url,evidence_id,commit_sha}; pr_* {pr_number,commit_sha,pr_url,repo}; blocked/unblocked/handoff {reason,to_agent}"),
+  }, async (a) => text(await store.emitEvent({ ...a, source: "mcp" })));
+
   server.tool("import_speckit", "Import Spec Kit markdown (constitution/spec/plan/tasks) as spec artifacts and link extracted ac_ids to task.ac_ids.", {
     path: z.string().optional().describe("path to a Spec Kit directory (.specify/specs) or markdown file"),
     task_id: z.string().optional().describe("existing task id to attach artifacts and link extracted ac_ids to"),
@@ -435,6 +444,45 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
   }
 }
 
+export const EMIT_BODY_LIMIT = 64 * 1024;
+
+/** gh-305 ingestion surface: POST /emit with a JSON body
+ *  {task_id, action, actor?, idempotency_key?, payload?}. Bearer
+ *  UNDERWRIGHT_TOKEN when configured (scoped node/worker tokens are refused
+ *  upstream). 201 for a new event, 200 {duplicate:true} for a repeat key —
+ *  never a second event — and 400/404 for invalid input. */
+export async function handleEmitHttp(store: IStore, req: IncomingMessage, res: ServerResponse, token: string | undefined) {
+  const json = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers }).end(JSON.stringify(body));
+  if (token && !bearerMatches(req.headers.authorization, token)) {
+    json(401, { error: "unauthorized" }, { "www-authenticate": "Bearer" }); return;
+  }
+  if (req.method !== "POST") { json(405, { error: "method not allowed" }, { allow: "POST" }); return; }
+  let body: any;
+  try {
+    const chunks: Buffer[] = []; let size = 0;
+    for await (const chunk of req) {
+      size += (chunk as Buffer).length;
+      if (size > EMIT_BODY_LIMIT) { json(413, { error: "payload too large" }); return; }
+      chunks.push(chunk as Buffer);
+    }
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  } catch { json(400, { error: "body must be JSON" }); return; }
+  if (!body || typeof body !== "object" || Array.isArray(body)) { json(400, { error: "body must be a JSON object" }); return; }
+  const idem = req.headers["idempotency-key"];
+  try {
+    const result: any = await store.emitEvent({
+      task_id: body.task_id, action: body.action, actor: body.actor, payload: body.payload,
+      idempotency_key: body.idempotency_key ?? (typeof idem === "string" ? idem : undefined), source: "http",
+    });
+    if (result?.error) { json(/not found$/.test(result.error) && /^task /.test(result.error) ? 404 : 400, result); return; }
+    json(result.duplicate ? 200 : 201, result);
+  } catch (error) {
+    console.error("[underwright] /emit failed:", error);
+    json(500, { error: "emit failed" });
+  }
+}
+
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
@@ -509,6 +557,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
           res.writeHead(500, { "content-type": "application/json" }).end('{"error":"webhook handler failed"}');
         }
       }
+      return;
+    }
+    if (req.url === "/emit" || req.url?.startsWith("/emit?")) {
+      await handleEmitHttp(store, req, res, token);
       return;
     }
     if (req.url === "/events" || req.url?.startsWith("/events?")) {

@@ -29,6 +29,7 @@ import {
   listOpenIssues,
 } from "./github.js";
 import { intakeDigest } from "./intake.js";
+import { parseEmitArgs, postEmit, EMIT_ACTIONS } from "./emit.js";
 import { execFileSync } from "node:child_process";
 import { partylineBridgeTick, type BridgeDeps, type BridgeIssue } from "./partyline-bridge.js";
 import type { ScheduleHook } from "./scheduler.js";
@@ -375,6 +376,33 @@ switch (cmd) {
     break;
   }
 
+  case "emit": {
+    // underwright emit ACTION --task ID [--key IDEMPOTENCY_KEY] [--actor A] [--payload JSON]
+    //   [--command CMD] [--result R] [--evidence-url URL] [--evidence-id ev-…] [--sha SHA]
+    //   [--pr N] [--pr-url URL] [--reason TEXT] [--url http://host:8741]   (gh-305)
+    // With --url / UNDERWRIGHT_URL it POSTs to the control plane's /emit
+    // (bearer UNDERWRIGHT_TOKEN); otherwise it writes to the local DB.
+    const input = parseEmitArgs(args, process.env);
+    if ("error" in input) {
+      console.error(`underwright emit: ${input.error}`);
+      console.error(`usage: underwright emit ${EMIT_ACTIONS.join("|")} --task ID [--key K] [--actor A] [--payload JSON] [--command CMD] [--result R] [--evidence-id ID] [--evidence-url URL] [--sha SHA] [--pr N] [--reason TEXT] [--url BASE]`);
+      process.exit(2);
+    }
+    const remote = flag("url") ?? process.env.UNDERWRIGHT_URL;
+    let result: any;
+    if (remote) {
+      const r = await postEmit(remote, process.env.UNDERWRIGHT_TOKEN, input);
+      result = r.status >= 400 && !r.body?.error ? { error: `HTTP ${r.status}` } : r.body;
+    } else {
+      const store = await openStore(dbPath);
+      result = await store.emitEvent(input);
+      await store.close();
+    }
+    console.log(JSON.stringify(result, null, 2));
+    if (result?.error) process.exit(1);
+    break;
+  }
+
   case "templates": {
     const store = await openStore(dbPath);
     console.log(JSON.stringify(await store.listTemplates(), null, 2));
@@ -538,6 +566,10 @@ Usage:
                                  fossilized tasks (--stale-hours N, default 24) [--text].
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
+  underwright emit ACTION        Emit a canonical event (validation_started|passed|failed, pr_opened|merged,
+                                 blocked|unblocked|handoff) --task ID [--key IDEMPOTENCY_KEY] [--payload JSON]
+                                 [--command C] [--result R] [--evidence-id ID] [--sha SHA] [--pr N] [--reason T].
+                                 --url / UNDERWRIGHT_URL posts to POST /emit (bearer UNDERWRIGHT_TOKEN). docs/event-ingestion.md
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.
   underwright partyline feed     Feed ranked Partyline queue selections onto the board (deps first,
                                  spec_ref dedupe) and write sprint events back for fed tasks.

@@ -105,6 +105,11 @@ path so check runs, issue edits, and pull-request reviews update tasks and
 evidence without polling. Setup steps are in [docs/webhook.md](docs/webhook.md).
 The webhook authenticates with HMAC. The bearer token stays on `/mcp`.
 
+`POST /emit` lets CI and deploy scripts record canonical events
+(validation, PR, blocked/handoff) with the bearer token. A repeated
+`idempotency_key` is a no-op. The GitHub Actions example is in
+[docs/event-ingestion.md](docs/event-ingestion.md).
+
 Repos without webhooks can still be imported on a schedule. Add a `github_sync`
 block to `underwright.policy.json` and the `serve` process runs the same
 idempotent issue sync at startup and every interval, with no manual command:
@@ -210,6 +215,7 @@ git push origin main --follow-tags
 | `curate_helper` | Move a helper candidate → curated → deprecated |
 | `harvest_helpers` | Propose candidate helpers from a job's changed files (also swept automatically) |
 | `report_evidence` | Attach test/CI/review proof citing acceptance criteria |
+| `emit_event` | Record a canonical transition (validation_*, pr_opened/merged, blocked/unblocked/handoff), deduped on `idempotency_key`. Also exposed as `underwright emit` and `POST /emit` (see `docs/event-ingestion.md`) |
 | `complete_task` | Refuses unless every AC has cited evidence |
 | `submit_job` / `job_status` | Async job queue — wait on processes, not inference |
 | `audit_log` | Who did what, when |
