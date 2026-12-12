@@ -898,3 +898,17 @@ it("gh-94: a fleet claim holder is relaunched after capabilities tighten (holder
   const other = await store.createTask(task({ type: "feature", title: "fresh" }));
   expect((await store.claimTask(other.id, "claude@elsewhere")).error).toMatch(/not allowed role "develop"/);
 });
+
+it("gh-94: barred tasks filling the candidate window do not starve eligible work ranked below them", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  // More barred tasks than the matcher window (25), all ranked above the eligible one.
+  for (let i = 0; i < 30; i++) await store.createTask(task({ type: "docs", title: `barred ${i}`, priority: 0 }));
+  const ok = await store.createTask(task({ type: "feature", title: "eligible", priority: 4 }));
+  setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+});

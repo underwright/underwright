@@ -7,7 +7,7 @@ import Database from "better-sqlite3";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, capabilityWindow, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -1145,7 +1145,7 @@ export class SqliteStore implements IStore {
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const pool = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
@@ -1157,9 +1157,9 @@ export class SqliteStore implements IStore {
     const edges = s.nodeQuery(
       "SELECT d.task_id, d.blocker_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id WHERE t.status<>'done'", [],
     ) as DependencyEdge[];
-    const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now)).slice(0, DISPATCH_CANDIDATE_WINDOW);
-    meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
+    const candidates = capabilityWindow(rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now)), myAgents, undefined, () => skip("no_capability"));
+    meta.eligible = candidates.length;
     const policy = JSON.parse(node.policy_json || "{}");
     // Provider-level exhaustion observed from job results folds into the
     // node's attested caps — quotaAllows then blocks it on every node, and

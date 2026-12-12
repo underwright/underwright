@@ -14,7 +14,7 @@ import { SqliteStore } from "../dist/store.js";
 import { getCapabilities, capabilityFor } from "../dist/capabilities.js";
 import { loadPolicy } from "../dist/policy.js";
 import { nextTaskMessage } from "../dist/dispatcher.js";
-import { matchTaskToNode } from "../dist/node-dispatch.js";
+import { matchTaskToNode, capabilityWindow } from "../dist/node-dispatch.js";
 
 const arg = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 let failed = 0;
@@ -101,6 +101,13 @@ try {
   const fd = matchTaskToNode(fleetTask("docs"), fleetNode, fleetDispatch, routing, Date.now(), new Set(),
     getCapabilities({ capabilities: { claude: { roles: ["review"] }, codex: { roles: ["design"] } } }));
   report(fd.skip === "no_capability", "negative: fleet dispatch forms no launch when every ready harness is barred", `got ${JSON.stringify(fd.match?.agent_id ?? fd.skip)}`);
+  // The candidate window is taken after the capability gate: 30 barred docs
+  // tasks ranked first must not hide an eligible feature ranked below them.
+  const featOnly = getCapabilities({ capabilities: { claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } } });
+  const ranked = [...Array.from({ length: 30 }, (_, i) => ({ ...fleetTask("docs"), id: `docs-${i}` })), fleetTask("feature")];
+  const win = capabilityWindow(ranked, ["claude@node", "codex@node"], featOnly);
+  report(win.some(t => t.id === "t-feature"), "positive: eligible work below a window of barred tasks still reaches the matcher", `window ids ${win.map(t => t.id).slice(0, 3).join(",")}…`);
+  report(!win.some(t => t.type === "docs"), "negative: barred tasks are dropped before the window", `docs in window: ${win.filter(t => t.type === "docs").length}`);
 } catch (error) {
   report(false, "scratch-store scenario threw", String(error?.stack ?? error));
 } finally {

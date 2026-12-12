@@ -22,6 +22,8 @@ export interface DispatchTask {
   ac_ids: string;
   spec_ref: string | null;
   review_kind?: string | null;
+  /** 'open' or 'claimed' (claimed rows are held by one of the polling node's agents). */
+  status?: string;
   priority: number;
   updated_at: string;
 }
@@ -35,6 +37,32 @@ export interface DependencyEdge { task_id: string; blocker_id: string }
 export const DISPATCH_CANDIDATE_POOL = 200;
 /** How many ranked candidates the matcher walks per poll. */
 export const DISPATCH_CANDIDATE_WINDOW = 25;
+
+/** gh-94: take the matcher's window from ranked candidates that at least one of
+ *  the node's ready agents may work under the capability matrix. A window cut
+ *  before the gate lets the top ranks, all barred, hide eligible work below
+ *  them on every poll. Claimed rows are kept: the pool admits them only when
+ *  the claim holder is one of this node's agents, and the matcher exempts the
+ *  holder from the gate. With no agents known (unreadable caps) or no active
+ *  matrix, this is a plain slice and the matcher decides. */
+export function capabilityWindow<T extends DispatchTask>(
+  ranked: readonly T[],
+  agents: Iterable<string>,
+  caps: Capabilities = getCapabilities(loadPolicy()),
+  /** Called per barred task passed over, so poll meta still reports no_capability. */
+  onBarred: (task: T) => void = () => {},
+  window = DISPATCH_CANDIDATE_WINDOW,
+): T[] {
+  const ids = [...agents];
+  if (!caps.active || !ids.length) return ranked.slice(0, window);
+  const out: T[] = [];
+  for (const task of ranked) {
+    if (out.length >= window) break;
+    if (task.status === "claimed" || ids.some(a => !capabilityError(a, task, caps))) out.push(task);
+    else onBarred(task);
+  }
+  return out;
+}
 
 /** gh-175: rank eligible tasks by dependency fan-out, priority, age and
  *  review boost (weights from policy `dispatch.scoring`). Stable: equal
