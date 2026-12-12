@@ -31,6 +31,23 @@ CREATE TABLE IF NOT EXISTS task_ledger (
 CREATE INDEX IF NOT EXISTS task_ledger_task ON task_ledger(task_id, created_at);
 `;
 
+/** gh-305: idempotency ledger for externally emitted canonical events
+ *  (`underwright emit`, POST /emit, emit_event). One row per accepted
+ *  idempotency_key — a duplicate key inserts nothing (ON CONFLICT DO NOTHING)
+ *  and writes no audit event. Portable DDL — shared by SQLite and Postgres. */
+export const EMITTED_EVENTS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS emitted_events (
+  idempotency_key TEXT PRIMARY KEY,
+  task_id         TEXT NOT NULL REFERENCES tasks(id),
+  action          TEXT NOT NULL,
+  actor           TEXT NOT NULL,
+  payload         TEXT NOT NULL DEFAULT '{}',
+  source          TEXT NOT NULL DEFAULT 'api',
+  created_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS emitted_events_task ON emitted_events(task_id, created_at);
+`;
+
 export const TASK_DEPENDENCIES_SCHEMA = `
 CREATE TABLE IF NOT EXISTS task_dependencies (
   task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -172,6 +189,8 @@ CREATE TABLE IF NOT EXISTS locks (
 );
 
 ${LEDGER_SCHEMA}
+
+${EMITTED_EVENTS_SCHEMA}
 
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,

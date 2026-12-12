@@ -4,6 +4,7 @@
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
 import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
+import type { EmitInput, EmitResult } from "./emit.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -181,6 +182,9 @@ export interface IStore {
   postArtifact(a: { task_id?: string; agent_id: string; kind: string; title?: string; content: string }): Awaitable<any>;
   recordProgress(a: { task_id: string; agent_id: string; status: string; summary: string; details?: string; operation_id?: string; job_id?: string; attempt_id?: string }): Awaitable<any>;
   listLedger(taskId: string, limit?: number): Awaitable<any[]>;
+  /** gh-305: canonical event from external automation; deduped on idempotency_key. */
+  emitEvent(input: EmitInput): Awaitable<EmitResult | { error: string }>;
+  listEmittedEvents(taskId: string, limit?: number): Awaitable<EmitResult["event"][]>;
   importSpecKit(a: {
     path?: string;
     task_id?: string;

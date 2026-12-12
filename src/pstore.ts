@@ -1,6 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, EMITTED_EVENTS_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { normalizeEmitInput, emitEventData, duplicateResult, emittedRowToEvent, type EmitInput, type EmitResult } from "./emit.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -1467,6 +1468,7 @@ export class PgStore implements IStore {
     await sql.unsafe(PG_ARTIFACTS_MIGRATION);
     await sql.unsafe(PG_HARNESS_HEALTH_MIGRATION);
     await sql.unsafe(LEDGER_SCHEMA);
+    await sql.unsafe(EMITTED_EVENTS_SCHEMA);
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql.unsafe(OUTBOX_SCHEMA_PG);
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
@@ -2096,6 +2098,41 @@ export class PgStore implements IStore {
       await sql`INSERT INTO events (entity_type, entity_id, action, actor, data) VALUES ('task',${a.task_id},'ledger',${a.agent_id},${sql.json({ operation_id: op, status: a.status, job_id: a.job_id ?? null })})`;
       return row;
     }).catch((e: Error) => ({ error: e.message }));
+  }
+
+  /** gh-305: record a canonical event emitted by external automation.
+   *  Idempotent on idempotency_key: a repeat key inserts nothing, writes no
+   *  audit event, and returns the original as { duplicate: true }. */
+  async emitEvent(input: EmitInput): Promise<EmitResult | { error: string }> {
+    const e = normalizeEmitInput(input);
+    if ("error" in e) return e;
+    return this.atomic(async tx => {
+      const sql = tx.sql;
+      const [prior] = await sql<any[]>`SELECT * FROM emitted_events WHERE idempotency_key = ${e.idempotency_key}`;
+      if (prior) return duplicateResult(prior, e);
+      const [task] = await sql<any[]>`SELECT id FROM tasks WHERE id = ${e.task_id}`;
+      if (!task) return { error: `task ${e.task_id} not found` };
+      const evId = e.payload.evidence_id;
+      if (typeof evId === "string") {
+        const [ev] = await sql<any[]>`SELECT task_id FROM evidence WHERE id = ${evId}`;
+        if (!ev) return { error: `evidence ${evId} not found` };
+        if (ev.task_id !== e.task_id) return { error: `evidence ${evId} belongs to task ${ev.task_id}, not ${e.task_id}` };
+      }
+      const [row] = await sql<any[]>`INSERT INTO emitted_events (idempotency_key, task_id, action, actor, payload, source, created_at)
+        VALUES (${e.idempotency_key},${e.task_id},${e.action},${e.actor},${JSON.stringify(e.payload)},${e.source},${new Date().toISOString()})
+        ON CONFLICT (idempotency_key) DO NOTHING RETURNING *`;
+      if (!row) {
+        const [winner] = await sql<any[]>`SELECT * FROM emitted_events WHERE idempotency_key = ${e.idempotency_key}`;
+        return duplicateResult(winner, e);
+      }
+      await tx.log("task", e.task_id, e.action, e.actor, emitEventData(e));
+      return { event: emittedRowToEvent(row), duplicate: false };
+    });
+  }
+
+  async listEmittedEvents(taskId: string, limit = 50) {
+    const rows = await this.sql<any[]>`SELECT * FROM emitted_events WHERE task_id = ${taskId} ORDER BY created_at, idempotency_key LIMIT ${Math.max(1, Math.min(limit, 500))}`;
+    return rows.map(emittedRowToEvent);
   }
 
   async listLedger(taskId: string, limit = 20) {

@@ -19,6 +19,7 @@ of "looks done to me."
 - [Metewright capacity adapter](metewright-adapter.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [GitHub webhook](webhook.md)
+- [Event ingestion (emit)](event-ingestion.md)
 - [Glossary](glossary.md)
 - [Engineering standards](engineering-standards.md)
 - [Architecture decision records](adr/)
