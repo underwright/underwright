@@ -154,6 +154,27 @@ try {
   const noKind = capabilityError("claude@x", { type: "review", review_kind: null }, kindCaps);
   report(typeof noKind === "string" && /no review_kind/.test(noKind),
     "negative: a review with no review_kind is refused by a review_kind allow-list", String(noKind));
+
+  // Expired-lease holder is re-gated like any claimant; a live holder is not.
+  writePolicy();
+  const stale = ready("stale-feat");
+  store.claimTask(stale.id, "claude@stale", -60);
+  writePolicy(caps);
+  const staleErr = store.claimTask(stale.id, "claude@stale").error ?? "";
+  report(/not allowed role "develop"/.test(staleErr), "negative: an expired-lease holder is re-gated by the capability matrix", staleErr);
+  writePolicy();
+  const live = ready("live-feat");
+  store.claimTask(live.id, "claude@live");
+  writePolicy(caps);
+  report(!store.claimTask(live.id, "claude@live").error, "positive: a live holder renews after the policy tightens");
+  // Malformed allow-lists fail closed; a bare string is a one-item list.
+  const strCaps = getCapabilities({ capabilities: { claude: { roles: "review" } } });
+  report(capabilityError("claude@x", { type: "review", review_kind: "code" }, strCaps) === null,
+    "positive: roles \"review\" (bare string) admits a review");
+  const badCaps = getCapabilities({ capabilities: { claude: { roles: 42 } } });
+  const badErr = capabilityError("claude@x", { type: "feature" }, badCaps);
+  report(typeof badErr === "string" && /allowed: none/.test(badErr),
+    "negative: a malformed (non-list) roles value fails closed", String(badErr));
 } catch (error) {
   report(false, "scratch-store scenario threw", String(error?.stack ?? error));
 } finally {

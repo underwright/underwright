@@ -36,6 +36,24 @@ describe("capabilities policy (pure)", () => {
     expect(capabilityError("claude@x", { type: "feature" }, getCapabilities(policyWith(undefined)))).toBeNull();
   });
 
+  it("fails closed on a malformed allow-list and reads a bare string as one item (grok P1 on 915d17f)", () => {
+    const str = getCapabilities(policyWith({ claude: { roles: "review", types: "review" } }));
+    expect(capabilityFor("claude@x", str)?.roles).toEqual(["review"]);
+    expect(capabilityError("claude@x", { type: "feature" }, str)).toMatch(/role "develop".*allowed: review/);
+    expect(capabilityError("claude@x", { type: "review" }, str)).toBeNull();
+    for (const bad of [42, true, { review: true }]) {
+      for (const field of ["roles", "types", "review_kind", "estimates"]) {
+        const c = getCapabilities(policyWith({ claude: { [field]: bad } }));
+        const task = field === "review_kind" ? { type: "review", review_kind: "code" }
+          : field === "estimates" ? { type: "feature", estimate: "S" } : { type: "feature" };
+        expect(capabilityError("claude@x", task, c), `${field}=${JSON.stringify(bad)}`).toMatch(/allowed: none/);
+        expect(capabilitySqlFilter(["claude@x"], c)?.sql, `${field} sql`).toContain("1=0");
+      }
+    }
+    // null still means "no restriction" for that field
+    expect(capabilityError("claude@x", { type: "feature" }, getCapabilities(policyWith({ claude: { roles: null } })))).toBeNull();
+  });
+
   it("resolves exact agent_id over harness over '*'", () => {
     expect(capabilityFor("special@box", caps)).toMatchObject({ roles: undefined });
     expect(capabilityFor("kimi@laptop", caps)?.roles).toEqual(["develop"]);
@@ -259,6 +277,20 @@ for (const backend of ["sqlite", "postgres"] as const) {
       expect(await store.claimTask(feature.id, "claude@minipc")).toMatchObject({ agent_id: "claude@minipc" });
       const t = await ready("other");
       expect((await store.claimTask(t.id, "claude@other") as any).error).toMatch(/not allowed role "develop"/);
+    });
+
+    it("re-gates a holder whose lease has expired (grok P1 on 915d17f)", async () => {
+      const feature = await ready("feature");
+      await store.claimTask(feature.id, "claude@minipc", -60); // lease already expired, row not yet swept
+      writePolicy(MATRIX);
+      const res = await store.claimTask(feature.id, "claude@minipc") as any;
+      expect(res.error).toMatch(/cannot claim task .*not allowed role "develop"/);
+      // an in-class holder with an expired lease may still reclaim
+      const bug = await ready("bug", { type: "bug" });
+      writePolicy();
+      await store.claimTask(bug.id, "kimi@laptop", -60);
+      writePolicy(MATRIX);
+      expect(await store.claimTask(bug.id, "kimi@laptop")).toMatchObject({ agent_id: "kimi@laptop" });
     });
 
     it("dispatches only allowed tasks, preferred first", async () => {

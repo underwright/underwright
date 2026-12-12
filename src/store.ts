@@ -2192,9 +2192,11 @@ export class SqliteStore implements IStore {
       return { error: `task ${taskId} is not ready to claim: ${dor.missing.join("; ")}. Triage it first (update_task).` };
     }
 
-    // gh-94: work-class capability gate. A holder renewing its own claim is
-    // not re-gated, so a policy change never strands work in progress.
-    if (existing?.agent_id !== agentId) {
+    // gh-94: work-class capability gate. A holder renewing its own live claim
+    // is not re-gated, so a policy change never strands work in progress. An
+    // expired row is not a live holder: it is gated like any other claim.
+    const liveHolder = !!existing && existing.agent_id === agentId && existing.lease_expires > now;
+    if (!liveHolder) {
       const denied = capabilityError(agentId, task, getCapabilities(loadPolicy()));
       if (denied) return { error: `cannot claim task ${taskId}: ${denied}` };
     }

@@ -67,8 +67,13 @@ export function roleOf(type: string | null | undefined): WorkRole {
   return ROLE_OF_TYPE[(type ?? "").trim().toLowerCase()] ?? "develop";
 }
 
+/** An allow-list field. Absent (undefined/null) means "any". A bare string is
+ *  a one-item list. Any other non-array value is malformed and fails closed
+ *  (empty list = nothing allowed): a typo must never widen an active rule. */
 function list(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw === "string") raw = [raw];
+  if (!Array.isArray(raw)) return [];
   return raw.filter((v): v is string => typeof v === "string").map(v => v.trim().toLowerCase()).filter(Boolean);
 }
 

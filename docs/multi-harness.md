@@ -550,14 +550,18 @@ behave exactly as before.
 | `cost_tier` | order | `free`/`low`/`high` (or 0–2); overrides the built-in harness tier |
 | `prefer` | order | `{ roles, types, estimates }` — matching tasks are offered first |
 
-Omitted lists mean "any"; `{}` is unrestricted. A task's role comes from its
+Omitted (or `null`) lists mean "any"; `{}` is unrestricted. A bare string is
+read as a one-item list (`"roles": "review"`). Any other non-list value is
+malformed and fails closed: it allows nothing for that field, so a typo can
+never widen an active rule. A task's role comes from its
 type: `review` → review, `architecture` → design, `triage` → triage,
 everything else → develop.
 
 **Allowed (hard gate).** `claim_task` refuses a task outside the agent's
 allowed classes with `cannot claim task <id>: agent <a> is not allowed role
-"<r>" … by policy capabilities (allowed: …)`. A holder renewing its own claim
-is not re-gated, so tightening the policy never strands in-flight work.
+"<r>" … by policy capabilities (allowed: …)`. A holder renewing its own *live*
+claim is not re-gated, so tightening the policy never strands in-flight work.
+Once the lease has expired the holder is gated like any other claimant.
 System actors (dispatcher, sync) are not gated.
 
 **Dispatcher.** On complete/release the dispatcher only offers the agent
