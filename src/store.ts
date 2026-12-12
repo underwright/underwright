@@ -6,7 +6,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import Database from "better-sqlite3";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type Policy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
@@ -14,6 +14,7 @@ import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-he
 import { resolveCapacityProvider, capacityRoster, reportJobFailure, isoTimestampOrUndefined, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
+import { describeLifecycle, hasPipelineGates, pipelineGateError, type LifecycleContext } from "./lifecycle.js";
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
@@ -921,6 +922,7 @@ export class SqliteStore implements IStore {
         }
         case 'get_evidence': return s.getEvidence(w.task_id);
         case 'list_artifacts': return s.listArtifacts(w.task_id);
+        case 'lifecycle_status': return s.lifecycleStatus(w.task_id, w.agent_id);
         case 'claim_task': return s.claimTask(w.task_id, w.agent_id);
         case 'renew_lease': return s.renewLease(w.task_id, w.agent_id);
         case 'release_task': return s.releaseTask(w.task_id, w.agent_id, true);
@@ -2164,6 +2166,13 @@ export class SqliteStore implements IStore {
       if (independence) return { error: independence };
     }
 
+    // gh-366: per-type pipeline gates declared in policy (additive only).
+    const claimPolicy = loadPolicy();
+    if (hasPipelineGates(claimPolicy, task.type, "claim")) {
+      const gate = pipelineGateError("claim", this.lifecycleContext(task, agentId, claimPolicy));
+      if (gate) return { error: gate };
+    }
+
     const expires = new Date(Date.now() + ttlSeconds * 1000).toISOString();
     this.db
       .prepare(
@@ -2435,6 +2444,11 @@ export class SqliteStore implements IStore {
     if (dod.blocked) {
       return { error: `definition of done not met (${task.type}): ${dod.missing.join("; ")}` };
     }
+    // gh-366: per-type pipeline gates declared in policy (additive only).
+    if (hasPipelineGates(policy, task.type, "complete")) {
+      const gate = pipelineGateError("complete", this.lifecycleContext(task, agentId, policy, rows));
+      if (gate) return { error: gate };
+    }
 
     this.db.prepare("UPDATE tasks SET status='done', updated_at=datetime('now') WHERE id=?").run(taskId);
     this.db.prepare("DELETE FROM claims WHERE task_id=?").run(taskId);
@@ -2483,6 +2497,34 @@ export class SqliteStore implements IStore {
       { type: string; review_of: string | null; review_kind: string | null } | undefined;
     if (!row) return null;
     return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null };
+  }
+
+  /** gh-366: the snapshot the lifecycle evaluator reads. Same shape as
+   *  PgStore.lifecycleContext — parity is by construction. */
+  private lifecycleContext(task: any, actor: string | null, policy: Policy, evidence?: any[]): LifecycleContext {
+    const raw = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(task.id) as { status: string };
+    const events = (this.db.prepare(
+      "SELECT action, actor, created_at, data FROM events WHERE entity_type='task' AND entity_id=? ORDER BY id DESC LIMIT 100",
+    ).all(task.id) as any[]);
+    return {
+      task, stored_status: raw.status,
+      evidence: evidence ?? this.getEvidence(task.id) as any[],
+      artifacts: this.listArtifacts(task.id) as any[],
+      groom_subjects: task.type === "groom" ? groomSubjects(task).map(id => this.getTask(id)) : [],
+      implementer: task.type === "review" && task.review_of ? this.implementerOf(task.review_of) : null,
+      events, actor: actor ?? task.claim?.agent_id ?? null, policy,
+      dependent_events: groomSubjects(task).flatMap(id => this.db.prepare(
+        "SELECT action, actor, created_at, data FROM events WHERE entity_type='task' AND entity_id=? AND action IN ('unblocked','blocker_completed') ORDER BY id DESC LIMIT 20",
+      ).all(id) as any[]),
+    };
+  }
+
+  /** gh-366: queryable lifecycle state — stage, allowed transitions, unmet
+   *  gates, required evidence, side-effect status. Read-only. */
+  lifecycleStatus(taskId: string, actor?: string) {
+    const task = this.getTask(taskId);
+    if (!task) return { error: `task ${taskId} not found` };
+    return describeLifecycle(this.lifecycleContext(task, actor ?? null, loadPolicy()));
   }
 
   private implementerOf(subjectId: string): string | null {

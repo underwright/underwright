@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseCoverage, checkCoverage, type CoverageRequirement, type CoverageSummary } from "./coverage.js";
 import { parseSchedule, ScheduleConfigError } from "./schedule-policy.js";
+import { LifecycleConfigError, validateLifecyclePolicy, type LifecyclePolicy } from "./lifecycle-schema.js";
 
 // Definition-of-Done policy: per task-type requirements evaluated at completion.
 // Enforcement is progressive: "observe" and "warn" annotate results; "block" refuses.
@@ -486,6 +487,8 @@ export interface Policy {
   /** Optional capacity-advisory integrations. `capacity.metewright` is parsed
    *  by metewright.ts; unknown consumers may define sibling blocks. */
   capacity?: unknown;
+  /** gh-366: lifecycle engine settings + per-type pipelines (lifecycle-schema.ts). */
+  lifecycle?: LifecyclePolicy;
 }
 
 /** True when policy watch.unblock enables automatic reopening of explicitly
@@ -759,6 +762,9 @@ export function loadPolicy(path?: string): Policy {
     if (error instanceof ScheduleConfigError) throw new ScheduleConfigError(error.problems.map(m => `${p}: ${m}`));
     throw error;
   }
+  // gh-366: a typo'd gate or transition must not silently drop a gate.
+  const lcProblems = validateLifecyclePolicy(parsed?.lifecycle);
+  if (lcProblems.length) throw new LifecycleConfigError(lcProblems.map(m => `${p}: ${m}`));
   // gh-556: an unknown capacity provider must reject here, not silently
   // dispatch on whichever implementation happened to be registered.
   try { capacityProviderId({ ...(parsed as Policy), capacity: parsed?.capacity }); }

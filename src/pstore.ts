@@ -6,7 +6,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import postgres from "postgres";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type Policy, type RubricRule } from "./policy.js";
 import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFile } from "node:child_process";
@@ -16,6 +16,7 @@ import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
+import { describeLifecycle, hasPipelineGates, pipelineGateError, type LifecycleContext } from "./lifecycle.js";
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
@@ -626,6 +627,7 @@ export class PgStore implements IStore {
         }
         case 'get_evidence': return s.getEvidence(w.task_id);
         case 'list_artifacts': return s.listArtifacts(w.task_id);
+        case 'lifecycle_status': return s.lifecycleStatus(w.task_id, w.agent_id);
         case 'claim_task': return s.claimTaskAtomic(w.task_id, w.agent_id, 1800);
         case 'renew_lease': return s.renewLease(w.task_id, w.agent_id);
         case 'release_task': return s.releaseTaskAtomic(w.task_id, w.agent_id, true);
@@ -1953,6 +1955,13 @@ export class PgStore implements IStore {
       if (independence) return { error: independence };
     }
 
+    // gh-366: per-type pipeline gates declared in policy (additive only).
+    const claimPolicy = loadPolicy();
+    if (hasPipelineGates(claimPolicy, task.type, "claim")) {
+      const gate = pipelineGateError("claim", await this.lifecycleContext(task, agentId, claimPolicy));
+      if (gate) return { error: gate };
+    }
+
     const expires = new Date(Date.now() + ttlSeconds * 1000);
     await this.sql`
       INSERT INTO claims (task_id, agent_id, lease_expires, scope) VALUES (${taskId},${agentId},${expires},${this.sql.json(scope)})
@@ -2186,6 +2195,11 @@ export class PgStore implements IStore {
     if (dod.blocked) {
       return { error: `definition of done not met (${task.type}): ${dod.missing.join("; ")}` };
     }
+    // gh-366: per-type pipeline gates declared in policy (additive only).
+    if (hasPipelineGates(policy, task.type, "complete")) {
+      const gate = pipelineGateError("complete", await this.lifecycleContext(task, agentId, policy, rows));
+      if (gate) return { error: gate };
+    }
 
     await this.sql`UPDATE tasks SET status='done', updated_at=now() WHERE id=${taskId}`;
     await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
@@ -2235,6 +2249,34 @@ export class PgStore implements IStore {
       SELECT type, review_of, review_kind FROM tasks WHERE id=${id}`;
     if (!row) return null;
     return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null };
+  }
+
+  /** gh-366: the snapshot the lifecycle evaluator reads. Same shape as
+   *  SqliteStore.lifecycleContext — parity is by construction. */
+  private async lifecycleContext(task: any, actor: string | null, policy: Policy, evidence?: any[]): Promise<LifecycleContext> {
+    const [raw] = await this.sql<{ status: string }[]>`SELECT status FROM tasks WHERE id=${task.id}`;
+    const events = await this.sql<any[]>`
+      SELECT action, actor, created_at, data FROM events WHERE entity_type='task' AND entity_id=${task.id} ORDER BY id DESC LIMIT 100`;
+    const dependent_events: any[] = [];
+    for (const id of groomSubjects(task)) dependent_events.push(...await this.sql<any[]>`
+      SELECT action, actor, created_at, data FROM events WHERE entity_type='task' AND entity_id=${id} AND action IN ('unblocked','blocker_completed') ORDER BY id DESC LIMIT 20`);
+    const groom_subjects = [];
+    if (task.type === "groom") for (const id of groomSubjects(task)) groom_subjects.push(await this.getTask(id));
+    return {
+      task: { ...task, ac_ids: jsonbArray(task.ac_ids) }, stored_status: raw.status,
+      evidence: evidence ?? await this.getEvidence(task.id),
+      artifacts: [...await this.listArtifacts(task.id)],
+      groom_subjects,
+      implementer: task.type === "review" && task.review_of ? await this.implementerOf(task.review_of) : null,
+      events: [...events], actor: actor ?? task.claim?.agent_id ?? null, policy, dependent_events,
+    };
+  }
+
+  /** gh-366: queryable lifecycle state (see SqliteStore.lifecycleStatus). */
+  async lifecycleStatus(taskId: string, actor?: string) {
+    const task = await this.getTask(taskId);
+    if (!task) return { error: `task ${taskId} not found` };
+    return describeLifecycle(await this.lifecycleContext(task, actor ?? null, loadPolicy()));
   }
 
   private async implementerOf(subjectId: string): Promise<string | null> {

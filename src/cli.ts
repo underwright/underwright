@@ -18,6 +18,8 @@ import { runNode } from "./node-run.js";
 import { hostname } from "node:os";
 import { executeLeasedJob } from "./runner.js";
 import { openStore, serve, serveHttp } from "./server.js";
+import { loadPolicy } from "./policy.js";
+import { lifecycleDefinition } from "./lifecycle.js";
 import { formatInitResult, initWorkspace } from "./init.js";
 import {
   syncIssues,
@@ -357,6 +359,26 @@ switch (cmd) {
       created_by: flag("by") ?? "cli",
     }), null, 2));
     await store.close();
+    break;
+  }
+
+  case "lifecycle": {
+    // underwright lifecycle TASK_ID [--as AGENT]   — stage, allowed transitions, unmet gates (gh-366)
+    // underwright lifecycle --definition [--type T] — the lifecycle as data
+    if (args.includes("--definition")) {
+      console.log(JSON.stringify(lifecycleDefinition(loadPolicy(), flag("type")), null, 2));
+      break;
+    }
+    const id = args[0];
+    if (!id || id.startsWith("--")) {
+      console.error("usage: underwright lifecycle TASK_ID [--as AGENT] | underwright lifecycle --definition [--type TYPE]");
+      process.exit(1);
+    }
+    const store = await openStore(dbPath);
+    const result = await store.lifecycleStatus(id, flag("as"));
+    console.log(JSON.stringify(result, null, 2));
+    await store.close();
+    if (result?.error) process.exit(1);
     break;
   }
 
