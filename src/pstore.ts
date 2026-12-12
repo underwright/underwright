@@ -1254,6 +1254,10 @@ export class PgStore implements IStore {
       const digest = nodeReceiptDigest(job.attempt_id ?? "", status, bounded);
       if (job.status === "done" || job.status === "failed") {
         if (job.receipt_status === status && job.receipt_digest === digest) {
+          // gh-90: the review spawn runs after this receipt commits — a retry
+          // after a throw/crash in that gap must re-attempt it (idempotent).
+          if (status === "done" && job.task_id && job.dedupe_key?.startsWith("dispatch:")
+            && (await s.nodeQuery("SELECT 1 FROM tasks WHERE id=? AND status='in_review'", [job.task_id])).length) taskForReview = job.task_id;
           return { id: jobId, status: job.status, attempt_id: job.attempt_id, receipt_digest: job.receipt_digest, idempotent: true };
         }
         return nodeError("conflicting completion", 409);
@@ -1347,7 +1351,10 @@ export class PgStore implements IStore {
       const task = await this.getTask(taskForReview);
       if (task) {
         const policy = loadPolicy();
-        await this.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy));
+        // Same serialization as completeTask (dependencyTransaction + subject
+        // row lock in spawnCompletionReview) so a racing completion and
+        // delivery cannot both pass the existence check.
+        await this.dependencyTransaction(store => store.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy)));
       }
     }
     return res;
@@ -2154,10 +2161,14 @@ export class PgStore implements IStore {
 
   /** gh-90: review is a pipeline stage — see SqliteStore.spawnCompletionReview.
    *  Idempotent per (task, review_kind): any existing review of that kind
-   *  satisfies the stage. */
+   *  satisfies the stage. Must run inside a transaction (completeTask's or
+   *  dependencyTransaction) — the subject row lock is held until commit. */
   private async spawnCompletionReview(task: any, policy: Policy = loadPolicy(), rubric?: RubricRule) {
     const plan = completionReview(task, policy, rubric);
     if (!plan) return;
+    // Lock the subject row: every spawn path holds it until commit, so the
+    // existence check + insert is serialized per (task, kind).
+    await this.sql`SELECT id FROM tasks WHERE id=${task.id} FOR UPDATE`;
     const [exists] = await this.sql`SELECT 1 FROM tasks WHERE review_of=${task.id} AND COALESCE(review_kind,'code')=${plan.kind} LIMIT 1`;
     if (exists) return;
     const actor = plan.source === "rubric" ? "rubric" : "pipeline";

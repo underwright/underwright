@@ -278,3 +278,30 @@ describe("harness-separation (pull-through dispatch)", () => {
     expect(job.task_id).toBe(rid);
   });
 });
+
+describe("delivery retry (gh-90 review finding)", () => {
+  it("negative→positive: a spawn that throws after the in_review receipt commits is re-attempted on the idempotent retry, exactly once", async () => {
+    writePolicy({ ...BASE_POLICY, dispatcher: { ...BASE_POLICY.dispatcher, enabled: false } });
+    const store = await sqlite();
+    const node = await enrolled(store, ["codex"]);
+    const t = await store.createTask({ title: "deliver", spec_ref: SPEC, type: "feature", estimate: "M", ac_ids: ["ac1"] });
+    const job = await store.pollNodeJob(node.token, node.session_id, 0);
+    expect(job.task_id).toBe(t.id);
+    store.reportEvidence({ task_id: t.id, agent_id: job.agent_id, kind: "test_run", output: "ok", exit_code: 0, ac_ids: ["ac1"] });
+
+    const real = (store as any).spawnCompletionReview.bind(store);
+    (store as any).spawnCompletionReview = () => { throw new Error("injected crash after receipt commit"); };
+    await expect(Promise.resolve().then(() => store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered")))
+      .rejects.toThrow(/injected/);
+    expect((await store.getTask(t.id)).status).toBe("in_review");
+    expect((await store.getTask(t.id)).reviews ?? []).toHaveLength(0);
+
+    (store as any).spawnCompletionReview = real;
+    const retry = await store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered");
+    expect(retry.idempotent).toBe(true);
+    expect((await store.getTask(t.id)).reviews).toHaveLength(1);
+
+    await store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered");
+    expect((await store.getTask(t.id)).reviews).toHaveLength(1);
+  });
+});

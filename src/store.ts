@@ -1390,6 +1390,10 @@ export class SqliteStore implements IStore {
       const digest = nodeReceiptDigest(job.attempt_id ?? "", status, bounded);
       if (job.status === "done" || job.status === "failed") {
         if (job.receipt_status === status && job.receipt_digest === digest) {
+          // gh-90: the review spawn runs after this receipt commits — a retry
+          // after a throw/crash in that gap must re-attempt it (idempotent).
+          if (status === "done" && job.task_id && job.dedupe_key?.startsWith("dispatch:")
+            && (s.nodeQuery("SELECT 1 FROM tasks WHERE id=? AND status='in_review'", [job.task_id])).length) taskForReview = job.task_id;
           return { id: jobId, status: job.status, attempt_id: job.attempt_id, receipt_digest: job.receipt_digest, idempotent: true };
         }
         return nodeError("conflicting completion", 409);
