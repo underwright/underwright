@@ -1490,7 +1490,10 @@ export class SqliteStore implements IStore {
       const task = this.getTask(taskForReview);
       if (task) {
         const policy = loadPolicy();
-        this.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy));
+        // BEGIN IMMEDIATE, like completeTask: the existence check, review
+        // insert, dependency rows and audit events commit together and are
+        // serialized against a completion on another connection.
+        this.db.transaction(() => this.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy))).immediate();
       }
     }
     return res;

@@ -89,8 +89,12 @@ evidence; docs skip verification entirely.
 ### 3b. Review — a pipeline stage, spawned on completion ✅ (gh-90)
 
 Finishing a task, either via `complete_task` or delivery into `in_review` by
-a dispatch job, spawns a linked `type: review` task (`review_of: <task>`) in
-the same transaction. The audit log records `review_spawned` (or
+a dispatch job, spawns a linked `type: review` task (`review_of: <task>`).
+On `complete_task` the spawn shares the completion transaction. On delivery
+it runs in its own write-serialized transaction (SQLite `BEGIN IMMEDIATE`,
+Postgres `dependencyTransaction` plus a subject-row lock) right after the
+job receipt commits. If that spawn fails, the node's retry of the same
+receipt re-attempts it. The audit log records `review_spawned` (or
 `review_spawn_failed`) with `review_kind`. Rules (`completionReview` in
 `src/policy.ts`):
 

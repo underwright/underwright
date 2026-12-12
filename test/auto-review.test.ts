@@ -304,4 +304,26 @@ describe("delivery retry (gh-90 review finding)", () => {
     await store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered");
     expect((await store.getTask(t.id)).reviews).toHaveLength(1);
   });
+
+  it("atomic: a failure mid-spawn (after the review insert) rolls back — no partial review; the retry creates one, audited", async () => {
+    writePolicy({ ...BASE_POLICY, dispatcher: { ...BASE_POLICY.dispatcher, enabled: false } });
+    const store = await sqlite();
+    const node = await enrolled(store, ["codex"]);
+    const t = await store.createTask({ title: "deliver2", spec_ref: SPEC, type: "feature", estimate: "M", ac_ids: ["ac1"] });
+    const job = await store.pollNodeJob(node.token, node.session_id, 0);
+    store.reportEvidence({ task_id: t.id, agent_id: job.agent_id, kind: "test_run", output: "ok", exit_code: 0, ac_ids: ["ac1"] });
+
+    const realLog = (store as any).log.bind(store);
+    (store as any).log = (...a: any[]) => { if (a[2] === "review_spawned") throw new Error("injected audit failure"); return realLog(...a); };
+    await expect(Promise.resolve().then(() => store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered")))
+      .rejects.toThrow(/injected/);
+    const orphans = (store as any).db.prepare("SELECT id FROM tasks WHERE review_of=?").all(t.id);
+    expect(orphans).toHaveLength(0);
+
+    (store as any).log = realLog;
+    await store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered");
+    expect((await store.getTask(t.id)).reviews).toHaveLength(1);
+    const spawned = (store as any).db.prepare("SELECT 1 FROM events WHERE entity_id=? AND action='review_spawned'").all(t.id);
+    expect(spawned).toHaveLength(1);
+  });
 });
