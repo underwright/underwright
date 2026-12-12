@@ -146,6 +146,20 @@ try {
     const barred = mem.prepare(`SELECT COUNT(*) AS c FROM (SELECT 1 FROM tasks WHERE status='open' AND NOT ${gate.sql} LIMIT ${P}) b`).get(...gate.params);
     report(barred.c === P && !admitted.some(r => r.id.startsWith("docs-")),
       "negative: barred rows stay out of the pool; the no_capability count is bounded by the pool size", `barred counted ${barred.c}`);
+    // A claimed row is exempt from the pool gate only while its lease is live:
+    // an expired claim on barred work must not fill the window ahead of eligible work.
+    mem.exec("CREATE TABLE claims (task_id TEXT PRIMARY KEY, agent_id TEXT, lease_expires TEXT NOT NULL)");
+    const nowIso = new Date().toISOString();
+    ins.run("docs-held-live", "docs", null, "M", "claimed", 0);
+    ins.run("docs-held-expired", "docs", null, "M", "claimed", 0);
+    mem.prepare("INSERT INTO claims VALUES (?,?,?)").run("docs-held-live", "claude@node", new Date(Date.now() + 60_000).toISOString());
+    mem.prepare("INSERT INTO claims VALUES (?,?,?)").run("docs-held-expired", "claude@node", new Date(Date.now() - 60_000).toISOString());
+    const liveGate = capabilitySqlFilter(["claude@node", "codex@node"], featOnly, nowIso);
+    const held = mem.prepare(`SELECT id FROM tasks WHERE status IN ('open','claimed') AND ${liveGate.sql}`).all(...liveGate.params).map(r => r.id);
+    report(held.includes("docs-held-live") && held.includes("t-feature"),
+      "positive: a live claim holder's barred row stays in the pool (holder exemption)", `pool ${held.join(",")}`);
+    report(!held.includes("docs-held-expired"),
+      "negative: an expired claim on barred work is gated out of the pool", `pool ${held.join(",")}`);
   } finally { mem.close(); }
   // A review_kind allow-list also refuses a standalone review with no kind.
   const kindCaps = getCapabilities({ capabilities: { claude: { roles: ["review"], review_kind: ["code"] } } });

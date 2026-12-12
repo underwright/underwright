@@ -208,11 +208,15 @@ const inList = (expr: string, values: readonly string[], params: string[]): stri
 /** gh-94: compile "at least one of `agents` may take this row" (capabilityError
  *  for each agent, ORed together) into a WHERE fragment. The candidate-pool
  *  query can then gate before its LIMIT, with no backlog scan and no paging.
- *  Claimed rows always pass, because the matcher exempts the claim holder. It
- *  uses only LOWER/UPPER/TRIM/COALESCE/NULLIF/IN, so it runs unchanged on
- *  SQLite and Postgres. Returns null when no filter applies: no active matrix,
- *  no agents, or some agent is unrestricted. */
-export function capabilitySqlFilter(agents: Iterable<string>, caps: Capabilities): CapabilitySql | null {
+ *  Claimed rows pass ungated because the matcher exempts the live claim holder.
+ *  When `now` is given, that exemption applies only to rows with an unexpired
+ *  lease (ISO `lease_expires > now`, like claim_task's live-holder test). An
+ *  expired claim is gated like open work, so barred rows with stale leases
+ *  cannot fill the window. It uses only LOWER/UPPER/TRIM/COALESCE/NULLIF/IN and
+ *  a claims subquery, so it runs unchanged on SQLite and Postgres. Returns null
+ *  when no filter applies: no active matrix, no agents, or some agent is
+ *  unrestricted. */
+export function capabilitySqlFilter(agents: Iterable<string>, caps: Capabilities, now?: string): CapabilitySql | null {
   const ids = [...agents];
   if (!caps.active || !ids.length) return null;
   const type = "COALESCE(NULLIF(LOWER(TRIM(COALESCE(type,''))),''),'feature')";
@@ -248,5 +252,8 @@ export function capabilitySqlFilter(agents: Iterable<string>, caps: Capabilities
     }
     perAgent.push(and.length ? `(${and.join(" AND ")})` : "1=1");
   }
-  return { sql: `(status='claimed' OR ${perAgent.join(" OR ")})`, params };
+  const held = now === undefined
+    ? "status='claimed'"
+    : "(status='claimed' AND id IN (SELECT task_id FROM claims WHERE lease_expires > ?))";
+  return { sql: `(${held} OR ${perAgent.join(" OR ")})`, params: now === undefined ? params : [now, ...params] };
 }

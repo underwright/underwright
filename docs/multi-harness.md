@@ -562,7 +562,9 @@ allowed classes with `cannot claim task <id>: agent <a> is not allowed role
 "<r>" … by policy capabilities (allowed: …)`. A holder renewing its own *live*
 claim is not re-gated, so tightening the policy never strands in-flight work.
 Once the lease has expired the holder is gated like any other claimant, on
-both `claim_task` and `renew_lease`.
+both `claim_task` and `renew_lease`. Fleet dispatch uses the same rule: the
+candidate pool exempts a claimed row from the gate only while its lease is
+live, so expired claims on barred work cannot fill the matcher window.
 System actors (dispatcher, sync) are not gated.
 
 **Dispatcher.** On complete/release the dispatcher only offers the agent

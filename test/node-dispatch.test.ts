@@ -993,3 +993,23 @@ it("gh-94: a returning seat joins the window agents only when this node could la
   // a returning seat in dispatch backoff stays out too
   expect(windowAgents(overlaid, dispatch, "node", Date.now(), new Set(["claude"]), ["claude"], raw)).toEqual(["codex@node"]);
 });
+
+it("gh-94: expired claims on barred work do not hold the window against eligible work (holder exemption needs a live lease)", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  // More barred tasks than the matcher window, each claimed by this node's agent,
+  // ranked above the eligible one. The leases then expire before any sweep.
+  for (let i = 0; i < DISPATCH_CANDIDATE_WINDOW + 5; i++) {
+    const t = await store.createTask(task({ type: "docs", title: `stale ${i}`, priority: 0 }));
+    expect((await store.claimTask(t.id, "claude@node")).error).toBeUndefined();
+  }
+  // seed fixture state: every lease has expired but the sweeper has not run
+  store.nodeQuery("UPDATE claims SET lease_expires=?", [new Date(Date.now() - 60_000).toISOString()]);
+  setCapabilities({ claude: { roles: ["develop"], types: ["feature"] }, codex: { roles: ["develop"], types: ["feature"] } });
+  const ok = await store.createTask(task({ type: "feature", title: "eligible", priority: 4 }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();
+  expect(leased.task_id).toBe(ok.id);
+});

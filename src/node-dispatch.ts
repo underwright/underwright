@@ -70,8 +70,9 @@ export function windowAgents(
  *  the node's ready agents may work under the capability matrix. A window cut
  *  before the gate lets the top ranks, all barred, hide eligible work below
  *  them on every poll. Claimed rows are kept: the pool admits them only when
- *  the claim holder is one of this node's agents, and the matcher exempts the
- *  holder from the gate. With no agents known (unreadable caps) or no active
+ *  the claim holder is one of this node's agents, and its SQL gate admits a
+ *  barred claimed row only while its lease is live (the matcher exempts only a
+ *  live holder). With no agents known (unreadable caps) or no active
  *  matrix, this is a plain slice and the matcher decides. */
 export function capabilityWindow<T extends DispatchTask>(
   ranked: readonly T[],

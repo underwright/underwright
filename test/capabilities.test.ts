@@ -129,6 +129,32 @@ describe("capabilities policy (pure)", () => {
     db.close();
   });
 
+  it("capabilitySqlFilter with `now` exempts only claimed rows with a live lease; expired claims are gated like open work", () => {
+    const db = new Database(":memory:");
+    db.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY, type TEXT, review_kind TEXT, estimate TEXT, status TEXT)");
+    db.exec("CREATE TABLE claims (task_id TEXT PRIMARY KEY, agent_id TEXT, lease_expires TEXT NOT NULL)");
+    const now = new Date().toISOString();
+    const past = new Date(Date.now() - 60_000).toISOString();
+    const future = new Date(Date.now() + 60_000).toISOString();
+    const rows: Array<{ id: string; type: string; status: string; live: boolean }> = [];
+    for (const type of ["feature", "docs", "review"])
+      for (const [status, lease] of [["open", null], ["claimed", past], ["claimed", future]] as const) {
+        const id = `${type}-${status}-${lease === future ? "live" : lease ? "expired" : "none"}`;
+        db.prepare("INSERT INTO tasks VALUES (?,?,?,?,?)").run(id, type, null, "", status);
+        if (lease) db.prepare("INSERT INTO claims VALUES (?,?,?)").run(id, "claude@n", lease);
+        rows.push({ id, type, status, live: lease === future });
+      }
+    const c = getCapabilities(policyWith({ claude: { roles: ["develop"], types: ["feature"] } }));
+    const f = capabilitySqlFilter(["claude@n"], c, now)!;
+    const got = (db.prepare(`SELECT id FROM tasks WHERE ${f.sql} ORDER BY id`).all(...f.params) as Array<{ id: string }>).map(r => r.id);
+    const expected = rows.filter(r => (r.status === "claimed" && r.live) || !capabilityError("claude@n", r, c)).map(r => r.id).sort();
+    expect(got).toEqual(expected);
+    expect(got).toContain("docs-claimed-live");          // live holder exempt
+    expect(got).not.toContain("docs-claimed-expired");   // stale claim on barred work is gated
+    expect(got).toContain("feature-claimed-expired");    // stale claim on allowed work still eligible
+    db.close();
+  });
+
   it("orders preferred tasks first and keeps priority order otherwise", () => {
     const tasks = [
       { id: "f1", type: "feature" },

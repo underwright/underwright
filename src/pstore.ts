@@ -985,7 +985,7 @@ export class PgStore implements IStore {
     // applies to eligible rows only: barred work ranked first cannot hide
     // eligible work below the cutoff, and a poll never reads past 200 rows.
     // The ORDER BY, and so the gh-255 FIFO tie order, is unchanged.
-    const gate = gated ? capabilitySqlFilter(gateAgents, capsGate) : null;
+    const gate = gated ? capabilitySqlFilter(gateAgents, capsGate, now) : null;
     const poolWhere = `estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
