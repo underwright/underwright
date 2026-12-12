@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { SqliteStore } from "../src/store.js";
+import { windowAgents } from "../src/node-dispatch.js";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -940,4 +941,18 @@ it("gh-94: barred tasks beyond the SQL candidate pool (200) do not hide eligible
   const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(leased.empty).toBeUndefined();
   expect(leased.task_id).toBe(ok.id);
+});
+
+it("gh-94: a returning seat joins the window agents only when this node could launch it once reopened", () => {
+  const dispatch = { harness_order: ["claude", "codex"], free_fallback: [] as string[] };
+  const h = (id: string, state: string) => ({ id, installed: true, auth_status: "ready", quota: { state } });
+  const raw = JSON.stringify({ harnesses: [h("claude", "available"), h("codex", "available")] });
+  const overlaid = JSON.stringify({ harnesses: [h("claude", "exhausted"), h("codex", "available")] });
+  // claude runs here and is down with a return ETA — kept so gh-566 can park its work
+  expect(windowAgents(overlaid, dispatch, "node", Date.now(), new Set(), ["claude"], raw)).toEqual(["codex@node", "claude@node"]);
+  // codex-only node: a fleet-wide returning claude seat is not this node's to wait on
+  const codexOnly = JSON.stringify({ harnesses: [h("codex", "available")] });
+  expect(windowAgents(codexOnly, dispatch, "node", Date.now(), new Set(), ["claude"], codexOnly)).toEqual(["codex@node"]);
+  // a returning seat in dispatch backoff stays out too
+  expect(windowAgents(overlaid, dispatch, "node", Date.now(), new Set(["claude"]), ["claude"], raw)).toEqual(["codex@node"]);
 });

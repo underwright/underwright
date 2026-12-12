@@ -1174,24 +1174,23 @@ export class SqliteStore implements IStore {
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
-    // gh-94: page the candidate SQL and keep only rows some ready agent may
-    // work, so barred tasks above the pool cutoff cannot hide eligible ones.
+    // gh-94: with an active capability matrix, barred rows are dropped before
+    // the pool cutoff — otherwise 200 barred tasks ranked first hide eligible
+    // work below them on every poll. The ordering (and its FIFO tie order) is
+    // unchanged; only the cutoff moves after the gate.
     const capsGate = getCapabilities(loadPolicy());
-    const gateAgents = windowAgents(capabilitiesJson, dispatch, node.name ?? nodeId, Date.parse(now), avoid, seatEtas.keys());
-    const pool: DispatchTask[] = [];
-    for (let offset = 0; pool.length < DISPATCH_CANDIDATE_POOL; offset += DISPATCH_CANDIDATE_POOL) {
-      const page = s.nodeQuery(
-        `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
+    const gateAgents = windowAgents(capabilitiesJson, dispatch, node.name ?? nodeId, Date.parse(now), avoid, seatEtas.keys(),
+      node.capabilities_json ?? "{}");
+    const gated = capsGate.active && gateAgents.length > 0;
+    const pool = capablePoolPage(s.nodeQuery(
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,status FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
            : ""})
-       ORDER BY priority ASC, updated_at ASC, id ASC LIMIT ${DISPATCH_CANDIDATE_POOL} OFFSET ${offset}`,
-        [...myAgents],
-      ) as DispatchTask[];
-      pool.push(...capablePoolPage(page, gateAgents, capsGate, () => skip("no_capability")));
-      if (page.length < DISPATCH_CANDIDATE_POOL) break;
-    }
+       ORDER BY priority ASC, updated_at ASC${gated ? "" : ` LIMIT ${DISPATCH_CANDIDATE_POOL}`}`,
+      [...myAgents],
+    ) as DispatchTask[], gateAgents, capsGate, () => skip("no_capability")).slice(0, DISPATCH_CANDIDATE_POOL);
     const ranked = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now));
     const candidates = capabilityWindow(ranked, gateAgents, capsGate, () => skip("no_capability"));
     meta.eligible = candidates.length;

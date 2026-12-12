@@ -41,8 +41,11 @@ export const DISPATCH_CANDIDATE_WINDOW = 25;
 /** gh-94: agents the capability window filters against — harnesses this node
  *  can launch now (quota, readiness, backoff applied, as the matcher sees them)
  *  plus down seat pools with a return ETA, whose barred-elsewhere tasks the
- *  matcher must still reach so gh-566 can park them on the return. An exhausted
- *  specialist with no ETA is left out, so its work cannot hold the window. */
+ *  matcher must still reach so gh-566 can park them on the return. A returning
+ *  seat counts only when this node could launch it once its gate reopens (the
+ *  same reopenSeatGates rematch gh-566 parks with) — a seat this node does not
+ *  run cannot fill the window. An exhausted specialist with no ETA is left
+ *  out, so its work cannot hold the window. */
 export function windowAgents(
   capabilitiesJson: string,
   dispatch: { harness_order: string[]; free_fallback?: readonly string[] },
@@ -50,11 +53,16 @@ export function windowAgents(
   now: number,
   avoid: ReadonlySet<string>,
   returningSeats: Iterable<string> = [],
+  /** The node's raw attestation, before capacity overlays — what a reopened gate reverts to. */
+  rawCapabilitiesJson: string = capabilitiesJson,
 ): string[] {
-  const harnesses = new Set(
-    launchableHarnesses(capabilitiesJson, dispatch.harness_order, now, dispatch.free_fallback ?? []).filter(h => !avoid.has(h)),
-  );
-  for (const h of returningSeats) harnesses.add(h);
+  const launchable = (caps: string) =>
+    launchableHarnesses(caps, dispatch.harness_order, now, dispatch.free_fallback ?? []).filter(h => !avoid.has(h));
+  const harnesses = new Set(launchable(capabilitiesJson));
+  const seats = new Set(returningSeats);
+  if (seats.size)
+    for (const h of launchable(reopenSeatGates(capabilitiesJson, rawCapabilitiesJson, seats)))
+      if (seats.has(h)) harnesses.add(h);
   return [...harnesses].map(h => `${h}@${nodeName}`);
 }
 
@@ -84,13 +92,12 @@ export function capabilityWindow<T extends DispatchTask>(
   return out;
 }
 
-/** gh-94: fill the scoring pool page by page with rows the capability gate
- *  admits, so barred work above the SQL cutoff cannot hide eligible tasks
- *  below it (200 barred docs tasks must not starve a feature-only node).
- *  `admit` is one SQL page's rows → the admitted subset. Paging stops once
- *  `pool` rows are admitted or a short page shows the table is exhausted.
- *  With no active matrix or no known agents every row is admitted, so this is
- *  the same single LIMIT query as before. */
+/** gh-94: admit candidate-pool rows the capability gate allows, before the
+ *  pool cutoff — 200 barred docs tasks ranked first must not starve a
+ *  feature-only node. The stores fetch the open set uncut when the gate is
+ *  active and slice to DISPATCH_CANDIDATE_POOL after this filter. Claimed rows
+ *  pass (the matcher exempts the holder). With no active matrix or no known
+ *  agents every row is admitted. */
 export function capablePoolPage<T extends DispatchTask>(
   rows: readonly T[],
   agents: readonly string[],

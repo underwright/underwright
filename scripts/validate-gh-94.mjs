@@ -118,8 +118,16 @@ try {
   const win2 = capabilityWindow(ranked, agentsNow, docsOnlyClaude);
   report(win2.some(t => t.id === "t-feature") && !win2.some(t => t.type === "docs"),
     "positive: an exhausted specialist's work does not starve launchable work", `agents ${agentsNow.join(",")}; docs in window: ${win2.filter(t => t.type === "docs").length}`);
-  const agentsReturning = windowAgents(exhaustedCaps, fleetDispatch, "node", Date.now(), new Set(), ["claude"]);
+  // The node's raw attestation (claude available) is what a reopened seat gate reverts to.
+  const rawCaps = JSON.stringify({ harnesses: ["claude", "codex"].map(id => ({ id, installed: true, auth_status: "ready", quota: { state: "available" } })) });
+  const agentsReturning = windowAgents(exhaustedCaps, fleetDispatch, "node", Date.now(), new Set(), ["claude"], rawCaps);
   report(agentsReturning.includes("claude@node"), "negative: a down seat with a return ETA stays in the window so its work can be parked", `agents ${agentsReturning.join(",")}`);
+  // A returning seat this node does not run (codex-only node) must not fill the window.
+  const codexOnly = JSON.stringify({ harnesses: [{ id: "codex", installed: true, auth_status: "ready", quota: { state: "available" } }] });
+  const agentsForeign = windowAgents(codexOnly, fleetDispatch, "node", Date.now(), new Set(), ["claude"], codexOnly);
+  const win3 = capabilityWindow(ranked, agentsForeign, docsOnlyClaude);
+  report(!agentsForeign.includes("claude@node") && win3.some(t => t.id === "t-feature"),
+    "positive: a returning seat the node cannot launch does not starve the node's own work", `agents ${agentsForeign.join(",")}; docs in window: ${win3.filter(t => t.type === "docs").length}`);
   // The SQL candidate pool is filled through the same gate, page by page:
   // more barred rows than DISPATCH_CANDIDATE_POOL must not push eligible work past the cutoff.
   const bigPage = [...Array.from({ length: DISPATCH_CANDIDATE_POOL + 5 }, (_, i) => ({ ...fleetTask("docs"), id: `docs-${i}` })), fleetTask("feature")];
