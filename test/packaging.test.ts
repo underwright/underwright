@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from 'node:os';
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -93,11 +94,21 @@ it("runs the reviewed installer resource from an extracted npm package", () => {
   try {
     const packed = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir], { cwd: root, encoding: 'utf8' }))[0];
     execFileSync('tar', ['-xzf', join(dir, packed.filename), '-C', dir]);
-    symlinkSync(join(root, 'node_modules'), join(dir, 'package', 'node_modules'), 'dir');
-    const script = join(dir, 'package', 'scripts', 'install-agents.sh');
+    const extracted = join(dir, 'package');
+    const nodeModules = join(extracted, 'node_modules');
+    mkdirSync(nodeModules, { recursive: true });
+    const pkg = JSON.parse(readFileSync(join(extracted, 'package.json'), 'utf8'));
+    for (const name of Object.keys(pkg.dependencies ?? {})) {
+      const link = join(nodeModules, name);
+      mkdirSync(dirname(link), { recursive: true });
+      symlinkSync(join(root, 'node_modules', name), link, 'dir');
+    }
+    const requireFromPackage = createRequire(join(extracted, 'dist', 'node-executors.js'));
+    expect(() => requireFromPackage.resolve('zod')).not.toThrow();
+    const script = join(extracted, 'scripts', 'install-agents.sh');
     expect(execFileSync('bash', [script, 'list'], { encoding: 'utf8' })).toContain('codex');
     const result = execFileSync(process.execPath, ['--input-type=module', '-e', `
-      import { planTask } from ${JSON.stringify('file://' + join(dir, 'package', 'dist', 'node-executors.js'))};
+      import { planTask } from ${JSON.stringify('file://' + join(extracted, 'dist', 'node-executors.js'))};
       const plan = planTask({id:'fixture',type:'install-harness',params:{harness:'codex'}},
         {allowed_task_types:['install-harness'],workspace_ids:[]},
         {workspaces:{},installers:{codex:{executable:'packaged-install-agents'}}});
