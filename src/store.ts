@@ -1,6 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, DEPLOYS_SCHEMA } from "./schema.js";
+import { checkTransition, computeDeployedNotValidated, DEFAULT_VALIDATION_KINDS, finishAction, normalizeBound, sameDeployPayload, toDeployRow, uniqueTaskIds, validateFinishDeploy, validateStartDeploy, type AttachDeployTasksArgs, type DeployedNotValidatedArgs, type DeployWithTasks, type FinishDeployArgs, type ListDeploysArgs, type StartDeployArgs } from "./deploys.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
@@ -1540,6 +1541,7 @@ export class SqliteStore implements IStore {
     this.db.exec(NODES_SCHEMA);   // before migrate: v10 alters nodes
     this.db.exec(SCHEDULE_FIRINGS_SCHEMA);
     this.db.exec(OUTBOX_SCHEMA_SQLITE);
+    this.db.exec(DEPLOYS_SCHEMA);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
     this.db.exec(HELPERS_INDEXES);
@@ -3118,6 +3120,137 @@ export class SqliteStore implements IStore {
       last_action: last?.action ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // ── gh-306: deploy lifecycle ────────────────────────────────────────────
+  private deployTaskIds(ids: string[]): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    if (!ids.length) return out;
+    const rows = this.db.prepare(`SELECT deploy_id, task_id FROM deploy_tasks WHERE deploy_id IN (${ids.map(() => "?").join(",")}) ORDER BY task_id`)
+      .all(...ids) as any[];
+    for (const r of rows) out.set(r.deploy_id, [...(out.get(r.deploy_id) ?? []), r.task_id]);
+    return out;
+  }
+
+  private missingTaskIds(ids: string[]): string[] {
+    if (!ids.length) return [];
+    const found = new Set((this.db.prepare(`SELECT id FROM tasks WHERE id IN (${ids.map(() => "?").join(",")})`).all(...ids) as any[]).map(r => r.id));
+    return ids.filter(id => !found.has(id));
+  }
+
+  /** Link tasks to a deploy; returns the ids that were newly attached. */
+  private linkDeployTasks(deployId: string, ids: string[]): string[] {
+    const stmt = this.db.prepare("INSERT INTO deploy_tasks (deploy_id, task_id) VALUES (?,?) ON CONFLICT (deploy_id, task_id) DO NOTHING");
+    return ids.filter(id => stmt.run(deployId, id).changes > 0);
+  }
+
+  startDeploy(a: StartDeployArgs) {
+    const invalid = validateStartDeploy(a);
+    if (invalid) return { error: invalid };
+    const id = a.id ?? `dep-${randomUUID().slice(0, 8)}`;
+    const taskIds = uniqueTaskIds(a.task_ids);
+    return this.db.transaction(() => {
+      const missing = this.missingTaskIds(taskIds);
+      if (missing.length) return { error: `unknown task(s): ${missing.join(", ")}` };
+      const prior = this.db.prepare("SELECT * FROM deploys WHERE id=?").get(id) as any;
+      if (prior) {
+        if (!sameDeployPayload(toDeployRow(prior), a)) return { error: `deploy ${id} already exists with different input` };
+        const added = this.linkDeployTasks(id, taskIds);
+        if (added.length) this.log("deploy", id, "deploy_tasks_attached", a.deployed_by, { task_ids: added });
+        return { ...this.getDeploy(id)!, idempotent: true };
+      }
+      const now = new Date().toISOString();
+      this.db.prepare(`INSERT INTO deploys (id, target, build_stamp, commit_sha, status, deployed_by, created_at, updated_at)
+        VALUES (?,?,?,?,'in_progress',?,?,?)`).run(id, a.target, a.build_stamp ?? null, a.commit_sha ?? null, a.deployed_by, now, now);
+      this.linkDeployTasks(id, taskIds);
+      this.log("deploy", id, "deploy_started", a.deployed_by, {
+        target: a.target, build_stamp: a.build_stamp ?? null, commit_sha: a.commit_sha ?? null, task_ids: taskIds,
+      });
+      return this.getDeploy(id);
+    }).immediate();
+  }
+
+  finishDeploy(a: FinishDeployArgs) {
+    const invalid = validateFinishDeploy(a);
+    if (invalid) return { error: invalid };
+    return this.db.transaction(() => {
+      const prior = this.db.prepare("SELECT * FROM deploys WHERE id=?").get(a.id) as any;
+      if (!prior) return { error: `deploy ${a.id} not found` };
+      if (prior.status === a.status) return { ...this.getDeploy(a.id)!, idempotent: true };
+      const bad = checkTransition(prior.status, a.status);
+      if (bad) return { error: bad };
+      const now = new Date().toISOString();
+      this.db.prepare("UPDATE deploys SET status=?, updated_at=?, finished_at=? WHERE id=?")
+        .run(a.status, now, prior.finished_at ?? now, a.id);
+      const deploy = this.getDeploy(a.id)!;
+      this.log("deploy", a.id, finishAction(a.status), a.actor, {
+        from: prior.status, to: a.status, target: prior.target, commit_sha: prior.commit_sha, task_ids: deploy.task_ids,
+      });
+      return deploy;
+    }).immediate();
+  }
+
+  attachDeployTasks(a: AttachDeployTasksArgs) {
+    const ids = uniqueTaskIds(a.task_ids);
+    if (!ids.length) return { error: "task_ids is required" };
+    return this.db.transaction(() => {
+      if (!this.db.prepare("SELECT 1 FROM deploys WHERE id=?").get(a.id)) return { error: `deploy ${a.id} not found` };
+      const missing = this.missingTaskIds(ids);
+      if (missing.length) return { error: `unknown task(s): ${missing.join(", ")}` };
+      const added = this.linkDeployTasks(a.id, ids);
+      if (added.length) this.log("deploy", a.id, "deploy_tasks_attached", a.actor, { task_ids: added });
+      return { ...this.getDeploy(a.id)!, attached: added };
+    }).immediate();
+  }
+
+  getDeploy(id: string): DeployWithTasks | null {
+    const row = this.db.prepare("SELECT * FROM deploys WHERE id=?").get(id) as any;
+    if (!row) return null;
+    return { ...toDeployRow(row), task_ids: this.deployTaskIds([id]).get(id) ?? [] };
+  }
+
+  listDeploys(a: ListDeploysArgs = {}): DeployWithTasks[] {
+    const where: string[] = [];
+    const params: unknown[] = [];
+    if (a.target) { where.push("d.target = ?"); params.push(a.target); }
+    if (a.status) { where.push("d.status = ?"); params.push(a.status); }
+    if (a.task_id) { where.push("d.id IN (SELECT deploy_id FROM deploy_tasks WHERE task_id = ?)"); params.push(a.task_id); }
+    if (a.since) { where.push("d.created_at >= ?"); params.push(a.since); }
+    if (a.until) { where.push("d.created_at < ?"); params.push(a.until); }
+    const limit = Math.max(1, Math.min(a.limit ?? 100, 500));
+    const rows = this.db.prepare(`SELECT d.* FROM deploys d ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+      ORDER BY d.created_at DESC, d.id DESC LIMIT ?`).all(...params, limit) as any[];
+    const links = this.deployTaskIds(rows.map(r => r.id));
+    return rows.map(r => ({ ...toDeployRow(r), task_ids: links.get(r.id) ?? [] }));
+  }
+
+  deployedNotValidated(a: DeployedNotValidatedArgs = {}) {
+    const since = normalizeBound(a.since, "since");
+    const until = normalizeBound(a.until, "until");
+    if ("error" in since) return since;
+    if ("error" in until) return until;
+    const kinds = a.validation_kinds?.length ? [...new Set(a.validation_kinds)] : [...DEFAULT_VALIDATION_KINDS];
+    const where = ["status = 'succeeded'"];
+    const params: unknown[] = [];
+    if (a.target) { where.push("target = ?"); params.push(a.target); }
+    if (since.value) { where.push("finished_at >= ?"); params.push(since.value); }
+    if (until.value) { where.push("finished_at < ?"); params.push(until.value); }
+    const deploys = (this.db.prepare(`SELECT * FROM deploys WHERE ${where.join(" AND ")}`).all(...params) as any[]).map(toDeployRow);
+    const ids = deploys.map(d => d.id);
+    const links = ids.length
+      ? this.db.prepare(`SELECT deploy_id, task_id FROM deploy_tasks WHERE deploy_id IN (${ids.map(() => "?").join(",")})`).all(...ids) as any[]
+      : [];
+    const taskIds = [...new Set(links.map(l => l.task_id as string))];
+    const marks = taskIds.map(() => "?").join(",");
+    const tasks = taskIds.length ? this.db.prepare(`SELECT id, title, status FROM tasks WHERE id IN (${marks})`).all(...taskIds) as any[] : [];
+    const evidence = taskIds.length
+      ? this.db.prepare(`SELECT task_id, kind, created_at FROM evidence WHERE task_id IN (${marks}) AND kind IN (${kinds.map(() => "?").join(",")})`)
+        .all(...taskIds, ...kinds) as any[]
+      : [];
+    return computeDeployedNotValidated({
+      since: since.value, until: until.value, target: a.target ?? null, validation_kinds: kinds,
+      deploys, links, tasks, evidence,
+    });
   }
 
   close() {

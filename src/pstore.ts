@@ -1,6 +1,7 @@
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
+import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, DEPLOYS_SCHEMA } from "./schema.js";
+import { checkTransition, computeDeployedNotValidated, DEFAULT_VALIDATION_KINDS, finishAction, normalizeBound, sameDeployPayload, toDeployRow, uniqueTaskIds, validateFinishDeploy, validateStartDeploy, type AttachDeployTasksArgs, type DeployedNotValidatedArgs, type DeployWithTasks, type FinishDeployArgs, type ListDeploysArgs, type StartDeployArgs } from "./deploys.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import postgres from "postgres";
@@ -1469,6 +1470,7 @@ export class PgStore implements IStore {
     await sql.unsafe(LEDGER_SCHEMA);
     await sql.unsafe(SCHEDULE_FIRINGS_SCHEMA);
     await sql.unsafe(OUTBOX_SCHEMA_PG);
+    await sql.unsafe(DEPLOYS_SCHEMA);
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS type TEXT NOT NULL DEFAULT 'feature'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS severity TEXT NOT NULL DEFAULT 'normal'`;
     await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS estimate TEXT NOT NULL DEFAULT ''`;
@@ -3185,6 +3187,137 @@ export class PgStore implements IStore {
       last_action: (last?.action as FleetActivity["last_action"]) ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // ── gh-306: deploy lifecycle ────────────────────────────────────────────
+  private async deployTaskIds(ids: string[]): Promise<Map<string, string[]>> {
+    const out = new Map<string, string[]>();
+    if (!ids.length) return out;
+    const rows = await this.sql<any[]>`SELECT deploy_id, task_id FROM deploy_tasks WHERE deploy_id IN ${this.sql(ids)} ORDER BY task_id`;
+    for (const r of rows) out.set(r.deploy_id, [...(out.get(r.deploy_id) ?? []), r.task_id]);
+    return out;
+  }
+
+  private async missingTaskIds(ids: string[]): Promise<string[]> {
+    if (!ids.length) return [];
+    const found = new Set((await this.sql<any[]>`SELECT id FROM tasks WHERE id IN ${this.sql(ids)}`).map(r => r.id));
+    return ids.filter(id => !found.has(id));
+  }
+
+  /** Link tasks to a deploy; returns the ids that were newly attached. */
+  private async linkDeployTasks(deployId: string, ids: string[]): Promise<string[]> {
+    const added: string[] = [];
+    for (const id of ids) {
+      const r = await this.sql`INSERT INTO deploy_tasks (deploy_id, task_id) VALUES (${deployId}, ${id})
+        ON CONFLICT (deploy_id, task_id) DO NOTHING RETURNING task_id`;
+      if (r.length) added.push(id);
+    }
+    return added;
+  }
+
+  async startDeploy(a: StartDeployArgs) {
+    const invalid = validateStartDeploy(a);
+    if (invalid) return { error: invalid };
+    const id = a.id ?? `dep-${randomUUID().slice(0, 8)}`;
+    const taskIds = uniqueTaskIds(a.task_ids);
+    return this.atomic(async tx => {
+      const missing = await tx.missingTaskIds(taskIds);
+      if (missing.length) return { error: `unknown task(s): ${missing.join(", ")}` };
+      // ON CONFLICT makes concurrent idempotent retries race-free: one inserts, the rest read it back.
+      const inserted = await tx.sql`INSERT INTO deploys (id, target, build_stamp, commit_sha, status, deployed_by, created_at, updated_at)
+        VALUES (${id}, ${a.target}, ${a.build_stamp ?? null}, ${a.commit_sha ?? null}, 'in_progress', ${a.deployed_by},
+          ${new Date().toISOString()}, ${new Date().toISOString()})
+        ON CONFLICT (id) DO NOTHING RETURNING id`;
+      if (!inserted.length) {
+        const [prior] = await tx.sql<any[]>`SELECT * FROM deploys WHERE id=${id} FOR UPDATE`;
+        if (!sameDeployPayload(toDeployRow(prior), a)) return { error: `deploy ${id} already exists with different input` };
+        const added = await tx.linkDeployTasks(id, taskIds);
+        if (added.length) await tx.log("deploy", id, "deploy_tasks_attached", a.deployed_by, { task_ids: added });
+        return { ...(await tx.getDeploy(id))!, idempotent: true };
+      }
+      await tx.linkDeployTasks(id, taskIds);
+      await tx.log("deploy", id, "deploy_started", a.deployed_by, {
+        target: a.target, build_stamp: a.build_stamp ?? null, commit_sha: a.commit_sha ?? null, task_ids: taskIds,
+      });
+      return tx.getDeploy(id);
+    });
+  }
+
+  async finishDeploy(a: FinishDeployArgs) {
+    const invalid = validateFinishDeploy(a);
+    if (invalid) return { error: invalid };
+    return this.atomic(async tx => {
+      const [prior] = await tx.sql<any[]>`SELECT * FROM deploys WHERE id=${a.id} FOR UPDATE`;
+      if (!prior) return { error: `deploy ${a.id} not found` };
+      if (prior.status === a.status) return { ...(await tx.getDeploy(a.id))!, idempotent: true };
+      const bad = checkTransition(prior.status, a.status);
+      if (bad) return { error: bad };
+      const now = new Date().toISOString();
+      await tx.sql`UPDATE deploys SET status=${a.status}, updated_at=${now}, finished_at=${prior.finished_at ?? now} WHERE id=${a.id}`;
+      const deploy = (await tx.getDeploy(a.id))!;
+      await tx.log("deploy", a.id, finishAction(a.status), a.actor, {
+        from: prior.status, to: a.status, target: prior.target, commit_sha: prior.commit_sha, task_ids: deploy.task_ids,
+      });
+      return deploy;
+    });
+  }
+
+  async attachDeployTasks(a: AttachDeployTasksArgs) {
+    const ids = uniqueTaskIds(a.task_ids);
+    if (!ids.length) return { error: "task_ids is required" };
+    return this.atomic(async tx => {
+      const [d] = await tx.sql`SELECT id FROM deploys WHERE id=${a.id} FOR UPDATE`;
+      if (!d) return { error: `deploy ${a.id} not found` };
+      const missing = await tx.missingTaskIds(ids);
+      if (missing.length) return { error: `unknown task(s): ${missing.join(", ")}` };
+      const added = await tx.linkDeployTasks(a.id, ids);
+      if (added.length) await tx.log("deploy", a.id, "deploy_tasks_attached", a.actor, { task_ids: added });
+      return { ...(await tx.getDeploy(a.id))!, attached: added };
+    });
+  }
+
+  async getDeploy(id: string): Promise<DeployWithTasks | null> {
+    const [row] = await this.sql<any[]>`SELECT * FROM deploys WHERE id=${id}`;
+    if (!row) return null;
+    return { ...toDeployRow(row), task_ids: (await this.deployTaskIds([id])).get(id) ?? [] };
+  }
+
+  async listDeploys(a: ListDeploysArgs = {}): Promise<DeployWithTasks[]> {
+    const sql = this.sql;
+    const limit = Math.max(1, Math.min(a.limit ?? 100, 500));
+    const rows = await sql<any[]>`SELECT d.* FROM deploys d WHERE TRUE
+      ${a.target ? sql`AND d.target = ${a.target}` : sql``}
+      ${a.status ? sql`AND d.status = ${a.status}` : sql``}
+      ${a.task_id ? sql`AND d.id IN (SELECT deploy_id FROM deploy_tasks WHERE task_id = ${a.task_id})` : sql``}
+      ${a.since ? sql`AND d.created_at >= ${a.since}` : sql``}
+      ${a.until ? sql`AND d.created_at < ${a.until}` : sql``}
+      ORDER BY d.created_at DESC, d.id DESC LIMIT ${limit}`;
+    const links = await this.deployTaskIds(rows.map(r => r.id));
+    return rows.map(r => ({ ...toDeployRow(r), task_ids: links.get(r.id) ?? [] }));
+  }
+
+  async deployedNotValidated(a: DeployedNotValidatedArgs = {}) {
+    const since = normalizeBound(a.since, "since");
+    const until = normalizeBound(a.until, "until");
+    if ("error" in since) return since;
+    if ("error" in until) return until;
+    const kinds = a.validation_kinds?.length ? [...new Set(a.validation_kinds)] : [...DEFAULT_VALIDATION_KINDS];
+    const sql = this.sql;
+    const deploys = (await sql<any[]>`SELECT * FROM deploys WHERE status = 'succeeded'
+      ${a.target ? sql`AND target = ${a.target}` : sql``}
+      ${since.value ? sql`AND finished_at >= ${since.value}` : sql``}
+      ${until.value ? sql`AND finished_at < ${until.value}` : sql``}`).map(toDeployRow);
+    const ids = deploys.map(d => d.id);
+    const links = ids.length ? await sql<any[]>`SELECT deploy_id, task_id FROM deploy_tasks WHERE deploy_id IN ${sql(ids)}` : [];
+    const taskIds = [...new Set(links.map(l => l.task_id as string))];
+    const tasks = taskIds.length ? await sql<any[]>`SELECT id, title, status FROM tasks WHERE id IN ${sql(taskIds)}` : [];
+    const evidence = taskIds.length
+      ? await sql<any[]>`SELECT task_id, kind, created_at FROM evidence WHERE task_id IN ${sql(taskIds)} AND kind IN ${sql(kinds)}`
+      : [];
+    return computeDeployedNotValidated({
+      since: since.value, until: until.value, target: a.target ?? null, validation_kinds: kinds,
+      deploys, links: [...links], tasks: [...tasks], evidence: [...evidence],
+    });
   }
 
   async close() {

@@ -578,3 +578,33 @@ export const HELPERS_INDEXES = `
 CREATE UNIQUE INDEX IF NOT EXISTS helpers_content_hash ON helpers(content_hash) WHERE content_hash <> '';
 CREATE INDEX IF NOT EXISTS helpers_status ON helpers(status);
 `;
+
+/** gh-306: first-class deploy lifecycle. `deploys` is the current state of
+ *  each deploy (events stay the journal); `deploy_tasks` records which work
+ *  items a deploy carried. Timestamps are ISO-8601 TEXT so they sort and
+ *  compare identically on both backends. Portable DDL — shared by SQLite and
+ *  Postgres. */
+export const DEPLOY_STATUSES = ["in_progress", "succeeded", "failed", "rolled_back"] as const;
+export type DeployStatus = typeof DEPLOY_STATUSES[number];
+export const DEPLOYS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS deploys (
+  id          TEXT PRIMARY KEY,
+  target      TEXT NOT NULL,
+  build_stamp TEXT,
+  commit_sha  TEXT,
+  status      TEXT NOT NULL DEFAULT 'in_progress'
+              CHECK (status IN ('in_progress','succeeded','failed','rolled_back')),
+  deployed_by TEXT NOT NULL,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS deploys_target_created ON deploys(target, created_at);
+CREATE INDEX IF NOT EXISTS deploys_status_finished ON deploys(status, finished_at);
+CREATE TABLE IF NOT EXISTS deploy_tasks (
+  deploy_id TEXT NOT NULL REFERENCES deploys(id),
+  task_id   TEXT NOT NULL REFERENCES tasks(id),
+  PRIMARY KEY (deploy_id, task_id)
+);
+CREATE INDEX IF NOT EXISTS deploy_tasks_task ON deploy_tasks(task_id);
+`;

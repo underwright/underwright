@@ -381,6 +381,45 @@ Rules of engagement:
     limit: z.number().int().optional(),
   }, async ({ limit }) => text(await store.auditLog(limit)));
 
+  // gh-306: first-class deploy lifecycle. Events stay the journal; the deploys
+  // table is the queryable current state ("which deploy carried the fix").
+  const isoBound = z.string().max(64).optional();
+  server.tool("start_deploy", "Record a deploy starting (status in_progress) and the tasks it carries. Idempotent by id — deploy automation should pass a stable id (e.g. the build/init run id) so retries do not double-record. Audit: deploy_started.", {
+    id: z.string().max(128).optional().describe("idempotency key; minted when omitted"),
+    target: z.string().min(1).max(128).describe("environment / host class"),
+    build_stamp: z.string().max(256).optional(),
+    commit_sha: z.string().max(64).optional(),
+    deployed_by: z.string().min(1).max(128).describe("agent or automation identity"),
+    task_ids: z.array(z.string().max(128)).max(500).optional().describe("work items this deploy carries"),
+  }, async (a) => text(await store.startDeploy(a)));
+  server.tool("finish_deploy", "Move a deploy to succeeded, failed, or rolled_back (a succeeded deploy may later roll back). Same-status retries are no-ops. Audit: deploy_succeeded | deploy_failed | deploy_rolled_back.", {
+    id: z.string().max(128),
+    status: z.enum(["succeeded", "failed", "rolled_back"]),
+    actor: z.string().min(1).max(128),
+  }, async (a) => text(await store.finishDeploy(a)));
+  server.tool("attach_deploy_tasks", "Record additional tasks a deploy carried.", {
+    id: z.string().max(128),
+    task_ids: z.array(z.string().max(128)).min(1).max(500),
+    actor: z.string().min(1).max(128),
+  }, async (a) => text(await store.attachDeployTasks(a)));
+  server.tool("get_deploy", "A deploy and the task ids it carried.", {
+    id: z.string().max(128),
+  }, async ({ id }) => text(await store.getDeploy(id) ?? { error: "not found" }));
+  server.tool("list_deploys", "List deploys newest first. Pass task_id to answer \"which deploys carried this task\".", {
+    target: z.string().max(128).optional(),
+    status: z.enum(["in_progress", "succeeded", "failed", "rolled_back"]).optional(),
+    task_id: z.string().max(128).optional(),
+    since: isoBound.describe("created_at >= (ISO-8601)"),
+    until: isoBound.describe("created_at < (ISO-8601)"),
+    limit: z.number().int().min(1).max(500).optional(),
+  }, async (a) => text(await store.listDeploys(a)));
+  server.tool("deployed_not_validated", "Sprint drift report: succeeded deploys in [since, until) whose carried tasks have no validation evidence (default kinds smoke_test, deploy) reported after the deploy finished.", {
+    since: isoBound.describe("sprint start (ISO-8601), compared to deploy finished_at"),
+    until: isoBound.describe("sprint end, exclusive"),
+    target: z.string().max(128).optional(),
+    validation_kinds: z.array(z.enum(["test_run", "ci_check", "review", "coverage", "deploy", "contract_test", "security_scan", "smoke_test", "mutation"])).optional(),
+  }, async (a) => text(await store.deployedNotValidated(a)));
+
   return { server, store };
 }
 
