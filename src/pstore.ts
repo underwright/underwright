@@ -9,7 +9,8 @@ import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { buildFailureObservation, seatGate, seatReturnEtas } from "./metewright-adapter.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -43,15 +44,39 @@ function jsonbArray(v: unknown): string[] {
  *  e.g. `uw-pg-token <project> <profile>` minting via the databricks CLI.
  *  Cached 45 min so pool churn doesn't exec per connection. */
 let pgTokenCache: { v: string; at: number } | null = null;
+let pgTokenMint: Promise<string> | null = null;
+const execFileAsync = promisify(execFile);
 function pgPasswordProvider(): (() => Promise<string>) | undefined {
   const cmd = process.env.UW_PG_TOKEN_CMD;
   if (!cmd) return undefined;
-  return async () => {
-    if (pgTokenCache && Date.now() - pgTokenCache.at < 45 * 60 * 1000) return pgTokenCache.v;
-    const v = execFileSync("/bin/sh", ["-c", cmd], { encoding: "utf8", timeout: 30000 }).trim();
-    if (!v) throw new Error("UW_PG_TOKEN_CMD produced no token");
-    pgTokenCache = { v, at: Date.now() };
-    return v;
+  return () => {
+    if (pgTokenCache && Date.now() - pgTokenCache.at < 45 * 60 * 1000) return Promise.resolve(pgTokenCache.v);
+    // Async mint — execFileSync here froze the whole event loop for up to
+    // 30s on every mint (databricks OAuth refreshes can take seconds), which
+    // showed up as fleet-wide slow-request clusters. In-flight dedup keeps
+    // concurrent pool connections on one mint; duration + failures logged so
+    // mint stalls are visible in the journal, not just inferred.
+    if (!pgTokenMint) {
+      const t = Date.now();
+      pgTokenMint = execFileAsync("/bin/sh", ["-c", cmd], { encoding: "utf8", timeout: 30000 })
+        .then(({ stdout }) => {
+          const v = stdout.trim();
+          if (!v) throw new Error("UW_PG_TOKEN_CMD produced no token");
+          pgTokenCache = { v, at: Date.now() };
+          const ms = Date.now() - t;
+          console.error(`[underwright] pg token minted in ${ms}ms`);
+          telemetry().metric("pg.token_mint_ms", ms);
+          return v;
+        })
+        .catch(err => {
+          const ms = Date.now() - t;
+          console.error(`[underwright] pg token mint FAILED after ${ms}ms: ${err?.message ?? err}`);
+          telemetry().event("pg.token_mint_failed", { duration_ms: ms, error: err?.message ?? String(err) });
+          throw err;
+        })
+        .finally(() => { pgTokenMint = null; });
+    }
+    return pgTokenMint;
   };
 }
 
