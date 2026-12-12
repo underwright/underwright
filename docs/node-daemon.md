@@ -147,10 +147,31 @@ user unit once the manual run is healthy (`underwright service install`).
 | Symptom | Cause | Action |
 |---|---|---|
 | `node daemon already running` | Daemon healthy | Nothing — it is working |
+| `stale daemon.lock: pid N — …; reclaiming` | Lock left by a previous boot/crash (gh-582) | Nothing — the daemon verified the holder is not a live node daemon and took over |
 | Offline for a while, comes back | Session expired | Nothing — the daemon re-authenticates in place (gh-110); heartbeats resume |
 | `state: revoked` on the board | Credential invalidated | Revocation is terminal — re-enroll from scratch |
 | Inactive/dead systemd unit | Restart limit hit or stopped | `systemctl --user reset-failed underwright-node && systemctl --user restart underwright-node` |
 | `fetch failed` on enroll | Wrong/unreachable URL | Use the tailnet IP of the board host |
+
+### Single-daemon lock (`daemon.lock`)
+
+One daemon per state directory. `daemon.lock` records `{"pid", "start"}` —
+the holder's pid and its kernel start time (`/proc/<pid>/stat`). On startup a
+lock is honoured (`node daemon already running`) only if the holder is
+verifiably the daemon that wrote it:
+
+- **Linux / WSL2:** a live pid whose start time differs from the recorded one
+  is a recycled pid (typical after a reboot) and the lock is reclaimed. Legacy
+  bare-pid locks are honoured only when `/proc/<pid>/cmdline` is an
+  underwright `node run` process that started before the lock was written.
+  Every reclaim logs the pid found and the identity observed
+  (`cmdline=…` / `comm=…`). If `/proc/<pid>` is unreadable (e.g. `hidepid`)
+  the lock is conservatively honoured.
+- **No `/proc` (macOS, Windows):** liveness only — a running pid is honoured,
+  a dead one reclaimed. If an unrelated process has recycled the pid, stop the
+  unit and delete `daemon.lock` in the state directory.
+
+Validator: `scripts/validate-node-daemon-lock.sh` (needs a built `dist/`).
 
 ### Verify on the board
 
