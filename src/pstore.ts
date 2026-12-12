@@ -26,6 +26,7 @@ import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { OpsReadout } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -3177,6 +3178,14 @@ export class PgStore implements IStore {
   async lastScheduleFiring(name: string) {
     const rows = await this.sql`SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=${name} ORDER BY fired_at DESC LIMIT 1`;
     return (rows[0] as any) ?? null;
+  }
+
+  /** gh-601: read-only status rows (same SQL as SqliteStore.opsReadout). */
+  async opsReadout(): Promise<OpsReadout> {
+    const active = await this.nodeQuery("SELECT id, task_id, agent_id, type, status, target_node_id, outcome_reason, created_at, started_at, finished_at FROM jobs WHERE status IN ('queued','running') ORDER BY created_at DESC LIMIT 500") as OpsReadout["jobs"];
+    const finished = await this.nodeQuery("SELECT id, task_id, agent_id, type, status, target_node_id, outcome_reason, created_at, started_at, finished_at FROM jobs WHERE status IN ('done','failed') AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1000") as OpsReadout["jobs"];
+    const seats = await this.nodeQuery("SELECT provider, account_key, seat, node, state, observed_at FROM seat_states ORDER BY provider, seat, node") as OpsReadout["seats"];
+    return { jobs: [...active, ...finished], seats };
   }
 
   async fleetActivity(sinceIso: string): Promise<FleetActivity> {
