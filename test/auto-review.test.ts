@@ -280,7 +280,7 @@ describe("harness-separation (pull-through dispatch)", () => {
 });
 
 describe("delivery retry (gh-90 review finding)", () => {
-  it("negative→positive: a spawn that throws after the in_review receipt commits is re-attempted on the idempotent retry, exactly once", async () => {
+  it("negative→positive: a spawn failure rolls the receipt back; the daemon's normal redelivery retries it and spawns exactly once", async () => {
     writePolicy({ ...BASE_POLICY, dispatcher: { ...BASE_POLICY.dispatcher, enabled: false } });
     const store = await sqlite();
     const node = await enrolled(store, ["codex"]);
@@ -290,18 +290,26 @@ describe("delivery retry (gh-90 review finding)", () => {
     store.reportEvidence({ task_id: t.id, agent_id: job.agent_id, kind: "test_run", output: "ok", exit_code: 0, ac_ids: ["ac1"] });
 
     const real = (store as any).spawnCompletionReview.bind(store);
-    (store as any).spawnCompletionReview = () => { throw new Error("injected crash after receipt commit"); };
+    (store as any).spawnCompletionReview = () => { throw new Error("injected spawn crash"); };
     await expect(Promise.resolve().then(() => store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered")))
       .rejects.toThrow(/injected/);
-    expect((await store.getTask(t.id)).status).toBe("in_review");
+    // Negative: no half-delivered state — not in_review without its review.
+    expect((await store.getTask(t.id)).status).not.toBe("in_review");
     expect((await store.getTask(t.id)).reviews ?? []).toHaveLength(0);
+    expect((store as any).db.prepare("SELECT status FROM jobs WHERE id=?").get(job.id).status).toBe("running");
 
+    // Daemon recovery path: back off, poll again — the running job is redelivered.
     (store as any).spawnCompletionReview = real;
-    const retry = await store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered");
-    expect(retry.idempotent).toBe(true);
+    const again = await store.pollNodeJob(node.token, node.session_id, 0);
+    expect(again.id).toBe(job.id);
+    const done = await store.finishNodeJob(node.token, node.session_id, again.id, again.lease_token, "done", "delivered");
+    expect(done.error).toBeUndefined();
+    expect((await store.getTask(t.id)).status).toBe("in_review");
     expect((await store.getTask(t.id)).reviews).toHaveLength(1);
 
-    await store.finishNodeJob(node.token, node.session_id, job.id, job.lease_token, "done", "delivered");
+    // Idempotent receipt retry never double-spawns.
+    const retry = await store.finishNodeJob(node.token, node.session_id, again.id, again.lease_token, "done", "delivered");
+    expect(retry.idempotent).toBe(true);
     expect((await store.getTask(t.id)).reviews).toHaveLength(1);
   });
 

@@ -1382,7 +1382,6 @@ export class SqliteStore implements IStore {
     const principal = this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const bounded = boundNodeResult(result);
-    let taskForReview: string | null = null;
     const res = this.nodeTransaction(s => {
       const job = (s.nodeQuery("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=?", [jobId, principal.node_id]))[0];
       if (!job) return nodeError("job lease not owned or expired", 409);
@@ -1390,10 +1389,6 @@ export class SqliteStore implements IStore {
       const digest = nodeReceiptDigest(job.attempt_id ?? "", status, bounded);
       if (job.status === "done" || job.status === "failed") {
         if (job.receipt_status === status && job.receipt_digest === digest) {
-          // gh-90: the review spawn runs after this receipt commits — a retry
-          // after a throw/crash in that gap must re-attempt it (idempotent).
-          if (status === "done" && job.task_id && job.dedupe_key?.startsWith("dispatch:")
-            && (s.nodeQuery("SELECT 1 FROM tasks WHERE id=? AND status='in_review'", [job.task_id])).length) taskForReview = job.task_id;
           return { id: jobId, status: job.status, attempt_id: job.attempt_id, receipt_digest: job.receipt_digest, idempotent: true };
         }
         return nodeError("conflicting completion", 409);
@@ -1477,25 +1472,20 @@ export class SqliteStore implements IStore {
             : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
           if (!undelivered) {
             s.unblockDependents(job.task_id, principal.node_id, "open");
-            taskForReview = job.task_id;
+            // gh-90: in_review is "work delivered" — the review stage attaches
+            // here, inside the receipt transaction. A spawn failure rolls the
+            // whole delivery back: the job stays running and the daemon's
+            // normal redelivery retries it, so the stage is never lost.
+            const task = s.getTask(job.task_id);
+            if (task) {
+              const policy = loadPolicy();
+              s.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy));
+            }
           }
         }
       }
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
     });
-    // in_review is the "work delivered, considered for review" transition —
-    // the repo rubric's review gate attaches here (also at complete_task for
-    // repos where workers close tasks directly).
-    if (taskForReview) {
-      const task = this.getTask(taskForReview);
-      if (task) {
-        const policy = loadPolicy();
-        // BEGIN IMMEDIATE, like completeTask: the existence check, review
-        // insert, dependency rows and audit events commit together and are
-        // serialized against a completion on another connection.
-        this.db.transaction(() => this.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy))).immediate();
-      }
-    }
     return res;
   }
 

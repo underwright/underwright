@@ -90,12 +90,13 @@ evidence; docs skip verification entirely.
 
 Finishing a task, either via `complete_task` or delivery into `in_review` by
 a dispatch job, spawns a linked `type: review` task (`review_of: <task>`).
-On `complete_task` the spawn shares the completion transaction. On delivery
-it runs in its own write-serialized transaction (SQLite `BEGIN IMMEDIATE`,
-Postgres `dependencyTransaction` plus a subject-row lock) right after the
-job receipt commits. If that spawn fails, the node's retry of the same
-receipt re-attempts it. The audit log records `review_spawned` (or
-`review_spawn_failed`) with `review_kind`. Rules (`completionReview` in
+The spawn always shares the transaction that finishes the task: the
+completion transaction on `complete_task`, or the job-receipt transaction on
+delivery. Postgres takes the `task_dependencies` lock before any row lock on
+both paths, plus a lock on the subject row. If the spawn fails, the whole
+delivery rolls back and the job stays `running`. The daemon's normal
+redelivery then retries it, so the review stage is never lost. The audit
+log records `review_spawned` (or `review_spawn_failed`) with `review_kind`. Rules (`completionReview` in
 `src/policy.ts`):
 
 - The stage is on when the policy has a `lifecycle` block with

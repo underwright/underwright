@@ -1245,8 +1245,12 @@ export class PgStore implements IStore {
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const bounded = boundNodeResult(result);
-    let taskForReview: string | null = null;
     const res = await this.sql.begin(async sql => {
+      // gh-90: a done receipt may spawn the review stage (task + dependency
+      // rows). Take the dependency lock first — the same order as
+      // completeTask's dependencyTransaction — so delivery and completion
+      // serialize without a lock-order inversion.
+      if (status === "done") await sql`LOCK TABLE task_dependencies IN SHARE ROW EXCLUSIVE MODE`;
       const s = new PgStore(sql as unknown as postgres.Sql);
       const job = (await s.nodeQuery("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=? FOR UPDATE", [jobId, principal.node_id]))[0];
       if (!job) return nodeError("job lease not owned or expired", 409);
@@ -1254,10 +1258,6 @@ export class PgStore implements IStore {
       const digest = nodeReceiptDigest(job.attempt_id ?? "", status, bounded);
       if (job.status === "done" || job.status === "failed") {
         if (job.receipt_status === status && job.receipt_digest === digest) {
-          // gh-90: the review spawn runs after this receipt commits — a retry
-          // after a throw/crash in that gap must re-attempt it (idempotent).
-          if (status === "done" && job.task_id && job.dedupe_key?.startsWith("dispatch:")
-            && (await s.nodeQuery("SELECT 1 FROM tasks WHERE id=? AND status='in_review'", [job.task_id])).length) taskForReview = job.task_id;
           return { id: jobId, status: job.status, attempt_id: job.attempt_id, receipt_digest: job.receipt_digest, idempotent: true };
         }
         return nodeError("conflicting completion", 409);
@@ -1339,24 +1339,18 @@ export class PgStore implements IStore {
             : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
           if (!undelivered) {
             await s.unblockDependents(job.task_id, principal.node_id, "open");
-            taskForReview = job.task_id;
+            // gh-90: spawn the review stage inside the receipt transaction —
+            // a failure rolls the delivery back and the job is redelivered.
+            const task = await s.getTask(job.task_id);
+            if (task) {
+              const policy = loadPolicy();
+              await s.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy));
+            }
           }
         }
       }
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
     });
-    // in_review is the "work delivered, considered for review" transition —
-    // the repo rubric's review gate attaches here.
-    if (taskForReview) {
-      const task = await this.getTask(taskForReview);
-      if (task) {
-        const policy = loadPolicy();
-        // Same serialization as completeTask (dependencyTransaction + subject
-        // row lock in spawnCompletionReview) so a racing completion and
-        // delivery cannot both pass the existence check.
-        await this.dependencyTransaction(store => store.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy)));
-      }
-    }
     return res;
   }
 
