@@ -121,6 +121,54 @@ it("runs two jobs in parallel when config.concurrency is 2 (gh-91)", async () =>
   await running.catch(() => undefined);
 });
 
+it("isolates a crashed slot and tracks current_slots against in-flight jobs (gh-91)", async () => {
+  const { store, path, dir } = fixture();
+  const http = await serveHttp(path, "127.0.0.1", 0, "admin-secret");
+  cleanup.push(() => new Promise<void>(resolve => { http.close(() => resolve()); http.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(http.address() as any).port}`;
+  const node = await enrolled(store);
+  saveNodeCredential({ version: 1, url, node_id: node.node_id, token: node.token, expires_at: node.expires_at, insecure_transport: true }, dir);
+  const crash = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: { mode: "crash" } } });
+  const ok = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: { mode: "ok" } } });
+  const held = new Set<string>();
+  let releaseHeld!: () => void;
+  const gate = new Promise<void>(resolve => { releaseHeld = resolve; });
+  const executor = async (job: any) => {
+    const mode = job.node_spec.payload.mode;
+    if (mode === "crash" || mode === "ok") { held.add(job.id); await gate; }
+    if (mode === "crash") throw new Error("simulated worker crash");
+    return { status: "done" as const, result: `done:${job.id}` };
+  };
+  const caps = () => JSON.parse(store.nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
+  const statusOf = (id: string) => store.nodeQuery("SELECT status FROM jobs WHERE id=?", [id])[0]?.status;
+  const shutdown = new AbortController();
+  let settled = false;
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 40, capabilitiesMs: 40,
+    executor, config: { workspaces: {}, concurrency: 2 },
+    probe: () => ({ protocol_version: 1, harnesses: [] }),
+  }).finally(() => { settled = true; });
+  // slots: both jobs held → attested current_slots is 2.
+  await vi.waitFor(() => expect(held.size).toBe(2), { timeout: 10_000 });
+  await vi.waitFor(() => expect(caps().current_slots).toBe(2), { timeout: 10_000 });
+  expect(caps().max_concurrency).toBe(2);
+  releaseHeld();
+  // isolation: the crashed job fails, its sibling completes, the daemon lives.
+  await vi.waitFor(() => {
+    expect(statusOf(crash.id)).toBe("failed");
+    expect(statusOf(ok.id)).toBe("done");
+  }, { timeout: 10_000 });
+  expect(settled).toBe(false);
+  // The daemon keeps polling: a job submitted after the crash still runs.
+  const after = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: { mode: "after" } } });
+  await vi.waitFor(() => expect(statusOf(after.id)).toBe("done"), { timeout: 10_000 });
+  // slots: back to 0 once nothing is in flight.
+  await vi.waitFor(() => expect(caps().current_slots).toBe(0), { timeout: 10_000 });
+  expect(settled).toBe(false);
+  shutdown.abort();
+  await running.catch(() => undefined);
+});
+
 it("clamps config.concurrency to the protocol cap of 8 (gh-91)", async () => {
   const { store, path, dir } = fixture();
   const http = await serveHttp(path, "127.0.0.1", 0, "admin-secret");
