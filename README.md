@@ -213,6 +213,9 @@ git push origin main --follow-tags
 | `complete_task` | Refuses unless every AC has cited evidence |
 | `submit_job` / `job_status` | Async job queue — wait on processes, not inference |
 | `audit_log` | Who did what, when |
+| `start_deploy` / `finish_deploy` / `attach_deploy_tasks` | Deploy lifecycle records (idempotent by id); audit `deploy_started` / `deploy_succeeded` / `deploy_failed` / `deploy_rolled_back` |
+| `get_deploy` / `list_deploys` | Which tasks a deploy carried; which deploys carried a task (`task_id` filter) |
+| `deployed_not_validated` | Sprint report: succeeded deploys in `[since, until)` whose tasks lack post-deploy `smoke_test`/`deploy` evidence (CLI: `underwright deploy report`) |
 
 ## Task templates
 

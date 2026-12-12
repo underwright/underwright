@@ -20,6 +20,7 @@ export const OUTBOX_EVENT_TYPES = [
   "evidence.reported", "artifact.posted", "wait.resolved",
   "seat.exhausted", "seat.constrained", "seat.expired", "seat.disabled", "seat.recovered",
   "seat.returning", "seat.returned",
+  "deploy.started", "deploy.succeeded", "deploy.failed", "deploy.rolled_back",
 ] as const;
 export type OutboxEventType = typeof OUTBOX_EVENT_TYPES[number];
 
@@ -94,6 +95,12 @@ const SEAT_ACTIONS: Record<string, OutboxEventType> = {
   returning: "seat.returning", returned: "seat.returned",
 };
 
+/** gh-306: deploy lifecycle audit actions → canonical deploy events. */
+const DEPLOY_ACTIONS: Record<string, OutboxEventType> = {
+  deploy_started: "deploy.started", deploy_succeeded: "deploy.succeeded",
+  deploy_failed: "deploy.failed", deploy_rolled_back: "deploy.rolled_back",
+};
+
 /** Canonical event type for an audit (entity_type, action), or null when the
  *  action is bookkeeping (renewals, heartbeats, ledger, locks, …). */
 export function outboxEventType(entityType: string, action: string): OutboxEventType | null {
@@ -104,6 +111,7 @@ export function outboxEventType(entityType: string, action: string): OutboxEvent
     case "artifact": return action === "posted" || action === "blocked" ? "artifact.posted" : null;
     case "wait": return action === "resolved" ? "wait.resolved" : null;
     case "seat": return SEAT_ACTIONS[action] ?? null;
+    case "deploy": return DEPLOY_ACTIONS[action] ?? null;
     default: return null;
   }
 }

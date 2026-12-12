@@ -375,6 +375,58 @@ switch (cmd) {
     break;
   }
 
+  case "deploy": {
+    // gh-306: deploy lifecycle records (idempotent by --id) + the sprint drift report.
+    const sub = args[0];
+    const usage = "usage: underwright deploy start --target T --by WHO [--id ID] [--build STAMP] [--commit SHA] [--tasks id,id]\n"
+      + "       underwright deploy finish ID --status succeeded|failed|rolled_back [--by WHO]\n"
+      + "       underwright deploy attach ID --tasks id,id [--by WHO]\n"
+      + "       underwright deploy show ID | list [--task ID] [--target T] [--status S] [--since TS] [--until TS] [--limit N]\n"
+      + "       underwright deploy report [--since TS] [--until TS] [--target T] [--kinds smoke_test,deploy] [--text]";
+    const list = (v: string | undefined) => v ? v.split(",").map(x => x.trim()).filter(Boolean) : undefined;
+    const id = args[1] && !args[1].startsWith("--") ? args[1] : undefined;
+    let result: any;
+    const store = await openStore(dbPath);
+    try {
+      if (sub === "start") {
+        result = await store.startDeploy({
+          id: flag("id"), target: flag("target") ?? "", build_stamp: flag("build"), commit_sha: flag("commit"),
+          deployed_by: flag("by") ?? "", task_ids: list(flag("tasks")),
+        });
+      } else if (sub === "finish" && id) {
+        result = await store.finishDeploy({ id, status: flag("status") as any, actor: flag("by") ?? "cli" });
+      } else if (sub === "attach" && id) {
+        result = await store.attachDeployTasks({ id, task_ids: list(flag("tasks")) ?? [], actor: flag("by") ?? "cli" });
+      } else if (sub === "show" && id) {
+        result = (await store.getDeploy(id)) ?? { error: `deploy ${id} not found` };
+      } else if (sub === "list") {
+        const limit = flag("limit");
+        result = await store.listDeploys({
+          task_id: flag("task"), target: flag("target"), status: flag("status") as any,
+          since: flag("since"), until: flag("until"), limit: limit ? Number(limit) : undefined,
+        });
+      } else if (sub === "report") {
+        result = await store.deployedNotValidated({
+          since: flag("since"), until: flag("until"), target: flag("target"), validation_kinds: list(flag("kinds")),
+        });
+        if (args.includes("--text") && !result.error) {
+          console.log([result.summary, ...result.not_validated.map((g: any) =>
+            `  ${g.task_id}  ${g.deploy_id} → ${g.target} @ ${g.deployed_at}${g.commit_sha ? ` (${g.commit_sha.slice(0, 12)})` : ""}  ${g.task_title}`)].join("\n"));
+          break;
+        }
+      } else {
+        console.error(usage);
+        process.exitCode = 1;
+        break;
+      }
+      console.log(JSON.stringify(result, null, 2));
+      if (result?.error) process.exitCode = 1;
+    } finally {
+      await store.close();
+    }
+    break;
+  }
+
   case "templates": {
     const store = await openStore(dbPath);
     console.log(JSON.stringify(await store.listTemplates(), null, 2));
@@ -538,6 +590,8 @@ Usage:
                                  fossilized tasks (--stale-hours N, default 24) [--text].
   underwright create             Create a task, optionally from a template (--template feature).
   underwright templates          List task templates (builtin + policy-defined).
+  underwright deploy             Deploy lifecycle: start|finish|attach|show|list, and
+                                 report [--since TS] [--until TS] — deployed-but-not-validated per sprint.
   underwright speckit import     Import Spec Kit markdown (constitution/spec/plan/tasks) and link ac_ids.
   underwright partyline feed     Feed ranked Partyline queue selections onto the board (deps first,
                                  spec_ref dedupe) and write sprint events back for fed tasks.

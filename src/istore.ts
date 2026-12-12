@@ -3,6 +3,7 @@
 
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
 import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
+import type { AttachDeployTasksArgs, DeployedNotValidatedArgs, DeployedNotValidatedReport, DeployWithTasks, FinishDeployArgs, ListDeploysArgs, StartDeployArgs } from "./deploys.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -230,5 +231,21 @@ export interface IStore {
   finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string): Awaitable<void>;
   /** Most recent receipt for a schedule name, or null. */
   lastScheduleFiring(name: string): Awaitable<{ name: string; slot: string; fired_at: string; status: string; detail: string | null } | null>;
+  /** gh-306: open a deploy record (status in_progress) carrying task_ids and
+   *  audit-log `deploy_started`. Idempotent by id: a retry with the same
+   *  payload returns the existing deploy (idempotent: true). */
+  startDeploy(a: StartDeployArgs): Awaitable<any>;
+  /** Move a deploy to succeeded | failed | rolled_back and audit-log
+   *  deploy_succeeded | deploy_failed | deploy_rolled_back. */
+  finishDeploy(a: FinishDeployArgs): Awaitable<any>;
+  /** Record additional tasks a deploy carried (audit: deploy_tasks_attached). */
+  attachDeployTasks(a: AttachDeployTasksArgs): Awaitable<any>;
+  /** A deploy with the task ids it carried, or null. */
+  getDeploy(id: string): Awaitable<DeployWithTasks | null>;
+  /** Deploys newest first; task_id filters to the deploys that carried it. */
+  listDeploys(a?: ListDeploysArgs): Awaitable<DeployWithTasks[]>;
+  /** Sprint report: succeeded deploys in [since, until) whose carried tasks
+   *  have no validation evidence reported after the deploy finished. */
+  deployedNotValidated(a?: DeployedNotValidatedArgs): Awaitable<DeployedNotValidatedReport | { error: string }>;
   close(): Awaitable<void>;
 }
