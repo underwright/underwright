@@ -196,6 +196,19 @@ export async function syncIssues(
       out.closed_issues.push(issue.number);
     }
   }
+
+  // gh-626: reconcile non-gh-* rows (groom/review/mirror tasks) whose spec_ref
+  // points at a closed issue. The gh-N keying above can't see them, so they
+  // sat blocked forever after their issue's work landed elsewhere.
+  const closedUrls = new Set(issues.filter(i => i.state === "CLOSED").map(i => i.url));
+  if (closedUrls.size) {
+    for (const t of await store.listTasks()) {
+      if (t.status !== "done" && t.spec_ref && closedUrls.has(t.spec_ref)) {
+        await store.setTaskStatus(t.id, "done", actor);
+        out.closed_tasks.push(t.id);
+      }
+    }
+  }
   return out;
 }
 

@@ -780,7 +780,9 @@ describe("gh-171: label → task field mapping in syncIssues", () => {
       policy,
     });
     expect(other.imported).toBe(1);
-    const otherTask = store.getTask("gh-502");
+    // gh-321: bare gh-N belongs to the primary repo (inferred as covasant/Aura
+    // — gh-501's spec_ref); a second repo's issues get slugged ids.
+    const otherTask = store.getTask("gh-other-502");
     expect(otherTask.estimate).toBe("S");
     expect(otherTask.priority).toBe(3);
     expect(otherTask.cluster).toBe("");
@@ -796,5 +798,56 @@ describe("gh-171: label → task field mapping in syncIssues", () => {
     expect(task.priority).toBe(3);
     expect(task.cluster).toBe("infra");
     expect(task.type).toBe("tech-debt");
+  });
+});
+
+describe("gh-626: spec_ref reconcile for non-gh-* tasks", () => {
+  const runner = (open: any[], closed: any[] = []) => (cmd: string) => {
+    if (cmd.startsWith("issue list") && cmd.includes("--state open")) return open;
+    if (cmd.startsWith("issue list") && cmd.includes("--state closed")) return closed;
+    throw new Error(`Unexpected command: ${cmd}`);
+  };
+  const issue = (n: number, state: "OPEN" | "CLOSED") => ({
+    number: n, title: `issue ${n}`, body: "", state,
+    url: `https://github.com/underwright/underwright/issues/${n}`, labels: [],
+  });
+
+  it("closes a blocked task-* row whose spec_ref issue is closed", async () => {
+    store.createTask({
+      id: "task-mirror-1", title: "mirror of #700",
+      spec_ref: "https://github.com/underwright/underwright/issues/700",
+    });
+    store.setTaskStatus("task-mirror-1", "blocked", "test");
+
+    const res = await syncIssues(store, "underwright/underwright", "github-sync", {
+      runner: runner([], [issue(700, "CLOSED")]),
+    });
+    expect(res.closed_tasks).toContain("task-mirror-1");
+    expect(store.getTask("task-mirror-1").status).toBe("done");
+  });
+
+  it("leaves a task-* row whose spec_ref issue is still open", async () => {
+    store.createTask({
+      id: "task-mirror-2", title: "mirror of #701",
+      spec_ref: "https://github.com/underwright/underwright/issues/701",
+    });
+    store.setTaskStatus("task-mirror-2", "blocked", "test");
+
+    const res = await syncIssues(store, "underwright/underwright", "github-sync", {
+      runner: runner([issue(701, "OPEN")], []),
+    });
+    expect(res.closed_tasks).not.toContain("task-mirror-2");
+    expect(store.getTask("task-mirror-2").status).toBe("blocked");
+  });
+
+  it("does not touch tasks whose spec_ref is an issue outside this repo's fetched set", async () => {
+    store.createTask({
+      id: "task-mirror-3", title: "mirror of Aura #9",
+      spec_ref: "https://github.com/covasant/Aura/issues/9",
+    });
+    await syncIssues(store, "underwright/underwright", "github-sync", {
+      runner: runner([], [issue(9, "CLOSED")]),
+    });
+    expect(store.getTask("task-mirror-3").status).toBe("open");
   });
 });
