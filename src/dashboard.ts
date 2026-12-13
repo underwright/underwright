@@ -543,6 +543,20 @@ export function sessionCookie(token: string, secure: boolean): string {
   return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE}${secure ? "; Secure" : ""}`;
 }
 
+/** gh-656: browser login form. Self-contained (inline styles, no external assets) so it can be served before the auth gate. */
+export function renderLoginForm(error?: string): string {
+  const err = error ? `<p class="login-error" role="alert">${escapeHtml(error)}</p>` : "";
+  return shell("Underwright — sign in", `<main class="login">
+<h1>Underwright</h1>
+<p class="sub">Paste the dashboard token to sign in. It is stored as an HttpOnly session cookie.</p>
+${err}<form method="post" action="/login" autocomplete="off">
+<label for="uw-login-token">Token</label>
+<input id="uw-login-token" name="token" type="password" autocomplete="current-password" required autofocus>
+<button type="submit">Sign in</button>
+</form>
+</main>`, { head: `<meta name="robots" content="noindex"><style>.login{max-width:420px}.login form{display:flex;flex-direction:column;gap:8px;margin-top:12px}.login input{padding:8px;background:#151922;color:#d6dae2;border:1px solid #232a36;font:inherit}.login button{padding:8px;font:inherit;cursor:pointer}.login-error{color:#f87171}.sub{color:#9aa4b2}</style>` });
+}
+
 export interface DashboardResult { html?: string; redirect?: string; error?: string; status?: number }
 
 const validAgent = (s: string | undefined): s is string => Boolean(s) && s!.length <= MAX_AGENT_ID;
