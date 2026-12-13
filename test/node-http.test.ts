@@ -106,6 +106,20 @@ it('persists atomic private credentials outside repo, redacts status and rejects
   expect(nodeOrigin('http://host', true)).toBe('http://host');
   expect(() => nodeOrigin('https://user:secret@host')).toThrow();
 });
+it('gh-583: tolerates forward keys written by newer builds but still rejects malformed credentials', () => {
+  const dir = join(temp(), 'state');
+  const credential = { version: 1 as const, url: 'https://control.example', node_id: 'node', token: 'uw_node_' + nodeSecret(), expires_at: new Date(Date.now() + 60000).toISOString(), insecure_transport: false };
+  // A credential written by a build that knows `urls` (gh-271) must parse and
+  // survive a rotation re-save — unknown keys are preserved, never fatal.
+  saveNodeCredential({ ...credential, urls: ['https://a.example', 'https://b.example'], future_field: { x: 1 } } as any, dir);
+  const read = readNodeCredential(dir) as any;
+  expect(read).toMatchObject(credential);
+  expect(read.urls).toEqual(['https://a.example', 'https://b.example']);
+  const bad = (patch: Record<string, unknown>) => saveNodeCredential({ ...credential, ...patch } as any, dir);
+  expect(() => bad({ token: 'not-a-token' })).toThrow();
+  expect(() => bad({ version: 2 })).toThrow();
+  expect(() => bad({ url: undefined, token: credential.token })).toThrow();
+});
 it('CLI enrollment stores scoped credential and displays approval code without credential leakage', async () => {
   const { url, store } = await server('admin-secret');
   const state = join(temp(), 'state'); const output: string[] = [];

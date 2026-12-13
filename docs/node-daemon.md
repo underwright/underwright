@@ -29,6 +29,27 @@ its `node_id` to invalidate all its credentials and sessions. A lost successful
 exchange response cannot be recovered: revoke the approved node and enroll again.
 Revoke and reenroll also provides explicit credential rotation.
 
+## Node-local file compatibility policy (gh-583)
+
+The fleet is mixed-version by design: a systemd unit runs whatever `dist/` was
+current at install, so a node-local file written by a newer build may be read by
+an older one. The policy per file:
+
+| File | Read policy | Why |
+|---|---|---|
+| `credential.json` | **Tolerant.** Unknown keys are ignored (kept verbatim on re-save); known keys stay strictly validated — bad `token`, wrong `version`, missing `url` still fail. | A credential written by a newer build (e.g. the `urls` failover list) must not crash-loop older daemons with `Unrecognized key`. |
+| `node-executors.json` | **Strict.** Unknown top-level keys are refused (`executorConfigSchema` is `.strict()`), locally via `node config validate` and on configure-node pushes. | The config controls workspace roots and the script allowlist — a push the daemon half-understands must be rejected, not partially applied. |
+| Enrollment state | No enrollment state is persisted node-side beyond `credential.json` — the enrollment code/exchange response is transient and never written. | Nothing to tolerate. |
+| `daemon.lock`, `attempts/`, `telemetry.jsonl` | Private to the writing build. | Never consumed by another component or version. |
+
+Rule of thumb: files exchanged *between versions of the same daemon*
+(`credential.json`, and any future node-local state a release may write ahead of
+another reading it) are tolerant-on-read; files exchanged *between the control
+plane and the node* (`node-executors.json` pushes, `/nodes/v1` wire bodies)
+remain strict so unrecognized intent is refused rather than silently dropped.
+Verify with `scripts/validate-credential-compat.sh` (needs `node` and a built
+`dist/`).
+
 HTTP development on a local or trusted tailnet endpoint requires the explicit
 `--allow-insecure` flag; that choice is recorded in enrollment metadata. Do not
 use it across an untrusted network. The client refuses credential-bearing URLs,

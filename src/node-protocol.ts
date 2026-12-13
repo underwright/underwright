@@ -29,7 +29,12 @@ export interface NodeAuthContext { remote_addr?: string; user_agent?: string; pr
 export interface NodePrincipal { node_id: string; token_id: string; expires_at: string; session_id: string | null; policy: NodePolicy }
 export interface NodeEnrollment { id: string; code: string; expires_at: string; retry_after: number }
 export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
-export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean() }).strict();
+/** gh-583: tolerant-on-read — credential.json must stay parseable by older
+ *  builds after a newer build adds fields (e.g. the `urls` failover list).
+ *  Unknown keys are kept, not fatal: a mixed-version fleet downgrades without
+ *  bricking nodes, and a rotation re-save preserves fields this build does
+ *  not understand. Known keys stay strictly validated. */
+export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean() }).loose();
 export const NODE_RESULT_LIMIT = 64000;
 export const NODE_CONFIG_PAYLOAD_LIMIT = 32768;
 /** Daemon feature token: this daemon can apply configure-node pushes. */
