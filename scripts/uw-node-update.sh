@@ -16,16 +16,30 @@
 # A run with no dist delta and a service started after the current dist does
 # not restart (heartbeat churn protection).
 #
+# gh-333: the restart is drain-aware. KillMode=control-group SIGTERMs every
+# in-flight launch-agent child, so while `node status` reports live attempts
+# (active_attempts > 0) the restart is deferred — until the deferral exceeds
+# UW_UPDATE_MAX_DEFER_HOURS (default 6), after which starvation wins and the
+# restart is forced. The first-deferral timestamp persists in
+# $REPO/.uw-node-update-deferred so a timer that runs more often than the max
+# still forces eventually.
+#
 # Every run that inspects the service logs exactly one decision line to stdout
 # (journald under the timer unit) and syslog tag uw-node-update:
-#   restart-decision: updated+restarted | updated+restart-failed | no-change
+#   restart-decision: updated+restarted | updated+restart-failed | deferred | no-change
 #
 # Env overrides (validators, non-standard hosts):
-#   UW_DEPLOY_BRANCH  remote branch to track (default deploy/2026-12-05)
-#   UW_BUILD_CMD      rebuild command (default: npm ci --silent && npm run build --silent)
-#   UW_DIST           effective dist dir (default: derived from unit ExecStart)
-#   SYSTEMCTL         systemctl binary (default: systemctl)
-#   UW_NO_LOGGER=1    skip `logger` (stdout only)
+#   UW_DEPLOY_BRANCH         remote branch to track (default deploy/2026-12-05)
+#   UW_BUILD_CMD             rebuild command (default: npm ci --silent && npm run build --silent)
+#   UW_DIST                  effective dist dir (default: derived from unit ExecStart)
+#   UW_NODE_STATUS_CMD       command printing `node status` JSON
+#                            (default: node "$DIST/cli.js" node status)
+#   UW_NODE_STATUS_DIR       --dir passed to node status (default: the daemon's
+#                            standard state dir, i.e. no --dir flag)
+#   UW_UPDATE_MAX_DEFER_HOURS  drain patience in hours (default 6)
+#   UW_DEFER_STATE           deferral stamp file (default $REPO/.uw-node-update-deferred)
+#   SYSTEMCTL                systemctl binary (default: systemctl)
+#   UW_NO_LOGGER=1           skip `logger` (stdout only)
 set -u
 REPO="${1:-$HOME/code/underwright}"
 UNIT="${2:-underwright-node.service}"
@@ -127,9 +141,40 @@ elif [ -n "$START" ] && [ "$AFTER" != absent ] && [ "$MTIME" -gt "$START" ]; the
 fi
 
 if [ -z "$REASON" ]; then
+  rm -f "${UW_DEFER_STATE:-$REPO/.uw-node-update-deferred}" 2>/dev/null || true
   log "restart-decision: no-change ($DIST)"
   exit "$UPDATE_RC"
 fi
+
+# gh-333 drain check: count live attempts via `node status`. -1 means the
+# count is unavailable (no credential, older cli) — restart as before.
+active_attempts() {
+  local cmd="${UW_NODE_STATUS_CMD:-}" out
+  if [ -z "$cmd" ]; then
+    cmd="node \"$DIST/cli.js\" node status"
+    [ -n "${UW_NODE_STATUS_DIR:-}" ] && cmd="$cmd --dir \"$UW_NODE_STATUS_DIR\""
+  fi
+  out=$(sh -c "$cmd" 2>/dev/null) || { echo -1; return; }
+  node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const n=JSON.parse(s).active_attempts;console.log(Number.isInteger(n)?n:-1)}catch{console.log(-1)}})' <<<"$out" 2>/dev/null || echo -1
+}
+
+DEFER_STATE="${UW_DEFER_STATE:-$REPO/.uw-node-update-deferred}"
+ACTIVE=$(active_attempts)
+if [ "$ACTIVE" -gt 0 ]; then
+  NOW=$(date +%s)
+  FIRST=$(cat "$DEFER_STATE" 2>/dev/null || true)
+  case "$FIRST" in ''|*[!0-9]*) FIRST=$NOW ;; esac
+  echo "$FIRST" > "$DEFER_STATE" 2>/dev/null || true
+  MAX_DEFER=$(( ${UW_UPDATE_MAX_DEFER_HOURS:-6} * 3600 ))
+  if [ $(( NOW - FIRST )) -lt "$MAX_DEFER" ]; then
+    log "restart-decision: deferred $UNIT — $REASON but active_attempts=$ACTIVE (deferred since $(date -d "@$FIRST" '+%FT%TZ' 2>/dev/null || echo "$FIRST"), max ${UW_UPDATE_MAX_DEFER_HOURS:-6}h)"
+    exit "$UPDATE_RC"
+  fi
+  REASON="$REASON; forced after ${UW_UPDATE_MAX_DEFER_HOURS:-6}h max deferral (active_attempts=$ACTIVE)"
+elif [ "$ACTIVE" -lt 0 ]; then
+  REASON="$REASON; active_attempts unknown (node status unavailable)"
+fi
+rm -f "$DEFER_STATE" 2>/dev/null || true
 
 if "$SYSTEMCTL" $SCOPE restart "$UNIT" 2>/dev/null; then
   log "restart-decision: updated+restarted $UNIT — $REASON ($DIST)"

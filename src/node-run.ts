@@ -159,7 +159,9 @@ export async function runNode(opts: {
   const activeJobs = new Set<string>();
   const backoff = async (error: any, sig: AbortSignal) => {
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
-    await sleep(wait * 1000, sig);
+    // gh-333: a session reset cancels this sleep — that is fallout, not a loop
+    // fault, so it must not surface as a loop.exit error.
+    await sleep(wait * 1000, sig).catch((e) => { if (!sig.aborted) throw e; });
   };
   let sessionFailures = 0;
   let credentialFingerprint = nodeCredentialFingerprint(cred.token);
@@ -235,7 +237,7 @@ export async function runNode(opts: {
               const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
               const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
-              if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
+              if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "heartbeat", status: result.status }); sessionAbort.abort(); return; }
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
           }
@@ -266,7 +268,7 @@ export async function runNode(opts: {
             const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
             result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
           }
-          if ([401, 409].includes(result.status)) sessionAbort.abort();
+          if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "capabilities", status: result.status }); sessionAbort.abort(); }
           // Surface silent attestation failures — a schema/policy rejection
           // otherwise retries invisibly forever while heartbeats keep the
           // node looking healthy (the 19h stale-capability incident).
@@ -329,7 +331,7 @@ export async function runNode(opts: {
             let held = false;
             try {
               job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
-              if ([401, 409].includes(job.status)) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
+              if ([401, 409].includes(job.status)) { tel.event("session.reauth", { source: "poll", slot, status: job.status }); sessionAbort.abort(); return; }
               // Error responses (500 store stalls, 429 load-shedding, 400,
               // 503) have no job id — treating them as empty polls hot-spun
               // the fleet at ~10 polls/s/slot exactly when the plane was
@@ -378,7 +380,7 @@ export async function runNode(opts: {
                       // the child — the lease is gone or ours no longer. Anything
                       // else (5xx/429/empty) is transient server trouble; keep
                       // running and retry on the next tick.
-                      if ([401, 403, 409].includes(r.status)) childAbort.abort();
+                      if ([401, 403, 409].includes(r.status)) { tel.event("session.reauth", { source: "renew", status: r.status, job_id: job.id }); childAbort.abort(); }
                       else if (!r.error && r.lease_expires) { expires = Date.parse(r.lease_expires); renewSilentSince = undefined; }
                       else renewSilentSince ??= Date.now();
                     })
@@ -402,7 +404,7 @@ export async function runNode(opts: {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
                 result_metadata: boundMetadata(finished.metadata),
               });
-              if (receipt.error) { if ([401, 409].includes(receipt.status)) sessionAbort.abort(); else throw new Error('finish failed'); }
+              if (receipt.error) { if ([401, 409].includes(receipt.status)) { tel.event("session.reauth", { source: "finish", status: receipt.status, job_id: job.id }); sessionAbort.abort(); } else throw new Error('finish failed'); }
             } catch (error) {
               if (sessionAbort.signal.aborted) return;
               await backoff(error, sessionAbort.signal);
