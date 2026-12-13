@@ -15,8 +15,10 @@ export const GROOM_TASK_TYPES: readonly string[] = ["triage", "groom"];
 /** Fields a groom worker may set on a subject task (Definition of Ready). */
 export const DOR_PATCH_FIELDS = ["type", "severity", "estimate", "ac_ids", "description"] as const;
 
-/** Tools only exposed to groom-scoped workers. */
-export const GROOM_TOOLS = ["list_tasks", "update_task"] as const;
+/** Tools only exposed to groom-scoped workers. (update_task is exposed to
+ *  every worker since gh-637 — self patches on its own task; groom workers
+ *  additionally patch DoR fields on their subjects.) */
+export const GROOM_TOOLS = ["list_tasks"] as const;
 
 export function workerScope(task: { type?: string | null } | null | undefined): WorkerScope {
   return task?.type && GROOM_TASK_TYPES.includes(task.type) ? "groom" : "task";
@@ -45,6 +47,34 @@ export function groomPatch(args: Record<string, unknown>): { patch: Record<strin
     if (patch[k] !== undefined && typeof patch[k] !== "string") return { patch, error: `${k} must be a string` };
   }
   if (!Object.keys(patch).length) return { patch, error: "update_task needs at least one DoR field" };
+  return { patch };
+}
+
+/** gh-637: fields any worker may set on its OWN task via update_task. A worker
+ *  that finds an external blocker records the dep edge so the task reopens
+ *  when the blocker finishes (dep_satisfied) instead of being re-dispatched to
+ *  rediscover it; estimate/ac_ids let it correct sizing and criteria. */
+export const SELF_PATCH_FIELDS = ["blocked_by", "estimate", "ac_ids"] as const;
+
+/** Split a self update_task into a patch, or an error naming refused fields.
+ *  blocked_by is additive: new edges are unioned with `existing` so a worker
+ *  can record a blocker but never drop one (e.g. its groom gate). */
+export function selfPatch(args: Record<string, unknown>, existing: readonly string[] = []): { patch: Record<string, unknown>; error?: string } {
+  const patch: Record<string, unknown> = {};
+  const refused: string[] = [];
+  for (const [k, v] of Object.entries(args)) {
+    if (k === "task_id" || k === "agent_id" || k === "actor" || v === undefined) continue;
+    if ((SELF_PATCH_FIELDS as readonly string[]).includes(k)) patch[k] = v;
+    else refused.push(k);
+  }
+  if (refused.length) return { patch, error: `a worker may only set ${SELF_PATCH_FIELDS.join(", ")} on its own task; refused: ${refused.join(", ")}` };
+  for (const k of ["blocked_by", "ac_ids"]) {
+    const v = patch[k];
+    if (v !== undefined && !(Array.isArray(v) && v.every(x => typeof x === "string" && x.length > 0))) return { patch, error: `${k} must be an array of non-empty strings` };
+  }
+  if (patch.estimate !== undefined && !["S", "M", "L"].includes(patch.estimate as string)) return { patch, error: "estimate must be S, M or L" };
+  if (patch.blocked_by !== undefined) patch.blocked_by = [...new Set([...existing, ...(patch.blocked_by as string[])])];
+  if (!Object.keys(patch).length) return { patch, error: `update_task needs at least one of ${SELF_PATCH_FIELDS.join(", ")}` };
   return { patch };
 }
 
