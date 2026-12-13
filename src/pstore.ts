@@ -238,6 +238,19 @@ export class PgStore implements IStore {
     return this.sql.unsafe(query.replace(/\?/g, () => `$${++i}`), params) as any;
   }
 
+  /** gh-651: resolve the current HA leader's advertise_url so a fenced
+   *  standby can hand it to clients (error.not-leader + leader_url). The
+   *  uw_cp_leader/uw_cp_members tables are created by the HA layer, not
+   *  schema.ts — missing tables or a missing row just yield undefined. */
+  async leaderHint(domain = process.env.UNDERWRIGHT_HA_DOMAIN ?? 'underwright'): Promise<string | undefined> {
+    try {
+      const rows = await this.sql`SELECT m.advertise_url FROM uw_cp_leader l
+        JOIN uw_cp_members m ON m.domain_id = l.domain_id AND m.instance_id = l.holder_id
+        WHERE l.domain_id = ${domain} AND (l.lease_expires_at IS NULL OR l.lease_expires_at > now()) LIMIT 1`;
+      return rows[0]?.advertise_url ?? undefined;
+    } catch { return undefined; }
+  }
+
   private async nodeAudit(id: string, action: string, actor = 'node-protocol', data: unknown = {}) {
     await this.log('node', id, action, actor, data);
   }

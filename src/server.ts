@@ -595,7 +595,21 @@ async function serveHttpStore(store: IStore, host: string, port: number, token: 
     }
     if (req.url === '/worker/mcp') {
       const workerToken = req.headers.authorization?.match(/^Bearer (uw_worker_[a-f0-9]{64})$/)?.[1];
-      const auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' };
+      // gh-651: same fenced-write handling as the node plane — a standby
+      // serving worker traffic hands back not-leader + leader_url instead of
+      // an unhandled 500 so clients can follow the live plane.
+      let auth: any;
+      try { auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' }; }
+      catch (error) {
+        if (isFencedError(error)) {
+          let leader_url: string | undefined;
+          try { leader_url = await (store as typeof store & { leaderHint?: () => Promise<string | undefined> }).leaderHint?.(); }
+          catch { leader_url = undefined; }
+          res.writeHead(503, { "content-type": "application/json", "retry-after": "3" }).end(JSON.stringify({ error: 'not leader', ...(leader_url ? { leader_url } : {}) }));
+          return;
+        }
+        throw error;
+      }
       if (auth.error) { res.writeHead(401).end(); return; }
       const server = createWorkerServer(store, workerToken!, auth.scope === 'groom' ? 'groom' : 'task');
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });

@@ -111,7 +111,16 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
     }
     // gh-266: a fenced write means this instance lost leadership mid-request —
     // tell the client to retry so it lands on the new leader.
-    if (isFencedError(error)) { reply(503, { error: 'not leader', retry_after: 3 }); return; }
+    // gh-651: hand back leader_url when resolvable — a bare retry_after made
+    // HaClient rotate blind, and a plain-serve standby's clients had no hint
+    // at all.
+    if (isFencedError(error)) {
+      let leader_url: string | undefined;
+      try { leader_url = await (store as IStore & { leaderHint?: () => Promise<string | undefined> }).leaderHint?.(); }
+      catch { leader_url = undefined; }
+      reply(503, { error: 'not leader', retry_after: 3, ...(leader_url ? { leader_url } : {}) });
+      return;
+    }
     reply(error instanceof z.ZodError || error instanceof SyntaxError ? 400 : 500, { error: 'node request failed' });
   } finally {
     clearTimeout(timeout);

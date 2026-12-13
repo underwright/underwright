@@ -15,21 +15,54 @@ import { initTelemetry } from "./telemetry.js";
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
 
-function acquireDaemonLock(dir: string) {
+/** gh-651: the lockfile records holder liveness ({pid, started_at,
+ *  last_ok_at}) so a second `node run` can tell "another daemon is healthy"
+ *  apart from "a wedged zombie is squatting on the lock". Takeover is allowed
+ *  when the holder PID is dead, or when its last successful control-plane
+ *  contact is older than `staleMs` — that holder's own contact watchdog
+ *  exits it shortly after. A live holder whose lock is fresh (or a legacy
+ *  bare-PID lock that proves nothing) still refuses. */
+export function acquireDaemonLock(dir: string, staleMs = 15 * 60_000) {
   secureDirectory(dir);
   const path = join(dir, "daemon.lock");
   if (existsSync(path)) {
-    const pid = Number(readFileSync(path, "utf8").trim());
+    let holder: { pid?: number; started_at?: string; last_ok_at?: string | null } = {};
+    try {
+      const raw = readFileSync(path, "utf8").trim();
+      holder = raw.startsWith("{") ? JSON.parse(raw) : { pid: Number(raw) };
+    } catch { holder = {}; }
+    const pid = Number(holder?.pid);
     if (pid && !Number.isNaN(pid)) {
-      try { process.kill(pid, 0); throw new Error("node daemon already running"); }
-      catch (error: any) { if (error?.code !== "ESRCH") throw error instanceof Error && error.message.includes("already running") ? error : new Error("node daemon already running"); }
+      let alive = true;
+      try { process.kill(pid, 0); } catch { alive = false; }
+      if (alive) {
+        const lastOk = Date.parse(holder?.last_ok_at ?? "") || NaN;
+        const started = Date.parse(holder?.started_at ?? "") || NaN;
+        const silentMs = Number.isFinite(lastOk) ? Date.now() - lastOk
+          : (holder && "last_ok_at" in holder && holder.last_ok_at == null && Number.isFinite(started)) ? Date.now() - started
+          : NaN;
+        if (Number.isFinite(silentMs) && silentMs > staleMs)
+          console.error(`[underwright-node] taking over daemon.lock from stale holder pid=${pid} silent_ms=${Math.round(silentMs)}`);
+        else throw new Error("node daemon already running");
+      }
     }
     try { unlinkSync(path); } catch { /* replaced */ }
   }
+  const record = { pid: process.pid, started_at: new Date().toISOString(), last_ok_at: null as string | null };
   const fd = openSync(path, "wx", 0o600);
-  writeFileSync(fd, String(process.pid));
+  writeFileSync(fd, JSON.stringify(record));
   closeSync(fd);
-  return () => { try { unlinkSync(path); } catch { /* shutdown */ } };
+  let lastWrite = Date.now();
+  return {
+    release: () => { try { unlinkSync(path); } catch { /* shutdown */ } },
+    noteContact: () => {
+      const now = Date.now();
+      if (now - lastWrite < 10_000) return;
+      lastWrite = now;
+      record.last_ok_at = new Date(now).toISOString();
+      try { writeFileSync(path, JSON.stringify(record)); } catch { /* advisory */ }
+    },
+  };
 }
 
 
@@ -93,6 +126,10 @@ export async function runNode(opts: {
   heartbeatMs?: number;
   capabilitiesMs?: number;
   sleep?: typeof sleepSignal;
+  /** gh-651: exit after this much wall time with zero successful
+   *  control-plane contact — the service manager restarts us fresh. `0`
+   *  disables; env UNDERWRIGHT_NODE_WATCHDOG_MS; default 10 min. */
+  contactWatchdogMs?: number;
 } = {}) {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
@@ -106,11 +143,28 @@ export async function runNode(opts: {
       "x-underwright-node-id": cred.node_id,
       "x-underwright-node-build": BUILD_INFO.build_time ?? "unstamped",
     },
-    onOrigin: origin => console.error(`[underwright-node] control-plane origin → ${origin}`),
+    onOrigin: origin => {
+      console.error(`[underwright-node] control-plane origin → ${origin}`);
+      // gh-651: repin the credential so a restart starts on the live plane.
+      try {
+        cred.url = origin;
+        cred.urls = client.knownOrigins.filter(o => o !== origin);
+        saveNodeCredential(cred, dir);
+      } catch { /* advisory — runtime state still correct */ }
+    },
   });
-  const nodeCall = (path: string, body: unknown, method = "POST", signal?: AbortSignal) =>
-    client.call(path, body, { method, signal });
-  const release = acquireDaemonLock(dir);
+  const lock = acquireDaemonLock(dir);
+  const release = () => lock.release();
+  // gh-651: a <500 response (even 4xx — the plane heard us) proves contact.
+  // Fenced standbys answering 5xx and dead origins do NOT count — they feed
+  // the watchdog's silence window instead.
+  let lastContact = Date.now();
+  const markContact = () => { lastContact = Date.now(); lock.noteContact(); };
+  const nodeCall = async (path: string, body: unknown, method = "POST", signal?: AbortSignal) => {
+    const r = await client.call(path, body, { method, signal });
+    if ((Number(r?.status) || 0) < 500) markContact();
+    return r;
+  };
   const sleep = opts.sleep ?? sleepSignal;
   let journal: AttemptJournal;
   try { journal = new AttemptJournal(join(dir, 'attempts')); journal.reconcile(); }
@@ -150,6 +204,18 @@ export async function runNode(opts: {
   };
   let sessionFailures = 0;
   let credentialFingerprint = nodeCredentialFingerprint(cred.token);
+  // gh-651: no successful control-plane contact for watchdogMs means the
+  // daemon is wedged (e.g. every origin fenced) — exit so the service
+  // manager restarts us onto a fresh origin set instead of looking alive.
+  const watchdogMs = opts.contactWatchdogMs ?? (Number(process.env.UNDERWRIGHT_NODE_WATCHDOG_MS) || 10 * 60_000);
+  const watchdog = watchdogMs > 0 ? setInterval(() => {
+    const silentMs = Date.now() - lastContact;
+    if (silentMs <= watchdogMs) return;
+    tel.event("watchdog.contact_lost", { silent_ms: silentMs, threshold_ms: watchdogMs });
+    console.error(`[underwright-node] no successful control-plane contact for ${Math.round(silentMs / 1000)}s (watchdog ${Math.round(watchdogMs / 1000)}s) — exiting so the service manager restarts us`);
+    process.exit(1);
+  }, Math.min(30_000, Math.max(500, Math.floor(watchdogMs / 4)))) : undefined;
+  watchdog?.unref();
   try {
     // gh-110: re-session loop. A 401/409 means the server-side session died —
     // abort the current loop set, re-authenticate, and start fresh loops
@@ -445,6 +511,7 @@ export async function runNode(opts: {
   } finally {
     signal.removeEventListener("abort", onAbort);
     abort.abort();
+    if (watchdog) clearInterval(watchdog);
     release();
   }
 }
