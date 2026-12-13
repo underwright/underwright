@@ -19,6 +19,7 @@ import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
+import { dependencyRefCandidates } from "./dep-refs.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
@@ -910,7 +911,14 @@ export class SqliteStore implements IStore {
           return s.listTasks(status);
         }
         case 'update_task': {
-          if (scope !== 'groom') return nodeError('worker tool denied', 403);
+          // gh-642: any worker may record dependency edges on its own task —
+          // the blocked-by refs are resolved to task ids inside updateTaskAtomic.
+          if (scope !== 'groom') {
+            if (args.actor !== undefined && args.actor !== w.agent_id) return nodeError('worker scope mismatch', 403);
+            const extras = Object.keys(args).filter(k => !['task_id', 'actor', 'agent_id', 'blocked_by'].includes(k));
+            if (extras.length || !Array.isArray(args.blocked_by) || args.blocked_by.some(b => typeof b !== 'string')) return nodeError('worker update_task may only set blocked_by on its own task', 403);
+            return s.updateTaskAtomic(w.task_id, { blocked_by: args.blocked_by } as Partial<CreateTaskArgs>, w.agent_id);
+          }
           if (!target || target === w.task_id) return nodeError('update_task names a subject task_id, not the groom task', 403);
           if (!groomSubjects(task).includes(target)) return nodeError(`task ${target} is not a subject of ${w.task_id}`, 403);
           const { patch, error } = groomPatch(args);
@@ -1008,9 +1016,36 @@ export class SqliteStore implements IStore {
           [now, reason, job.id],
         );
         s.log("job", job.id, "failed", "lease-sweeper", { reason, ...(successor ? { successor } : {}) });
+        s.dispatchFailStreakCeiling(job, "lease-sweeper", job.id, reason);
       }
       return { expired: expired.map((row: any) => row.id as string), retried, graced };
     });
+  }
+
+
+  /** gh-642: dispatch failure ceiling. Three consecutive failed dispatch jobs
+   *  for the same task is a deterministic failure mode, not noise — park the
+   *  task blocked with the streak cited instead of burning jobs forever. The
+   *  streak is inferred from jobs (no stored counter); environmental outcomes
+   *  (quota, hook, closed-parent) don't count toward it. */
+  private dispatchFailStreakCeiling(job: { task_id?: string | null; agent_id?: string | null; dedupe_key?: string | null }, actor: string, lastJobId: string, lastOutcome: string | null) {
+    if (!job.task_id || !job.dedupe_key?.startsWith("dispatch:")) return;
+    const LIMIT = 3;
+    const recent = this.nodeQuery(
+      `SELECT status, outcome_reason FROM jobs WHERE task_id=? AND type='node' AND dedupe_key=? AND status IN ('done','failed')
+       ORDER BY finished_at DESC LIMIT ?`, [job.task_id, job.dedupe_key, LIMIT]) as any[];
+    const streak = recent.length >= LIMIT && recent.every(j =>
+      j.status === 'failed' && !isHookOutcome(j.outcome_reason)
+      && !['quota_exhausted', 'task_closed'].includes(j.outcome_reason ?? ''));
+    if (!streak) return;
+    const moved = this.nodeQuery(
+      "UPDATE tasks SET status='blocked', updated_at=datetime('now') WHERE id=? AND status IN ('open','claimed') RETURNING id",
+      [job.task_id]) as any[];
+    if (!moved.length) return;
+    this.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
+    this.postArtifactAtomic({ task_id: job.task_id, agent_id: actor, kind: "blocked", title: "dispatch-fail-ceiling",
+      content: `Auto-blocked after ${LIMIT} consecutive dispatch failures (last: ${lastOutcome}, job ${lastJobId}). Reopen with reopen_task once the failure mode is fixed.` });
+    telemetry().event("dispatch.fail_streak", { task_id: job.task_id, job_id: lastJobId, streak: LIMIT, last_outcome: lastOutcome, agent_id: job.agent_id ?? null, actor });
   }
 
   sweepClosedTaskJobs() {
@@ -1100,6 +1135,7 @@ export class SqliteStore implements IStore {
           [now, queued.id],
         );
         s.log("job", queued.id, "failed", principal.node_id, { reason: "policy_denied" });
+        s.dispatchFailStreakCeiling(queued, principal.node_id, queued.id, "policy_denied");
         return { empty: true, status_code: 204 };
       }
       const attempt_id = randomUUID();
@@ -1472,6 +1508,7 @@ export class SqliteStore implements IStore {
           }
         }
       }
+      if (status === "failed") s.dispatchFailStreakCeiling(job, principal.node_id, jobId, outcomeReason);
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
     });
     // in_review is the "work delivered, considered for review" transition —
@@ -1813,6 +1850,16 @@ export class SqliteStore implements IStore {
       unfinished_blockers, status: status === "open" && unfinished_blockers.length ? "blocked" : status };
   }
 
+  private resolveDependencyRefs(refs: string[]) {
+    const blockers: string[] = [];
+    for (const ref of refs) {
+      const resolved = dependencyRefCandidates(ref).find(candidate => this.getTask(candidate));
+      if (!resolved) return { error: `blocker ${ref} not found`, blockers };
+      blockers.push(resolved);
+    }
+    return { blockers };
+  }
+
   private validateDependencies(id: string, blockers: string[]) {
     for (const blocker of new Set(blockers)) {
       if (blocker === id) return `task ${id} cannot depend on itself`;
@@ -1899,7 +1946,9 @@ export class SqliteStore implements IStore {
     const linked = linkedReviewArgs(a, subject ?? null);
     if (linked.error) return { error: linked.error };
     a = linked.args;
-    const invalid = this.validateDependencies(id, a.blocked_by ?? []);
+    const depRefs = this.resolveDependencyRefs(a.blocked_by ?? []);
+    if (depRefs.error) return { error: depRefs.error };
+    const invalid = this.validateDependencies(id, depRefs.blockers);
     if (invalid) return { error: invalid };
     this.db
       .prepare(
@@ -1913,7 +1962,7 @@ export class SqliteStore implements IStore {
         a.type ?? "feature", a.severity ?? "normal", a.estimate ?? "",
         linked.reviewOf, a.review_kind ?? null, a.cluster ?? ""
       );
-    this.replaceDependencies(id, a.blocked_by ?? []);
+    this.replaceDependencies(id, depRefs.blockers);
     this.log("task", id, "created", a.created_by ?? "human", a);
     return this.getTask(id);
   }
@@ -2021,9 +2070,11 @@ export class SqliteStore implements IStore {
     }
     if (patch.ac_ids !== undefined) { sets.push("ac_ids=?"); vals.push(JSON.stringify(patch.ac_ids)); }
     if (patch.blocked_by !== undefined) {
-      const invalid = this.validateDependencies(id, patch.blocked_by);
+      const resolved = this.resolveDependencyRefs(patch.blocked_by);
+      if (resolved.error) return { error: resolved.error };
+      const invalid = this.validateDependencies(id, resolved.blockers);
       if (invalid) return { error: invalid };
-      this.replaceDependencies(id, patch.blocked_by);
+      this.replaceDependencies(id, resolved.blockers);
     }
     if (!sets.length && patch.blocked_by === undefined) return { id, unchanged: true };
     sets.push("updated_at=datetime('now')");
