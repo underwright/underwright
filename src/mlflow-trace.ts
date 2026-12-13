@@ -7,7 +7,7 @@
 // imported, so there is nothing to install and nothing to break). Trace
 // emission is best-effort: it never throws into, or delays, the job path.
 //
-// Schema (see docs/mlflow-tracing.md): every trace carries the same
+// Schema (see docs/adr/0018-mlflow-genai-tracing.md): every trace carries the same
 // underwright keys both as trace *tags* (searchable in the MLflow UI as
 // `tags.job_id = '…'`) and as trace *metadata* (`metadata.job_id`). Job output
 // and prompts are deliberately NOT exported — transcripts can contain file
