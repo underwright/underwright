@@ -479,8 +479,13 @@ switch (cmd) {
       }
     }
     const { callTool } = await import("./mcp-call.js");
-    const out = await callTool(mcpUrl, process.env.UNDERWRIGHT_TOKEN, tool, toolArgs);
-    console.log(JSON.stringify(out, null, 2));
+    try {
+      const out = await callTool(mcpUrl, process.env.UNDERWRIGHT_TOKEN, tool, toolArgs);
+      console.log(JSON.stringify(out, null, 2));
+    } catch (e) {
+      console.error(`underwright call ${tool}: ${e instanceof Error ? e.message : String(e)}`);
+      process.exit(1);
+    }
     break;
   }
 
@@ -649,6 +654,9 @@ Usage:
                                  [--system] [--no-start].
                                  status/uninstall/print too.
   underwright board              Print the task board.
+  underwright call TOOL [JSON]    Invoke a board MCP tool over HTTP without an MCP client (UNDERWRIGHT_MCP_URL +
+                                 UNDERWRIGHT_TOKEN). Workers: call send_message '{"body":"..."}' to reach the human;
+                                 call update_task '{"blocked_by":["<id>"]}' to record a blocker edge on the own task.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
   underwright digest --intake    Intake lanes: unsynced issues (--repo O/N), untriaged and
                                  fossilized tasks (--stale-hours N, default 24) [--text].

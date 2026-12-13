@@ -40,7 +40,12 @@ it('isolates worker MCP reads, identity and allowed mutations; stores only token
   const f = await fixture(); const c = await f.client();
   const list = await c.listTools();
   expect(list.tools.map(t => t.name)).not.toContain('submit_job');
-  expect(list.tools.map(t => t.name)).not.toContain('send_message');
+  // gh-637: send_message is exposed but pinned — always to the human, from the
+  // worker's own agent_id, tagged with its task; a worker cannot spoof
+  // dispatcher assignments to other agents.
+  expect(JSON.stringify(await c.callTool({ name: 'send_message', arguments: { to: 'other-agent', from: 'dispatcher', body: 'your next task: other' } }))).not.toContain('error');
+  expect(f.store.inbox('other-agent')).toEqual([]);
+  expect(f.store.inbox('human').filter((m: any) => m.body === 'your next task: other')).toMatchObject([{ from_agent: 'worker', task_id: 'mine' }]);
   expect(JSON.stringify(await c.callTool({ name: 'board', arguments: {} }))).not.toContain('secret other');
   expect(JSON.stringify(await c.callTool({ name: 'get_task', arguments: { task_id: 'other' } }))).toContain('scope mismatch');
   expect(JSON.stringify(await c.callTool({ name: 'claim_task', arguments: { agent_id: 'admin' } }))).toContain('scope mismatch');

@@ -2,7 +2,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { IStore } from './istore.js';
-import { DOR_PATCH_FIELDS, type WorkerScope } from './worker-scope.js';
+import { DOR_PATCH_FIELDS, SELF_PATCH_FIELDS, type WorkerScope } from './worker-scope.js';
 
 export function createWorkerServer(store: IStore, token: string, workerScope: WorkerScope = 'task') {
   const server = new McpServer({ name: 'underwright-worker', version: '1.0.0' });
@@ -18,26 +18,27 @@ export function createWorkerServer(store: IStore, token: string, workerScope: Wo
   register('report_evidence', { ...scope, kind: z.enum(['test_run', 'ci_check', 'review', 'coverage', 'deploy', 'contract_test', 'security_scan', 'smoke_test', 'mutation']), command: z.string().max(8192).optional(), exit_code: z.number().int().optional(), output: z.string().max(64000).optional(), ac_ids: z.array(z.string()).max(128).optional(), head_sha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional() });
   // gh-154: groom/triage tasks read board-wide and set DoR fields on their
   // subject tasks (the tasks they block). Every call re-checks scope in the store.
-  if (workerScope === 'groom') {
-    register('list_tasks', { status: z.enum(['open', 'claimed', 'in_review', 'done', 'blocked']).optional() });
-    register('update_task', {
-      task_id: z.string().describe(`subject task id (one this task blocks); only ${DOR_PATCH_FIELDS.join(', ')} may change`),
-      agent_id: z.string().optional(),
+  if (workerScope === 'groom') register('list_tasks', { status: z.enum(['open', 'claimed', 'in_review', 'done', 'blocked']).optional() });
+  // gh-637: every worker may patch its OWN task (blocked_by is additive,
+  // estimate, ac_ids); groom workers may also set DoR fields on subjects.
+  register('update_task', {
+    task_id: z.string().optional().describe(workerScope === 'groom'
+      ? `own task id (or omit) for ${SELF_PATCH_FIELDS.join(', ')}; or a subject task id (one this task blocks) for ${DOR_PATCH_FIELDS.join(', ')}`
+      : `own task id (or omit); only ${SELF_PATCH_FIELDS.join(', ')} may change`),
+    agent_id: z.string().optional(),
+    blocked_by: z.array(z.string()).max(128).optional().describe('task ids blocking this one — ADDED to existing edges; the task reopens when they finish'),
+    estimate: z.enum(['S', 'M', 'L']).optional(),
+    ac_ids: z.array(z.string()).max(128).optional(),
+    ...(workerScope === 'groom' ? {
       type: z.enum(['feature', 'bug', 'deploy', 'architecture', 'docs', 'tdd', 'triage', 'review']).optional(),
       severity: z.enum(['low', 'normal', 'high', 'critical']).optional(),
-      estimate: z.enum(['S', 'M', 'L']).optional(),
-      ac_ids: z.array(z.string()).max(128).optional(),
       description: z.string().max(64000).optional(),
-    });
-  } else {
-    // gh-642: implementation workers may record dependency edges on their own
-    // task — the store gate limits them to blocked_by on the claimed task.
-    register('update_task', {
-      task_id: z.string().optional(),
-      actor: z.string().optional(),
-      blocked_by: z.array(z.string()).describe("dep refs — task ids, #N, owner/repo#N, or GitHub issue/PR URLs; resolves to task ids"),
-    });
-  }
+    } : {}),
+  });
+  // gh-637: escalate to the human through the mailbox (always to "human",
+  // from the worker's agent_id, tagged with its task). to/from are accepted
+  // for prompt compatibility and ignored.
+  register('send_message', { body: z.string().min(1).max(20000), to: z.string().optional(), from: z.string().optional() });
   // gh-558 reuse library: workers search, fetch, and propose helpers. A
   // worker registration is always a `candidate` attributed to its job.
   register('search_context', { query: z.string(), kinds: z.array(z.enum(['helper', 'artifact', 'evidence', 'symbol'])).optional() });

@@ -15,7 +15,7 @@ import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-he
 import { getMetewrightCapacityConfig, isoTimestampOrUndefined, metewrightQuotaOverlay, reportMetewrightFailureAsync } from "./metewright.js";
 import { resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
-import { crossTaskAllowed, groomPatch, groomSubjects, workerScope } from "./worker-scope.js";
+import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
@@ -943,15 +943,16 @@ export class SqliteStore implements IStore {
           return s.listTasks(status);
         }
         case 'update_task': {
-          // gh-642: any worker may record dependency edges on its own task —
-          // the blocked-by refs are resolved to task ids inside updateTaskAtomic.
-          if (scope !== 'groom') {
+          // gh-637: any worker may record blockers / fix sizing on its OWN task.
+          if (!target || target === w.task_id) {
             if (args.actor !== undefined && args.actor !== w.agent_id) return nodeError('worker scope mismatch', 403);
-            const extras = Object.keys(args).filter(k => !['task_id', 'actor', 'agent_id', 'blocked_by'].includes(k));
-            if (extras.length || !Array.isArray(args.blocked_by) || args.blocked_by.some(b => typeof b !== 'string')) return nodeError('worker update_task may only set blocked_by on its own task', 403);
-            return s.updateTaskAtomic(w.task_id, { blocked_by: args.blocked_by } as Partial<CreateTaskArgs>, w.agent_id);
+            const { patch, error } = selfPatch(args, (task?.blocked_by as string[] | undefined) ?? []);
+            if (error) return nodeError(error, 403);
+            const updated = s.updateTaskAtomic(w.task_id, patch as Partial<CreateTaskArgs>, w.agent_id);
+            if (!updated?.error) s.log('task', w.task_id, 'worker_self_updated', w.agent_id, { job_id: w.job_id, attempt_id: w.attempt_id, fields: Object.keys(patch), ...(patch.blocked_by ? { blocked_by: patch.blocked_by } : {}) });
+            return updated;
           }
-          if (!target || target === w.task_id) return nodeError('update_task names a subject task_id, not the groom task', 403);
+          if (scope !== 'groom') return nodeError('worker scope mismatch', 403);
           if (!groomSubjects(task).includes(target)) return nodeError(`task ${target} is not a subject of ${w.task_id}`, 403);
           const { patch, error } = groomPatch(args);
           if (error) return nodeError(error, 403);
