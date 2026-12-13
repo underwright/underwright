@@ -132,8 +132,13 @@ export interface IStore {
   /** gh-487: upsert one seat's observed state; a real transition logs the
    *  matching seat.* outbox event exactly once — steady state emits nothing. */
   recordSeatState(input: import("./seat-states.js").SeatStateInput): Awaitable<import("./seat-states.js").SeatStateResult>;
+  /** gh-600: upsert one seat-window forecast (pushed metewright `forecast`
+   *  signal or local derivation); projection appear/clear is audited. */
+  recordSeatForecast(input: import("./seat-states.js").SeatForecastInput): Awaitable<import("./seat-states.js").SeatForecastResult>;
   /** gh-487: accept one metewright.observation-batch.v1 payload; dedups by
-   *  idempotency_key, routes seat_state signals through recordSeatState. */
+   *  idempotency_key, routes seat_state signals through recordSeatState;
+   *  gh-600: forecast signals and derived quota_usage projections land in
+   *  seat_forecasts via recordSeatForecast. */
   ingestObservations(batch: { node?: string | null; observations?: any[]; actor?: string }): Awaitable<{ accepted: number; duplicates: number; seat_events: number }>;
   /** Fail queued jobs whose parent task has already closed; they can never produce useful work. */
   sweepClosedTaskJobs(): Awaitable<{ reaped: string[] }>;

@@ -108,6 +108,38 @@ export interface CapacityBillingCapRow {
   observed_at?: string | null;
 }
 
+/** gh-600: one stored forecast row (seat_forecasts). */
+export interface CapacityForecastRow {
+  provider: string;
+  account: string;
+  seat: string;
+  node?: string;
+  window_key: string;
+  /** `metewright` (pushed `forecast` signal) or `derived` (local, from two
+   *  successive quota_usage reads of the same window). */
+  source: string;
+  burn_rate_per_hour: number | null;
+  projected_exhausted_at: string | null;
+  confidence: number | null;
+  observed_at: string;
+}
+
+/** gh-600: forward-looking capacity for one seat window. */
+export interface SeatForecast {
+  provider: string;
+  account: string | null;
+  seat: string;
+  window_key: string;
+  /** Percent-of-window per hour (0-100 scale). */
+  burn_rate_per_hour: number | null;
+  /** When the window is projected to hit 100% — null when no exhaustion is
+   *  projected before the window resets (or burn is flat). */
+  projected_exhausted_at: string | null;
+  /** 0..1 estimator confidence (normalized from metewright vocabulary). */
+  confidence: number;
+  provenance: CapacityProvenance;
+}
+
 export interface CapacitySnapshot {
   now: number;
   /** Pushed seat observations (metewright ship → seat_states). */
@@ -123,6 +155,10 @@ export interface CapacitySnapshot {
   returnEstimates: { provider: string; returns_at: string | null }[];
   /** Full seat roster per harness from policy `watch.seats`/`watch.codex_seats`. */
   roster: Record<string, string[]>;
+  /** gh-600: per-seat forecasts (seat_forecasts). Optional so snapshots
+   *  built by older callers stay valid — absent reads as "no forecast",
+   *  which degrades dispatch to current-state matching. */
+  forecasts?: CapacityForecastRow[];
 }
 
 /** Coarse per-harness gate entry. Only exhausted entries close the gate;
@@ -155,6 +191,11 @@ export interface CapacityProvider {
    *  empty map when the provider carries no ETA evidence. Optional — the
    *  local provider has no ETA source. */
   returnEtas?(snapshot: CapacitySnapshot, now: number): Map<string, string>;
+  /** gh-600: per-seat-window forecasts (burn rate, projected exhaustion,
+   *  confidence). Optional — when absent, dispatch reads the store's own
+   *  seat_forecasts rows via `forecastsFor`. A provider may return [] to
+   *  opt out of forecast-informed dispatch entirely. */
+  seatForecasts?(snapshot: CapacitySnapshot, query: CapacityQuery): SeatForecast[];
 }
 
 const FRESH_WINDOW_MS = 30 * 60_000;
@@ -291,6 +332,197 @@ export function windowsFor(snapshot: CapacitySnapshot, id: string, query: Capaci
     }));
 }
 
+/** gh-600: normalize an estimator confidence onto 0..1. Accepts numbers
+ *  (0..1, or 0..100 percent) and metewright's word vocabulary. */
+export function normalizeConfidence(value: unknown, fallback = 0.5): number {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    const v = value > 1 ? value / 100 : value;
+    return Math.max(0, Math.min(1, v));
+  }
+  if (typeof value === "string") {
+    const words: Record<string, number> = { high: 0.9, medium: 0.6, med: 0.6, low: 0.3, none: 0 };
+    const w = words[value.trim().toLowerCase()];
+    if (w !== undefined) return w;
+    const n = Number(value);
+    if (value.trim() && Number.isFinite(n)) return normalizeConfidence(n, fallback);
+  }
+  return fallback;
+}
+
+/** quota_usage / forecast window key: duration/limit_kind/model, so a
+ *  seat's 5h and weekly windows stay distinct. */
+export function quotaWindowKey(signal: { window?: { duration?: unknown } | null; facts?: Record<string, unknown> | null } | null | undefined): string {
+  const facts = signal?.facts ?? {};
+  return [signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
+}
+
+/** gh-600: parse a metewright `forecast` signal's facts (forecast_document
+ *  shape: burn_rate_per_hour, projected_exhausted_at, confidence). Null when
+ *  the doc carries neither a burn rate nor a projection. */
+export function parseForecastFacts(facts: unknown): {
+  burn_rate_per_hour: number | null; projected_exhausted_at: string | null; confidence: number;
+} | null {
+  if (!facts || typeof facts !== "object") return null;
+  const f = facts as Record<string, unknown>;
+  const burn = typeof f.burn_rate_per_hour === "number" && Number.isFinite(f.burn_rate_per_hour) ? f.burn_rate_per_hour : null;
+  const projected = isoOrNull(f.projected_exhausted_at);
+  if (burn == null && projected == null && f.projected_exhausted_at !== null) return null;
+  return { burn_rate_per_hour: burn, projected_exhausted_at: projected, confidence: normalizeConfidence(f.confidence) };
+}
+
+/** gh-600: stored forecast rows → SeatForecast for one query. */
+export function forecastsFor(snapshot: CapacitySnapshot, id: string, query: CapacityQuery): SeatForecast[] {
+  return (snapshot.forecasts ?? [])
+    .filter(row => matchesIdentity(row, query))
+    .map(row => {
+      const confidence = normalizeConfidence(row.confidence);
+      return {
+        provider: row.provider,
+        account: row.account || null,
+        seat: row.seat,
+        window_key: row.window_key ?? "",
+        burn_rate_per_hour: typeof row.burn_rate_per_hour === "number" ? row.burn_rate_per_hour : null,
+        projected_exhausted_at: isoOrNull(row.projected_exhausted_at),
+        confidence,
+        provenance: provenance(id, `seat_forecasts:${row.source}`, row.observed_at, snapshot.now, confidence),
+      };
+    });
+}
+
+/** Minimum spacing between two quota reads before a derived burn rate is
+ *  trusted — sub-minute deltas are noise. */
+const DERIVE_MIN_SPAN_MS = 60_000;
+/** Confidence of a two-point local derivation (vs. metewright's model). */
+export const DERIVED_FORECAST_CONFIDENCE = 0.6;
+
+export interface QuotaReading {
+  percent_used: number | null;
+  reset_at: string | null;
+  observed_at: string;
+}
+
+/** gh-600: local forecast derivation — linear burn between two successive
+ *  reads of the same quota window. Returns null when nothing can be derived
+ *  (no prior read, sub-minute span, unparseable times). A window that rolled
+ *  over (reset_at changed or usage fell) or a flat/declining burn yields a
+ *  row with no projected exhaustion, which clears a stale projection. */
+export function deriveForecast(prior: QuotaReading | null | undefined, next: QuotaReading): {
+  burn_rate_per_hour: number | null; projected_exhausted_at: string | null; confidence: number;
+} | null {
+  if (!prior || typeof prior.percent_used !== "number" || typeof next.percent_used !== "number") return null;
+  const t0 = parseMs(prior.observed_at);
+  const t1 = parseMs(next.observed_at);
+  if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 - t0 < DERIVE_MIN_SPAN_MS) return null;
+  const sameWindow = isoOrNull(prior.reset_at) === isoOrNull(next.reset_at);
+  const delta = next.percent_used - prior.percent_used;
+  if (!sameWindow || delta < 0) return { burn_rate_per_hour: null, projected_exhausted_at: null, confidence: DERIVED_FORECAST_CONFIDENCE };
+  const burn = delta / ((t1 - t0) / 3_600_000);
+  if (next.percent_used >= 100) {
+    return { burn_rate_per_hour: burn, projected_exhausted_at: new Date(t1).toISOString(), confidence: DERIVED_FORECAST_CONFIDENCE };
+  }
+  if (burn <= 0) return { burn_rate_per_hour: 0, projected_exhausted_at: null, confidence: DERIVED_FORECAST_CONFIDENCE };
+  const exhaustMs = t1 + ((100 - next.percent_used) / burn) * 3_600_000;
+  const resetMs = parseMs(next.reset_at);
+  // The window resets before it would run dry — no exhaustion projected.
+  const projected = Number.isFinite(resetMs) && resetMs <= exhaustMs ? null : new Date(exhaustMs).toISOString();
+  return { burn_rate_per_hour: burn, projected_exhausted_at: projected, confidence: DERIVED_FORECAST_CONFIDENCE };
+}
+
+/** gh-600: forecast-informed admission decision for one harness. */
+export interface ForecastDeferral {
+  harness: string;
+  /** When the last seat with forecast evidence is projected to run dry. */
+  projected_exhausted_at: string;
+  /** Lowest confidence among the forecasts that drove the decision. */
+  confidence: number;
+  /** Job window the projection was compared against (ms). */
+  job_window_ms: number;
+  seats: string[];
+  sources: string[];
+}
+
+/** gh-600: should dispatch avoid `harness` for a job of `jobWindowMs`?
+ *  A seat counts as exhausting when a fresh forecast at/above minConfidence
+ *  projects it dry before now+jobWindow. The harness defers only when every
+ *  seat we know for it is exhausting — a seat with headroom (a forecast that
+ *  clears the window, or a live seat_states/roster seat with no qualifying
+ *  forecast) admits normally. No forecast data → null: current-state
+ *  matching, no hard dependency on metewright. */
+export function forecastDeferral(
+  snapshot: CapacitySnapshot,
+  forecasts: SeatForecast[],
+  harness: string,
+  jobWindowMs: number,
+  minConfidence: number,
+): ForecastDeferral | null {
+  const horizon = snapshot.now + jobWindowMs;
+  // Per seat: earliest qualifying projection across its windows; a seat whose
+  // qualifying forecasts all clear the horizon has headroom.
+  const exhausting = new Map<string, { at: number; confidence: number; source: string }>();
+  const headroom = new Set<string>();
+  for (const f of forecasts) {
+    if (f.provider !== harness || !f.provenance.fresh || f.confidence < minConfidence) continue;
+    const at = parseMs(f.projected_exhausted_at);
+    if (Number.isFinite(at) && at <= horizon) {
+      const prev = exhausting.get(f.seat);
+      if (!prev || at < prev.at) exhausting.set(f.seat, { at, confidence: f.confidence, source: f.provenance.source });
+    } else {
+      headroom.add(f.seat);
+    }
+  }
+  for (const seat of exhausting.keys()) headroom.delete(seat);
+  if (!exhausting.size) return null;
+  // Known seats without any qualifying forecast keep current-state semantics:
+  // a live seat_states row or a policy roster entry is assumed to have room.
+  const known = new Set<string>(snapshot.roster[harness] ?? []);
+  for (const row of snapshot.seats) {
+    if (row.provider === harness && (row.state === "available" || row.state === "constrained")) known.add(row.seat);
+  }
+  for (const seat of known) if (!exhausting.has(seat)) headroom.add(seat);
+  if (headroom.size) return null;
+  const entries = [...exhausting.entries()];
+  const last = Math.max(...entries.map(([, v]) => v.at));
+  return {
+    harness,
+    projected_exhausted_at: new Date(last).toISOString(),
+    confidence: Math.min(...entries.map(([, v]) => v.confidence)),
+    job_window_ms: jobWindowMs,
+    seats: entries.map(([seat]) => seat).sort(),
+    sources: [...new Set(entries.map(([, v]) => v.source))].sort(),
+  };
+}
+
+/** gh-600: forecast-informed admission as a seat ranking penalty — a match
+ *  whose harness is projected to run dry inside the job window is re-matched
+ *  with that harness avoided, until a harness with headroom is found
+ *  (`match`) or none remains (`match: null` → the caller skips with
+ *  `deferred_projected_exhaustion`). Pure: matching and the decision are
+ *  injected so both stores share one admission path. */
+export function admitWithForecast<M extends { harness: string }>(
+  first: M,
+  decide: (harness: string) => ForecastDeferral | null,
+  rematch: (avoid: ReadonlySet<string>) => M | null,
+): { match: M | null; deferrals: ForecastDeferral[]; avoided: string[] } {
+  const avoided: string[] = [];
+  const deferrals: ForecastDeferral[] = [];
+  let current: M | null = first;
+  while (current) {
+    const d = decide(current.harness);
+    if (!d) return { match: current, deferrals, avoided };
+    if (avoided.includes(current.harness)) break; // rematch ignored the avoid set
+    deferrals.push(d);
+    avoided.push(current.harness);
+    current = rematch(new Set(avoided));
+  }
+  return { match: null, deferrals, avoided };
+}
+
+/** gh-600: the configured provider's forecasts, or the store's own rows when
+ *  the provider doesn't implement `seatForecasts`. */
+export function providerForecasts(provider: CapacityProvider, snapshot: CapacitySnapshot, query: CapacityQuery): SeatForecast[] {
+  return provider.seatForecasts ? provider.seatForecasts(snapshot, query) : forecastsFor(snapshot, provider.id, query);
+}
+
 export function allocationLeaseFor(id: string, task: { id: string }, seat: CapacityQuery, source: string): AllocationLease {
   const seatName = seat.seat ?? "default";
   const now = new Date().toISOString();
@@ -345,6 +577,9 @@ export const localCapacityProvider: CapacityProvider = {
   },
   applyToCapabilities(capabilitiesJson, snapshot) {
     return mergeObservedQuota(capabilitiesJson, localQuotaOverlay(snapshot));
+  },
+  seatForecasts(snapshot, query) {
+    return forecastsFor(snapshot, "local", query);
   },
 };
 
