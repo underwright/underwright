@@ -29,6 +29,14 @@ export function createWorkerServer(store: IStore, token: string, workerScope: Wo
       ac_ids: z.array(z.string()).max(128).optional(),
       description: z.string().max(64000).optional(),
     });
+  } else {
+    // gh-642: implementation workers may record dependency edges on their own
+    // task — the store gate limits them to blocked_by on the claimed task.
+    register('update_task', {
+      task_id: z.string().optional(),
+      actor: z.string().optional(),
+      blocked_by: z.array(z.string()).describe("dep refs — task ids, #N, owner/repo#N, or GitHub issue/PR URLs; resolves to task ids"),
+    });
   }
   // gh-558 reuse library: workers search, fetch, and propose helpers. A
   // worker registration is always a `candidate` attributed to its job.

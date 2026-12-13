@@ -117,13 +117,28 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(await call("update_task", { estimate: "S" })).toMatchObject({ status_code: 403 });
       expect((await store.getTask(other)).estimate).toBe("");
       expect((await store.getTask(impl)).estimate).toBe("");
+
+      // gh-642: the worker may still record dependency edges on its own task —
+      // blocked_by only, refs resolved to task ids, impersonation refused.
+      const dep = `dep-${u()}`;
+      await store.createTask({ id: dep, title: "dep" });
+      await store.createTask({ id: "gh-777", title: "issue 777" });
+      const edged = await call("update_task", { task_id: impl, blocked_by: ["#777", dep] });
+      expect(edged.error).toBeUndefined();
+      expect(edged.blocked_by).toEqual(expect.arrayContaining(["gh-777", dep]));
+      expect(await call("update_task", { task_id: impl, blocked_by: [dep], title: "hijack" })).toMatchObject({ status_code: 403 });
+      expect(await call("update_task", { task_id: impl, actor: "not-me", blocked_by: [dep] })).toMatchObject({ status_code: 403 });
+      expect(await call("update_task", { task_id: impl, blocked_by: ["#nonexistent-zzz"] })).toHaveProperty("error");
+      expect(await call("update_task", { task_id: impl, blocked_by: [dep] })).toMatchObject({ blocked_by: [dep] });
+      expect((await store.getTask(impl)).blocked_by).toEqual([dep]);
     });
   });
 }
 
 it("bridge registers groom tools only for groom-scoped workers", () => {
   const tools = (scope: "task" | "groom") => Object.keys((createWorkerServer({} as any, "t", scope) as any)._registeredTools).sort();
-  expect(tools("task")).not.toContain("update_task");
+  // gh-642: task scope gets the blocked_by-only update_task too.
+  expect(tools("task")).toContain("update_task");
   expect(tools("task")).not.toContain("list_tasks");
   expect(tools("task")).toEqual(expect.arrayContaining(["board", "get_task", "claim_task", "complete_task", "report_evidence"]));
   expect(tools("groom")).toEqual(expect.arrayContaining(["list_tasks", "update_task", ...tools("task")]));
