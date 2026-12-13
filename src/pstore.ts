@@ -23,6 +23,7 @@ import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
+import { dependencyRefCandidates } from "./dep-refs.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
@@ -631,7 +632,14 @@ export class PgStore implements IStore {
           return s.listTasks(status);
         }
         case 'update_task': {
-          if (scope !== 'groom') return nodeError('worker tool denied', 403);
+          // gh-642: any worker may record dependency edges on its own task —
+          // the blocked-by refs are resolved to task ids inside updateTaskAtomic.
+          if (scope !== 'groom') {
+            if (args.actor !== undefined && args.actor !== w.agent_id) return nodeError('worker scope mismatch', 403);
+            const extras = Object.keys(args).filter(k => !['task_id', 'actor', 'agent_id', 'blocked_by'].includes(k));
+            if (extras.length || !Array.isArray(args.blocked_by) || args.blocked_by.some(b => typeof b !== 'string')) return nodeError('worker update_task may only set blocked_by on its own task', 403);
+            return s.updateTaskAtomic(w.task_id, { blocked_by: args.blocked_by } as Partial<CreateTaskArgs>, w.agent_id);
+          }
           if (!target || target === w.task_id) return nodeError('update_task names a subject task_id, not the groom task', 403);
           if (!groomSubjects(task).includes(target)) return nodeError(`task ${target} is not a subject of ${w.task_id}`, 403);
           const { patch, error } = groomPatch(args);
@@ -729,9 +737,36 @@ export class PgStore implements IStore {
           [reason, job.id],
         );
         await s.log("job", job.id, "failed", "lease-sweeper", { reason, ...(successor ? { successor } : {}) });
+        await s.dispatchFailStreakCeiling(job, "lease-sweeper", job.id, reason);
       }
       return { expired: expired.map((row: any) => row.id as string), retried, graced };
     });
+  }
+
+
+  /** gh-642: dispatch failure ceiling. Three consecutive failed dispatch jobs
+   *  for the same task is a deterministic failure mode, not noise — park the
+   *  task blocked with the streak cited instead of burning jobs forever. The
+   *  streak is inferred from jobs (no stored counter); environmental outcomes
+   *  (quota, hook, closed-parent) don't count toward it. */
+  private async dispatchFailStreakCeiling(job: { task_id?: string | null; agent_id?: string | null; dedupe_key?: string | null }, actor: string, lastJobId: string, lastOutcome: string | null) {
+    if (!job.task_id || !job.dedupe_key?.startsWith("dispatch:")) return;
+    const LIMIT = 3;
+    const recent = await this.nodeQuery(
+      `SELECT status, outcome_reason FROM jobs WHERE task_id=? AND type='node' AND dedupe_key=? AND status IN ('done','failed')
+       ORDER BY finished_at DESC LIMIT ?`, [job.task_id, job.dedupe_key, LIMIT]);
+    const streak = recent.length >= LIMIT && (recent as any[]).every(j =>
+      j.status === 'failed' && !isHookOutcome(j.outcome_reason)
+      && !['quota_exhausted', 'task_closed'].includes(j.outcome_reason ?? ''));
+    if (!streak) return;
+    const moved = await this.nodeQuery(
+      "UPDATE tasks SET status='blocked', updated_at=now() WHERE id=? AND status IN ('open','claimed') RETURNING id",
+      [job.task_id]);
+    if (!moved.length) return;
+    await this.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
+    await this.postArtifactAtomic({ task_id: job.task_id, agent_id: actor, kind: "blocked", title: "dispatch-fail-ceiling",
+      content: `Auto-blocked after ${LIMIT} consecutive dispatch failures (last: ${lastOutcome}, job ${lastJobId}). Reopen with reopen_task once the failure mode is fixed.` });
+    telemetry().event("dispatch.fail_streak", { task_id: job.task_id, job_id: lastJobId, streak: LIMIT, last_outcome: lastOutcome, agent_id: job.agent_id ?? null, actor });
   }
 
   async sweepClosedTaskJobs() {
@@ -926,6 +961,7 @@ export class PgStore implements IStore {
           [queued.id],
         );
         await s.log("job", queued.id, "failed", principal.node_id, { reason: "policy_denied" });
+        await s.dispatchFailStreakCeiling(queued, principal.node_id, queued.id, "policy_denied");
         return { empty: true, status_code: 204 };
       }
       const attempt_id = randomUUID();
@@ -1379,6 +1415,7 @@ export class PgStore implements IStore {
           }
         }
       }
+      if (status === "failed") await s.dispatchFailStreakCeiling(job, principal.node_id, jobId, outcomeReason);
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
     });
     // in_review is the "work delivered, considered for review" transition —
@@ -1627,6 +1664,20 @@ export class PgStore implements IStore {
     return new Map(tasks.map(t => [t.id, this.dependencyProjection(t.status, t.type, blockersByTask.get(t.id) ?? [], blocksByBlocker.get(t.id) ?? [])]));
   }
 
+  private async resolveDependencyRefs(refs: string[]) {
+    const blockers: string[] = [];
+    for (const ref of refs) {
+      let resolved: string | undefined;
+      for (const candidate of dependencyRefCandidates(ref)) {
+        const [hit] = await this.sql`SELECT 1 FROM tasks WHERE id=${candidate}`;
+        if (hit) { resolved = candidate; break; }
+      }
+      if (!resolved) return { error: `blocker ${ref} not found`, blockers };
+      blockers.push(resolved);
+    }
+    return { blockers };
+  }
+
   private async validateDependencies(id: string, blockers: string[]) {
     for (const blocker of new Set(blockers)) {
       if (blocker === id) return `task ${id} cannot depend on itself`;
@@ -1709,7 +1760,9 @@ export class PgStore implements IStore {
     const linked = linkedReviewArgs(a, subject ?? null);
     if (linked.error) return { error: linked.error };
     a = linked.args;
-    const invalid = await this.validateDependencies(id, a.blocked_by ?? []);
+    const depRefs = await this.resolveDependencyRefs(a.blocked_by ?? []);
+    if (depRefs.error) return { error: depRefs.error };
+    const invalid = await this.validateDependencies(id, depRefs.blockers);
     if (invalid) return { error: invalid };
     await this.sql`
       INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
@@ -1717,7 +1770,7 @@ export class PgStore implements IStore {
               ${this.sql.json(a.ac_ids ?? [])},${a.priority ?? 2},
               ${this.sql.json(a.ownership ?? {})},${a.created_by ?? "human"},${a.type ?? "feature"},
               ${a.severity ?? "normal"},${a.estimate ?? ""},${linked.reviewOf},${a.review_kind ?? null},${a.cluster ?? ""})`;
-    await this.replaceDependencies(id, a.blocked_by ?? []);
+    await this.replaceDependencies(id, depRefs.blockers);
     await this.log("task", id, "created", a.created_by ?? "human", a);
     return this.getTask(id);
   }
@@ -1831,9 +1884,11 @@ export class PgStore implements IStore {
     }
     if (patch.ac_ids !== undefined) { sets.push(`ac_ids=$${vals.length + 2}`); vals.push(JSON.stringify(patch.ac_ids)); }
     if (patch.blocked_by !== undefined) {
-      const invalid = await this.validateDependencies(id, patch.blocked_by);
+      const resolved = await this.resolveDependencyRefs(patch.blocked_by);
+      if (resolved.error) return { error: resolved.error };
+      const invalid = await this.validateDependencies(id, resolved.blockers);
       if (invalid) return { error: invalid };
-      await this.replaceDependencies(id, patch.blocked_by);
+      await this.replaceDependencies(id, resolved.blockers);
     }
     if (!sets.length && patch.blocked_by === undefined) return { id, unchanged: true };
     await this.sql.unsafe(`UPDATE tasks SET ${[...sets, "updated_at=now()"].join(",")} WHERE id=$1`, [id, ...vals]);
