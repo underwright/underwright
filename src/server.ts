@@ -118,6 +118,11 @@ Rules of engagement:
     from_agent: z.string().optional().describe("sender agent id when to_agent is set (default: underwright)"),
   }, async (a) => text(await store.digest(a)));
 
+  server.tool("event_rollup", "Analytics rollup (gh-655): task completions, points closed by task type, and job outcomes (done/failed/blocked) over [from, to), bucketed by UTC hour and UTC day. Empty windows return zero-filled buckets.", {
+    from: z.string().describe("window start (inclusive), ISO8601; no offset = UTC"),
+    to: z.string().optional().describe("window end (exclusive), ISO8601; default now"),
+  }, async (a) => text(await store.eventRollup(a)));
+
   server.tool("intake_digest", "Intake-lane visibility: untriaged tasks (open, no estimate or no ac_ids — dispatch skips them) and fossilized tasks (claimed/in_review/blocked, no evidence, no live claim, idle > stale_hours). Unsynced GitHub issues need the CLI: underwright digest --intake --repo O/N.", {
     stale_hours: z.number().positive().optional().describe("idle threshold for fossilized tasks (default 24)"),
   }, async (a) => text(await intakeDigest(store, { stale_hours: a.stale_hours })));

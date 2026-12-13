@@ -30,6 +30,7 @@ import type { SymbolRec, RefRec } from "./codeindex.js";
 export type { TaskStatus } from "./istore.js";
 import type { TaskStatus } from "./istore.js";
 import { PgStore } from "./pstore.js";
+import { buildEventRollup, resolveRollupWindow, rollupSql, type EventRollup, type EventRollupArgs, type RollupRawRow } from "./rollup.js";
 
 /** gh-253: slow synchronous query threshold — read once; the wedge postmortem
  *  needs the culprit log lines, not per-query env parsing overhead. */
@@ -3170,6 +3171,18 @@ export class SqliteStore implements IStore {
       last_action: last?.action ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  eventRollup(a: EventRollupArgs): EventRollup | { error: string } {
+    const w = resolveRollupWindow(a);
+    if ("error" in w) return w;
+    // strftime re-reads every stored format (ISO-Z from log(), legacy
+    // datetime('now') text) as UTC — SQLite has no session timezone.
+    const rows = this.db.prepare(rollupSql(
+      `strftime('%Y-%m-%dT%H:00:00Z', e.created_at)`,
+      `strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) >= ? AND strftime('%Y-%m-%dT%H:%M:%fZ', e.created_at) < ?`,
+    )).all(w.from, w.to) as RollupRawRow[];
+    return buildEventRollup(w, rows);
   }
 
   close() {
