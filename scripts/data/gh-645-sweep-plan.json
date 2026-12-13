@@ -1,0 +1,216 @@
+{
+  "sweep_id": "job-661137e4",
+  "generated_at": "2026-12-13T18:39:08.740Z",
+  "scope": "status=blocked AND spec_ref issue OPEN AND blocked_by empty",
+  "counts": {
+    "dod/evidence-refused (seat env)": 14,
+    "env/error": 4,
+    "auth/secret": 1,
+    "human-decision": 6,
+    "superseded/not-scope": 2,
+    "duplicate": 1
+  },
+  "dispositions": [
+    {
+      "task_id": "groom-gh-92-7b2e29",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-409-947a8a",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "gh-384",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "gh-267",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "gh-499",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-182-563411",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-203-3d9f94",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-309-52926d",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-610-57cae7",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-264-147ddb",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-520-38ccc4",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-518-144c48",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-597-af8aa5",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-24-043b04",
+      "action": "escalate",
+      "class": "dod/evidence-refused (seat env)",
+      "reason": "Worker seat cannot run tools non-interactively: codex exec runs approval=on-request (codex@alandennis) / untrusted project config (codex@yoga) / cline@alandesktop, so every tool call is rejected and the job ends done-without-evidence. A prior sweep pass reopened most of these at 2026-12-13T18:01Z and they re-blocked the same way — re-dispatch will not help.",
+      "unblocker": "Fix the codex/cline seat config (approval_policy=never or approvals_reviewer=auto_review; codex exec --trust on yoga) or exclude those seats from routing, then reopen_task."
+    },
+    {
+      "task_id": "gh-269",
+      "action": "escalate",
+      "class": "env/error",
+      "reason": "Rollout attestation: 2 of 4 hosts attested; minipc and the Windows host were unreachable (claude@yoga, 2026-12-09).",
+      "unblocker": "Bring minipc + Windows host online and re-run attestation, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-617-f51c44",
+      "action": "escalate",
+      "class": "env/error",
+      "reason": "Auto-blocked by dispatch-fail-ceiling (3x lease_lost/outcome_unknown). Subject gh-617 is itself the node crash-loop on alandesktop that makes those jobs fail.",
+      "unblocker": "Fix the alandesktop node (gh-617) by hand, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-48-1c6dd7",
+      "action": "escalate",
+      "class": "env/error",
+      "reason": "cline seat on yoga still cannot reach the board; groomer laid out options A-D (2026-12-12).",
+      "unblocker": "Pick an option A-D for cline board access on yoga, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-361-f60fea",
+      "action": "escalate",
+      "class": "env/error",
+      "reason": "#360 is board-done but its code is not on main, and enrolling Muse Code needs operator fleet access.",
+      "unblocker": "Land #360 on main and grant fleet access (or run enrollment by hand), then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-185-fb6b9a",
+      "action": "escalate",
+      "class": "auth/secret",
+      "reason": "GitHub org polish needs an org-admin action no agent holds.",
+      "unblocker": "Org admin performs the profile/pin/topic/OG changes, then close gh-185."
+    },
+    {
+      "task_id": "groom-gh-5684-af2237",
+      "action": "escalate",
+      "class": "human-decision",
+      "reason": "ac6 security-review gate unmet; an agent may not approve it.",
+      "unblocker": "Alan runs or assigns the security review, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-523-81ee82",
+      "action": "escalate",
+      "class": "human-decision",
+      "reason": "Target code is not on main and is Pro-scope under ADR-0015.",
+      "unblocker": "Decide OSS vs Pro placement for leader_url follow, then reopen or move the issue."
+    },
+    {
+      "task_id": "groom-gh-189-d2f672",
+      "action": "escalate",
+      "class": "human-decision",
+      "reason": "Umbrella: 8 of 9 ACs are owner-only actions (domain email, SPF/DKIM/DMARC, socials, trademark, DBA, EIN).",
+      "unblocker": "Owner completes or drops the owner-only ACs.",
+      "recommend": "close as non-dispatchable umbrella (track outside the board)"
+    },
+    {
+      "task_id": "groom-gh-223-eb3691",
+      "action": "escalate",
+      "class": "human-decision",
+      "reason": "HA placement undecided; most scope delivered by gh-266 and overlaps gh-523/gh-597.",
+      "unblocker": "Decide HA placement; then close as superseded or rescope.",
+      "recommend": "close as superseded by gh-266 + gh-523 + gh-597"
+    },
+    {
+      "task_id": "groom-gh-5498-426273",
+      "action": "escalate",
+      "class": "human-decision",
+      "reason": "Product decision D1 on Alan's tracker is still open.",
+      "unblocker": "Alan decides D1, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-5604-f58a00",
+      "action": "escalate",
+      "class": "human-decision",
+      "reason": "ac3 target conflicts with the owner's decision; no Databricks profile; covasant/Aura PR #7981 has changes requested.",
+      "unblocker": "Resolve ac3 target + provide a Databricks profile; address PR #7981 review, then reopen_task."
+    },
+    {
+      "task_id": "groom-gh-320-13960b",
+      "action": "escalate",
+      "class": "superseded/not-scope",
+      "reason": "Pinned VISION issue, explicitly not committed scope; no ACs.",
+      "unblocker": "Human confirms vision-only.",
+      "recommend": "close the board task (keep the GitHub issue pinned as vision)"
+    },
+    {
+      "task_id": "groom-gh-581-e5debb",
+      "action": "escalate",
+      "class": "superseded/not-scope",
+      "reason": "Tracking/epic issue (discussion hub), not a dispatchable work item.",
+      "unblocker": "Human confirms epic-only.",
+      "recommend": "close the board task; child issues carry the work"
+    },
+    {
+      "task_id": "groom-task-b8e7c8cb-d0cacc",
+      "action": "escalate",
+      "class": "duplicate",
+      "reason": "Subject task-b8e7c8cb duplicates gh-kraftina-45 (same kraftina#45).",
+      "unblocker": "Human confirms duplicate.",
+      "recommend": "close task-b8e7c8cb + this groom task as duplicate of gh-kraftina-45"
+    }
+  ]
+}
