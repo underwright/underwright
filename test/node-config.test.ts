@@ -145,7 +145,9 @@ describe("gh-288 probe defaults", () => {
     const found = probeHarnesses(bin);
     expect(found.claude.args).toEqual(["-p", "--dangerously-skip-permissions"]);
     expect(found.cursor.args).toEqual(["-p", "--force", "--trust"]);
-    expect(found.copilot.args).toEqual(["-p", "--allow-all-tools"]);
+    expect(found.copilot.args).toEqual(["--allow-all-tools", "-p"]);
+    const argv = [...found.copilot.args, SMOKE_PROMPT];
+    expect(argv[argv.indexOf("-p") + 1]).toBe(SMOKE_PROMPT);
     expect(found["command-code"].args).toEqual(["-t", "--yolo", "--print"]);
     expect(found.grok.args).toEqual(["--permission-mode", "bypassPermissions", "--single"]);
     expect(found.devin.args).toEqual(["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"]);
@@ -288,6 +290,22 @@ describe("gh-288 smoke attestation", () => {
     expect(hs.find((h: any) => h.id === "grok")).toMatchObject({ auth_status: "ready", smoke: { ok: true } });
     expect(hs.find((h: any) => h.id === "claude")).toMatchObject({ auth_status: "unknown", smoke: { ok: false, kind: "config" } });
     expect(hs.find((h: any) => h.id === "ghost").smoke).toBeUndefined();
+  });
+
+  it("reports an explicitly requested missing executable without running smoke", async () => {
+    const seen: any[] = [];
+    const config = await attestWithSmoke({
+      workspaces: { home: tmp() },
+      harnesses: { copilot: { executable: "/absent/copilot" } },
+    }, { pathEnv: "", only: ["copilot"], onResult: (id, r) => seen.push({ id, ...r }), run: async () => { throw new Error("must not run"); } });
+    expect(seen).toEqual([expect.objectContaining({ id: "copilot", ok: false, kind: "config", detail: expect.stringContaining("not-installed") })]);
+    expect((config.inventory as any).harnesses[0]).toMatchObject({ installed: false, smoke: { ok: false } });
+  });
+
+  it("reports an explicitly requested unconfigured harness", async () => {
+    const seen: any[] = [];
+    await attestWithSmoke({ workspaces: {} }, { only: ["copilot"], onResult: (id, r) => seen.push({ id, ...r }) });
+    expect(seen).toEqual([expect.objectContaining({ id: "copilot", ok: false, detail: expect.stringContaining("not-installed") })]);
   });
 
   it("routing never selects a harness whose last smoke failed for a non-quota reason", () => {

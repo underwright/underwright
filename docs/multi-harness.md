@@ -447,7 +447,7 @@ which may override these defaults):
 | claude-sdk | yes | yes |
 | cmdc | pending the new support landing | yes (`cmdc -p --yolo`) |
 | perplexity-agent | not yet | yes (`perplexity -p --yolo`) |
-| copilot | not yet | yes (`copilot -p --allow-all-tools`) |
+| copilot | not yet | yes (`copilot --allow-all-tools -p`) |
 | grok, agy, kimi, cline, opencode, cursor | not yet | yes |
 
 When omnigent drives the job, the runner captures the session it prints

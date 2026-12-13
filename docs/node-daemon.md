@@ -117,7 +117,7 @@ a hand-edited entry lacks them:
 | Harness | Args | Why |
 |---|---|---|
 | claude | `-p --dangerously-skip-permissions` | `-p` alone refuses every tool call (`--permission-mode bypassPermissions` also accepted) |
-| copilot | `-p --allow-all-tools` | tool calls otherwise need interactive approval |
+| copilot | `--allow-all-tools -p` | tool calls otherwise need interactive approval |
 | grok | `--permission-mode bypassPermissions --single` | current Grok CLI otherwise blocks tool writes pending approval |
 | command-code (`cmdc`) | `-t --yolo --print` | print mode alone withholds tool use |
 | cursor (`agent`) | `-p --force --trust` | `--force` alone still prompts to trust the job worktree |
