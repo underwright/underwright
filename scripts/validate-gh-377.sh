@@ -48,10 +48,11 @@ git clone -q --no-checkout --shared "$ROOT" "$TMP/clone" 2>/dev/null
 (
   cd "$TMP/clone" && git read-tree "$(git -C "$ROOT" rev-parse "$REV")" &&
   cp "$ROOT/.gitignore" .gitignore 2>/dev/null
-  LEAK_HOST="ep-cool""-cake-000000.database.azuredatabricks.net"
+  LEAK_HOST="ep-cool""-cake-000000.database.azuredatabricks"".net"
+  LEAK_CMD="/home/someone/.local/bin/uw-pg""-token"
   LEAK_USER="alan_l""_dennis"
-  printf '{"env":{"DATABASE_URL":"postgresql://%s@%s/db","UW_PG_TOKEN_CMD":"/home/someone/.local/bin/uw-pg-token"}}\n' \
-    "$LEAK_USER" "$LEAK_HOST" > .mcp.json
+  printf '{"env":{"DATABASE_URL":"postgresql://%s@%s/db","UW_PG_TOKEN_CMD":"%s"}}\n' \
+    "$LEAK_USER" "$LEAK_HOST" "$LEAK_CMD" > .mcp.json
   git add -f .mcp.json
   HITS=$(git grep -nIE --cached "$PATTERN" -- .mcp.json)
   [ "$(printf '%s\n' "$HITS" | grep -c .)" -ge 1 ]
