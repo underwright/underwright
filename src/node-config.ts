@@ -141,9 +141,10 @@ export function validateConfig(config: unknown, pathEnv?: string): ConfigReport 
   if (!c.workspaces || typeof c.workspaces !== "object" || !Object.keys(c.workspaces).length) {
     issues.push({ level: "error", section: "workspaces", message: "workspaces is required and must be a non-empty object" });
   } else {
-    for (const [id, root] of Object.entries(c.workspaces)) {
+    for (const [id, ws] of Object.entries(c.workspaces)) {
+      const root = typeof ws === "string" ? ws : (ws as any)?.path;
       if (typeof root !== "string" || !isAbsolute(root)) {
-        issues.push({ level: "error", section: "workspaces", id, message: `workspace root must be absolute: ${JSON.stringify(root)}` });
+        issues.push({ level: "error", section: "workspaces", id, message: `workspace root must be absolute: ${JSON.stringify(ws)}` });
       } else if (!existsSync(root)) {
         issues.push({ level: "error", section: "workspaces", id, message: `workspace path does not exist: ${root}` });
       }
