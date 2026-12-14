@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createExecutorRegistry, effectiveTimeoutMs, containedPath, redact, sanitizedEnv, type NodeTask, type NodeTransport } from '../src/node-executors.js';
 
@@ -181,7 +181,11 @@ describe('node executors', () => {
   });
   it('redacts credentials and filters env', () => {
     expect(redact('Bearer abcdefghijkl token=xyz uw_node_' + 'a'.repeat(64))).not.toMatch(/abcdefghijkl|xyz|aaaaaaaa/);
-    expect(Object.keys(sanitizedEnv([], { PATH: '/x', FOO: 'y' }))).toEqual(['PATH']);
+    // gh-658: absent HOME falls back to os.homedir() (HOME-less daemons still
+    // give jobs resolvable credentials); an explicit source HOME is preserved.
+    const noHome = sanitizedEnv([], { PATH: '/x', FOO: 'y' });
+    expect(noHome).toEqual({ PATH: '/x', HOME: homedir() });
+    expect(sanitizedEnv([], { PATH: '/x', HOME: '/h' }).HOME).toBe('/h');
   });
 });
 

@@ -14,31 +14,64 @@ import { initTelemetry } from "./telemetry.js";
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
 
-function acquireDaemonLock(dir: string) {
+/** gh-651: the lockfile records holder liveness ({pid, started_at,
+ *  last_ok_at}) so a second `node run` can tell "another daemon is healthy"
+ *  apart from "a wedged zombie is squatting on the lock". Takeover is allowed
+ *  when the holder PID is dead, or when its last successful control-plane
+ *  contact is older than `staleMs` — that holder's own contact watchdog
+ *  exits it shortly after. A live holder whose lock is fresh (or a legacy
+ *  bare-PID lock that proves nothing) still refuses. */
+export function acquireDaemonLock(dir: string, staleMs = 15 * 60_000) {
   secureDirectory(dir);
   const path = join(dir, "daemon.lock");
   if (existsSync(path)) {
-    const pid = Number(readFileSync(path, "utf8").trim());
+    let holder: { pid?: number; started_at?: string; last_ok_at?: string | null } = {};
+    try {
+      const raw = readFileSync(path, "utf8").trim();
+      holder = raw.startsWith("{") ? JSON.parse(raw) : { pid: Number(raw) };
+    } catch { holder = {}; }
+    const pid = Number(holder?.pid);
     if (pid && !Number.isNaN(pid)) {
-      try { process.kill(pid, 0); throw new Error("node daemon already running"); }
-      catch (error: any) { if (error?.code !== "ESRCH") throw error instanceof Error && error.message.includes("already running") ? error : new Error("node daemon already running"); }
+      let alive = true;
+      try { process.kill(pid, 0); } catch { alive = false; }
+      if (alive) {
+        const lastOk = Date.parse(holder?.last_ok_at ?? "") || NaN;
+        const started = Date.parse(holder?.started_at ?? "") || NaN;
+        const silentMs = Number.isFinite(lastOk) ? Date.now() - lastOk
+          : (holder && "last_ok_at" in holder && holder.last_ok_at == null && Number.isFinite(started)) ? Date.now() - started
+          : NaN;
+        if (Number.isFinite(silentMs) && silentMs > staleMs)
+          console.error(`[underwright-node] taking over daemon.lock from stale holder pid=${pid} silent_ms=${Math.round(silentMs)}`);
+        else throw new Error("node daemon already running");
+      }
     }
     try { unlinkSync(path); } catch { /* replaced */ }
   }
+  const record = { pid: process.pid, started_at: new Date().toISOString(), last_ok_at: null as string | null };
   const fd = openSync(path, "wx", 0o600);
-  writeFileSync(fd, String(process.pid));
+  writeFileSync(fd, JSON.stringify(record));
   closeSync(fd);
-  return () => { try { unlinkSync(path); } catch { /* shutdown */ } };
+  let lastWrite = Date.now();
+  return {
+    release: () => { try { unlinkSync(path); } catch { /* shutdown */ } },
+    noteContact: () => {
+      const now = Date.now();
+      if (now - lastWrite < 10_000) return;
+      lastWrite = now;
+      record.last_ok_at = new Date(now).toISOString();
+      try { writeFileSync(path, JSON.stringify(record)); } catch { /* advisory */ }
+    },
+  };
 }
 
-async function nodeCall(cred: NodeCredential, path: string, body: unknown, method = "POST", signal?: AbortSignal) {
+async function nodeCall(cred: NodeCredential, path: string, body: unknown, method = "POST", signal?: AbortSignal, fetchImpl: typeof fetch = fetch) {
   const controller = new AbortController();
   const onAbort = () => controller.abort();
   signal?.addEventListener('abort', onAbort, { once: true });
   if (signal?.aborted) controller.abort();
   const timeout = setTimeout(() => controller.abort(), 35000);
   try {
-  const res = await fetch(cred.url + path, {
+  const res = await fetchImpl(cred.url + path, {
     method, redirect: "error",
     headers: {
       "content-type": "application/json",
@@ -62,6 +95,70 @@ async function nodeCall(cred: NodeCredential, path: string, body: unknown, metho
   catch { return { status: res.status, retry_after: retryAfterHeader, error: `unparseable response body (HTTP ${res.status})` }; }
   return { ...result, status: res.status, retry_after: Number(res.headers.get("retry-after") ?? result.retry_after ?? 0) };
   } finally { clearTimeout(timeout); signal?.removeEventListener('abort', onAbort); }
+}
+
+/** gh-651: HA failover for node-plane calls. The daemon pins cred.url, which
+ *  becomes useless the moment that member loses leadership — fenced standbys
+ *  answer every write with a 5xx and the daemon looks alive while producing
+ *  nothing (alandesktop's ~2h silent outage). The caller walks the known URL
+ *  set (cred.url + cred.urls) on transport errors and >=500 responses, jumps
+ *  straight to a `not-leader` body's leader_url when offered, and sticks to
+ *  whichever URL serves a <500 response — persisting it to credential.json
+ *  so restarts start on the live plane. Every <500 response counts as
+ *  control-plane contact for the watchdog and the lockfile's last_ok_at. */
+export type PlaneCaller = ((path: string, body: unknown, method?: string, signal?: AbortSignal) => Promise<any>) & { activeUrl: () => string };
+
+export function createPlaneCaller(opts: {
+  cred: NodeCredential;
+  dir?: string;
+  fetchImpl?: typeof fetch;
+  onContact?: () => void;
+  onFailover?: (from: string, to: string) => void;
+}): PlaneCaller {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const known = [...new Set([opts.cred.url, ...(opts.cred.urls ?? [])])];
+  let active = 0;
+  const persist = () => {
+    if (!opts.dir) return;
+    opts.cred.url = known[active];
+    opts.cred.urls = known.filter((_u, i) => i !== active);
+    try { saveNodeCredential(opts.cred, opts.dir); } catch { /* advisory — runtime state still correct */ }
+  };
+  const call = (async (path: string, body: unknown, method = "POST", signal?: AbortSignal) => {
+    let lastResult: any;
+    let lastError: unknown;
+    for (let attempt = 0; attempt < Math.max(1, known.length); attempt++) {
+      const url = known[active];
+      let result: any;
+      try { result = await nodeCall({ ...opts.cred, url }, path, body, method, signal, fetchImpl); }
+      catch (error) {
+        if (signal?.aborted) throw error;
+        lastError = error;
+        active = (active + 1) % known.length;
+        continue;
+      }
+      if (result?.error === 'not-leader' && typeof result.leader_url === 'string' && result.leader_url) {
+        const previous = url;
+        if (!known.includes(result.leader_url)) known.push(result.leader_url);
+        active = known.indexOf(result.leader_url);
+        opts.onFailover?.(previous, result.leader_url);
+        persist();
+        continue;
+      }
+      if ((Number(result?.status) || 0) >= 500) {
+        lastResult = result;
+        active = (active + 1) % known.length;
+        continue;
+      }
+      opts.onContact?.();
+      persist();
+      return result;
+    }
+    if (lastError !== undefined) throw lastError;
+    return lastResult;
+  }) as PlaneCaller;
+  call.activeUrl = () => known[active];
+  return call;
 }
 
 export const harmlessExecutor: NodeExecutor = async (job) => ({
@@ -123,10 +220,15 @@ export async function runNode(opts: {
   heartbeatMs?: number;
   capabilitiesMs?: number;
   sleep?: typeof sleepSignal;
+  /** gh-651: exit after this much wall time with zero successful
+   *  control-plane contact — the service manager restarts us fresh. `0`
+   *  disables; env UNDERWRIGHT_NODE_WATCHDOG_MS; default 10 min. */
+  contactWatchdogMs?: number;
 } = {}) {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
-  const release = acquireDaemonLock(dir);
+  const lock = acquireDaemonLock(dir);
+  const release = () => lock.release();
   const sleep = opts.sleep ?? sleepSignal;
   let journal: AttemptJournal;
   try { journal = new AttemptJournal(join(dir, 'attempts')); journal.reconcile(); }
@@ -165,6 +267,27 @@ export async function runNode(opts: {
   };
   let sessionFailures = 0;
   let credentialFingerprint = nodeCredentialFingerprint(cred.token);
+  // gh-651: every <500 response from the plane (even 4xx — the server heard
+  // us) proves contact. It feeds both the lockfile's last_ok_at and the
+  // exit-watchdog below; a fenced standby returning 503s does NOT count.
+  let lastContact = Date.now();
+  const plane = createPlaneCaller({
+    cred, dir,
+    onContact: () => { lastContact = Date.now(); lock.noteContact(); },
+    onFailover: (from, to) => {
+      console.error(`[underwright-node] control-plane failover ${from} -> ${to}`);
+      tel.event("plane.failover", { from, to });
+    },
+  });
+  const watchdogMs = opts.contactWatchdogMs ?? (Number(process.env.UNDERWRIGHT_NODE_WATCHDOG_MS) || 10 * 60_000);
+  const watchdog = watchdogMs > 0 ? setInterval(() => {
+    const silentMs = Date.now() - lastContact;
+    if (silentMs <= watchdogMs) return;
+    tel.event("watchdog.contact_lost", { silent_ms: silentMs, threshold_ms: watchdogMs });
+    console.error(`[underwright-node] no successful control-plane contact for ${Math.round(silentMs / 1000)}s (watchdog ${Math.round(watchdogMs / 1000)}s) — exiting so the service manager restarts us`);
+    process.exit(1);
+  }, Math.min(30_000, Math.max(500, Math.floor(watchdogMs / 4)))) : undefined;
+  watchdog?.unref();
   try {
     // gh-110: re-session loop. A 401/409 means the server-side session died —
     // abort the current loop set, re-authenticate, and start fresh loops
@@ -183,7 +306,7 @@ export async function runNode(opts: {
         const maybeRotate = async () => {
           if (Date.parse(cred.expires_at) - Date.now() >= NODE_CREDENTIAL_RENEW_SECONDS * 1000) return;
           try {
-            const rotated = await nodeCall(cred, "/nodes/v1/credential/rotate", { version: 1 }, "POST", sessionAbort.signal);
+            const rotated = await plane("/nodes/v1/credential/rotate", { version: 1 }, "POST", sessionAbort.signal);
             if (!rotated.error && rotated.token) {
               cred.token = rotated.token;
               cred.expires_at = rotated.expires_at;
@@ -195,7 +318,7 @@ export async function runNode(opts: {
           } catch { /* best-effort — the session attempt below still runs */ }
         };
         await maybeRotate();
-        const session = await nodeCall(cred, "/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
+        const session = await plane("/nodes/v1/session", { version: 1 }, "POST", sessionAbort.signal);
         if (session.error || !session.session_id) {
           sessionFailures += 1;
           const waitMs = nodeAuthBackoffMs(sessionFailures, Number(session.retry_after) || 0);
@@ -223,11 +346,11 @@ export async function runNode(opts: {
           });
           let worker: Record<string, string> | undefined;
           if (job.node_spec.kind === 'launch-agent') {
-            const issued = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/worker`, { session_id, lease_token: job.lease_token });
+            const issued = await plane(`/nodes/v1/jobs/${job.id}/worker`, { session_id, lease_token: job.lease_token });
             if (issued.error || !issued.token) return { status: 'failed' as const, result: 'worker credential denied' };
             // gh-191: a failovered launch returns its seat env (CODEX_HOME +
             // tried list) — merge it in so the child rotates accounts.
-            worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: cred.url + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(typeof issued.spec_ref === 'string' && issued.spec_ref ? { UNDERWRIGHT_SPEC_REF: issued.spec_ref.slice(0, 2048) } : {}), ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
+            worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: plane.activeUrl() + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(typeof issued.spec_ref === 'string' && issued.spec_ref ? { UNDERWRIGHT_SPEC_REF: issued.spec_ref.slice(0, 2048) } : {}), ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
           }
           return registry.execute({ id: job.id, type: job.node_spec.kind, params: job.node_spec.payload, worker }, childSignal);
         });
@@ -236,7 +359,7 @@ export async function runNode(opts: {
             try {
               const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
-              const result = await nodeCall(cred, "/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
+              const result = await plane("/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "heartbeat", status: result.status }); sessionAbort.abort(); return; }
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
@@ -258,7 +381,7 @@ export async function runNode(opts: {
           const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
           const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
           capabilities_version += 1;
-          let result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
+          let result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
           // gh-288 compat: servers predating the harness `smoke` field
           // reject it (strict schema). attest already folded the smoke
           // outcome into auth_status/quota, so re-send without it.
@@ -266,7 +389,7 @@ export async function runNode(opts: {
           if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
             capabilities_version += 1;
             const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
-            result = await nodeCall(cred, "/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+            result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
           }
           if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "capabilities", status: result.status }); sessionAbort.abort(); }
           // Surface silent attestation failures — a schema/policy rejection
@@ -330,7 +453,7 @@ export async function runNode(opts: {
             let job: any;
             let held = false;
             try {
-              job = await nodeCall(cred, "/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
+              job = await plane("/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
               if ([401, 409].includes(job.status)) { tel.event("session.reauth", { source: "poll", slot, status: job.status }); sessionAbort.abort(); return; }
               // Error responses (500 store stalls, 429 load-shedding, 400,
               // 503) have no job id — treating them as empty polls hot-spun
@@ -374,7 +497,7 @@ export async function runNode(opts: {
                   if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort();
                   if (renewing || childAbort.signal.aborted) return;
                   renewing = true;
-                  void nodeCall(cred, `/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
+                  void plane(`/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
                     .then(r => {
                       // Definitive auth/ownership rejection (401/403/409) kills
                       // the child — the lease is gone or ours no longer. Anything
@@ -400,7 +523,7 @@ export async function runNode(opts: {
                 journal.write({ ...record, phase: 'finished', outcome: finished });
               }
               finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };
-              const receipt = await nodeCall(cred, `/nodes/v1/jobs/${job.id}/finish`, {
+              const receipt = await plane(`/nodes/v1/jobs/${job.id}/finish`, {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
                 result_metadata: boundMetadata(finished.metadata),
               });
@@ -431,6 +554,7 @@ export async function runNode(opts: {
   } finally {
     signal.removeEventListener("abort", onAbort);
     abort.abort();
+    if (watchdog) clearInterval(watchdog);
     release();
   }
 }

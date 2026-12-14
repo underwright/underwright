@@ -17,7 +17,7 @@ import { startHelperHarvest } from "./helper-harvest.js";
 import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
-import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
+import { handleDashboardRequest, dashboardAuth, sessionCookie, renderLoginForm, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry, telemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
@@ -57,6 +57,18 @@ const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
   return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout)(\/|$)/.test(p);
 };
+
+/** gh-656: read a urlencoded /login body, capped small — null when oversized. */
+async function readLoginForm(req: IncomingMessage): Promise<URLSearchParams | null> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > 8 * 1024) return null;
+    chunks.push(chunk as Buffer);
+  }
+  return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+}
 
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
 export { openStore };
@@ -484,7 +496,22 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
     }
     if (req.url === '/worker/mcp') {
       const workerToken = req.headers.authorization?.match(/^Bearer (uw_worker_[a-f0-9]{64})$/)?.[1];
-      const auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' };
+      // gh-651: same fenced-write handling as the node plane — a standby
+      // serving worker traffic hands back not-leader + leader_url instead of
+      // an unhandled 500 so clients can follow the live plane.
+      let auth: any;
+      try { auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' }; }
+      catch (error) {
+        const emsg = error instanceof Error ? error.message : String(error);
+        if (/\bfenced\b|not the leader|not an HA member/i.test(emsg)) {
+          let leader_url: string | undefined;
+          try { leader_url = await (store as typeof store & { leaderHint?: () => Promise<string | undefined> }).leaderHint?.(); }
+          catch { leader_url = undefined; }
+          res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: 'not-leader', ...(leader_url ? { leader_url } : {}) }));
+          return;
+        }
+        throw error;
+      }
       if (auth.error) { res.writeHead(401).end(); return; }
       const server = createWorkerServer(store, workerToken!, auth.scope === 'groom' ? 'groom' : 'task');
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -557,17 +584,34 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
         res.writeHead(303, { location: "/board", "set-cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }).end();
         return;
       }
-      const auth = dashboardAuth(token, req.headers, url);
-      if (!auth.ok) {
-        res.writeHead(401, { "www-authenticate": "Bearer" }).end('{"error":"unauthorized"}');
-        return;
-      }
+      let auth = dashboardAuth(token, req.headers, url);
       if (url.pathname === "/login") {
-        // Trade ?token= for a session cookie so phone bookmarks/QR links stay token-free afterwards.
+        // gh-656: /login is the one dashboard path served ahead of the token gate.
+        // Any already-valid credential (bearer, ?token=, cookie) keeps the old
+        // token→cookie exchange; otherwise GET renders a form and POST checks it.
+        let attempted = url.searchParams.has("token");
+        if (!auth.ok && req.method === "POST") {
+          const form = await readLoginForm(req);
+          if (form === null) { res.writeHead(413).end(); return; }
+          const submitted = form.get("token") ?? "";
+          attempted = true;
+          if (submitted) auth = dashboardAuth(token, { authorization: `Bearer ${submitted}` }, url);
+        }
+        if (!auth.ok) {
+          const status = attempted ? 401 : 200;
+          res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
+            .end(renderLoginForm(attempted ? "Invalid token." : undefined));
+          return;
+        }
+        // Trade the token for a session cookie so phone bookmarks/QR links stay token-free afterwards.
         const secure = req.headers["x-forwarded-proto"] === "https" || Boolean((req.socket as { encrypted?: boolean }).encrypted);
         const headers: Record<string, string> = { location: "/board", "cache-control": "no-store" };
         if (token) headers["set-cookie"] = sessionCookie(token, secure);
         res.writeHead(303, headers).end();
+        return;
+      }
+      if (!auth.ok) {
+        res.writeHead(401, { "www-authenticate": "Bearer" }).end('{"error":"unauthorized"}');
         return;
       }
       let body = new URLSearchParams();
