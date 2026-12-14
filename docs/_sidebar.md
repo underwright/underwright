@@ -11,3 +11,5 @@
 - [Glossary](glossary.md)
 - [Engineering standards](engineering-standards.md)
 - [Architecture decisions](adr/README.md)
+- [Terms of Service](terms.md)
+- [Privacy Policy](privacy.md)
