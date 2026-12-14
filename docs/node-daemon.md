@@ -49,6 +49,41 @@ throwaway node, fires max_concurrency+1 concurrent polls (exactly
 max_concurrency leases; the poll at capacity returns 204), then revokes the
 node. Run it with `UW_BASE_URL` and `UNDERWRIGHT_TOKEN` set.
 
+## Fleet onboarding with enrollment tokens (gh-657)
+
+The board's **Fleet** pane (`/fleet`, linked from `/board`) is the guided path
+from install to approved workers, without any worker or browser holding
+`UNDERWRIGHT_TOKEN`:
+
+1. **Add a worker** — the admin names the worker and its allowed job kinds and
+   gets a single-node enrollment token (`uw_enroll_…`, shown once; only its
+   hash is stored). MCP equivalent: `mint_node_enroll_token`.
+2. **Install** — the pane renders one command per install style:
+   - shell: `underwright node enroll <origin> <token>` then `underwright node up`
+   - container: `docker run -e UW_ENROLL='<origin>#<token>' -v uw-x:/state ghcr.io/underwright/underwright-worker`
+     (`docker build --target worker .`; ENTRYPOINT is `node up`)
+   - systemd: an `EnvironmentFile` with `UW_ENROLL` + a unit running `underwright node up`
+3. **Pending → approve** — the worker shows up `pending` against its token.
+   Approve grants the policy chosen at mint (no device code to compare: the
+   token is the binding). The node exchanges for its scoped `uw_node_…`
+   credential and the row moves to `polling`.
+4. **Revoke** — revoking the token rejects a pending enrollment or revokes the
+   approved node (all credentials + session); its daemon is refused and exits.
+
+`underwright node up` enrolls from `UW_ENROLL` on first boot (waiting up to
+24h for approval), reuses the saved credential afterwards, and writes a
+minimal workspace config when none exists. Plain `http://` origins are only
+accepted for loopback unless `--allow-insecure` / `UW_ALLOW_INSECURE=1`.
+Tokens are single-node: once approved they are spent; a still-pending token
+may re-enroll (a restarted container that lost its device secret).
+
+Credential model: humans use forwarded identity or a browser session whose
+cookie is an HMAC derived from the admin token (never the token itself);
+workers hold the enrollment token, then a per-node scoped bearer; agents on a
+worker get per-job `uw_worker_…` tokens. Validate end-to-end with
+`node scripts/validate-enrollment.mjs` (`--docker IMAGE` to exercise the
+container).
+
 ## Poll-loop error resilience (gh-379)
 
 The poll loop treats HTTP error responses (`status >= 400`, other than the
