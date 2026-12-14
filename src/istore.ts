@@ -3,7 +3,7 @@
 
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
 import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
-import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
+import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -119,6 +119,10 @@ export interface IStore {
   rejectNodeEnrollment(id: string, actor: string): Awaitable<any>;
   exchangeNodeEnrollment(id: string, secret: string): Awaitable<any>;
   listNodes(): Awaitable<any[]>;
+  /** gh-657: admin-minted single-node enrollment tokens (secret returned once). */
+  mintNodeEnrollToken(input: EnrollTokenMintInput, actor: string): Awaitable<any>;
+  listNodeEnrollTokens(): Awaitable<any[]>;
+  revokeNodeEnrollToken(id: string, actor: string): Awaitable<any>;
   revokeNode(id: string, actor: string): Awaitable<any>;
   setNodePolicy(id: string, policy: NodePolicy, actor: string): Awaitable<any>;
   authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Awaitable<NodePrincipal | NodeError>;

@@ -319,6 +319,14 @@ CREATE TABLE IF NOT EXISTS node_enrollments (
   node_id TEXT REFERENCES nodes(id), redeemed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS node_enrollments_expiry ON node_enrollments(expires_at);
+-- gh-657: admin-minted, single-node enrollment tokens. Only the hash is stored;
+-- the secret is shown once at mint. enrollment_id links the enrollment it opened.
+CREATE TABLE IF NOT EXISTS node_enroll_tokens (
+  id TEXT PRIMARY KEY, label TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE,
+  policy_json TEXT NOT NULL, created_by TEXT NOT NULL, created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL, enrollment_id TEXT, used_at TEXT, revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS node_enroll_tokens_enrollment ON node_enroll_tokens(enrollment_id);
 CREATE TABLE IF NOT EXISTS node_tokens (
   id TEXT PRIMARY KEY, node_id TEXT NOT NULL REFERENCES nodes(id), secret_hash TEXT NOT NULL UNIQUE,
   scopes_json TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT
