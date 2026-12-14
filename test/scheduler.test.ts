@@ -213,6 +213,98 @@ describe("scheduler firing", () => {
   });
 });
 
+describe("gh-588: synthesized groom schedule + dead-config detection", () => {
+  const policyWith = (extra: Record<string, unknown>, schedule?: unknown): Policy =>
+    ({ dod: {}, enforcement: "observe", schedule, ...extra }) as Policy;
+
+  it("synthesizes a groom entry from sdlc.grooming and fires it on cadence", async () => {
+    const store = new SqliteStore(":memory:");
+    store.createTask({ id: "t-raw", title: "raw idea", created_by: "h" } as any);
+    const sched = createScheduler(store, {
+      policy: policyWith({ sdlc: { grooming: { enabled: true, every_minutes: 30 } } }),
+      now: () => at("2026-12-01T09:00:10Z"),
+      onError: quiet,
+    });
+    expect(sched.entries).toHaveLength(1);
+    expect(sched.entries[0]).toMatchObject({ name: "groom-cadence", interval_seconds: 1800 });
+    const fired = await sched.tick(at("2026-12-01T09:00:10Z"));
+    expect(fired.map(f => f.name)).toEqual(["groom-cadence"]);
+    const triage = store.inbox("triage") as any[];
+    expect(triage[0].body).toMatch(/groom-t-raw-/);
+    expect(store.lastScheduleFiring("groom-cadence")).toMatchObject({ status: "done" });
+    store.close();
+  });
+
+  it("synthesizes from lifecycle.groom presence alone (default 60m cadence)", () => {
+    const sched = createScheduler(new SqliteStore(":memory:"), {
+      policy: policyWith({ lifecycle: { groom: {} } }), onError: quiet,
+    });
+    expect(sched.entries).toHaveLength(1);
+    expect(sched.entries[0]).toMatchObject({ name: "groom-cadence", interval_seconds: 3600 });
+  });
+
+  it("an explicit groom schedule entry wins — no synthesis, no double-fire", () => {
+    const sched = createScheduler(new SqliteStore(":memory:"), {
+      policy: policyWith(
+        { sdlc: { grooming: { enabled: true, every_minutes: 30 } } },
+        [{ name: "my-groom", interval: "2h", action: { type: "groom" } }],
+      ),
+      onError: quiet,
+    });
+    expect(sched.entries.map(e => e.name)).toEqual(["my-groom"]);
+    expect(sched.entries[0].interval_seconds).toBe(7200);
+  });
+
+  it("does not synthesize when grooming is disabled or unconfigured", () => {
+    for (const extra of [
+      { sdlc: { grooming: { enabled: false } } },
+      { sdlc: { grooming: { enabled: false } }, lifecycle: {} },
+      {},
+    ]) {
+      const sched = createScheduler(new SqliteStore(":memory:"), { policy: policyWith(extra), onError: quiet });
+      expect(sched.entries).toEqual([]);
+      expect(sched.warnings).toEqual([]);
+    }
+  });
+
+  it("warns on dead config: sdlc.retro cadence has no retro action type", () => {
+    const sched = createScheduler(new SqliteStore(":memory:"), {
+      policy: policyWith({ sdlc: { retro: { enabled: true, every_days: 7 } } }),
+      onError: quiet,
+    });
+    expect(sched.warnings).toHaveLength(1);
+    expect(sched.warnings[0]).toMatch(/sdlc\.retro.*no "retro" schedule action type/);
+  });
+
+  it("warns when grooming blocks exist but nothing enables them", () => {
+    const sched = createScheduler(new SqliteStore(":memory:"), {
+      policy: policyWith({ sdlc: { grooming: { every_minutes: 60 } } }), // thresholds only, no enabled
+      onError: quiet,
+    });
+    expect(sched.entries).toEqual([]);
+    expect(sched.warnings[0]).toMatch(/grooming is configured/);
+  });
+
+  it("emits dead_config audit events and console warning from startScheduler", async () => {
+    const store = new SqliteStore(":memory:");
+    const stderr = vi.spyOn(console, "error").mockImplementation(quiet);
+    const stop = startScheduler(store, {
+      policy: policyWith({ sdlc: { retro: { enabled: true, every_days: 7 } } }),
+      tickMs: 60_000,
+      onError: quiet,
+      now: () => at("2026-12-01T09:00:10Z"),
+    });
+    await new Promise(r => setTimeout(r, 30)); // let fire-and-forget store.log land
+    await stop();
+    const log = (store.auditLog(500) as any[]).filter(e => e.entity_type === "policy" && e.action === "dead_config");
+    expect(log).toHaveLength(1);
+    expect(log[0].data).toMatch(/sdlc\.retro/);
+    expect(stderr.mock.calls.flat().join(" ")).toMatch(/dead policy config: sdlc\.retro/);
+    stderr.mockRestore();
+    store.close();
+  });
+});
+
 describe("no double-fire", () => {
   const schedule = [
     { name: "digest", interval: "1h", action: { type: "digest", to: "human" } },
