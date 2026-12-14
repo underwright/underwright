@@ -372,6 +372,28 @@ CREATE TABLE IF NOT EXISTS seat_return_estimates (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (provider, account_key, seat, node)
 );
+/** gh-600: forward-looking capacity per seat — burn rate and projected
+ *  exhaustion. source='metewright' rows arrive as forecast signals from
+ *  the ship contract; source='derived' rows are computed locally from two
+ *  successive quota_usage reads of the same window (no metewright forecast
+ *  needed). One row per window so a seat's 5h and weekly projections stay
+ *  distinct; a pushed forecast is never overwritten by a derived one while
+ *  fresh. Companion to seat_states / seat_quota_windows. */
+CREATE TABLE IF NOT EXISTS seat_forecasts (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  window_key TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL,
+  burn_rate_per_hour REAL,
+  projected_exhausted_at TEXT,
+  confidence REAL,
+  observed_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  observation_id TEXT,
+  PRIMARY KEY (provider, account_key, seat, node, window_key)
+);
 CREATE TABLE IF NOT EXISTS observation_keys (
   idempotency_key TEXT PRIMARY KEY,
   received_at TEXT NOT NULL

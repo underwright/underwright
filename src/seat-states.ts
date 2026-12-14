@@ -26,6 +26,35 @@ export interface SeatStateInput {
   observation_id?: string | null;
 }
 
+/** gh-600: one forecast write — a pushed metewright `forecast` signal or a
+ *  locally derived projection (see capacity.deriveForecast). */
+export interface SeatForecastInput {
+  provider: string;
+  account?: string | null;
+  seat: string;
+  node?: string | null;
+  window_key?: string | null;
+  source: "metewright" | "derived";
+  burn_rate_per_hour: number | null;
+  projected_exhausted_at: string | null;
+  /** 0..1 (callers normalize). */
+  confidence: number | null;
+  observed_at: string;
+  observation_id?: string | null;
+  actor?: string;
+}
+
+export interface SeatForecastResult {
+  /** False when a fresh pushed forecast shadowed a derived write. */
+  written: boolean;
+  /** `seat.forecast_exhaustion` when a projection newly appears inside the
+   *  data, `seat.forecast_cleared` when it goes away; null otherwise. */
+  event: string | null;
+}
+
+/** Pushed forecasts shadow derived writes for this long after observation. */
+export const PUSHED_FORECAST_SHADOW_MS = 30 * 60_000;
+
 export interface SeatStateResult {
   prior: string | null;
   state: SeatState;

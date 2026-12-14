@@ -7,12 +7,12 @@ import postgres from "postgres";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
+import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, deriveForecast, parseForecastFacts, quotaWindowKey, forecastDeferral, providerForecasts, admitWithForecast, type QuotaReading, type CapacitySnapshot } from "./capacity.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
-import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
+import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult, PUSHED_FORECAST_SHADOW_MS, type SeatForecastInput, type SeatForecastResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
@@ -192,6 +192,9 @@ type PullThroughSelection = {
   task: DispatchTask;
   match: DispatchMatch;
   spec: unknown;
+  /** gh-600: harnesses forecast admission ranked out — revalidation must
+   *  avoid them too or the fresh match would pick the original harness. */
+  forecastAvoided?: string[];
 };
 
 type PullThroughMatch = DispatchMeta & {
@@ -1052,6 +1055,8 @@ export class PgStore implements IStore {
     // earliest return — the same deferral seam gh-490 uses for quota resets.
     const seatEtas = await this.seatReturnEtas(Date.parse(now));
     const rd = dispatch.reset_deferral;
+    // gh-600: one capacity snapshot per formation pass for forecast admission.
+    let forecastSnap: CapacitySnapshot | null = null;
     const avoid = new Set(
       ((await this.nodeQuery(
         "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND substr(dedupe_key,1,9)='dispatch:' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at > now() - interval '15 minutes'",
@@ -1134,10 +1139,51 @@ export class PgStore implements IStore {
         }
         skip(result.skip); continue;
       }
-      const m = result.match;
+      let m = result.match;
+      let forecastAvoided: string[] = [];
       // A task claimed to one of this node's agents must run AS that agent —
       // the worker's claim_task only renews its own claim.
       if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
+      // gh-600: forecast-informed admission. A harness whose seats are all
+      // projected to run dry inside this job's window is ranked out and the
+      // task re-matched; with no harness left it skips (queryable via
+      // meta.skipped + a deduped deferred_projected_exhaustion audit row).
+      // No forecast rows → no-op: current-state matching.
+      const fd = dispatch.forecast_deferral;
+      if (fd.enabled) {
+        const snap = forecastSnap ??= await this.capacitySnapshot(Date.parse(now));
+        const provider = resolveCapacityProvider(loadPolicy());
+        const jobWindowMs = launchTimeoutSeconds(task.estimate) * 1000;
+        const adm = admitWithForecast(
+          m,
+          h => forecastDeferral(snap, providerForecasts(provider, snap, { provider: h }), h, jobWindowMs, fd.min_confidence),
+          extra => {
+            const r = matchTaskToNode(task, {
+              name: node.name ?? nodeId, policy, capabilitiesJson: capsJson, capabilitiesObservedAt: node.capabilities_observed_at,
+            }, matchDispatch, routing, Date.parse(now), new Set([...avoid, ...extra]));
+            return "match" in r ? r.match : null;
+          },
+        );
+        if (!adm.match || (claim && adm.match.agent_id !== claim.agent_id)) {
+          const logged = (await this.nodeQuery(
+            "SELECT 1 AS x FROM events WHERE entity_type='task' AND entity_id=? AND action='deferred_projected_exhaustion' AND created_at::timestamptz > now() - interval '10 minutes' LIMIT 1",
+            [task.id],
+          ))[0];
+          if (!logged) {
+            await this.log("task", task.id, "deferred_projected_exhaustion", "dispatch", {
+              harnesses: adm.avoided, job_window_seconds: jobWindowMs / 1000, deferrals: adm.deferrals,
+            });
+          }
+          skip("deferred_projected_exhaustion"); continue;
+        }
+        if (adm.deferrals.length) {
+          await this.log("task", task.id, "forecast_rerouted", "dispatch", {
+            from: adm.avoided, to: adm.match.harness, job_window_seconds: jobWindowMs / 1000, deferrals: adm.deferrals,
+          });
+        }
+        m = adm.match;
+        forecastAvoided = adm.avoided;
+      }
       // gh-490: a deferrable task routed to a near-spent seat whose window
       // resets soon gets parked until just-after reset.
       const rdThreshold = rd?.threshold ?? 0;
@@ -1174,7 +1220,7 @@ export class PgStore implements IStore {
       // A selected candidate is not a formed job until the locked insertion
       // commits. Report selection here; lease marks meta.formed after insert.
       span.end("ok", undefined, { ...matchAttrs(meta), selected: true, task_id: task.id, harness: m.harness, tier: m.tier, model: m.model ?? null, candidate_job_id: id });
-      return { ...meta, selection: { id, task, match: m, spec } };
+      return { ...meta, selection: { id, task, match: m, spec, forecastAvoided } };
     }
     span.end("ok", undefined, matchAttrs(meta));
     return meta;
@@ -1233,6 +1279,7 @@ export class PgStore implements IStore {
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    for (const h of selection.forecastAvoided ?? []) avoid.add(h);
     const fresh = matchTaskToNode(selection.task, {
       name: node.name ?? nodeId,
       policy,
@@ -2536,6 +2583,47 @@ export class PgStore implements IStore {
     }
   }
 
+  /** gh-600: upsert one seat-window forecast. A derived write never
+   *  replaces a pushed (metewright) forecast observed within
+   *  PUSHED_FORECAST_SHADOW_MS; a projection appearing or clearing logs one
+   *  seat.forecast_exhaustion / seat.forecast_cleared audit row. */
+  async recordSeatForecast(input: SeatForecastInput): Promise<SeatForecastResult> {
+    const account = input.account ?? "";
+    const node = input.node ?? "";
+    const windowKey = input.window_key ?? "";
+    const now = new Date().toISOString();
+    const prior = (
+      await this.nodeQuery(
+        "SELECT source, projected_exhausted_at, observed_at FROM seat_forecasts WHERE provider=? AND account_key=? AND seat=? AND node=? AND window_key=?",
+        [input.provider, account, input.seat, node, windowKey],
+      ) as { source: string; projected_exhausted_at: string | null; observed_at: string }[]
+    )[0];
+    if (input.source === "derived" && prior && prior.source !== "derived"
+        && Date.parse(input.observed_at) - Date.parse(String(prior.observed_at)) < PUSHED_FORECAST_SHADOW_MS) {
+      return { written: false, event: null };
+    }
+    await this.nodeQuery(
+      `INSERT INTO seat_forecasts(provider,account_key,seat,node,window_key,source,burn_rate_per_hour,projected_exhausted_at,confidence,observed_at,updated_at,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(provider,account_key,seat,node,window_key) DO UPDATE SET source=excluded.source,
+         burn_rate_per_hour=excluded.burn_rate_per_hour, projected_exhausted_at=excluded.projected_exhausted_at,
+         confidence=excluded.confidence, observed_at=excluded.observed_at, updated_at=excluded.updated_at,
+         observation_id=excluded.observation_id`,
+      [input.provider, account, input.seat, node, windowKey, input.source, input.burn_rate_per_hour,
+       input.projected_exhausted_at, input.confidence, input.observed_at, now, input.observation_id ?? null],
+    );
+    const before = prior?.projected_exhausted_at ?? null;
+    const after = input.projected_exhausted_at;
+    const action = !before && after ? "forecast_exhaustion" : before && !after ? "forecast_cleared" : null;
+    if (action) {
+      await this.log("seat", `${input.provider}:${account}:${input.seat}:${node}`, action, input.actor ?? "metewright-ship", {
+        provider: input.provider, account: input.account ?? null, seat: input.seat, node: input.node ?? null,
+        window_key: windowKey, source: input.source, projected_exhausted_at: after, was_projected_exhausted_at: before,
+        burn_rate_per_hour: input.burn_rate_per_hour, confidence: input.confidence, observed_at: input.observed_at,
+      });
+    }
+    return { written: true, event: action ? `seat.${action}` : null };
+  }
+
   /** gh-487: accept one metewright.observation-batch.v1 payload. Dedups by
    *  idempotency_key so a retried ship lands each observation once; seat_state
    *  signals flow through recordSeatState for transition events. */
@@ -2573,12 +2661,19 @@ export class PgStore implements IStore {
       );
       if (obs?.signal?.type === "quota_usage") {
         const facts = obs.signal?.facts ?? {};
-        const windowKey = [obs.signal?.window?.duration, facts.limit_kind, facts.model].filter(Boolean).join("/") || "default";
+        const windowKey = quotaWindowKey(obs.signal);
         const used = typeof facts.used === "number" ? facts.used : null;
         const limit = typeof facts.limit === "number" ? facts.limit : null;
         // gh-560: real percent for absolute-unit rows; `used` verbatim only for
         // legacy percent-shaped facts with no limit — see store.ts.
         const percentUsed = used != null && limit != null && limit > 0 ? (used / limit) * 100 : used;
+        // gh-600: prior read of this window, for the local burn-rate derivation.
+        const priorWindow = (
+          await this.nodeQuery(
+            "SELECT percent_used, reset_at, observed_at FROM seat_quota_windows WHERE provider=? AND account_key=? AND seat=? AND node=? AND window_key=?",
+            [identity.provider, identity.account ?? "", identity.seat, node ?? "", windowKey],
+          ) as QuotaReading[]
+        )[0];
         await this.nodeQuery(
           `INSERT INTO seat_quota_windows(provider,account_key,seat,node,window_key,percent_used,reset_at,observed_at,unit,used_value,limit_value,remaining,facts,doc,observation_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(provider,account_key,seat,node,window_key) DO UPDATE SET percent_used=excluded.percent_used,
@@ -2590,6 +2685,27 @@ export class PgStore implements IStore {
            obs.signal?.unit ?? null, used, limit, typeof facts.remaining === "number" ? facts.remaining : null,
            obs.signal?.facts != null ? JSON.stringify(facts) : null, obsDoc, jid],
         );
+        const observedAt = obs.observed_at ?? now;
+        const derived = deriveForecast(priorWindow, { percent_used: percentUsed, reset_at: facts.reset_at ?? null, observed_at: observedAt });
+        if (derived) {
+          await this.recordSeatForecast({
+            provider: identity.provider, account: identity.account ?? null, seat: identity.seat, node,
+            window_key: windowKey, source: "derived", ...derived, observed_at: observedAt,
+            observation_id: jid, actor: batch.actor ?? "metewright-ship",
+          });
+        }
+        continue;
+      }
+      // gh-600: metewright forecast_document per seat → seat_forecasts.
+      if (obs?.signal?.type === "forecast") {
+        const parsed = parseForecastFacts(obs.signal?.facts);
+        if (parsed && identity.provider && identity.seat) {
+          await this.recordSeatForecast({
+            provider: identity.provider, account: identity.account ?? null, seat: identity.seat, node,
+            window_key: quotaWindowKey(obs.signal), source: "metewright", ...parsed,
+            observed_at: obs.observed_at ?? now, observation_id: jid, actor: batch.actor ?? "metewright-ship",
+          });
+        }
         continue;
       }
       if (obs?.signal?.type !== "seat_state") continue;
@@ -2777,7 +2893,11 @@ export class PgStore implements IStore {
         billingCaps.push({ harness, resets_at: new Date(midnight).toISOString() });
       }
     }
-    return { now, seats, windows, providerQuota, billingCaps, returnEstimates, roster: capacityRoster(policy) };
+    // gh-600: forward-looking per-seat projections (pushed or derived).
+    const forecasts = await this.nodeQuery(
+      "SELECT provider, account_key AS account, seat, node, window_key, source, burn_rate_per_hour, projected_exhausted_at, confidence, observed_at FROM seat_forecasts", [],
+    ) as NonNullable<CapacitySnapshot["forecasts"]>;
+    return { now, seats, windows, providerQuota, billingCaps, returnEstimates, roster: capacityRoster(policy), forecasts };
   }
 
   /** Providers currently observed-exhausted (reset window not yet passed).

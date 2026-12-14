@@ -86,7 +86,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "deferred_projected_exhaustion";
 
 export interface DispatchMeta {
   eligible: number;

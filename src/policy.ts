@@ -268,6 +268,12 @@ export interface DispatchRule {
    *  as constrained; horizon_minutes = how far out a reset still defers;
    *  urgent_below_priority = tasks with priority below this never defer. */
   reset_deferral?: { threshold?: number; horizon_minutes?: number; urgent_below_priority?: number };
+  /** gh-600: forecast-informed admission. A harness whose every known seat
+   *  carries a fresh forecast (confidence >= min_confidence, 0..1) projecting
+   *  exhaustion before now + the task's launch timeout is ranked out of the
+   *  match; with no alternative the task skips `deferred_projected_exhaustion`.
+   *  Default on — it only acts when forecast rows exist. */
+  forecast_deferral?: { enabled?: boolean; min_confidence?: number };
 }
 
 /** gh-175: weights for ranking eligible tasks at dispatch. Higher score
@@ -1044,6 +1050,17 @@ export function expandTemplate<T extends TemplateSeedArgs>(args: T, policy: Poli
 /** gh-126 pull-through dispatch policy. Disabled when the block is absent. */
 const RESET_DEFERRAL_DISABLED = { threshold: 0, horizon_minutes: 0, urgent_below_priority: 2 };
 
+const FORECAST_DEFERRAL_DEFAULT = { enabled: true, min_confidence: 0.5 };
+
+function forecastDeferralFrom(raw: DispatchRule["forecast_deferral"]): { enabled: boolean; min_confidence: number } {
+  if (!raw || typeof raw !== "object") return { ...FORECAST_DEFERRAL_DEFAULT };
+  const min = Number(raw.min_confidence);
+  return {
+    enabled: raw.enabled !== false,
+    min_confidence: Number.isFinite(min) && min >= 0 ? Math.min(1, min > 1 ? min / 100 : min) : FORECAST_DEFERRAL_DEFAULT.min_confidence,
+  };
+}
+
 function resetDeferralFrom(raw: DispatchRule["reset_deferral"]): { threshold: number; horizon_minutes: number; urgent_below_priority: number } {
   if (!raw || typeof raw !== "object") return { ...RESET_DEFERRAL_DISABLED };
   const threshold = Number(raw.threshold);
@@ -1056,9 +1073,9 @@ function resetDeferralFrom(raw: DispatchRule["reset_deferral"]): { threshold: nu
   };
 }
 
-export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
+export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts" | "forecast_deferral">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number>; forecast_deferral: { enabled: boolean; min_confidence: number } } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED } };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED }, forecast_deferral: { ...FORECAST_DEFERRAL_DEFAULT } };
   const reviewFirst = d.review_first !== false;
   const scoring = dispatchScoring(d.scoring);
   if (!reviewFirst && d.scoring?.review_boost === undefined) scoring.review_boost = 0;
@@ -1073,6 +1090,7 @@ export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<
     review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
     timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
     reset_deferral: resetDeferralFrom(d.reset_deferral),
+    forecast_deferral: forecastDeferralFrom(d.forecast_deferral),
   };
 }
 
