@@ -6,6 +6,7 @@
 - [Node executors](node-executors.md)
 - [Multi-harness](multi-harness.md)
 - [Metewright capacity adapter](metewright-adapter.md)
+- [Deploy promotion](deploy-promotion.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [GitHub webhook](webhook.md)
 - [Glossary](glossary.md)
