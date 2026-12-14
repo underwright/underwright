@@ -44,7 +44,7 @@ export const NATIVE_ARGS: Record<string, string[]> = {
   grok: ["--permission-mode", "bypassPermissions", "--single"],
   "command-code": ["-t", "--yolo", "--print"],
   cursor: ["-p", "--force", "--trust"],
-  copilot: ["-p", "--allow-all-tools"],
+  copilot: ["--allow-all-tools", "-p"],
   devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
   "perplexity-agent": ["-p", "--yolo"],
 };
@@ -361,9 +361,16 @@ export async function attestWithSmoke(
 ): Promise<ExecutorConfig> {
   const pathEnv = opts.pathEnv ?? process.env.PATH ?? "";
   const results: Record<string, SmokeResult> = {};
-  for (const [id, h] of Object.entries(config.harnesses ?? {})) {
-    if (opts.only?.length && !opts.only.includes(id)) continue;
-    if (!h?.executable || !which(h.executable, pathEnv)) continue;
+  const ids = opts.only?.length ? [...new Set(opts.only)] : Object.keys(config.harnesses ?? {});
+  for (const id of ids) {
+    const h = config.harnesses?.[id];
+    if (!h?.executable || !which(h.executable, pathEnv)) {
+      if (opts.only?.length) {
+        results[id] = { ok: false, kind: "config", detail: `not-installed: ${h?.executable ?? `harness ${id} is not configured`}`, at: new Date().toISOString(), duration_ms: 0 };
+        opts.onResult?.(id, results[id]);
+      }
+      continue;
+    }
     results[id] = await smokeHarness(h, { envAllow: config.envAllow, timeoutMs: opts.timeoutMs, run: opts.run });
     // gh-453: a file-write pass alone doesn't prove the scoped worker MCP
     // loads. Only harnesses that can write files advance to the MCP check —

@@ -45,6 +45,19 @@ grep -q '"copilot"' "$CFG1" 2>/dev/null
 check "config init detects copilot on PATH" $? "$(cat "$CFG1" 2>/dev/null | head -5)"
 grep -q '\--allow-all-tools' "$CFG1" 2>/dev/null
 check "probed copilot entry carries the unattended flag" $? "$(grep -A3 copilot "$CFG1" 2>/dev/null)"
+"$NODE" --input-type=module - "$CFG1" "$ROOT" <<'JS'
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const { smokeHarness, SMOKE_FILE, SMOKE_MARKER, SMOKE_PROMPT } = await import(`${process.argv[3]}/dist/node-config.js`);
+const h = JSON.parse(readFileSync(process.argv[2], 'utf8')).harnesses.copilot;
+const result = await smokeHarness(h, { run: async (plan) => {
+  if (plan.args[plan.args.indexOf('-p') + 1] !== SMOKE_PROMPT) return { status: 'failed', result: 'prompt must immediately follow -p' };
+  writeFileSync(join(plan.cwd, SMOKE_FILE), SMOKE_MARKER);
+  return { status: 'done', result: SMOKE_MARKER };
+} });
+process.exitCode = result.ok ? 0 : 1;
+JS
+check "probed copilot argv puts prompt directly after -p" $?
 
 # --- case 2 (negative): absent from a PATH without it ------------------------
 CFG2="$TMP/cfg-absent.json"
@@ -62,7 +75,7 @@ OUT="$("$NODE" "$CLI" node config validate --config "$CFG3" 2>&1)"
 echo "$OUT" | grep -qi 'allow-all-tools'
 check "validate warns on copilot entry missing --allow-all-tools" $? "$OUT"
 # and the correct entry must not warn
-printf '{"workspaces":{},"harnesses":{"copilot":{"executable":"%s","args":["-p","--allow-all-tools"]}}}\n' "$STUB/copilot" > "$CFG3"
+printf '{"workspaces":{},"harnesses":{"copilot":{"executable":"%s","args":["--allow-all-tools","-p"]}}}\n' "$STUB/copilot" > "$CFG3"
 OUT="$("$NODE" "$CLI" node config validate --config "$CFG3" 2>&1)"
 if echo "$OUT" | grep -qi 'allow-all-tools'; then
   check "validate quiet on compliant copilot entry" 1 "$OUT"
@@ -107,6 +120,17 @@ OUT="$(HOME="$EMPTYHOME" PATH="$STUBPATH" bash "$ROOT/scripts/install-agents.sh"
 echo "$OUT" | grep -q "Copilot config found"
 if [[ $? -ne 0 ]]; then check "verify reports no credential file when unprovisioned" 0
 else check "verify reports no credential file when unprovisioned" 1 "$OUT"; fi
+
+CFG4="$TMP/cfg-missing-smoke.json"
+printf '{"workspaces":{},"harnesses":{"copilot":{"executable":"%s/missing-copilot","args":["--allow-all-tools","-p"]}}}\n' "$TMP" > "$CFG4"
+OUT="$(PATH="$MINPATH" "$NODE" "$CLI" node config attest --smoke --harness copilot --config "$CFG4" 2>&1)"
+RC=$?
+[[ "$RC" -ne 0 && "$OUT" == *FAILED* && "$OUT" == *not-installed* ]]
+check "explicit copilot smoke fails when executable is not installed" $? "$OUT (exit $RC)"
+OUT="$(PATH="$MINPATH" "$NODE" "$CLI" node config attest --smoke --harness copilot --config "$CFG2" 2>&1)"
+RC=$?
+[[ "$RC" -ne 0 && "$OUT" == *FAILED* && "$OUT" == *not-installed* ]]
+check "explicit copilot smoke fails when harness is not configured" $? "$OUT (exit $RC)"
 
 echo
 if (( FAIL > 0 )); then echo "$FAIL case(s) failed"; exit 1; fi
