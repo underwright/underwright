@@ -12,7 +12,8 @@
  *            pgClient hotspot note, moves no ref, and leaves no worktree; a
  *            commit adding a raw postgres( pool exits 3 (bridge guard); a
  *            commit adding conflict-marker residue exits 3; --apply on a dirty
- *            deploy checkout is refused.
+ *            deploy checkout is refused; a test failure new to the promoted
+ *            tree exits 4 while a pre-existing deploy failure does not.
  *  Optional --live DIR: read-only dry-run against a real deploy checkout
  *            (prints its outcome; exit 0 or 2 both count as "ran non-interactively").
  *
@@ -149,6 +150,28 @@ const worktrees = (fx) => git(fx.deploy, "worktree", "list").split("\n").length;
   const before = deployHead(fx);
   const r = run(fx.deploy, "--apply");
   check("--apply refuses a dirty deploy checkout", r.code !== 0 && /clean tracked tree/.test(r.out) && deployHead(fx) === before, `exit=${r.code}`);
+}
+
+// ---- test gate: pre-existing red on deploy passes, new red blocks ----
+// The fixture "suite" prints a vitest-style FAIL line per name in fails.txt.
+{
+  const fx = fixture();
+  const suite = `import { readFileSync, readdirSync } from "node:fs";\nconst f = readdirSync(".").filter(n => /^fails.*\\.txt$/.test(n)).flatMap(n => readFileSync(n, "utf8").split("\\n").filter(Boolean));\nfor (const n of f) console.log(" FAIL  " + n);\nprocess.exit(f.length ? 1 : 0);\n`;
+  write(fx.deploy, "package.json", JSON.stringify({ name: "fx", type: "module", scripts: { test: "node t.mjs" } }));
+  write(fx.deploy, "t.mjs", suite);
+  write(fx.deploy, "fails.txt", "test/packaging.test.ts > known red on deploy\n");
+  commit(fx.deploy, "deploy: fixture suite with a known-red test");
+  mkdirSync(join(fx.deploy, "node_modules"));
+  writeFileSync(join(fx.deploy, ".git", "info", "exclude"), "node_modules\n");
+  onMain(fx, { "src/ok.ts": "export const ok = 1;\n" }, "gh-914: harmless (#915)");
+  const ok = spawnSync("bash", [script, "--repo", fx.deploy, "--skip-build"], { env, encoding: "utf8" });
+  const okOut = ok.stdout + ok.stderr;
+  check("pre-existing deploy test failure does not block (exit 0)", ok.status === 0 && /pre-existing FAIL: test\/packaging/.test(okOut), `exit=${ok.status}`);
+  onMain(fx, { "fails-new.txt": "test/new.test.ts > broken by promotion\n" }, "gh-916: breaks a test (#917)");
+  const bad = spawnSync("bash", [script, "--repo", fx.deploy, "--skip-build"], { env, encoding: "utf8" });
+  const badOut = bad.stdout + bad.stderr;
+  check("test failure new to the promoted tree blocks (exit 4)", bad.status === 4 && /new FAIL: test\/new\.test\.ts/.test(badOut) && !/new FAIL: test\/packaging/.test(badOut), `exit=${bad.status}`);
+  check("test-gate runs leave no worktrees", worktrees(fx) === 1);
 }
 
 // ---- optional: read-only dry-run against a real deploy checkout ----

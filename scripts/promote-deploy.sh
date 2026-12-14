@@ -24,7 +24,9 @@
 #                        (ad-hoc; the durable list is .deploy-skip on the deploy branch)
 #   --no-fetch           skip `git fetch`
 #   --skip-build         skip `npm run build` in the temp worktree
-#   --skip-test          skip `npm test` in the temp worktree
+#   --skip-test          skip `npm test` in the temp worktree (when it fails, the
+#                        suite also runs on the untouched deploy tree; only
+#                        failures new to the promoted tree block)
 #   --keep               keep the temp worktree (prints its path)
 #
 # Exit codes: 0 ok (or nothing to promote), 1 usage/env error,
@@ -46,7 +48,7 @@ while [ $# -gt 0 ]; do
     --skip-build) build=0 ;;
     --skip-test) test=0 ;;
     --keep) keep=1 ;;
-    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
     *) echo "promote-deploy: unknown option $1" >&2; exit 1 ;;
   esac
   shift
@@ -129,11 +131,12 @@ for c in "${picks[@]}"; do log "  $(g log -1 --format='%h %s' "$c")"; done
 
 # ---- cherry-pick in a throwaway worktree -----------------------------------
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/promote-deploy.XXXXXX")"
-wt="$tmp/wt"
+wt="$tmp/wt" base="$tmp/base"
 cleanup() {
   if [ "$keep" = 1 ]; then log "kept worktree $wt"; return; fi
   git -C "$wt" cherry-pick --abort >/dev/null 2>&1 || true
   g worktree remove --force "$wt" >/dev/null 2>&1 || true
+  g worktree remove --force "$base" >/dev/null 2>&1 || true
   g worktree prune >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
@@ -200,9 +203,31 @@ if [ "$build" = 1 ]; then
   (cd "$wt" && npm run build >"$tmp/build.log" 2>&1) || { tail -30 "$tmp/build.log" >&2; die "build failed on promoted tree" 4; }
 fi
 if [ "$test" = 1 ]; then
-  log "npm test"
-  (cd "$wt" && npm test >"$tmp/test.log" 2>&1) || { grep -E 'FAIL|failed|Error' "$tmp/test.log" | tail -30 >&2; die "tests failed on promoted tree" 4; }
-  grep -E '^ *(Test Files|Tests) ' "$tmp/test.log" | sed 's/^ */[promote-deploy] /' || true
+  # The deploy branch can carry known-red tests of its own, so gate on
+  # *new* failures: run the suite on the untouched deploy tree too and diff
+  # the FAIL lines. Anything red only on the promoted tree blocks.
+  fails() { grep -E '^ *FAIL ' "$1" | sed -E 's/^ *FAIL +//; s/ +[0-9]+ms$//' | sort -u || true; }
+  log "npm test (promoted tree)"
+  (cd "$wt" && npm test >"$tmp/test.log" 2>&1) && promoted_rc=0 || promoted_rc=$?
+  grep -E '^ *(Test Files|Tests) ' "$tmp/test.log" | sed 's/^ */[promote-deploy]   promoted: /' || true
+  if [ "$promoted_rc" != 0 ]; then
+    log "promoted tree has failures; running baseline suite on untouched $deploy"
+    g worktree add --quiet --detach "$base" "$deploy_sha"
+    ln -s "$repo/node_modules" "$base/node_modules"
+    if [ "$build" = 1 ]; then (cd "$base" && npm run build >"$tmp/base-build.log" 2>&1) || log "baseline build failed (see --keep)"; fi
+    (cd "$base" && npm test >"$tmp/base-test.log" 2>&1) || true
+    grep -E '^ *(Test Files|Tests) ' "$tmp/base-test.log" 2>/dev/null | sed 's/^ */[promote-deploy]   baseline: /' || true
+    fails "$tmp/test.log" >"$tmp/fail.promoted"; fails "$tmp/base-test.log" >"$tmp/fail.base" 2>/dev/null || : >"$tmp/fail.base"
+    comm -23 "$tmp/fail.promoted" "$tmp/fail.base" >"$tmp/fail.new"
+    if [ -s "$tmp/fail.new" ] || ! [ -s "$tmp/fail.promoted" ]; then
+      echo "[promote-deploy] tests regressed vs baseline $deploy:" >&2
+      if [ -s "$tmp/fail.new" ]; then sed 's/^/[promote-deploy]   new FAIL: /' "$tmp/fail.new" >&2
+      else tail -30 "$tmp/test.log" >&2; fi
+      die "tests failed on promoted tree" 4
+    fi
+    log "no new test failures ($(wc -l <"$tmp/fail.base") pre-existing on $deploy):"
+    sed 's/^/[promote-deploy]   pre-existing FAIL: /' "$tmp/fail.promoted"
+  fi
 fi
 
 result="$(w rev-parse HEAD)"
