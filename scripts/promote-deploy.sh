@@ -160,7 +160,7 @@ for c in "${picks[@]}"; do
       h="$(hotspot "$f")"; echo "[promote-deploy]   conflict: $f${h:+ — $h}" >&2
     done
     sed 's/^/[promote-deploy]   git: /' "$tmp/pick.log" | tail -5 >&2
-    echo "[promote-deploy] no ref was moved. Resolve by hand per docs/deploy-promotion.md §Conflicts, or add the sha to .deploy-skip." >&2
+    echo "[promote-deploy] no ref was moved. Resolve by hand per docs/deploy-promotion.md (checklist step 2), or add the sha to .deploy-skip." >&2
     exit 2
   fi
   log "picked $(w log -1 --format='%h %s')"
