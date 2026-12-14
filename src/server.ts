@@ -15,6 +15,7 @@ import { intakeDigest } from "./intake.js";
 import { startLeaseSweeper, startOutboxDelivery } from "./sweeper.js";
 import { startHelperHarvest } from "./helper-harvest.js";
 import { startStarvationMonitor } from "./starvation.js";
+import { startCoverageMonitor, withCoverage } from "./seat-coverage.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, renderLoginForm, SESSION_COOKIE } from "./dashboard.js";
@@ -121,8 +122,8 @@ Rules of engagement:
     retry_of: z.string().max(64).optional(),
   }, async a => admin(() => store.submitNodeTask({ ...a, agent_id: "admin" })));
 
-  server.tool("board", "Show the task board: all tasks, who holds each claim, job counts.", {},
-    async () => text(await store.board()));
+  server.tool("board", "Show the task board: all tasks, who holds each claim, job counts, and seat coverage per work class.", {},
+    async () => text(await withCoverage(store, await store.board())));
 
   server.tool("digest", "Summarize board delta since a timestamp (standup digest) and optionally send the summary to an agent's mailbox.", {
     since: z.string().optional().describe("ISO8601 timestamp or relative window like 24h, 30m (default: 24h ago)"),
@@ -466,6 +467,9 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-275: starvation alerting runs only on the shared control plane, not
   // per-agent stdio servers.
   const stopStarvation = startStarvationMonitor(store);
+  // gh-96: seat coverage — every required work class keeps a usable seat;
+  // control-plane only, like starvation.
+  const stopCoverage = startCoverageMonitor(store);
   // gh-326: outbox webhook delivery is likewise control-plane only, so
   // stdio processes never race on subscriber cursors.
   const stopOutbox = startOutboxDelivery(store);
@@ -476,7 +480,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
   // gh-558: harvest helper candidates from completed jobs, no human prompt.
   const stopHarvest = startHelperHarvest(store);
-  const stopAll = async () => { await stopHarvest(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  const stopAll = async () => { await stopHarvest(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopCoverage(); await stopOutbox(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();

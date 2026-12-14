@@ -546,6 +546,125 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 Free tier does not mean unreviewed: free/low-tier implementations still
 need independent review evidence before merge (peer-review policy).
 
+## Capabilities — who may take which work (policy, gh-94)
+
+`harness_matrix` says *how* an agent launches and `model_routing` picks a
+model tier; `capabilities` says *which classes of work* an agent may take.
+Keys are an exact `agent_id`, a harness name, or `"*"` — exact id wins over
+harness, harness over `"*"`. An agent with no matching entry (and no `"*"`)
+is unrestricted, and with no `capabilities` block at all claim and dispatch
+behave exactly as before.
+
+```json
+"capabilities": {
+  "claude":         { "roles": ["review"], "review_kind": ["code"] },
+  "kimi":           { "roles": ["develop"], "types": ["feature", "bug"] },
+  "codex":          { "roles": ["develop", "design"], "estimates": ["S", "M", "L"],
+                      "prefer": { "roles": ["design"] } },
+  "devin":          { "roles": ["develop"], "cost_tier": "free", "types": ["feature"] },
+  "human":          {},
+  "*":              { "roles": ["triage", "groom"] }
+}
+```
+
+| Field | Kind | Meaning |
+|---|---|---|
+| `roles` | allow | lifecycle roles: `triage`, `design`, `develop`, `review`, `verify`, `groom` |
+| `types` | allow | task `type` values (`feature`, `bug`, `docs`, `review`, …). Applies to every role — include `review` if the agent also reviews |
+| `review_kind` | allow | for review tasks: `code` and/or `design`. When set, a review task with no `review_kind` is refused |
+| `estimates` | allow | estimate bands (`S`/`M`/`L`/…). Tasks with no estimate pass |
+| `cost_tier` | order | `free`/`low`/`high` (or 0–2); overrides the built-in harness tier |
+| `prefer` | order | `{ roles, types, estimates }` — matching tasks are offered first |
+
+Omitted (or `null`) lists mean "any"; `{}` is unrestricted. A bare string is
+read as a one-item list (`"roles": "review"`). Any other non-list value, or a
+list with a non-string entry, is malformed and fails closed: it allows nothing for that field, so a typo can
+never widen an active rule. A task's role comes from its
+type: `review` → review, `architecture` → design, `triage` → triage,
+everything else → develop.
+
+**Allowed (hard gate).** `claim_task` refuses a task outside the agent's
+allowed classes with `cannot claim task <id>: agent <a> is not allowed role
+"<r>" … by policy capabilities (allowed: …)`. A holder renewing its own *live*
+claim is not re-gated, so tightening the policy never strands in-flight work.
+Once the lease has expired the holder is gated like any other claimant, on
+both `claim_task` and `renew_lease`. Fleet dispatch uses the same rule: the
+candidate pool exempts a claimed row from the gate only while its lease is
+live, so expired claims on barred work cannot fill the matcher window.
+System actors (dispatcher, sync) are not gated.
+
+**Dispatcher.** On complete/release the dispatcher only offers the agent
+tasks it is allowed, preferred tasks first (priority order within equal
+preference). Review routing and idle-sweep reassignment drop ineligible
+agents before choosing, then order the remainder by `cost_tier` (cheapest
+first) ahead of workload. Review stronger-first ordering
+(`dispatcher.review.prefer_stronger`) still wins for reviews, using the
+`cost_tier` override as the tier.
+
+**Independent review.** A reviewer must satisfy *both*
+`dispatcher.review.require_different_harness` *and* the `review` role (plus
+any `review_kind` limit). An agent absent from `review` can never take a
+review task, by claim or by dispatch; when nobody qualifies the review
+stays open rather than falling back to an ineligible agent.
+
+## Seat coverage — keep every work class staffed (policy, gh-96)
+
+A capability matrix creates a new failure mode: if every `review`-capable
+seat is quota-limited or offline, review work piles up and nobody notices
+until the board stalls. The control plane's seat-coverage monitor
+(`src/seat-coverage.ts`, every `check_minutes`) checks that each required
+role has at least one **usable** seat:
+
+- **Required roles:** `seat_coverage.roles` when set; otherwise every role a
+  `capabilities` entry lists, plus any role with open demand while a matrix
+  is active. With neither, the monitor does nothing.
+- **Seat:** `harness@node` for every installed harness on an approved node,
+  counted for a role when the matrix allows it to take that work.
+- **Usable:** the node is polling, the harness is `auth_status: ready`, smoke
+  is not broken, and quota is open. Quota includes the control plane's
+  observed exhaustion (`provider_quota`, billing caps, harness health), using
+  the same overlay dispatch uses.
+
+When a role has no usable seat:
+
+1. **Remediate first** (open demand only): route the top waiting task to an
+   eligible seat on a reachable node through the normal launch-agent submit.
+   The submit re-checks freshness, auth, quota and node policy, and dedupes
+   per task and agent. A refused seat falls through to the next eligible seat.
+   A successful remediation logs `seat_coverage/<role> coverage_remediating`
+   and holds off warnings for `remediation_grace_minutes`.
+2. **Warn:** an unremediable gap, or a remediation that did not restore
+   coverage within the grace window, sends a lettered-options message to
+   `notify_agent` (default `human`). It also POSTs `seat_coverage_gap` to
+   `webhook_url`, which defaults to the `human_notify` webhook. Severity
+   depends on demand: `low` (no work waiting), `high` (≥1 task), `critical`
+   (≥`critical_demand` tasks).
+3. **Dedup:** one warning per gap per `cooldown_hours`. A rise in severity
+   re-warns early. When coverage returns, the monitor logs
+   `coverage_restored` and sends one resolution notice
+   (`seat_coverage_restored`) if a warning went out.
+
+`board` (MCP tool and `underwright board`) includes a `coverage` section with
+these fields for each role: covered, severity, demand, usable seats, down
+seats with reasons, and the open `warned_at` / `remediating_since`.
+
+```json
+"seat_coverage": {
+  "enabled": true,
+  "check_minutes": 5,
+  "cooldown_hours": 6,
+  "remediation_grace_minutes": 30,
+  "remediate": true,
+  "critical_demand": 5,
+  "roles": ["develop", "review"],
+  "notify_agent": "human",
+  "webhook_url": "https://ntfy.sh/your-topic"
+}
+```
+
+All keys are optional. Post-deploy check: `node scripts/validate-gh-96.mjs
+[--policy <deployed policy>] [--live-board]`.
+
 ## Subscription routing (policy)
 
 - **claude** — Aura/work projects ONLY (work subscription). Never dispatch claude to OSS boards.

@@ -112,6 +112,38 @@ export interface FleetActivity {
   last_at: string | null;
 }
 
+/** gh-96 seat-coverage snapshot rows (see seat-coverage.ts). */
+export type CoverageEventAction = "coverage_gap" | "coverage_remediating" | "coverage_restored";
+
+export interface CoverageNode {
+  id: string;
+  name: string;
+  /** projectNode poll liveness: "polling" means the daemon pulls work now. */
+  poll_liveness: string;
+  liveness: string;
+  policy: unknown;
+  /** Attested capabilities with observed quota / billing / breakage applied. */
+  capabilities_json: string;
+  capabilities_observed_at: string | null;
+}
+
+export type CoverageTask = import("./node-dispatch.js").DispatchTask;
+
+export interface CoverageEventRow {
+  id: number;
+  role: string;
+  action: CoverageEventAction;
+  created_at: string;
+  data: Record<string, any>;
+}
+
+export interface SeatCoverageSnapshot {
+  nodes: CoverageNode[];
+  /** Open tasks with no unfinished blockers — demand a seat could take now. */
+  tasks: CoverageTask[];
+  events: CoverageEventRow[];
+}
+
 export interface IStore {
   createNodeEnrollment(a: NodeEnrollmentInput): Awaitable<NodeEnrollment | NodeError>;
   listNodeEnrollments(): Awaitable<any[]>;
@@ -220,6 +252,11 @@ export interface IStore {
   intakeTasks(): Awaitable<IntakeTaskRow[]>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
+  /** gh-96: seat-coverage inputs — approved nodes with the dispatch capacity
+   *  overlay (observed quota, billing caps, harness breakage) applied, open
+   *  tasks with no unfinished blockers, and the latest seat_coverage event
+   *  per (role, action). Read-only. */
+  seatCoverageSnapshot(): Awaitable<SeatCoverageSnapshot>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
   fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
   /** gh-64: atomically claim one cadence slot for a scheduled activity.

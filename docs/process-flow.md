@@ -100,9 +100,18 @@ quota-classified failure the control plane marks the dead seat
 untried seat, and only marks the whole provider exhausted when the roster
 is spent (gh-191) — a dead seat must not read as a dead provider.
 
-*Customize:* `dispatcher`, `model_routing.rules/models`, `watch` budget +
-seat fields, `harness_matrix` (which agent runs which backend; omnigent
-coverage table decides `omni run` vs raw CLI).
+Work-class capabilities (`policy.capabilities`, gh-94) decide *which*
+tasks an agent may take: per agent_id/harness/`"*"` allow-lists of roles
+(triage/design/develop/review/verify/groom), task types, review kinds and
+estimate bands, plus soft `prefer` sets and a `cost_tier`. `claim_task`
+refuses a task outside the agent's allowed classes; the dispatcher only
+offers allowed tasks (preferred first) and, when reassigning or routing a
+review, picks among eligible agents cheapest `cost_tier` first. See
+[multi-harness.md → Capabilities](multi-harness.md#capabilities--who-may-take-which-work-policy-gh-94).
+
+*Customize:* `dispatcher`, `capabilities`, `model_routing.rules/models`,
+`watch` budget + seat fields, `harness_matrix` (which agent runs which
+backend; omnigent coverage table decides `omni run` vs raw CLI).
 
 #### Node execution — pull-through dispatch ✅ (gh-126)
 
@@ -179,7 +188,18 @@ from `model_routing` rules (type/estimate/min-ac/review-kind → tier, then
 node-side — which is both the dispatch decision and the usage-attribution
 key (gh-61). Empty polls return `match` metadata explaining starvation
 (eligible count + skip reasons: `no_workspace`, `blocked_deps`, `live_job`,
-`no_harness`) instead of bare empty.
+`no_harness`, `no_capability`) instead of bare empty. Fleet matching walks
+`harness_order` but skips any `harness@node` the `capabilities` matrix bars
+from the task's work class (gh-94), so a node never launches an agent that
+`claim_task` would refuse; `no_capability` means every ready harness was
+barred. The same gate fills the candidate pool and window. The pool SQL
+carries the gate in its WHERE clause (`capabilitySqlFilter`), so its single
+`LIMIT 200` applies to eligible rows only. Barred work ranked first cannot
+hide eligible tasks below it, and a poll never scans the whole backlog. A
+bounded count still reports barred rows as `no_capability`. The 25-row
+matcher window is a budget of rows walked: rows skipped on an active
+deferral (gh-490/gh-566) do not use it, so parked specialist work cannot
+starve launchable work ranked below it.
 
 Placement is policy-driven, not hard-coded: `dispatch` in
 `underwright.policy.json` carries `workspaces` (repo slug → workspace_id,
@@ -218,7 +238,8 @@ controls warn vs refuse).
 
 Completed work gets reviewed by a *different* harness family
 (`policy.dispatcher.review`: `require_different_harness`,
-`prefer_stronger`). Review tasks exist and the family-separation bug is
+`prefer_stronger`) that also holds the `review` role under
+`policy.capabilities` when that block is set (gh-94). Review tasks exist and the family-separation bug is
 fixed (gh-68) — but spawning them on completion is manual today.
 Auto-spawn as a pipeline stage: gh-90.
 
@@ -282,6 +303,8 @@ evidence-gate comment), post status comments + digests
 | Design/verify | `lifecycle` | enabled, `design_estimates`, per-type `pipelines` |
 | Completion/DoD | `dod` + `enforcement` | evidence kinds per type; warn vs refuse |
 | Dispatch | `dispatcher` | enabled, agent caps, idle timeout, review independence |
+| Capabilities | `capabilities` (gh-94) | per agent/harness allowed roles, types, review kinds, estimates; `prefer` ordering; `cost_tier` |
+| Seat coverage | `seat_coverage` (gh-96) | required roles keep ≥1 usable seat; remediate (launch-agent) first, then warn with cooldown and restoration notice |
 | Model pick | `model_routing` | tier rules, tier→model per harness, flag per CLI |
 | Harness pick | `harness_matrix` | agent→backend, omnigent coverage |
 | Budget | `watch` | inflight cap, daily job cap, USD cap, codex seats, unblock rules |

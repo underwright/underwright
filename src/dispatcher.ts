@@ -42,15 +42,21 @@ export function overCap(workload: number, max: number): boolean {
   return max > 0 && workload >= max;
 }
 
-/** Lowest workload, then agent id. Skips the agent who missed the task and anyone at the cap. */
+/** Lowest workload, then agent id. Skips the agent who missed the task and anyone at the cap.
+ *  `allow` (gh-94 capabilities) drops agents not allowed the task's work class;
+ *  `cost` orders the remainder cheapest-tier first, ahead of workload. */
 export function chooseReassignAgent(args: {
   assignee: string;
   agents: { id: string; workload: number }[];
   max: number;
+  allow?: (agentId: string) => boolean;
+  cost?: (agentId: string) => number;
 }): string | null {
+  const cost = args.cost;
   const eligible = args.agents
     .filter((a) => a.id && a.id !== args.assignee && !isSystemActor(a.id) && !overCap(a.workload, args.max))
-    .sort((a, b) => a.workload - b.workload || a.id.localeCompare(b.id));
+    .filter((a) => !args.allow || args.allow(a.id))
+    .sort((a, b) => (cost ? cost(a.id) - cost(b.id) : 0) || a.workload - b.workload || a.id.localeCompare(b.id));
   return eligible[0]?.id ?? null;
 }
 
@@ -89,6 +95,8 @@ export function tierOf(agentId: string): number {
   const tier = HARNESS_TIERS[harnessOf(agentId)];
   return tier === undefined ? 1 : tier;
 }
+
+const defaultTierOf = tierOf;
 
 /** gh-543: GitHub-identity reviewers (`github:<login>`, from pull_request_review
  *  webhooks) are humans and always meet the floor. */
@@ -167,6 +175,9 @@ export function linkedReviewArgs<T extends {
  * Pick a reviewer other than the implementer.
  * Prefer a different harness, then a stronger tier (or a high tier for design review).
  * Returns null when nobody qualifies — the review stays open.
+ * `allow` (gh-94) drops agents whose capabilities exclude this review; `cost`
+ * replaces the built-in harness tier and, when stronger-first ordering is off,
+ * orders cheapest first.
  */
 export function chooseReviewer(args: {
   implementer: string | null;
@@ -175,14 +186,18 @@ export function chooseReviewer(args: {
   requireDifferentHarness: boolean;
   preferStronger: boolean;
   designReview: boolean;
+  allow?: (agentId: string) => boolean;
+  cost?: (agentId: string) => number;
   /** gh-543: never hand a review to a weaker tier than the implementer. */
   requireTierFloor?: boolean;
 }): string | null {
+  const tierOf = args.cost ?? defaultTierOf;
   const impl = args.implementer;
   const implHarness = impl ? harnessOf(impl) : null;
   const implTier = impl ? tierOf(impl) : 0;
   const eligible = args.agents.filter((a) =>
-    a.id && !isSystemActor(a.id) && a.id !== impl && !overCap(a.workload, args.max));
+    a.id && !isSystemActor(a.id) && a.id !== impl && !overCap(a.workload, args.max)
+    && (!args.allow || args.allow(a.id)));
   const differentHarness = eligible.filter((a) => !implHarness || harnessOf(a.id) !== implHarness);
   if (args.requireDifferentHarness && implHarness && differentHarness.length === 0) return null;
   let pool = args.requireDifferentHarness && differentHarness.length ? differentHarness : eligible;
@@ -201,6 +216,9 @@ export function chooseReviewer(args: {
     if (args.preferStronger || args.designReview) {
       const byTier = tierOf(b.id) - tierOf(a.id);
       if (byTier) return byTier;
+    } else if (args.cost) {
+      const byCost = tierOf(a.id) - tierOf(b.id);
+      if (byCost) return byCost;
     }
     return a.workload - b.workload || a.id.localeCompare(b.id);
   });
