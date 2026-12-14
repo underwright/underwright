@@ -1,3 +1,4 @@
+import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
@@ -1027,7 +1028,7 @@ export class PgStore implements IStore {
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const pool = (await this.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,cluster FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
@@ -1058,6 +1059,8 @@ export class PgStore implements IStore {
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    // gh-669: live jobs per lane, read once per poll (one job forms per poll).
+    const laneInflight = Object.keys(dispatch.lanes).length ? inflightMap((await this.nodeQuery(LANE_INFLIGHT_SQL, [])) as any[]) : new Map<string, number>();
     for (const task of candidates) {
       meta.considered++;
       const claim = ((await this.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now])) as any[])[0];
@@ -1069,6 +1072,9 @@ export class PgStore implements IStore {
       const depSatisfied = task.type === "review" ? "('done','in_review')" : "('done')";
       if ((await this.nodeQuery(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [task.id]))[0]) { skip("blocked_deps"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE task_id=? AND status IN ('queued','running') LIMIT 1", [task.id]))[0]) { skip("live_job"); continue; }
+      // gh-669: lane cap — a cluster at dispatch.lanes.<c>.max_inflight live
+      // jobs holds its siblings back; other clusters and unclustered work pass.
+      if (laneAtCap(task.cluster, dispatch.lanes, laneInflight)) { skip("lane_cap"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND finished_at > now() - interval '5 minutes' LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
       // gh-490: parked until a constrained seat's reset passes — a timed
       // deferral, not a drop. Expired rows clear and the task dispatches.
@@ -3131,7 +3137,7 @@ export class PgStore implements IStore {
 
   async board() {
     const tasks = await this.sql`
-      SELECT t.id, t.title, t.status, t.priority, c.agent_id AS claimed_by, c.lease_expires,
+      SELECT t.id, t.title, t.status, t.priority, t.cluster, c.agent_id AS claimed_by, c.lease_expires,
              (SELECT COUNT(*)::int FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts,
              CASE WHEN t.status='in_review' AND ${this.sql.unsafe(undeliveredSql("pg"))} THEN 1 ELSE 0 END AS undelivered
       FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at`;
@@ -3152,8 +3158,12 @@ export class PgStore implements IStore {
        LEFT JOIN seat_return_estimates e
          ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node
        ORDER BY s.provider, s.account_key, s.seat, s.node`, []);
+    // gh-669: per-lane epic progress line.
+    const laneLive = ((await this.nodeQuery(LANE_INFLIGHT_TASKS_SQL, [])) as Array<{ task_id: string }>).map(r => r.task_id);
+    const lanes = laneRollup(tasks as any[], laneLive, getDispatchPolicy().lanes);
     return {
       tasks: (tasks as any[]).map(t => ({ ...t, ...dependencyInfo.get(t.id) })),
+      lanes,
       job_counts,
       helpers_registered: n,
       nodes,
