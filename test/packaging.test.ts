@@ -42,13 +42,23 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
     }).trim();
     expect(cliVersion).toMatch(new RegExp(`^${pkg.version.replaceAll(".", "\\.")} \\(built .+\\)$`));
 
-    const packJson = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    const [packInfo] = JSON.parse(packJson);
-    const packedPaths = (packInfo.files as { path: string }[]).map((f) => f.path);
-    expect(packedPaths).toContain("package.json");
+    // npm pack --json shape varies by npm version (array [{...}] vs object
+    // keyed by package name) and occasionally returns an empty file list when
+    // raced by a concurrent npm process — retry and keep the raw output for
+    // the assertion message so a third failure is diagnosable.
+    let packedPaths: string[] = [];
+    let lastPackOutput = "";
+    for (let attempt = 0; attempt < 3 && packedPaths.length === 0; attempt++) {
+      if (attempt > 0) execFileSync("sleep", ["2"]);
+      lastPackOutput = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+        cwd: root,
+        encoding: "utf8",
+      });
+      const parsed = JSON.parse(lastPackOutput);
+      const packInfo = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
+      packedPaths = ((packInfo as { files?: { path: string }[] })?.files ?? []).map((f) => f.path);
+    }
+    expect(packedPaths, `npm pack --dry-run returned no files; last output: ${lastPackOutput.slice(0, 500)}`).toContain("package.json");
     expect(packedPaths).toContain("README.md");
     expect(packedPaths).toContain("LICENSE");
     expect(packedPaths).toContain("dist/cli.js");
@@ -91,7 +101,8 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
 it("runs the reviewed installer resource from an extracted npm package", () => {
   const dir = mkdtempSync(join(tmpdir(), 'uw-installed-'));
   try {
-    const packed = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir], { cwd: root, encoding: 'utf8' }))[0];
+    const packRaw = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir], { cwd: root, encoding: 'utf8' }));
+    const packed = Array.isArray(packRaw) ? packRaw[0] : Object.values(packRaw)[0] as { filename: string };
     execFileSync('tar', ['-xzf', join(dir, packed.filename), '-C', dir]);
     symlinkSync(join(root, 'node_modules'), join(dir, 'package', 'node_modules'), 'dir');
     const script = join(dir, 'package', 'scripts', 'install-agents.sh');
