@@ -6,8 +6,8 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import Database from "better-sqlite3";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, completionReview, completionReviewArgs, type DispatcherPolicy, type Policy, type RubricRule } from "./policy.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason, reviewAvoidHarnesses } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -1181,7 +1181,7 @@ export class SqliteStore implements IStore {
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const pool = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,review_of,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
@@ -1221,6 +1221,7 @@ export class SqliteStore implements IStore {
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    const separateReviews = getDispatcherPolicy().review.require_different_harness;
     for (const task of candidates) {
       meta.considered++;
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
@@ -1267,6 +1268,10 @@ export class SqliteStore implements IStore {
       // exact agent — constrain the search to its harness. Unconstrained,
       // harness_order picks claude first and the claim check then rejects the
       // mismatch, so claims on any non-top harness churned without executing.
+      // gh-90: a review never launches on its implementer's harness family.
+      const taskAvoid = separateReviews && task.type === "review" && task.review_of
+        ? reviewAvoidHarnesses(avoid, this.implementerOf(task.review_of), dispatch, capabilitiesJson)
+        : avoid;
       const matchDispatch = claim
         ? { ...dispatch, harness_order: [claim.agent_id.split("@")[0]], free_fallback: [] }
         : dispatch;
@@ -1275,7 +1280,7 @@ export class SqliteStore implements IStore {
         policy,
         capabilitiesJson,
         capabilitiesObservedAt: node.capabilities_observed_at,
-      }, matchDispatch, routing, Date.parse(now), avoid);
+      }, matchDispatch, routing, Date.parse(now), taskAvoid);
       if ("skip" in result) {
         // gh-566: nothing launchable — but if the only blocker is a down seat
         // pool with a return ETA, park the task on the earliest return rather
@@ -1288,7 +1293,7 @@ export class SqliteStore implements IStore {
           const hypo = matchTaskToNode(task, {
             name: node.name ?? nodeId, policy,
             capabilitiesJson: openCaps, capabilitiesObservedAt: node.capabilities_observed_at,
-          }, matchDispatch, routing, Date.parse(now), avoid);
+          }, matchDispatch, routing, Date.parse(now), taskAvoid);
           const eta = "match" in hypo ? seatEtas.get(hypo.match.harness) : undefined;
           if (eta && "match" in hypo) {
             s.nodeQuery(
@@ -1414,7 +1419,6 @@ export class SqliteStore implements IStore {
     const principal = this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const bounded = boundNodeResult(result);
-    let taskForReview: string | null = null;
     const res = this.nodeTransaction(s => {
       const job = (s.nodeQuery("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=?", [jobId, principal.node_id]))[0];
       if (!job) return nodeError("job lease not owned or expired", 409);
@@ -1505,20 +1509,21 @@ export class SqliteStore implements IStore {
             : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
           if (!undelivered) {
             s.unblockDependents(job.task_id, principal.node_id, "open");
-            taskForReview = job.task_id;
+            // gh-90: in_review is "work delivered" — the review stage attaches
+            // here, inside the receipt transaction. A spawn failure rolls the
+            // whole delivery back: the job stays running and the daemon's
+            // normal redelivery retries it, so the stage is never lost.
+            const task = s.getTask(job.task_id);
+            if (task) {
+              const policy = loadPolicy();
+              s.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy));
+            }
           }
         }
       }
       if (status === "failed") s.dispatchFailStreakCeiling(job, principal.node_id, jobId, outcomeReason);
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
     });
-    // in_review is the "work delivered, considered for review" transition —
-    // the repo rubric's review gate attaches here (also at complete_task for
-    // repos where workers close tasks directly).
-    if (taskForReview) {
-      const task = this.getTask(taskForReview);
-      if (task) this.spawnRubricReview(task, getRubric(repoFromSpecRef(task.spec_ref)));
-    }
     return res;
   }
 
@@ -2493,7 +2498,7 @@ export class SqliteStore implements IStore {
     this.log("task", taskId, "completed", agentId, { dod: dod.missing });
     this.notifyWatchers(taskId, `task ${taskId} → done`);
     this.unblockDependents(taskId, agentId, task.status);
-    this.spawnRubricReview(task, rubric);
+    this.spawnCompletionReview(task, policy, rubric);
     const dispatched = scoped ? undefined : this.dispatchNext(agentId, taskId, "complete");
     return {
       completed: taskId,
@@ -2508,26 +2513,21 @@ export class SqliteStore implements IStore {
     };
   }
 
-  /** gh-155: repo rubric review.auto — completing a task spawns a linked
-   *  code-review task so a different-harness agent checks the PR against the
-   *  repo's rubric. Guards: no review-of-review, no duplicate open review. */
-  private spawnRubricReview(task: any, rubric: RubricRule | undefined) {
-    const review = rubric?.review;
-    if (!review?.auto || task.type === "review") return;
-    if (review.types && !review.types.includes(task.type)) return;
-    if (this.db.prepare("SELECT 1 FROM tasks WHERE review_of=? AND status<>'done' LIMIT 1").get(task.id)) return;
-    const res = this.createTaskAtomic({
-      title: `Rubric review: ${String(task.title ?? task.id)}`.slice(0, 200),
-      description: review.checklist ?? `Review the work completed on ${task.id} against the repo's rubric. Post a review artifact with a per-criterion verdict and evidence.`,
-      spec_ref: task.spec_ref,
-      type: "review",
-      review_of: task.id,
-      estimate: "M",
-      ac_ids: ["ac1"],
-      created_by: "rubric",
-    }) as any;
-    if (res?.error) this.log("task", task.id, "review_spawn_failed", "rubric", { error: res.error });
-    else this.log("task", task.id, "review_spawned", "rubric", { review_id: res?.id });
+  /** gh-90: review is a pipeline stage — finishing a task (complete_task, or
+   *  delivery into in_review) spawns a linked review per completionReview
+   *  (lifecycle pipeline or gh-155 rubric review.auto). Idempotent per
+   *  (task, review_kind): any existing review of that kind — manual or
+   *  spawned, open or done — satisfies the stage, so retries and reopen/
+   *  recomplete cycles never double-spawn. Routing to a different harness
+   *  family happens at dispatch (chooseReviewer / pull-through). */
+  private spawnCompletionReview(task: any, policy: Policy = loadPolicy(), rubric?: RubricRule) {
+    const plan = completionReview(task, policy, rubric);
+    if (!plan) return;
+    if (this.db.prepare("SELECT 1 FROM tasks WHERE review_of=? AND COALESCE(review_kind,'code')=? LIMIT 1").get(task.id, plan.kind)) return;
+    const actor = plan.source === "rubric" ? "rubric" : "pipeline";
+    const res = this.createTaskAtomic(completionReviewArgs(task, plan, rubric)) as any;
+    if (res?.error) this.log("task", task.id, "review_spawn_failed", actor, { error: res.error, review_kind: plan.kind });
+    else this.log("task", task.id, "review_spawned", actor, { review_id: res?.id, review_kind: plan.kind, source: plan.source });
   }
 
   private taskRouteMeta(id: string) {
@@ -2541,7 +2541,13 @@ export class SqliteStore implements IStore {
     const completed = this.db.prepare(
       "SELECT actor FROM events WHERE entity_type='task' AND entity_id=? AND action='completed' ORDER BY id DESC LIMIT 1"
     ).get(subjectId) as { actor?: string } | undefined;
+    const delivered = this.db.prepare(
+      "SELECT agent_id FROM jobs WHERE task_id=? AND status='done' AND dedupe_key LIKE 'dispatch:%' ORDER BY finished_at DESC, created_at DESC LIMIT 1"
+    ).get(subjectId) as { agent_id?: string } | undefined;
     const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id=?").get(subjectId) as { agent_id?: string } | undefined;
+    const evidence = this.db.prepare(
+      "SELECT agent_id FROM evidence WHERE task_id=? AND kind<>'review' ORDER BY created_at DESC LIMIT 1"
+    ).get(subjectId) as { agent_id?: string } | undefined;
     const claimed = this.db.prepare(
       "SELECT actor FROM events WHERE entity_type='task' AND entity_id=? AND action='claimed' ORDER BY id DESC LIMIT 1"
     ).get(subjectId) as { actor?: string } | undefined;
@@ -2551,8 +2557,10 @@ export class SqliteStore implements IStore {
     const created = this.db.prepare("SELECT created_by FROM tasks WHERE id=?").get(subjectId) as { created_by?: string } | undefined;
     return implementerFromRecords({
       completedBy: completed?.actor,
+      deliveredBy: delivered?.agent_id,
       claimAgent: claim?.agent_id,
       lastClaimedBy: claimed?.actor,
+      evidenceAuthor: evidence?.agent_id,
       artifactAuthor: artifact?.agent_id,
       createdBy: created?.created_by,
     });

@@ -6,9 +6,9 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import postgres from "postgres";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, completionReview, completionReviewArgs, type DispatcherPolicy, type Policy, type RubricRule } from "./policy.js";
 import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason, reviewAvoidHarnesses } from "./node-dispatch.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
@@ -1027,7 +1027,7 @@ export class PgStore implements IStore {
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const pool = (await this.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,review_of,priority,updated_at FROM tasks
        WHERE estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
@@ -1058,6 +1058,7 @@ export class PgStore implements IStore {
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    const separateReviews = getDispatcherPolicy().review.require_different_harness;
     for (const task of candidates) {
       meta.considered++;
       const claim = ((await this.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now])) as any[])[0];
@@ -1098,6 +1099,10 @@ export class PgStore implements IStore {
       }
       // A task claimed to one of this node's agents must be matched AS that
       // exact agent — constrain the search to its harness (see store.ts).
+      // gh-90: a review never launches on its implementer's harness family.
+      const taskAvoid = separateReviews && task.type === "review" && task.review_of
+        ? reviewAvoidHarnesses(avoid, await this.implementerOf(task.review_of), dispatch, capsJson)
+        : avoid;
       const matchDispatch = claim
         ? { ...dispatch, harness_order: [claim.agent_id.split("@")[0]], free_fallback: [] }
         : dispatch;
@@ -1106,7 +1111,7 @@ export class PgStore implements IStore {
         policy,
         capabilitiesJson: capsJson,
         capabilitiesObservedAt: node.capabilities_observed_at,
-      }, matchDispatch, routing, Date.parse(now), avoid);
+      }, matchDispatch, routing, Date.parse(now), taskAvoid);
       if ("skip" in result) {
         // gh-566: nothing launchable — but if the only blocker is a down seat
         // pool with a return ETA, park the task on the earliest return rather
@@ -1120,7 +1125,7 @@ export class PgStore implements IStore {
           const hypo = matchTaskToNode(task, {
             name: node.name ?? nodeId, policy,
             capabilitiesJson: openCaps, capabilitiesObservedAt: node.capabilities_observed_at,
-          }, matchDispatch, routing, Date.parse(now), avoid);
+          }, matchDispatch, routing, Date.parse(now), taskAvoid);
           const eta = "match" in hypo ? seatEtas.get(hypo.match.harness) : undefined;
           if (eta && "match" in hypo) {
             await this.nodeQuery(
@@ -1233,12 +1238,15 @@ export class PgStore implements IStore {
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    const taskAvoid = getDispatcherPolicy().review.require_different_harness && taskRow.type === "review" && selection.task.review_of
+      ? reviewAvoidHarnesses(avoid, await this.implementerOf(selection.task.review_of), dispatch, capsJson)
+      : avoid;
     const fresh = matchTaskToNode(selection.task, {
       name: node.name ?? nodeId,
       policy,
       capabilitiesJson: capsJson,
       capabilitiesObservedAt: node.capabilities_observed_at,
-    }, matchDispatch, routing, Date.parse(now), avoid);
+    }, matchDispatch, routing, Date.parse(now), taskAvoid);
     if (!("match" in fresh) || fresh.match.agent_id !== selection.match.agent_id || fresh.match.workspace !== selection.match.workspace) return false;
     if (fresh.match.model !== selection.match.model || fresh.match.model_flag !== selection.match.model_flag) return false;
 
@@ -1312,8 +1320,12 @@ export class PgStore implements IStore {
     const principal = await this.authenticateNode(token, sessionId);
     if ("error" in principal) return principal;
     const bounded = boundNodeResult(result);
-    let taskForReview: string | null = null;
     const res = await this.sql.begin(async sql => {
+      // gh-90: a done receipt may spawn the review stage (task + dependency
+      // rows). Take the dependency lock first — the same order as
+      // completeTask's dependencyTransaction — so delivery and completion
+      // serialize without a lock-order inversion.
+      if (status === "done") await sql`LOCK TABLE task_dependencies IN SHARE ROW EXCLUSIVE MODE`;
       const s = new PgStore(sql as unknown as postgres.Sql);
       const job = (await s.nodeQuery("SELECT * FROM jobs WHERE id=? AND type='node' AND target_node_id=? FOR UPDATE", [jobId, principal.node_id]))[0];
       if (!job) return nodeError("job lease not owned or expired", 409);
@@ -1408,19 +1420,19 @@ export class PgStore implements IStore {
           }
           if (!undelivered) {
             await s.unblockDependents(job.task_id, principal.node_id, "open");
-            taskForReview = job.task_id;
+            // gh-90: spawn the review stage inside the receipt transaction —
+            // a failure rolls the delivery back and the job is redelivered.
+            const task = await s.getTask(job.task_id);
+            if (task) {
+              const policy = loadPolicy();
+              await s.spawnCompletionReview(task, policy, getRubric(repoFromSpecRef(task.spec_ref), policy));
+            }
           }
         }
       }
       if (status === "failed") await s.dispatchFailStreakCeiling(job, principal.node_id, jobId, outcomeReason);
       return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
     });
-    // in_review is the "work delivered, considered for review" transition —
-    // the repo rubric's review gate attaches here.
-    if (taskForReview) {
-      const task = await this.getTask(taskForReview);
-      if (task) await this.spawnRubricReview(task, getRubric(repoFromSpecRef(task.spec_ref)));
-    }
     return res;
   }
 
@@ -2261,7 +2273,7 @@ export class PgStore implements IStore {
     await this.log("task", taskId, "completed", agentId, { dod: dod.missing });
     await this.notifyWatchers(taskId, `task ${taskId} → done`);
     await this.unblockDependents(taskId, agentId, task.status);
-    await this.spawnRubricReview(task, rubric);
+    await this.spawnCompletionReview(task, policy, rubric);
     const dispatched = scoped ? undefined : await this.dispatchNext(agentId, taskId, "complete");
     return {
       completed: taskId,
@@ -2276,27 +2288,22 @@ export class PgStore implements IStore {
     };
   }
 
-  /** gh-155: repo rubric review.auto — completing a task spawns a linked
-   *  code-review task so a different-harness agent checks the PR against the
-   *  repo's rubric. Guards: no review-of-review, no duplicate open review. */
-  private async spawnRubricReview(task: any, rubric: RubricRule | undefined) {
-    const review = rubric?.review;
-    if (!review?.auto || task.type === "review") return;
-    if (review.types && !review.types.includes(task.type)) return;
-    const [open] = await this.sql`SELECT 1 FROM tasks WHERE review_of=${task.id} AND status<>'done' LIMIT 1`;
-    if (open) return;
-    const res = await this.createTaskAtomic({
-      title: `Rubric review: ${String(task.title ?? task.id)}`.slice(0, 200),
-      description: review.checklist ?? `Review the work completed on ${task.id} against the repo's rubric. Post a review artifact with a per-criterion verdict and evidence.`,
-      spec_ref: task.spec_ref,
-      type: "review",
-      review_of: task.id,
-      estimate: "M",
-      ac_ids: ["ac1"],
-      created_by: "rubric",
-    }) as any;
-    if (res?.error) await this.log("task", task.id, "review_spawn_failed", "rubric", { error: res.error });
-    else await this.log("task", task.id, "review_spawned", "rubric", { review_id: res?.id });
+  /** gh-90: review is a pipeline stage — see SqliteStore.spawnCompletionReview.
+   *  Idempotent per (task, review_kind): any existing review of that kind
+   *  satisfies the stage. Must run inside a transaction (completeTask's or
+   *  dependencyTransaction) — the subject row lock is held until commit. */
+  private async spawnCompletionReview(task: any, policy: Policy = loadPolicy(), rubric?: RubricRule) {
+    const plan = completionReview(task, policy, rubric);
+    if (!plan) return;
+    // Lock the subject row: every spawn path holds it until commit, so the
+    // existence check + insert is serialized per (task, kind).
+    await this.sql`SELECT id FROM tasks WHERE id=${task.id} FOR UPDATE`;
+    const [exists] = await this.sql`SELECT 1 FROM tasks WHERE review_of=${task.id} AND COALESCE(review_kind,'code')=${plan.kind} LIMIT 1`;
+    if (exists) return;
+    const actor = plan.source === "rubric" ? "rubric" : "pipeline";
+    const res = await this.createTaskAtomic(completionReviewArgs(task, plan, rubric)) as any;
+    if (res?.error) await this.log("task", task.id, "review_spawn_failed", actor, { error: res.error, review_kind: plan.kind });
+    else await this.log("task", task.id, "review_spawned", actor, { review_id: res?.id, review_kind: plan.kind, source: plan.source });
   }
 
   private async taskRouteMeta(id: string) {
@@ -2309,7 +2316,11 @@ export class PgStore implements IStore {
   private async implementerOf(subjectId: string): Promise<string | null> {
     const [completed] = await this.sql<{ actor: string }[]>`
       SELECT actor FROM events WHERE entity_type='task' AND entity_id=${subjectId} AND action='completed' ORDER BY id DESC LIMIT 1`;
+    const [delivered] = await this.sql<{ agent_id: string }[]>`
+      SELECT agent_id FROM jobs WHERE task_id=${subjectId} AND status='done' AND dedupe_key LIKE 'dispatch:%' ORDER BY finished_at DESC, created_at DESC LIMIT 1`;
     const [claim] = await this.sql<{ agent_id: string }[]>`SELECT agent_id FROM claims WHERE task_id=${subjectId}`;
+    const [evidence] = await this.sql<{ agent_id: string }[]>`
+      SELECT agent_id FROM evidence WHERE task_id=${subjectId} AND kind<>'review' ORDER BY created_at DESC LIMIT 1`;
     const [claimed] = await this.sql<{ actor: string }[]>`
       SELECT actor FROM events WHERE entity_type='task' AND entity_id=${subjectId} AND action='claimed' ORDER BY id DESC LIMIT 1`;
     const [artifact] = await this.sql<{ agent_id: string }[]>`
@@ -2317,8 +2328,10 @@ export class PgStore implements IStore {
     const [created] = await this.sql<{ created_by: string }[]>`SELECT created_by FROM tasks WHERE id=${subjectId}`;
     return implementerFromRecords({
       completedBy: completed?.actor,
+      deliveredBy: delivered?.agent_id,
       claimAgent: claim?.agent_id,
       lastClaimedBy: claimed?.actor,
+      evidenceAuthor: evidence?.agent_id,
       artifactAuthor: artifact?.agent_id,
       createdBy: created?.created_by,
     });

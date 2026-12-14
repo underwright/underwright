@@ -2,7 +2,7 @@
 // PgStore. When a node polls and has no queued job, the control plane evaluates
 // eligible board tasks against that node's live capabilities and forms a
 // launch-agent job. Nodes stay dumb pullers; routing stays centralized here.
-import { LAUNCH_PROMPT } from "./dispatcher.js";
+import { LAUNCH_PROMPT, familyHarnesses } from "./dispatcher.js";
 import {
   getDispatchPolicy,
   getModelRouting,
@@ -21,6 +21,8 @@ export interface DispatchTask {
   ac_ids: string;
   spec_ref: string | null;
   review_kind?: string | null;
+  /** Subject of a review task — its implementer's harness family is avoided (gh-90). */
+  review_of?: string | null;
   priority: number;
   updated_at: string;
 }
@@ -318,6 +320,25 @@ export interface DispatchMatch {
   tier: string;
   model?: string;
   model_flag?: string;
+}
+
+/** gh-90 harness separation for pull-through: a review task must not launch
+ *  on a harness in its implementer's family. Returns `base` widened with every
+ *  same-family harness this node could pick (policy order, free fallback,
+ *  attested inventory). No implementer → `base` unchanged. */
+export function reviewAvoidHarnesses(
+  base: ReadonlySet<string>,
+  implementer: string | null,
+  dispatch: { harness_order: string[]; free_fallback?: string[] },
+  capabilitiesJson: string,
+): ReadonlySet<string> {
+  if (!implementer) return base;
+  let attested: string[] = [];
+  try {
+    attested = ((JSON.parse(capabilitiesJson || "{}").harnesses ?? []) as Array<{ id?: unknown }>).map(h => String(h?.id ?? ""));
+  } catch { /* unreadable inventory — policy lists still cover it */ }
+  const same = familyHarnesses(implementer, [...dispatch.harness_order, ...(dispatch.free_fallback ?? []), ...attested]);
+  return same.size ? new Set([...base, ...same]) : base;
 }
 
 /**
