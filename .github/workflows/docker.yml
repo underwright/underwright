@@ -32,3 +32,20 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # gh-657: official worker image — `docker run -e UW_ENROLL=... ghcr.io/underwright/underwright-worker`
+      - uses: docker/metadata-action@v5
+        id: worker-meta
+        with:
+          images: ghcr.io/underwright/underwright-worker
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: worker
+          push: true
+          tags: ${{ steps.worker-meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

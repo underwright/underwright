@@ -1,7 +1,7 @@
 // Board dashboard: server-rendered HTML, no dependencies, no client JS required.
 // Auto-refreshes with a meta refresh so it works in any browser without assets.
 // Responsive: on phones/tablets tables collapse into labelled cards (MOBILE_CSS).
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 
 const escapeHtml = (value: unknown): string =>
   String(value ?? "").replace(/[&<>"']/g, (ch) => (
@@ -534,13 +534,20 @@ export function dashboardAuth(token: string | undefined, headers: { authorizatio
   if (!token) return { ok: true, via: "open" };
   if (sameSecret(headers.authorization, `Bearer ${token}`)) return { ok: true, via: "bearer" };
   if (sameSecret(url.searchParams.get("token"), token)) return { ok: true, via: "query" };
-  if (sameSecret(readCookie(headers.cookie, SESSION_COOKIE), token)) return { ok: true, via: "cookie" };
+  if (sameSecret(readCookie(headers.cookie, SESSION_COOKIE), sessionValue(token))) return { ok: true, via: "cookie" };
   return { ok: false };
 }
 
 /** Set-Cookie value for a dashboard session. `secure` when served over HTTPS (directly or via proxy). */
+/** gh-657: the session cookie carries a value derived from the admin token,
+ *  never the token itself — a browser that logged in once cannot hand
+ *  UNDERWRIGHT_TOKEN to anything (devtools, extensions, a stolen profile). */
+export function sessionValue(token: string): string {
+  return "s1." + createHmac("sha256", token).update("underwright-dashboard-session").digest("hex");
+}
+
 export function sessionCookie(token: string, secure: boolean): string {
-  return `${SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE}${secure ? "; Secure" : ""}`;
+  return `${SESSION_COOKIE}=${encodeURIComponent(sessionValue(token))}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_MAX_AGE}${secure ? "; Secure" : ""}`;
 }
 
 export interface DashboardResult { html?: string; redirect?: string; error?: string; status?: number }
@@ -549,8 +556,12 @@ const validAgent = (s: string | undefined): s is string => Boolean(s) && s!.leng
 const safeDecode = (s: string): string | undefined => { try { return decodeURIComponent(s); } catch { return undefined; } };
 
 /** Interactive dashboard router. Returns {html} or {redirect}; errors as {error,status}. */
-export async function handleDashboardRequest(store: any, method: string, url: URL, body: URLSearchParams, token?: string, principal?: string): Promise<DashboardResult> {
+export async function handleDashboardRequest(store: any, method: string, url: URL, body: URLSearchParams, token?: string, principal?: string, fleet: FleetContext = {}): Promise<DashboardResult> {
   const path = url.pathname;
+  // gh-657: the fleet pane never echoes ?token= into links/forms — it is
+  // cookie/bearer/forwarded-identity only (the server trades a query token
+  // for the derived session cookie before routing here).
+  if (path === "/fleet" || path.startsWith("/fleet/")) return handleFleetRequest(store, method, path, body, principal, fleet);
   const raw = (k: string) => (body.get(k) ?? "").trim() || undefined;
   // A platform-authenticated user (Databricks Apps) is the actor for every
   // dashboard mutation; form-supplied identities cannot impersonate someone else.
@@ -603,7 +614,7 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
       tasks: { query: parseTaskQuery(url), token },
     })
       .replace("<main>", `<main>
-<nav><a href="/chat${tok(token)}">chat</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
+<nav><a href="/chat${tok(token)}">chat</a> · <a href="/fleet${tok(token)}">fleet</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
       .replace("</main>", `
 <h2>Create task</h2>
 <form class="stack" method="post" action="/tasks${tok(token)}">
@@ -655,4 +666,178 @@ ${MOBILE_CSS}</style>`);
     return { html: renderInboxPage(agent, messages, { token }) };
   }
   return { error: "not found", status: 404 };
+}
+
+// ---------- gh-657: fleet onboarding ("Add a worker") ----------
+// Admin mints a single-node enrollment token, the worker enrolls with it and
+// shows up pending, the admin approves (→ polling) or revokes. The worker only
+// ever holds the enrollment token and then its own scoped node credential —
+// UNDERWRIGHT_TOKEN is never rendered, linked, or handed to a worker.
+
+export interface FleetContext {
+  /** Public origin of this plane (UNDERWRIGHT_PUBLIC_URL or the request Host). */
+  origin?: string;
+  /** Node enrollment needs UNDERWRIGHT_TOKEN configured server-side. */
+  adminConfigured?: boolean;
+  /** Worker container image reference rendered into the docker command. */
+  image?: string;
+  /** First-run signals, computed server-side (never secrets). */
+  githubConnected?: boolean;
+}
+
+export const WORKER_IMAGE = "ghcr.io/underwright/underwright-worker:latest";
+
+const isLoopbackHost = (host: string) => /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(host);
+
+/** Install commands for a freshly minted token. Exported for tests/validator. */
+export function workerInstallCommands(origin: string, token: string, label: string, image = WORKER_IMAGE) {
+  let insecure = false;
+  try { const u = new URL(origin); insecure = u.protocol === "http:" && !isLoopbackHost(u.hostname); } catch { /* rendered as-is */ }
+  const enroll = `${origin}#${token}`;
+  const slug = label.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "worker";
+  const shellCmd = `underwright node enroll ${origin} ${token}${insecure ? " --allow-insecure" : ""} --name ${JSON.stringify(label)}\nunderwright node up`;
+  const docker = `docker run -d --name uw-${slug} --restart unless-stopped \\\n  -e UW_ENROLL='${enroll}'${insecure ? " -e UW_ALLOW_INSECURE=1" : ""} -e UW_NODE_NAME=${JSON.stringify(label)} \\\n  -v uw-${slug}:/state ${image}`;
+  const systemd = `sudo install -d -m 700 /etc/underwright
+printf 'UW_ENROLL=%s\\nUW_NODE_NAME=%s\\n${insecure ? "UW_ALLOW_INSECURE=1\\n" : ""}' '${enroll}' ${JSON.stringify(label)} | sudo tee /etc/underwright/worker.env >/dev/null
+sudo chmod 600 /etc/underwright/worker.env
+sudo tee /etc/systemd/system/underwright-worker.service >/dev/null <<'UNIT'
+[Unit]
+Description=Underwright worker node
+After=network-online.target
+[Service]
+EnvironmentFile=/etc/underwright/worker.env
+Environment=UNDERWRIGHT_NODE_DIR=/var/lib/underwright-worker
+StateDirectory=underwright-worker
+ExecStart=/usr/bin/env underwright node up
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target
+UNIT
+sudo systemctl daemon-reload && sudo systemctl enable --now underwright-worker`;
+  return { enroll, shell: shellCmd, docker, systemd };
+}
+
+const FLEET_STATE_HINT: Record<string, string> = {
+  unused: "waiting for the worker to enroll",
+  pending: "enrolled — approve to let it poll",
+  approved: "approved — worker is fetching its credential",
+  enrolled: "credential issued — waiting for first poll",
+  polling: "polling for work",
+  revoked: "token revoked",
+  "node-revoked": "node revoked — it can no longer poll",
+  expired: "token expired unused",
+};
+
+export function renderFleetPage(data: { tokens: any[]; nodes: any[]; enrollments: any[] }, ctx: FleetContext & { minted?: any; notice?: string } = {}): string {
+  const origin = ctx.origin ?? "https://your-plane.example";
+  const minted = ctx.minted ? workerInstallCommands(origin, ctx.minted.token, ctx.minted.label, ctx.image) : undefined;
+  const step = (done: boolean, text: string) => `<li>${done ? "✅" : "⬜"} ${text}</li>`;
+  const anyToken = data.tokens.length > 0;
+  const anyNode = data.nodes.some((n: any) => n.state === "approved");
+  const pre = (id: string, text: string) => `<pre class="desc" id="${id}">${escapeHtml(text)}</pre>`;
+  const tokenRows = data.tokens.map((t: any) => {
+    const actions: string[] = [];
+    if (t.state === "pending") actions.push(`<form class="inline" method="post" action="/fleet/enrollments/${encodeURIComponent(t.enrollment_id)}/approve"><button>Approve</button></form>`,
+      `<form class="inline" method="post" action="/fleet/enrollments/${encodeURIComponent(t.enrollment_id)}/reject"><button>Reject</button></form>`);
+    if (!["revoked", "node-revoked", "expired"].includes(t.state)) actions.push(`<form class="inline" method="post" action="/fleet/tokens/${encodeURIComponent(t.id)}/revoke"><button>Revoke</button></form>`);
+    const device = t.device ? `${escapeHtml(t.device.name)} <span class="meta">${escapeHtml(t.device.platform)}/${escapeHtml(t.device.arch)}</span>` : `<span class="empty">—</span>`;
+    return `<tr data-token-id="${escapeHtml(t.id)}" data-state="${escapeHtml(t.state)}"><td data-label="Worker">${escapeHtml(t.label)}</td><td data-label="State"><span class="badge">${escapeHtml(t.state)}</span> <span class="meta">${escapeHtml(FLEET_STATE_HINT[t.state] ?? "")}</span></td><td data-label="Device">${device}</td><td data-label="Node">${escapeHtml(t.node_id ?? "—")}</td><td data-label="Expires">${escapeHtml(t.expires_at)}</td><td data-label="Actions">${actions.join(" ")}</td></tr>`;
+  }).join("\n");
+  const openEnrollments = data.enrollments.filter((e: any) => e.status === "pending" && !data.tokens.some((t: any) => t.enrollment_id === e.id));
+  const openRows = openEnrollments.map((e: any) => {
+    let m: any = {}; try { m = typeof e.metadata_json === "string" ? JSON.parse(e.metadata_json) : e.metadata_json ?? {}; } catch { m = {}; }
+    return `<tr><td data-label="Device">${escapeHtml(m.name)} <span class="meta">${escapeHtml(m.platform)}/${escapeHtml(m.arch)}</span></td><td data-label="Expires">${escapeHtml(e.expires_at)}</td><td data-label="Actions"><form class="inline" method="post" action="/fleet/enrollments/${encodeURIComponent(e.id)}/approve"><input name="code" placeholder="code shown on device" required maxlength="64"> <button>Approve</button></form> <form class="inline" method="post" action="/fleet/enrollments/${encodeURIComponent(e.id)}/reject"><button>Reject</button></form></td></tr>`;
+  }).join("\n");
+  const nodeRows = data.nodes.map((n: any) => `<tr><td data-label="Node">${escapeHtml(n.name)} <span class="meta">${escapeHtml(n.id)}</span></td><td data-label="State"><span class="badge">${escapeHtml(n.liveness ?? n.state)}</span></td><td data-label="Last poll">${escapeHtml(n.last_poll_at ?? "—")}</td><td data-label="Actions">${n.state !== "revoked" ? `<form class="inline" method="post" action="/fleet/nodes/${encodeURIComponent(n.id)}/revoke"><button>Revoke</button></form>` : ""}</td></tr>`).join("\n");
+  const types = ["launch-agent", "provision", "install-harness", "run-script"];
+  return shell("Fleet · underwright", `
+<nav><a href="/board">← board</a> · <a href="/fleet">refresh</a></nav>
+<h1>Fleet</h1>
+${ctx.notice ? `<p class="badge">${escapeHtml(ctx.notice)}</p>` : ""}
+${ctx.adminConfigured === false ? `<p class="blocked">Node enrollment is disabled: start the control plane with UNDERWRIGHT_TOKEN configured (it stays server-side; workers never receive it).</p>` : ""}
+<h2>Getting started</h2>
+<ol class="setup">
+${step(ctx.adminConfigured !== false, "Control plane secured (admin credential configured server-side)")}
+${step(Boolean(ctx.githubConnected), "Connect GitHub — install the GitHub App / set the webhook secret so issues sync onto the board (<code>underwright github sync</code>)")}
+${step(true, "Worker backend: <b>external daemon</b> (this pane — any machine, container or VM you run). DBX Jobs workers are a Pro backend.")}
+${step(anyToken, "Add a worker: mint an enrollment token below and run one install command on the worker")}
+${step(anyNode, "Approve the worker when it shows up as <b>pending</b>")}
+</ol>
+<h2>Add a worker</h2>
+<form class="stack" method="post" action="/fleet/tokens">
+<input name="label" placeholder="worker name, e.g. build-box-1" required maxlength="128">
+<div>${types.map(t => `<label><input type="checkbox" name="task_type" value="${t}"${t === "launch-agent" ? " checked" : ""}> ${t}</label>`).join(" ")}</div>
+<input name="workspace_ids" placeholder="workspace ids (comma-separated, optional)">
+<select name="ttl_hours"><option value="24">token valid 24h</option><option value="168" selected>token valid 7 days</option><option value="720">token valid 30 days</option></select>
+<button>Generate enrollment token</button>
+</form>
+${minted ? `<div id="minted" data-token-id="${escapeHtml(ctx.minted.id)}">
+<h2>Install ${escapeHtml(ctx.minted.label)}</h2>
+<p>This enrollment token is shown <b>once</b>. It enrolls exactly one worker and cannot call the board API. Expires ${escapeHtml(ctx.minted.expires_at)}.</p>
+<h2>Shell</h2>${pre("install-shell", minted.shell)}
+<h2>Docker</h2>${pre("install-docker", minted.docker)}
+<h2>systemd</h2>${pre("install-systemd", minted.systemd)}
+</div>` : ""}
+<h2>Enrollment tokens</h2>
+${data.tokens.length ? `<table><thead><tr><th>Worker</th><th>State</th><th>Device</th><th>Node</th><th>Expires</th><th></th></tr></thead><tbody>
+${tokenRows}
+</tbody></table>` : `<p class="empty">No enrollment tokens yet.</p>`}
+${openRows ? `<h2>Open enrollments (code compare)</h2>
+<table><thead><tr><th>Device</th><th>Expires</th><th></th></tr></thead><tbody>${openRows}</tbody></table>` : ""}
+<h2>Nodes</h2>
+${data.nodes.length ? `<table><thead><tr><th>Node</th><th>State</th><th>Last poll</th><th></th></tr></thead><tbody>${nodeRows}</tbody></table>` : `<p class="empty">No nodes yet.</p>`}
+<h2>Credentials</h2>
+<ul>
+<li><b>Humans</b> sign in with forwarded identity (OAuth / platform SSO) or a browser session; the session cookie holds a derived value, never the admin token.</li>
+<li><b>Workers</b> hold an enrollment token until approval, then a per-node scoped bearer (<code>uw_node_…</code>) that can only poll, heartbeat and report its own jobs — revocable per node, rotated every 30 days.</li>
+<li><b>Agents</b> launched on a worker get a per-job scoped token (<code>uw_worker_…</code>) limited to their task.</li>
+</ul>`);
+}
+
+async function handleFleetRequest(store: any, method: string, path: string, body: URLSearchParams, principal: string | undefined, ctx: FleetContext): Promise<DashboardResult> {
+  const actor = principal ?? "dashboard";
+  const page = async (extra: { minted?: any; notice?: string } = {}) => {
+    const [tokens, nodes, enrollments] = await Promise.all([store.listNodeEnrollTokens(), store.listNodes(), store.listNodeEnrollments()]);
+    return { html: renderFleetPage({ tokens, nodes, enrollments }, { ...ctx, ...extra }) };
+  };
+  if (method !== "POST") return path === "/fleet" ? page() : { error: "not found", status: 404 };
+  if (ctx.adminConfigured === false) return { error: "Configure UNDERWRIGHT_TOKEN before administering nodes", status: 503 };
+  const field = (k: string) => (body.get(k) ?? "").trim();
+  if (path === "/fleet/tokens") {
+    const label = field("label");
+    if (!label) return { error: "label required", status: 400 };
+    const allowed = body.getAll("task_type").filter(t => ["launch-agent", "provision", "install-harness", "run-script"].includes(t));
+    const workspace_ids = field("workspace_ids").split(",").map(s => s.trim()).filter(Boolean);
+    const hours = Number(field("ttl_hours") || 168);
+    const minted = await store.mintNodeEnrollToken({
+      label, ttl_seconds: Math.round((Number.isFinite(hours) ? hours : 168) * 3600),
+      policy: { allowed_task_types: allowed.length ? allowed : ["launch-agent"], workspace_ids, repository_ids: [], allow_remote_config: false },
+    }, actor);
+    if (minted?.error) return { error: minted.error, status: minted.status_code ?? 400 };
+    return page({ minted });
+  }
+  let m = path.match(/^\/fleet\/tokens\/([^/]+)\/revoke$/);
+  if (m) {
+    const r = await store.revokeNodeEnrollToken(safeDecode(m[1]) ?? "", actor);
+    return r?.error ? { error: r.error, status: r.status_code ?? 400 } : { redirect: "/fleet" };
+  }
+  m = path.match(/^\/fleet\/enrollments\/([^/]+)\/(approve|reject)$/);
+  if (m) {
+    const id = safeDecode(m[1]) ?? "";
+    if (m[2] === "reject") {
+      const r = await store.rejectNodeEnrollment(id, actor);
+      return r?.error ? { error: r.error, status: r.status_code ?? 400 } : { redirect: "/fleet" };
+    }
+    const tokens = await store.listNodeEnrollTokens();
+    const linked = tokens.find((t: any) => t.enrollment_id === id && t.state === "pending");
+    const policy = linked?.policy ?? { allowed_task_types: ["launch-agent"], workspace_ids: [], repository_ids: [], allow_remote_config: false };
+    const r = await store.approveNodeEnrollment(id, linked ? "" : field("code"), policy, actor);
+    return r?.error ? { error: r.error, status: r.status_code ?? 400 } : { redirect: "/fleet" };
+  }
+  m = path.match(/^\/fleet\/nodes\/([^/]+)\/revoke$/);
+  if (m) {
+    const r = await store.revokeNode(safeDecode(m[1]) ?? "", actor);
+    return r?.error ? { error: r.error, status: r.status_code ?? 400 } : { redirect: "/fleet" };
+  }
+  return { error: "unknown action", status: 404 };
 }

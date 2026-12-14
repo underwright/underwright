@@ -151,6 +151,8 @@ async function matrix(token) {
       assert.equal((await nodePost('/nodes/v1/enrollments', {})).status, 503);
       for (const [name, args] of [
         ['list_nodes', {}], ['list_node_enrollments', {}],
+        ['mint_node_enroll_token', { label: 'x' }], ['list_node_enroll_tokens', {}],
+        ['revoke_node_enroll_token', { token_id: 'fake' }],
         ['approve_node_enrollment', { enrollment_id: 'fake', code: 'fake', policy: { allowed_task_types: [], workspace_ids: [] } }],
         ['reject_node_enrollment', { enrollment_id: 'fake' }], ['revoke_node', { node_id: 'fake' }],
         ['set_node_policy', { node_id: 'fake', policy: { allowed_task_types: [], workspace_ids: [] } }],
@@ -208,6 +210,11 @@ async function matrix(token) {
       const rejected = await enrollment();
       assert.equal((await call('reject_node_enrollment', { enrollment_id: rejected.id })).status, 'rejected');
       assert.equal((await nodePost(`/nodes/v1/enrollments/${rejected.id}/exchange`, { device_secret: proof })).status, 409);
+      const enrollTok = await call('mint_node_enroll_token', { label: 'contract-node' });
+      assert.match(enrollTok.token, /^uw_enroll_/);
+      assert((await call('list_node_enroll_tokens')).some(t => t.id === enrollTok.id));
+      assert.equal((await call('revoke_node_enroll_token', { token_id: enrollTok.id })).state, 'revoked');
+      assert.equal((await call('list_node_enroll_tokens')).find(t => t.id === enrollTok.id).state, 'revoked');
     }
     const invalid = await first.callTool({ name: 'create_task', arguments: {} });
     assert.equal(invalid.isError, true);
