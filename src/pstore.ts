@@ -2590,6 +2590,7 @@ export class PgStore implements IStore {
   }
 
   async searchContext(query: string, kinds?: string[]) {
+    const wantSymbols = !kinds?.length || kinds.includes("symbol");
     const want = new Set(kinds?.length ? kinds : ["helper", "artifact"]);
     const q = query.trim().split(/\s+/).map((w) => w.replace(/[^\w]/g, "")).filter(Boolean).join(" & ");
     if (!q) return [];
@@ -2614,6 +2615,14 @@ export class PgStore implements IStore {
                left(output, 200) AS snippet FROM evidence
         WHERE to_tsvector('english', kind || ' ' || output) @@ to_tsquery('english', ${q})
         LIMIT 15`);
+    }
+    if (wantSymbols) {
+      const esc = query.replace(/[\\\\%_]/g, "\\$&");
+      out.push(...await this.sql`
+        SELECT 'symbol' AS entity_type, id AS entity_id, name AS title,
+               kind || ' at ' || path || ':' || line AS snippet FROM code_symbols
+        WHERE name ILIKE ? ESCAPE '\\'
+        LIMIT 15`, [`%${esc}%`]);
     }
     return out;
   }
