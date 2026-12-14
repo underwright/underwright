@@ -578,3 +578,21 @@ export const HELPERS_INDEXES = `
 CREATE UNIQUE INDEX IF NOT EXISTS helpers_content_hash ON helpers(content_hash) WHERE content_hash <> '';
 CREATE INDEX IF NOT EXISTS helpers_status ON helpers(status);
 `;
+
+// task-de5cabc4: Postgres full-text documents for search_context. Each mirrors
+// what SqliteStore writes into search_idx (title + content columns) so both
+// backends match the same rows. PgStore queries with these exact expressions
+// so the GIN indexes below apply. helpers_search (path/symbol/summary only)
+// is superseded by helpers_search_v2, which also covers usage and source.
+export const PG_SEARCH_DOCS = {
+  helper: `coalesce(nullif(symbol,''), path) || ' ' || summary || ' ' || path || ' ' || usage || ' ' || content`,
+  artifact: `coalesce(nullif(title,''), kind) || ' ' || content`,
+  evidence: `kind || ' ' || output`,
+} as const;
+export const PG_SEARCH_INDEXES = `
+DROP INDEX IF EXISTS helpers_search;
+CREATE INDEX IF NOT EXISTS helpers_search_v2 ON helpers USING gin(to_tsvector('english', ${PG_SEARCH_DOCS.helper}));
+DROP INDEX IF EXISTS artifacts_search;
+CREATE INDEX IF NOT EXISTS artifacts_search_v2 ON artifacts USING gin(to_tsvector('english', ${PG_SEARCH_DOCS.artifact}));
+CREATE INDEX IF NOT EXISTS evidence_search ON evidence USING gin(to_tsvector('english', ${PG_SEARCH_DOCS.evidence}));
+`;

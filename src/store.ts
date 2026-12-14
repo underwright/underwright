@@ -4,6 +4,7 @@ import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXE
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
 
 import Database from "better-sqlite3";
+import { parseSearchQuery, toFts5Match, searchKinds, SEARCH_LIMIT, SNIPPET_START, SNIPPET_STOP } from "./search-query.js";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
@@ -1752,6 +1753,13 @@ export class SqliteStore implements IStore {
         if (!cols.has(name)) this.db.exec(`ALTER TABLE helpers ADD COLUMN ${name} ${ddl};`);
       this.db.exec("PRAGMA user_version = 14;");
     }
+    if (v < 15) {
+      // v15 (task-de5cabc4): evidence joins search_idx (PgStore searches it
+      // too); backfill rows reported before indexing existed.
+      this.db.exec(`DELETE FROM search_idx WHERE entity_type='evidence';
+        INSERT INTO search_idx (entity_type, entity_id, title, content) SELECT 'evidence', id, kind, output FROM evidence;
+        PRAGMA user_version = 15;`);
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -2432,6 +2440,7 @@ export class SqliteStore implements IStore {
       .run(id, args.task_id, args.agent_id, args.kind, args.command ?? "",
         args.exit_code ?? null, args.output ?? "", JSON.stringify(args.ac_ids ?? []),
         new Date().toISOString());
+    this.index("evidence", id, args.kind, args.output ?? "");
     this.log("evidence", id, "reported", args.agent_id, { task_id: args.task_id, kind: args.kind });
     const note = formatEvidenceNotification(args);
     if (note) this.notifyWatchers(args.task_id, note);
@@ -2879,18 +2888,23 @@ export class SqliteStore implements IStore {
   }
 
   /** Pre-flight: what already exists? Search helpers + artifacts + indexed code symbols. */
+  /** search_context contract (shared with PgStore): query parsed by
+   *  search-query.ts, every kind when none given, `>>>…<<<` snippets,
+   *  SEARCH_LIMIT FTS rows across kinds, then code-index symbol hits. */
   searchContext(query: string, kinds?: string[]) {
-    const wantsSymbols = !kinds?.length || kinds.includes("symbol");
-    const ftsKinds = kinds?.filter((k) => k !== "symbol");
+    const want = searchKinds(kinds);
+    const terms = parseSearchQuery(query);
+    if (!terms.length) return [];
+    const ftsKinds = [...want].filter((k) => k !== "symbol");
     let rows: any[] = [];
-    if (!kinds?.length || ftsKinds!.length) {
+    if (ftsKinds.length) {
       rows = this.db
         .prepare(
-          `SELECT entity_type, entity_id, title, snippet(search_idx, 3, '>>>', '<<<', '…', 20) AS snippet
-           FROM search_idx WHERE search_idx MATCH ? ORDER BY rank LIMIT 20`
+          `SELECT entity_type, entity_id, title, snippet(search_idx, 3, '${SNIPPET_START}', '${SNIPPET_STOP}', '…', 20) AS snippet
+           FROM search_idx WHERE search_idx MATCH ? AND entity_type IN (${ftsKinds.map(() => "?").join(",")})
+           ORDER BY rank LIMIT ${SEARCH_LIMIT}`
         )
-        .all(query) as any[];
-      if (ftsKinds?.length) rows = rows.filter((r) => ftsKinds.includes(r.entity_type));
+        .all(toFts5Match(terms), ...ftsKinds) as any[];
       // gh-558: helpers carry lifecycle; deprecated ones never surface.
       const st = this.db.prepare("SELECT status FROM helpers WHERE id=?");
       rows = rows.flatMap((r) => {
@@ -2900,7 +2914,7 @@ export class SqliteStore implements IStore {
         return [h ? { ...r, status: h.status, module: helperModuleSpecifier(r.entity_id) } : r];
       });
     }
-    if (wantsSymbols) {
+    if (want.has("symbol")) {
       for (const s of this.searchSymbols(query, undefined, 10)) {
         rows.push({
           entity_type: "symbol", entity_id: `${s.path}:${s.line}`, title: s.name,
