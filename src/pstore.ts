@@ -27,6 +27,7 @@ import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import { buildEventRollup, resolveRollupWindow, rollupSql, type EventRollup, type EventRollupArgs, type RollupRawRow } from "./rollup.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -3260,6 +3261,18 @@ export class PgStore implements IStore {
       last_action: (last?.action as FleetActivity["last_action"]) ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  async eventRollup(a: EventRollupArgs): Promise<EventRollup | { error: string }> {
+    const w = resolveRollupWindow(a);
+    if ("error" in w) return w;
+    // AT TIME ZONE 'UTC' pins date_trunc to UTC wall time whatever the
+    // session TimeZone is; the bounds carry an explicit Z for the same reason.
+    const rows = await this.sql.unsafe(rollupSql(
+      `to_char(date_trunc('hour', e.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24":00:00Z"')`,
+      `e.created_at >= $1::timestamptz AND e.created_at < $2::timestamptz`,
+    ), [w.from, w.to]) as unknown as RollupRawRow[];
+    return buildEventRollup(w, rows);
   }
 
   async close() {

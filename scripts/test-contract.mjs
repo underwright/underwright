@@ -379,6 +379,10 @@ async function matrix(token) {
     assert.equal(intake.counts.unsynced, null);
     assert.equal(typeof intake.counts.untriaged, 'number');
     assert.equal(typeof intake.counts.fossilized, 'number');
+    const rollup = await call('event_rollup', { from: new Date(Date.now() - 24 * 3600e3).toISOString() });
+    assert(Array.isArray(rollup.hourly) && rollup.hourly.length > 0);
+    assert(Array.isArray(rollup.daily) && rollup.daily.length > 0);
+    assert(rollup.hourly.every(p => typeof p.completions === 'number'));
     // The completed task only appears with an explicit non-active status filter.
     const dashAll = `${dashPath}${dashPath.includes('?') ? '&' : '?'}status=all`;
     const dashAfter = await (await request(dashAll)).text();

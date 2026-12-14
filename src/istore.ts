@@ -3,6 +3,8 @@
 
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
 import type { OutboxDeliveryState, OutboxPage, OutboxQuery } from "./outbox.js";
+import type { EventRollup, EventRollupArgs } from "./rollup.js";
+export type { EventRollup, EventRollupArgs, RollupPoint, RollupTypeCounts } from "./rollup.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
@@ -222,6 +224,10 @@ export interface IStore {
   auditLog(limit?: number): Awaitable<any[]>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
   fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
+  /** gh-655: task completions, points closed (by task type) and job outcomes
+   *  over [from, to), bucketed by UTC hour and UTC day in one call. Empty
+   *  windows return zero-filled buckets; a bad window returns { error }. */
+  eventRollup(a: EventRollupArgs): Awaitable<EventRollup | { error: string }>;
   /** gh-64: atomically claim one cadence slot for a scheduled activity.
    *  Returns true only for the single caller that inserted the receipt (and
    *  audit-logs `schedule/<name>/fired`); false when the slot already fired. */
