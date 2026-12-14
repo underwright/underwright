@@ -111,12 +111,13 @@ export async function syncIssues(
     ...(await runner(`issue list --repo ${repo} --state open --limit 2000 --json ${fields}`) as Issue[]),
     ...(await runner(`issue list --repo ${repo} --state closed --limit 1000 --json ${fields}`) as Issue[]),
   ];
-  const out = { imported: 0, updated: [] as string[], closed_tasks: [] as string[], closed_issues: [] as number[], skipped: 0, migrated: [] as string[] };
+  const out = { imported: 0, updated: [] as string[], closed_tasks: [] as string[], closed_issues: [] as number[], skipped: 0, migrated: [] as string[], errors: [] as { item: string; error: string }[] };
   // gh-321: bare gh-N belongs to the primary repo; every other repo's issues
   // live under gh-<slug>-N. Resolved once per sync — never per issue.
   const primary = await githubPrimaryRepo(store, repo, options.policy ?? loadPolicy());
 
   for (const issue of issues) {
+    try {
     // Marker link: "uw:<task-id>" in the body binds the issue to an existing
     // task instead of importing a duplicate.
     const marker = issue.body?.match(/uw:([\w-]+)/)?.[1];
@@ -195,6 +196,16 @@ export async function syncIssues(
       await runner(`issue close ${issue.number} --repo ${repo} --comment "Completed via underwright evidence gate."`);
       out.closed_issues.push(issue.number);
     }
+    } catch (error) {
+      // gh-682: one bad issue must not abort the pass — a deadlock or transient
+      // failure here used to silently kill every later item in the sync.
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`[underwright] syncIssues ${repo} #${issue.number}: ${msg}`);
+      out.errors.push({ item: `issue-${issue.number}`, error: msg });
+    }
+  }
+  if (out.errors.length) {
+    try { await store.log("sync", repo, "sync_partial", actor, { errors: out.errors }); } catch { /* never mask the result */ }
   }
 
   // gh-626: reconcile non-gh-* rows (groom/review/mirror tasks) whose spec_ref
@@ -238,11 +249,13 @@ export async function syncPRs(
     reviews_requested: [] as { taskId: string; pr: number; review_id: string; reason: string }[],
     awaiting_acceptance: [] as { taskId: string; pr: number }[],
     skipped: 0,
+    errors: [] as { item: string; error: string }[],
   };
   // gh-545: open PRs grouped by the task they map to — >1 is a duplicate.
   const openByTask = new Map<string, PullRequest[]>();
 
   for (const pr of prs) {
+    try {
     const bodyMarker = pr.body?.match(/uw:([\w-]+)/)?.[1];
     const branchMarker = pr.headRefName?.match(/(?:feat\/|fix\/)?((?:task-[a-f0-9]+|gh-\d+))/)?.[1];
     const marker = bodyMarker ?? branchMarker;
@@ -360,14 +373,30 @@ export async function syncPRs(
     } else {
       out.skipped++;
     }
+    } catch (error) {
+      // gh-682: one bad PR must not abort the pass — a deadlock here used to
+      // strand every later PR's review spawn and automerge eval silently.
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`[underwright] syncPRs ${repo} #${pr.number}: ${msg}`);
+      out.errors.push({ item: `pr-${pr.number}`, error: msg });
+    }
+  }
+  if (out.errors.length) {
+    try { await store.log("sync", repo, "sync_partial", actor, { errors: out.errors }); } catch { /* never mask the result */ }
   }
 
   const mergedNow = new Set(out.merged.map((m) => m.pr));
   for (const [taskId, all] of openByTask) {
-    const group = all.filter((p) => !mergedNow.has(p.number));
-    if (group.length < 2) continue;
-    const res = await flagDuplicatePRs(store, taskId, group, actor);
-    out.duplicates.push({ taskId, prs: res.prs, flagged: res.flagged });
+    try {
+      const group = all.filter((p) => !mergedNow.has(p.number));
+      if (group.length < 2) continue;
+      const res = await flagDuplicatePRs(store, taskId, group, actor);
+      out.duplicates.push({ taskId, prs: res.prs, flagged: res.flagged });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`[underwright] syncPRs ${repo} dup-flag ${taskId}: ${msg}`);
+      out.errors.push({ item: `dup-${taskId}`, error: msg });
+    }
   }
 
   return out;
