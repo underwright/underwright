@@ -275,6 +275,21 @@ async function matrix(token) {
     await call('update_task', { task_id: dependent.id, actor: agent, blocked_by: [task_id] });
     await call('watch_task', { task_id: dependent.id, agent_id: other }, second);
 
+    // Sprint tools: create → activate → add/remove member → metrics + rollup → close.
+    const sprint = await call('create_sprint', { name: 'contract sprint', created_by: agent });
+    assert.match(sprint.id, /^sp-/);
+    assert((await call('list_sprints', { status: 'planned' })).some(s => s.id === sprint.id));
+    assert.equal((await call('activate_sprint', { sprint_id: sprint.id, actor: agent })).status, 'active');
+    assert.equal((await call('sprint_add_task', { sprint_id: sprint.id, task_id, actor: agent })).task_id, task_id);
+    const rollup = await call('sprint_rollup', { sprint_id: sprint.id });
+    assert.equal(rollup.sprint.id, sprint.id);
+    assert(rollup.items.some(i => i.task_id === task_id));
+    assert(Array.isArray(rollup.burndown));
+    const metrics = await call('sprint_metrics', { sprint_id: sprint.id });
+    assert.equal(metrics.sprint.id, sprint.id);
+    assert.equal((await call('sprint_remove_task', { sprint_id: sprint.id, task_id, actor: agent })).task_id, task_id);
+    assert.equal((await call('close_sprint', { sprint_id: sprint.id, actor: agent })).status, 'closed');
+
     const job = await call('submit_job', { task_id, agent_id: agent, type: 'test', command: 'echo contract' });
     assert.equal(job.status, 'queued');
     const status = await call('job_status', { job_id: job.id }, second);
