@@ -195,7 +195,8 @@
       "cursor": true,
       "cline": true,
       "perplexity-agent": false,
-      "copilot": false
+      "copilot": false,
+      "qoder": false
     }
   },
   "github_status": {
@@ -285,12 +286,18 @@
         "light": "swe-2-high",
         "standard": "swe-2-high",
         "heavy": "swe-2-high"
+      },
+      "qoder": {
+        "light": "Efficient",
+        "standard": "Auto",
+        "heavy": "Ultimate"
       }
     },
     "flags": {
       "grok": "-m",
       "cursor": "--model",
-      "devin": "--model"
+      "devin": "--model",
+      "qoder": "-m"
     }
   },
   "dispatch": {
@@ -320,7 +327,8 @@
       "devin",
       "command-code",
       "copilot",
-      "pi"
+      "pi",
+      "qoder"
     ],
     "free_fallback": [
       "devin",

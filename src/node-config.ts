@@ -23,6 +23,7 @@ const HARNESS_BINARIES: Record<string, string[]> = {
   opencode: ["opencode"],
   pi: ["pi"],
   "perplexity-agent": ["perplexity"],
+  qoder: ["qodercli"],
 };
 
 /** Args that put each native CLI in unattended single-prompt mode (prompt is
@@ -38,6 +39,8 @@ const HARNESS_BINARIES: Record<string, string[]> = {
  *    (alias for `--approval-mode yolo`) auto-approves every tool call.
  *  - devin: fleet worktrees are not interactively trusted; the probe ships its
  *    documented non-interactive trust/permission flags and smoke proves it.
+ *  - qoder (`qodercli`): `-p` prints once, but MCP tool calls are still gated;
+ *    `--permission-mode bypass_permissions` lets a worker edit and call tools.
  *  Omni-routed harnesses inherit omnigent's own unattended policy. */
 export const NATIVE_ARGS: Record<string, string[]> = {
   claude: ["-p", "--dangerously-skip-permissions"],
@@ -47,6 +50,7 @@ export const NATIVE_ARGS: Record<string, string[]> = {
   copilot: ["-p", "--allow-all-tools"],
   devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
   "perplexity-agent": ["-p", "--yolo"],
+  qoder: ["-p", "--permission-mode", "bypass_permissions"],
 };
 
 /** Per native harness: does this argv let the CLI use tools unattended? */
@@ -72,6 +76,11 @@ const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string
     ok: (a) => a.includes("--yolo") || a.includes("-y") || a.includes("--approval-mode=yolo")
       || a.some((x, i) => x === "--approval-mode" && a[i + 1] === "yolo"),
     hint: "--yolo",
+  },
+  qoder: {
+    ok: (a) => a.includes("--dangerously-skip-permissions") || a.includes("--permission-mode=bypass_permissions")
+      || a.some((x, i) => x === "--permission-mode" && a[i + 1] === "bypass_permissions"),
+    hint: "--permission-mode bypass_permissions",
   },
 };
 
