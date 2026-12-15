@@ -1,6 +1,8 @@
 import type { IStore } from "./istore.js";
+import { NODE_STALE_MS } from "./node-protocol.js";
 import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
 import { loadPolicy } from "./policy.js";
+import { SWEEPER_ACTOR } from "./delivery.js";
 
 /** gh-326: push outbox events to policy webhook subscribers on their own
  *  timer, so a slow subscriber never delays lease/dispatch sweeps. Started
@@ -50,7 +52,7 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
   // gh-286: undelivered tasks never stay parked — reclassify them to
   // 'blocked' before trying to close what is left.
   try {
-    await store.reconcileInReview?.("sweeper");
+    await store.reconcileInReview?.(SWEEPER_ACTOR);
   } catch (error) {
     onError(error);
   }
@@ -63,16 +65,43 @@ async function sweepInReview(store: Partial<Pick<IStore, "listTaskIds" | "comple
     try {
       // Error objects (unproven ac_ids, foreign claim) mean "not closable
       // yet" — the store already logs completions, nothing else to do.
-      await store.completeTask(id, "sweeper", true);
+      await store.completeTask(id, SWEEPER_ACTOR, true);
     } catch (error) {
       onError(error);
     }
   }
 }
 
+/** gh-651: a node that stops polling used to vanish silently — alandesktop
+ *  sat wedged on a fenced standby for ~2h, alive-but-useless, invisible on
+ *  the board. Each tick emits one `poll_stale` event per node per
+ *  continuous-stale episode (cleared when the node polls again), so the
+ *  outage is a board-visible fact rather than a telemetry-file footnote. */
+const staleNodeAlerts = new Map<string, number>();
+
+export async function sweepStaleNodes(store: Partial<Pick<IStore, "listNodes" | "log">>, onError: (e: unknown) => void) {
+  if (typeof store.listNodes !== "function" || typeof store.log !== "function") return;
+  let nodes: any[];
+  try { nodes = await store.listNodes(); } catch (error) { onError(error); return; }
+  const now = Date.now();
+  for (const node of nodes) {
+    const lastPoll = node.last_poll_at ? Date.parse(node.last_poll_at) : NaN;
+    const silentMs = Number.isFinite(lastPoll) ? now - lastPoll : NaN;
+    if (node.state !== "approved" || !Number.isFinite(silentMs) || silentMs <= NODE_STALE_MS) {
+      staleNodeAlerts.delete(node.id);
+      continue;
+    }
+    if (staleNodeAlerts.has(node.id)) continue;
+    staleNodeAlerts.set(node.id, now);
+    try {
+      await store.log("node", node.id, "poll_stale", SWEEPER_ACTOR, { name: node.name, last_poll_at: node.last_poll_at, silent_ms: Math.round(silentMs), liveness: node.liveness });
+    } catch (error) { onError(error); }
+  }
+}
+
 /** One sweep at startup, then every minute. Stop waits for in-flight work. */
 export function startLeaseSweeper(
-  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "sweepClosedTaskJobs" | "listTaskIds" | "completeTask" | "reconcileInReview">>,
+  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "sweepClosedTaskJobs" | "listTaskIds" | "completeTask" | "reconcileInReview" | "listNodes" | "log">>,
   intervalMs = 60_000,
   onError: (error: unknown) => void = error => console.error("[underwright] lease sweep failed:", error),
 ) {
@@ -109,6 +138,11 @@ export function startLeaseSweeper(
         }
         try {
           await sweepInReview(store, onError);
+        } catch (error) {
+          onError(error);
+        }
+        try {
+          await sweepStaleNodes(store, onError);
         } catch (error) {
           onError(error);
         }

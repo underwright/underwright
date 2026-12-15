@@ -162,6 +162,21 @@ it("policy: allow_remote_config defaults false and gates configure-node routing"
   expect(executorConfigSchema.safeParse({ workspaces: { a: "/x" }, onSpawn: "x" }).success).toBe(false);
 });
 
+it("executorConfigSchema accepts object-form workspaces with base_branch (gh-679)", () => {
+  const ok = executorConfigSchema.safeParse({ workspaces: { aura: { path: "/x/aura", base_branch: "develop" }, uw: "/x/uw" } });
+  expect(ok.success).toBe(true);
+  expect(executorConfigSchema.safeParse({ workspaces: { a: { path: "rel/x" } } }).success).toBe(false);
+  expect(executorConfigSchema.safeParse({ workspaces: { a: { path: "/x", bogus: 1 } } }).success).toBe(false);
+  // planTask resolves the object entry to its path for the worktree root
+  const ws = tmp("uw-wsentry-");
+  const plan = planTask(
+    { id: "j", type: "launch-agent", params: { workspace_id: "aura", harness: "h", prompt: "p" } },
+    { allowed_task_types: ["launch-agent"], workspace_ids: ["aura"] },
+    { workspaces: { aura: { path: ws, base_branch: "develop" } }, harnesses: { h: { executable: "echo" } } },
+  );
+  expect(plan.cwd).toContain(`${ws}/.uw/wt/`);
+});
+
 it("applyNodeConfig keeps a .bak and boundMetadata keeps receipts under the protocol cap", () => {
   const dir = tmp("uw-apply-");
   const path = join(dir, "cfg.json");

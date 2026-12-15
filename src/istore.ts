@@ -1,6 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
+import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
 import type { OutboxDeliveryState, OutboxLease, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
 
@@ -156,6 +157,8 @@ export interface IStore {
   reconcileInReview(actor?: string): Awaitable<{ reconciled: string[] }>;
   claimTask(taskId: string, agentId: string, ttlSeconds?: number, scope?: object): Awaitable<any>;
   updateTask(id: string, patch: Partial<CreateTaskArgs>, actor: string): Awaitable<any>;
+  /** gh-571: blocked → open when no unfinished blockers remain; audit `status:open`. */
+  reopenTask(id: string, actor: string, reason?: string): Awaitable<any>;
   releaseTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
   renewLease(taskId: string, agentId: string, ttlSeconds?: number): Awaitable<any>;
   sweepExpiredClaims(): Awaitable<{ reclaimed: string[] }>;
@@ -195,7 +198,19 @@ export interface IStore {
   }): Awaitable<any>;
   getEvidence(taskId: string): Awaitable<any[]>;
   completeTask(taskId: string, agentId: string, scoped?: boolean): Awaitable<any>;
-  registerHelper(a: { agent_id: string; path: string; symbol?: string; kind: string; summary: string }): Awaitable<any>;
+  /** gh-558 reuse library: register/update a helper; content-hash dedupe
+   *  rejects a body already in the library (returns duplicate_of). */
+  registerHelper(a: RegisterHelperArgs, opts?: { harvest?: boolean }): Awaitable<any>;
+  /** Helper source + metadata; deprecated helpers only with include_deprecated. */
+  getHelper(a: GetHelperArgs): Awaitable<any>;
+  /** Helper metadata (no source); excludes deprecated unless status asks for it. */
+  listHelpers(a?: { status?: string; limit?: number }): Awaitable<any[]>;
+  /** Move a helper through candidate → curated → deprecated (audit-logged). */
+  curateHelper(a: CurateHelperArgs): Awaitable<any>;
+  /** Propose candidate helpers from a job's changed files. */
+  harvestHelpers(a: HarvestHelpersArgs): Awaitable<any>;
+  /** Done agent/node jobs finished since sinceIso (harvest sweep input). */
+  recentFinishedJobs(sinceIso: string, limit?: number): Awaitable<any[]>;
   searchContext(query: string, kinds?: string[]): Awaitable<any[]>;
   submitJob(a: SubmitJobArgs): Awaitable<any>;
   nextJob(agentId: string, host?: string, ttlSeconds?: number): Awaitable<any>;

@@ -5,13 +5,13 @@ import { join } from "node:path";
 import { SqliteStore } from "../src/store.js";
 import { PgStore } from "../src/pstore.js";
 import type { IStore } from "../src/istore.js";
-import { chooseReassignAgent, chooseReviewer, harnessOf, leaseActive, linkedReviewArgs, nextTaskMessage } from "../src/dispatcher.js";
+import { chooseReassignAgent, chooseReviewer, harnessOf, leaseActive, linkedReviewArgs, nextTaskMessage, reviewerMeetsTierFloor } from "../src/dispatcher.js";
 import { evaluateDoD, getDispatcherPolicy } from "../src/policy.js";
 
 const root = new URL("..", import.meta.url);
 
 describe("dispatcher policy", () => {
-  const review = { require_different_harness: true, prefer_stronger: true };
+  const review = { require_different_harness: true, prefer_stronger: true, require_tier_floor: true };
 
   const retryOff = { kinds: [], max_attempts: 0 };
   it("stays off when the block is absent and reads on/off, cap, and idle minutes", () => {
@@ -28,8 +28,8 @@ describe("dispatcher policy", () => {
     })).toEqual({ enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: retryOff, billing_daily_caps: {} });
     expect(getDispatcherPolicy({
       dod: {}, enforcement: "warn",
-      dispatcher: { enabled: true, review: { require_different_harness: false, prefer_stronger: false } },
-    }).review).toEqual({ require_different_harness: false, prefer_stronger: false });
+      dispatcher: { enabled: true, review: { require_different_harness: false, prefer_stronger: false, require_tier_floor: false } },
+    }).review).toEqual({ require_different_harness: false, prefer_stronger: false, require_tier_floor: false });
   });
 
   it("ships an enabled dispatcher with a cap and an idle window", () => {
@@ -70,6 +70,25 @@ describe("dispatcher policy", () => {
       implementer: "claude@minipc", agents: [{ id: "codex@laptop", workload: 1 }],
       max: 1, requireDifferentHarness: true, preferStronger: true, designReview: true,
     })).toBeNull();
+
+    // gh-543 tier floor: a claude (tier 2) implementation is never handed to codex (tier 1).
+    expect(chooseReviewer({
+      implementer: "claude@minipc", agents: [{ id: "codex@laptop", workload: 0 }],
+      max: 0, requireDifferentHarness: true, preferStronger: true, designReview: false, requireTierFloor: true,
+    })).toBeNull();
+    expect(chooseReviewer({
+      implementer: "claude@minipc", agents: [{ id: "codex@laptop", workload: 0 }, { id: "agy@box", workload: 5 }],
+      max: 0, requireDifferentHarness: true, preferStronger: true, designReview: false, requireTierFloor: true,
+    })).toBe("agy@box");
+    expect(chooseReviewer({
+      implementer: "claude@minipc", agents: [{ id: "codex@laptop", workload: 0 }],
+      max: 0, requireDifferentHarness: true, preferStronger: true, designReview: false, requireTierFloor: false,
+    })).toBe("codex@laptop");
+    expect(reviewerMeetsTierFloor("codex@laptop", "claude@minipc")).toBe(false);
+    expect(reviewerMeetsTierFloor("agy@box", "claude@minipc")).toBe(true);
+    expect(reviewerMeetsTierFloor("claude@yoga", "codex@laptop")).toBe(true);
+    expect(reviewerMeetsTierFloor("github:alice", "claude@minipc")).toBe(true);
+    expect(reviewerMeetsTierFloor("codex@laptop", null)).toBe(true);
 
     expect(linkedReviewArgs({ title: "rev", review_of: "task-1" }, null).error).toMatch(/not found/);
     const code = linkedReviewArgs({ review_of: "task-1", blocked_by: [] }, { type: "feature" });

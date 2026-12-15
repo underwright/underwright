@@ -18,6 +18,14 @@
     "./schema": {
       "types": "./dist/schema.d.ts",
       "import": "./dist/schema.js"
+    },
+    "./capacity": {
+      "types": "./dist/capacity.d.ts",
+      "import": "./dist/capacity.js"
+    },
+    "./seats": {
+      "types": "./dist/seats.d.ts",
+      "import": "./dist/seats.js"
     }
   },
   "bin": {
@@ -73,19 +81,5 @@
   },
   "engines": {
     "node": ">=18"
-  },
-  "exports": {
-    ".": {
-      "types": "./dist/server.d.ts",
-      "import": "./dist/server.js"
-    },
-    "./istore": {
-      "types": "./dist/istore.d.ts",
-      "import": "./dist/istore.js"
-    },
-    "./schema": {
-      "types": "./dist/schema.d.ts",
-      "import": "./dist/schema.js"
-    }
   }
 }

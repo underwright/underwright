@@ -27,6 +27,7 @@ import type { IntakeTaskRow } from "./istore.js";
 import { untriagedLane } from "./intake.js";
 import { normalizeTimestamp } from "./digest.js";
 import { GROOM_TASK_TYPES } from "./worker-scope.js";
+import { parseAcceptanceIds } from "./issue-derive.js";
 
 export const GROOM_TYPE = "groom";
 /** Producer-created groom task ids start with this prefix. */
@@ -181,31 +182,9 @@ export function groomDuties(reason: GroomReason): GroomDuty[] {
   return GROOM_DUTIES.filter(d => !d.when || d.when === reason);
 }
 
-/** Parse acceptance-criteria ids out of an issue body: bullets under an
- *  `AC` / `Acceptance criteria` heading (`- \`id\`: text`, `- id: text`,
- *  `- [ ] text`). Returns ids (slugged when there is no explicit id). */
-export function parseAcChecklist(body: string | null | undefined): string[] {
-  if (!body) return [];
-  const lines = body.split(/\r?\n/);
-  const out: string[] = [];
-  let inAc = false;
-  for (const line of lines) {
-    const heading = /^\s*#{1,6}\s*(.+?)\s*$/.exec(line);
-    if (heading) { inAc = /^(ac|acs|acceptance criteria)\b/i.test(heading[1]); continue; }
-    if (!inAc) continue;
-    const item = /^\s*[-*]\s+(?:\[[ xX]\]\s*)?(.*)$/.exec(line);
-    if (!item) continue;
-    const text = item[1].trim();
-    if (!text) continue;
-    const list = /^`[^`]+`(?:\s*,\s*`[^`]+`)+\s*$/.test(text);
-    const explicit = /^`([^`]+)`/.exec(text) ?? /^([a-z0-9][a-z0-9_-]{0,40}):\s/i.exec(text);
-    const ids = list ? [...text.matchAll(/`([^`]+)`/g)].map(m => m[1])
-      : explicit ? [explicit[1]]
-      : [text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40)];
-    for (const id of ids) if (id && !out.includes(id)) out.push(id);
-  }
-  return out;
-}
+/** Parse acceptance-criteria ids out of an issue body. Moved to
+ *  issue-derive.ts (gh-568) so github sync and the webhook share it. */
+export const parseAcChecklist = parseAcceptanceIds;
 
 /** The groom task the producer creates for one subject. */
 export function groomTaskSpec(

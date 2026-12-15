@@ -387,7 +387,7 @@ dispatched, is the same: work the board until idle — claim, implement,
 report evidence, complete, read inbox, repeat until no next task arrives.
 
 ```json
-"prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, the endpoint is $UNDERWRIGHT_MCP_URL with bearer $UNDERWRIGHT_TOKEN). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
+"prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, every tool is reachable via `underwright call TOOL '{"arg":"v"}'` — UNDERWRIGHT_MCP_URL + UNDERWRIGHT_TOKEN are in env; e.g. `underwright call send_message '{"to":"human","from":"{{agent_id}}","body":"..."}'`). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. When blocked on another unfinished task, record the edge too — `underwright call update_task '{"task_id":"{{task_id}}","actor":"{{agent_id}}","blocked_by":["<task-id, #issue, or issue/PR url>"]}'` — so it reopens when the blocker finishes instead of being re-dispatched to rediscover the same blocker. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
 ```
 
 ```bash
@@ -412,6 +412,32 @@ perplexity -p --yolo "You are perplexity-agent@alandesktop. Read AGENTS.md and f
 shell commands unless the process is also started with `--yolo` (permission
 bypass for that run). A headless Command Code worker that must edit the
 tree uses both flags: `cmdc -p --yolo`.
+
+### When the worker's MCP client doesn't load (`underwright call`)
+
+Every dispatched job has `UNDERWRIGHT_MCP_URL` (the task-scoped
+`/worker/mcp` bridge) and `UNDERWRIGHT_TOKEN` in its environment. If the
+harness never loads the `underwright` MCP server, `underwright call TOOL
+'<json>'` reaches the same tools over HTTP. It prints the result as JSON and
+exits 1 on a refusal. Use a build that includes gh-637. If the `underwright`
+binary on PATH is older and only prints usage, run `node dist/cli.js call ...`
+from a built checkout.
+
+```bash
+# escalate: always delivered to the human, from your agent_id, tagged with the task
+underwright call send_message '{"body":"blocked: needs PR #123 merged"}'
+# record the blocker edge on your own task so it reopens when the blocker finishes
+underwright call update_task '{"blocked_by":["gh-123"]}'
+```
+
+The worker's `update_task` acts only on its own task (`task_id` may be omitted).
+It may set `blocked_by`, `estimate`, and `ac_ids`. `blocked_by` is **additive**:
+new edges are added to the existing ones, and a worker can't drop an edge such
+as its groom gate. Groom and triage workers can also set Definition-of-Ready
+fields on their subject tasks. `send_message` ignores `to` and `from`, so a
+worker can't message other agents or spoof dispatcher assignments.
+`scripts/validate-worker-fallback.mjs` exercises both verbs end to end against
+a throwaway board (`--live` runs a read-only check against a real one).
 
 ## Omnigent backend (uw-runner)
 

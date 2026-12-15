@@ -1,4 +1,4 @@
-import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, platform, arch } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -59,10 +59,37 @@ export async function enrollNode(url: string, name: string, insecure = false, di
   }
   throw new Error('enrollment expired; enroll again');
 }
+/** Kernel start-time of a pid from /proc — the identity check that prevents
+ *  signalling a PID recycled after a reboot. Undefined when the pid is gone. */
+export function processStart(pid: number): string | undefined {
+  try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ')[19]; } catch { return undefined; }
+}
+/** Live 'started' attempt records under an attempts directory. A record with
+ *  a pid counts only when /proc still shows the same process identity; one
+ *  without a pid counts while it is unresolved. Missing/unreadable dir → [].
+ *  Read-only — used by `node status` and the self-update drain check (gh-333). */
+export function liveAttempts(dir: string): Array<{ job_id: string; attempt_id: string; phase: string; pid?: number; process_start?: string }> {
+  const live: Array<{ job_id: string; attempt_id: string; phase: string; pid?: number; process_start?: string }> = [];
+  let names: string[];
+  try { names = readdirSync(dir).filter(n => /^[a-f0-9]{64}\.json$/.test(n)); } catch { return live; }
+  for (const name of names) {
+    let record: (typeof live)[number];
+    try { record = JSON.parse(readFileSync(join(dir, name), 'utf8')); } catch { continue; }
+    if (record.phase !== 'started') continue;
+    if (record.pid && processStart(record.pid) !== record.process_start) continue;
+    live.push(record);
+  }
+  return live;
+}
 export function nodeStatus(dir?: string) {
-  const { token: _token, ...status } = readNodeCredential(dir);
+  const stateDir = dir ?? nodeStateDirectory();
+  const { token: _token, ...status } = readNodeCredential(stateDir);
   // gh-470: surface the expiry clock — the daemon auto-rotates inside the
   // renewal window, but an operator should see it coming.
   const remaining_ms = Date.parse(status.expires_at) - Date.now();
-  return { ...status, expired: remaining_ms <= 0, expires_in_days: Math.round(remaining_ms / 86400) / 1000, renewal_due: remaining_ms < NODE_CREDENTIAL_RENEW_SECONDS * 1000 };
+  // gh-333: the self-update drains on this — live attempt receipts mean a
+  // restart would SIGTERM in-flight children.
+  let active_attempts = 0;
+  try { active_attempts = liveAttempts(join(stateDir, 'attempts')).length; } catch { /* attempts dir optional */ }
+  return { ...status, active_attempts, expired: remaining_ms <= 0, expires_in_days: Math.round(remaining_ms / 86400) / 1000, renewal_due: remaining_ms < NODE_CREDENTIAL_RENEW_SECONDS * 1000 };
 }

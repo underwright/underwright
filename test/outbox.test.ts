@@ -291,14 +291,16 @@ describe.each(backends)("gh-352 multi-replica delivery ($name)", (backend) => {
 });
 
 describe("gh-352 store-parity: SQLite migration", () => {
-  it("adds lease columns to an existing outbox_deliveries table and keeps its rows usable", async () => {
-    const db = `/tmp/uw-outbox-mig-${process.pid}.db`;
+  // v14 is a DB already upgraded by main's gh-558/gh-560 migration: the lease
+  // migration must run after it (v15), not share its version number.
+  it.each([13, 14])("adds lease columns to an existing outbox_deliveries table at user_version %i and keeps its rows usable", async (from) => {
+    const db = `/tmp/uw-outbox-mig-${process.pid}-${from}.db`;
     for (const f of [db, `${db}-wal`, `${db}-shm`]) rmSync(f, { force: true });
     let s = new SqliteStore(db);
     const raw = (s as any).db;
     raw.exec("ALTER TABLE outbox_deliveries DROP COLUMN lease_owner; ALTER TABLE outbox_deliveries DROP COLUMN lease_until;");
     raw.prepare("INSERT INTO outbox_deliveries (subscriber, cursor, updated_at) VALUES ('legacy', 4, '2030-01-01T00:00:00Z')").run();
-    raw.exec("PRAGMA user_version = 13;");
+    raw.exec(`PRAGMA user_version = ${from};`);
     s.close();
     s = new SqliteStore(db);
     try {
@@ -306,6 +308,7 @@ describe("gh-352 store-parity: SQLite migration", () => {
       const init = { subscriber: "legacy", cursor: 0, attempts: 0, next_attempt_at: null, last_status: null, last_error: null, delivered: 0, dead_lettered: 0 };
       const lease = { owner: "r", now: "2031-01-01T00:00:00.000Z", until: "2031-01-01T00:01:00.000Z" };
       expect(s.acquireOutboxLease(init, lease)).toMatchObject({ cursor: 4, lease_owner: "r" });
+      expect((s as any).db.pragma("user_version", { simple: true })).toBe(15);
     } finally { s.close(); }
   });
 });

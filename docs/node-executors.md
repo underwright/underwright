@@ -262,6 +262,40 @@ private. On other platforms use a supervisor that kills the whole process tree.
 The fixture tests exercise harmless local children; they do not claim desktop
 or production repository validation.
 
+### Self-update timer (`scripts/uw-node-update.sh`, gh-539)
+
+A node can track a deploy branch with a timer that runs
+`scripts/uw-node-update.sh [REPO] [UNIT] [--user|--system]` (install it as
+`/usr/local/bin/uw-node-update.sh`). It fast-forwards the checkout and rebuilds,
+then restarts the unit **iff the dist the unit actually execs changed**. It finds
+that dist from the unit's `ExecStart`, so a global-install unit points at
+`lib/node_modules/underwright/dist`. The script restarts when the dist stamp
+(`build-info.json` + `cli.js`) differs before vs after the update, or when the
+dist is newer than the service's `ActiveEnterTimestamp`. The second check catches
+a dist refreshed out-of-band under a running daemon. A no-change run does not
+restart. Each run logs one line to the journal (and syslog tag `uw-node-update`):
+`restart-decision: updated+restarted | updated+restart-failed | deferred | no-change`.
+Validate with `scripts/validate/539.sh` and `scripts/validate-gh-333.mjs`.
+
+**Drain-aware restarts (gh-333).** `KillMode=control-group` SIGTERMs every
+in-flight launch-agent child on restart, so before restarting the script asks
+`node status` (the dist's `cli.js`) for `active_attempts` — the count of live
+'started' records in the node attempt journal (`liveAttempts()` in
+`src/node-journal.ts`). While attempts are live the restart is **deferred** and
+the decision line reads `deferred … active_attempts=N`; the first deferral is
+stamped in `$REPO/.uw-node-update-deferred` and the restart is **forced** once
+the deferral exceeds `UW_UPDATE_MAX_DEFER_HOURS` (default 6). If `node status`
+fails or lacks the field the update restarts as before (fail-open).
+`UW_NODE_STATUS_CMD` / `UW_NODE_STATUS_DIR` override how status is queried.
+
+**Session-reset telemetry (gh-333).** Every path that aborts the server-side
+session — heartbeat 401/409, capabilities 401/409, poll 401/409, a job finish
+receipt 401/409, and a lease renew 401/403/409 — emits a
+`session.reauth {source, status}` event to `telemetry.jsonl` before the loops
+are aborted, so deaths that previously looked like an unexplained child kill
+are attributable. A session reset that cancels an in-flight backoff sleep is
+swallowed as fallout rather than logged as a `loop.exit` fault.
+
 ## Remote config push (`configure-node`, gh-151)
 
 A node can be configured from the control plane instead of editing

@@ -103,6 +103,18 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
     if (result?.empty || result?.status_code === 204) { reply(204); return; }
     reply(result.error ? result.status_code ?? 400 : 200, result);
   } catch (error) {
+    // gh-651: a fenced write (HA standby catching node traffic) used to come
+    // back as a bare 500 — the daemon counted it as generic server trouble
+    // and kept polling a plane that could never serve it. Answer 503 with a
+    // resolvable leader_url so clients fail over instead of pinning.
+    const emsg = error instanceof Error ? error.message : String(error);
+    if (/\bfenced\b|not the leader|not an HA member/i.test(emsg)) {
+      let leader_url: string | undefined;
+      try { leader_url = await (store as IStore & { leaderHint?: () => Promise<string | undefined> }).leaderHint?.(); }
+      catch { leader_url = undefined; }
+      reply(503, { error: 'not-leader', ...(leader_url ? { leader_url } : {}) });
+      return;
+    }
     // Never echo schema inputs, JSON bodies, credentials or internal SQL errors.
     if (error instanceof z.ZodError) {
       console.warn(`[underwright] node request schema rejection: ${req.method} ${req.url}`,
