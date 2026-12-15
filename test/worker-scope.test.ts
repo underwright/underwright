@@ -7,7 +7,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { SqliteStore } from "../src/store.js";
 import { connectFreshPg } from "./helpers/pg-fresh.js";
 import { createWorkerServer } from "../src/node-worker.js";
-import { groomPatch, workerScope } from "../src/worker-scope.js";
+import { groomPatch, selfPatch, workerScope } from "../src/worker-scope.js";
 
 const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 const launchSpec = { version: 1, kind: "launch-agent", workspace_id: "w", payload: { workspace_id: "w", harness: "codex", prompt: "go" } };
@@ -88,7 +88,9 @@ for (const backend of ["sqlite", "postgres"]) {
       // Non-subject refused, own task refused, non-DoR fields refused — no writes.
       expect(await call("update_task", { task_id: other, estimate: "S" })).toMatchObject({ status_code: 403 });
       expect((await store.getTask(other)).estimate).toBe("");
-      expect(await call("update_task", { task_id: groom, estimate: "S" })).toMatchObject({ status_code: 403 });
+      // gh-637: own task is a self patch now (SELF_PATCH_FIELDS only).
+      expect(await call("update_task", { task_id: groom, estimate: "S" })).toMatchObject({ id: groom, estimate: "S" });
+      expect(await call("update_task", { task_id: groom, type: "bug" })).toMatchObject({ status_code: 403 });
       expect(await call("update_task", { task_id: subject, title: "hijack" })).toMatchObject({ status_code: 403 });
       expect(await call("update_task", { task_id: subject, blocked_by: [] })).toMatchObject({ status_code: 403 });
       expect((await store.getTask(subject)).title).toBe("subject");
@@ -114,18 +116,76 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(await call("list_tasks")).toMatchObject({ status_code: 403 });
       // Even a task it blocks is not a subject for an implementation task.
       expect(await call("update_task", { task_id: other, estimate: "S" })).toMatchObject({ status_code: 403 });
-      expect(await call("update_task", { estimate: "S" })).toMatchObject({ status_code: 403 });
       expect((await store.getTask(other)).estimate).toBe("");
       expect((await store.getTask(impl)).estimate).toBe("");
+
+      // gh-642: the worker may still record dependency edges on its own task —
+      // blocked_by only, refs resolved to task ids, impersonation refused.
+      const dep = `dep-${u()}`;
+      await store.createTask({ id: dep, title: "dep" });
+      await store.createTask({ id: "gh-777", title: "issue 777" });
+      const edged = await call("update_task", { task_id: impl, blocked_by: ["#777", dep] });
+      expect(edged.error).toBeUndefined();
+      expect(edged.blocked_by).toEqual(expect.arrayContaining(["gh-777", dep]));
+      expect(await call("update_task", { task_id: impl, blocked_by: [dep], title: "hijack" })).toMatchObject({ status_code: 403 });
+      expect(await call("update_task", { task_id: impl, actor: "not-me", blocked_by: [dep] })).toMatchObject({ status_code: 403 });
+      expect(await call("update_task", { task_id: impl, blocked_by: ["#nonexistent-zzz"] })).toHaveProperty("error");
+      const last = await call("update_task", { task_id: impl, blocked_by: [dep] });
+      expect(last.error).toBeUndefined();
+      // gh-637: blocked_by is additive on self update — earlier edges are kept.
+      expect((await store.getTask(impl)).blocked_by).toEqual(expect.arrayContaining(["gh-777", dep]));
+    });
+
+    it("gh-637: any worker records blockers on its own task and messages the human", async () => {
+      const impl = `impl-${u()}`, gate = `gate-${u()}`, dep = `dep-${u()}`, other = `other-${u()}`, agent = `claude@test-${u()}`;
+      await store.createTask({ id: gate, title: "groom gate" });
+      await store.createTask({ id: dep, title: "external blocker" });
+      await store.createTask({ id: other, title: "unrelated" });
+      await store.createTask({ id: impl, title: "implement", type: "feature" });
+      await store.updateTask(impl, { blocked_by: [gate] }, "test");
+      const { token, job } = await worker(impl, agent);
+      const call = (name: string, args: Record<string, unknown> = {}) => store.workerTool(token, name, args);
+
+      // blocked_by is additive — the existing edge survives.
+      const updated = await call("update_task", { task_id: impl, blocked_by: [dep], estimate: "L", ac_ids: ["ac-x"] });
+      expect(updated.error).toBeUndefined();
+      expect([...updated.blocked_by].sort()).toEqual([dep, gate].sort());
+      expect(updated).toMatchObject({ estimate: "L", ac_ids: ["ac-x"] });
+      expect((await store.getTask(dep)).blocks).toContain(impl);
+      const ev = (await auditFor(impl)).find(e => e.action === "worker_self_updated");
+      expect(ev?.actor).toBe(agent);
+      const data = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
+      expect(data).toMatchObject({ job_id: job.id, fields: expect.arrayContaining(["blocked_by", "estimate", "ac_ids"]) });
+      // Empty list cannot drop edges.
+      expect((await call("update_task", { blocked_by: [] })).blocked_by.sort()).toEqual([dep, gate].sort());
+
+      // Refusals: other fields, bad values, unknown/self deps, other tasks — no writes.
+      expect(await call("update_task", { title: "hijack" })).toMatchObject({ status_code: 403 });
+      expect(await call("update_task", { estimate: "XL" })).toMatchObject({ status_code: 403 });
+      expect(await call("update_task", { blocked_by: "dep" })).toMatchObject({ status_code: 403 });
+      expect((await call("update_task", { blocked_by: ["no-such-task"] })).error).toBeTruthy();
+      expect((await call("update_task", { blocked_by: [impl] })).error).toBeTruthy();
+      expect(await call("update_task", { task_id: other, blocked_by: [dep] })).toMatchObject({ status_code: 403 });
+      expect((await store.getTask(other)).blocked_by).toEqual([]);
+      expect((await store.getTask(impl)).title).toBe("implement");
+
+      // send_message always lands in the human's inbox from the worker, tagged with its task.
+      const body = `blocked on creds ${u()}`;
+      const sent = await call("send_message", { body, to: "someone-else", from: "spoof" });
+      expect(sent.error).toBeUndefined();
+      const inbox = await store.inbox("human", false);
+      const m = inbox.find((x: any) => x.body === body);
+      expect(m).toMatchObject({ from_agent: agent, task_id: impl });
     });
   });
 }
 
 it("bridge registers groom tools only for groom-scoped workers", () => {
   const tools = (scope: "task" | "groom") => Object.keys((createWorkerServer({} as any, "t", scope) as any)._registeredTools).sort();
-  expect(tools("task")).not.toContain("update_task");
+  // gh-642 + gh-637: task scope gets update_task (self patch) too.
+  expect(tools("task")).toContain("update_task");
   expect(tools("task")).not.toContain("list_tasks");
-  expect(tools("task")).toEqual(expect.arrayContaining(["board", "get_task", "claim_task", "complete_task", "report_evidence"]));
+  expect(tools("task")).toEqual(expect.arrayContaining(["board", "get_task", "claim_task", "complete_task", "report_evidence", "update_task", "send_message"]));
   expect(tools("groom")).toEqual(expect.arrayContaining(["list_tasks", "update_task", ...tools("task")]));
 });
 
@@ -137,4 +197,8 @@ it("scope and patch helpers", () => {
   expect(groomPatch({ task_id: "x" }).error).toContain("at least one");
   expect(groomPatch({ spec_ref: "y" }).error).toContain("refused: spec_ref");
   expect(groomPatch({ ac_ids: "nope" }).error).toContain("ac_ids");
+  expect(selfPatch({ blocked_by: ["b"] }, ["a"])).toEqual({ patch: { blocked_by: ["a", "b"] } });
+  expect(selfPatch({ blocked_by: ["a"] }, ["a"])).toEqual({ patch: { blocked_by: ["a"] } });
+  expect(selfPatch({ type: "bug" }).error).toContain("refused: type");
+  expect(selfPatch({}).error).toContain("at least one");
 });

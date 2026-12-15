@@ -7,6 +7,14 @@ import { describe, expect, it } from "vitest";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
+// npm ≤10 `pack --json` emits an array of pack results; npm ≥11 emits an
+// object keyed by package name. Accept both so the suite runs on either.
+function packInfos(json: string): Array<{ files?: { path: string }[]; filename?: string }> {
+  const parsed = JSON.parse(json);
+  if (Array.isArray(parsed)) return parsed;
+  return Object.values(parsed);
+}
+
 describe("npm packaging, release CI, and install docs (gh-25)", () => {
   it("packaging: verifies package.json metadata, bin entrypoints, prepack/version flow, and npm pack contents", () => {
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -46,7 +54,7 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
       cwd: root,
       encoding: "utf8",
     });
-    const [packInfo] = JSON.parse(packJson);
+    const [packInfo] = packInfos(packJson);
     const packedPaths = (packInfo.files as { path: string }[]).map((f) => f.path);
     expect(packedPaths).toContain("package.json");
     expect(packedPaths).toContain("README.md");
@@ -91,7 +99,7 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
 it("runs the reviewed installer resource from an extracted npm package", () => {
   const dir = mkdtempSync(join(tmpdir(), 'uw-installed-'));
   try {
-    const packed = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir], { cwd: root, encoding: 'utf8' }))[0];
+    const [packed] = packInfos(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir], { cwd: root, encoding: 'utf8' }));
     execFileSync('tar', ['-xzf', join(dir, packed.filename), '-C', dir]);
     symlinkSync(join(root, 'node_modules'), join(dir, 'package', 'node_modules'), 'dir');
     const script = join(dir, 'package', 'scripts', 'install-agents.sh');

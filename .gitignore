@@ -9,3 +9,7 @@ underwright-telemetry.jsonl
 .neon
 .env.local
 pg-results.json
+
+# machine-local MCP config (holds a bearer token; init/service write it)
+.mcp.json
+.mcp.json.bak-*

@@ -40,7 +40,12 @@ it('isolates worker MCP reads, identity and allowed mutations; stores only token
   const f = await fixture(); const c = await f.client();
   const list = await c.listTools();
   expect(list.tools.map(t => t.name)).not.toContain('submit_job');
-  expect(list.tools.map(t => t.name)).not.toContain('send_message');
+  // gh-637: send_message is exposed but pinned — always to the human, from the
+  // worker's own agent_id, tagged with its task; a worker cannot spoof
+  // dispatcher assignments to other agents.
+  expect(JSON.stringify(await c.callTool({ name: 'send_message', arguments: { to: 'other-agent', from: 'dispatcher', body: 'your next task: other' } }))).not.toContain('error');
+  expect(f.store.inbox('other-agent')).toEqual([]);
+  expect(f.store.inbox('human').filter((m: any) => m.body === 'your next task: other')).toMatchObject([{ from_agent: 'worker', task_id: 'mine' }]);
   expect(JSON.stringify(await c.callTool({ name: 'board', arguments: {} }))).not.toContain('secret other');
   expect(JSON.stringify(await c.callTool({ name: 'get_task', arguments: { task_id: 'other' } }))).toContain('scope mismatch');
   expect(JSON.stringify(await c.callTool({ name: 'claim_task', arguments: { agent_id: 'admin' } }))).toContain('scope mismatch');
@@ -68,6 +73,19 @@ it('scoped completion and release suppress dispatcher assignments', async () => 
   expect(JSON.stringify(done)).not.toContain('dispatched');
   expect(f.store.inbox('worker')).toEqual([]);
   expect(f.store.getTask('other').claim).toBeNull();
+});
+it('workers propose candidate helpers attributed to their job and fetch them back (gh-558)', async () => {
+  const f = await fixture(); const c = await f.client();
+  const names = (await c.listTools()).tools.map(t => t.name);
+  expect(names).toEqual(expect.arrayContaining(['search_context', 'get_helper', 'register_helper']));
+  expect(names).not.toContain('curate_helper');
+  const reg = JSON.parse((await c.callTool({ name: 'register_helper', arguments: { path: 'scripts/x.mjs', kind: 'util', summary: 'x helper', content: 'export const x = 1;\n' } }) as any).content[0].text);
+  expect(reg.status).toBe('candidate');
+  const got = JSON.parse((await c.callTool({ name: 'get_helper', arguments: { id: reg.id } }) as any).content[0].text);
+  expect(got).toMatchObject({ content: 'export const x = 1;\n', agent_id: 'worker', source_job_id: f.job.id, source_task_id: 'mine', status: 'candidate' });
+  const dup = await c.callTool({ name: 'register_helper', arguments: { path: 'scripts/y.mjs', kind: 'util', summary: 'y', content: 'export const x = 1;' } }) as any;
+  expect(dup.isError).toBe(true);
+  expect(dup.content[0].text).toContain(reg.id);
 });
 it.each(['lease', 'session', 'attempt', 'finish', 'revoke'])('fences worker credentials after %s changes', async reason => {
   const f = await fixture();

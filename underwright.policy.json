@@ -120,7 +120,7 @@
         {
           "match_regex": "5.?hour|quota|rate.?limit|429",
           "action": "escalate",
-          "note": "quota \u2014 needs seat failover or human"
+          "note": "quota — needs seat failover or human"
         }
       ]
     },
@@ -141,7 +141,8 @@
     "idle_minutes": 15,
     "review": {
       "require_different_harness": true,
-      "prefer_stronger": true
+      "prefer_stronger": true,
+      "require_tier_floor": true
     },
     "node_retry": {
       "kinds": [
@@ -192,7 +193,9 @@
       "pi": true,
       "grok": true,
       "cursor": true,
-      "cline": true
+      "cline": true,
+      "perplexity-agent": false,
+      "copilot": false
     }
   },
   "github_status": {
@@ -214,6 +217,15 @@
       {
         "review_kind": [
           "design"
+        ],
+        "tier": "heavy"
+      },
+      {
+        "type": [
+          "review"
+        ],
+        "review_kind": [
+          "code"
         ],
         "tier": "heavy"
       },
@@ -321,7 +333,7 @@
   "rubrics": {
     "covasant/Aura": {
       "enforcement": "block",
-      "prompt": "AURA RUBRIC (covasant/Aura \u2014 enforced at review against .claude/commands/review-prs.md): Follow CLAUDE.md 'Working a bug: the standard protocol' and docs/dev/ISSUE_WORKFLOW.md. (1) Verify not already fixed: check pending-deploy/deployed labels and git log origin/develop --grep='#<issue>'. (2) Write the failing test first and mutation-verify it. (3) Measure regression against a real baseline; auraa_apis tests/ and resources/ run as separate invocations. (4) Run pre-commit lint on every touched file including pre-existing errors. (5) Ship a post-deploy validation script at scripts/validate/<issue>.py: self-contained, positive and negative cases, preflight() from scripts/validate/_lib.py, exit 0 PASS / 1 FAIL / 2 INCONCLUSIVE, --selftest or --offline mode. (6) The PR references the issue and leaves it OPEN \u2014 never close your own issue; add pending-deploy only when the fix merges. (7) Work only issues owned by or assigned to alanatcovasant. If you cannot meet the bar, post a blocked artifact and release \u2014 do not report done.",
+      "prompt": "AURA RUBRIC (covasant/Aura — enforced at review against .claude/commands/review-prs.md): Follow CLAUDE.md 'Working a bug: the standard protocol' and docs/dev/ISSUE_WORKFLOW.md. (1) Verify not already fixed: check pending-deploy/deployed labels and git log origin/develop --grep='#<issue>'. (2) Write the failing test first and mutation-verify it. (3) Measure regression against a real baseline; auraa_apis tests/ and resources/ run as separate invocations. (4) Run pre-commit lint on every touched file including pre-existing errors. (5) Ship a post-deploy validation script at scripts/validate/<issue>.py: self-contained, positive and negative cases, preflight() from scripts/validate/_lib.py, exit 0 PASS / 1 FAIL / 2 INCONCLUSIVE, --selftest or --offline mode. (6) The PR references the issue and leaves it OPEN — never close your own issue; add pending-deploy only when the fix merges. (7) Work only issues owned by or assigned to alanatcovasant. If you cannot meet the bar, post a blocked artifact and release — do not report done.",
       "dod": {
         "types": [
           "feature",
@@ -347,12 +359,12 @@
           "bug",
           "tdd"
         ],
-        "checklist": "Apply the covasant/Aura review rubric (repo: .claude/commands/review-prs.md) to the implementer's branch/PR on the linked task. Criteria: (1) aligned with Auraa's vision \u2014 horizontal, domain-neutral, tool-first/governed; (2) no inappropriate hardcoded values \u2014 runtime config via DABs variables, not literals; (3) tests present AND passing \u2014 run them yourself and quote the output, UNVERIFIED counts as fail; (4) no serious issues \u2014 correctness, security, tenant isolation, breaking API, data-corruption patterns, error handlers that report what failed vs what they assumed; (5) post-deploy validation script at scripts/validate/<issue>.py \u2014 one command, preflight() requirements, positive+negative cases, exit 0/1/2, --selftest or --offline \u2014 or a documented reason it is infeasible. Post a review artifact giving each criterion PASS/FAIL/N/A with one-line evidence and an overall verdict, attach report_evidence kind=review citing ac1, then complete_task."
+        "checklist": "Apply the covasant/Aura review rubric (repo: .claude/commands/review-prs.md) to the implementer's branch/PR on the linked task. Criteria: (1) aligned with Auraa's vision — horizontal, domain-neutral, tool-first/governed; (2) no inappropriate hardcoded values — runtime config via DABs variables, not literals; (3) tests present AND passing — run them yourself and quote the output, UNVERIFIED counts as fail; (4) no serious issues — correctness, security, tenant isolation, breaking API, data-corruption patterns, error handlers that report what failed vs what they assumed; (5) post-deploy validation script at scripts/validate/<issue>.py — one command, preflight() requirements, positive+negative cases, exit 0/1/2, --selftest or --offline — or a documented reason it is infeasible. Post a review artifact giving each criterion PASS/FAIL/N/A with one-line evidence and an overall verdict, attach report_evidence kind=review citing ac1, then complete_task."
       }
     },
     "underwright/underwright": {
       "enforcement": "block",
-      "prompt": "UNDERWRIGHT RUBRIC (underwright/underwright \u2014 enforced at review): Follow AGENTS.md. (1) Claim the task and read its artifacts before editing; search_context before adding shared helpers. (2) npm run build must be clean \u2014 ESM Node16: relative imports carry the .js suffix. (3) Store changes must satisfy the IStore contract on BOTH backends \u2014 no engine-specific SQL in shared paths, schema lives in src/schema.ts only; run the relevant tests or state why they don't apply. (4) Work on a feat/* branch off current main \u2014 never leave the main checkout dirty; push and open a PR. (5) All mutations flow through store methods with audit logging \u2014 no ad-hoc SQL writes. (6) Attach evidence for every ac_id with real command output. If you cannot meet the bar, post a blocked artifact and release \u2014 do not report done.",
+      "prompt": "UNDERWRIGHT RUBRIC (underwright/underwright — enforced at review): Follow AGENTS.md. (1) Claim the task and read its artifacts before editing; search_context before adding shared helpers. (2) npm run build must be clean — ESM Node16: relative imports carry the .js suffix. (3) Store changes must satisfy the IStore contract on BOTH backends — no engine-specific SQL in shared paths, schema lives in src/schema.ts only; run the relevant tests or state why they don't apply. (4) Work on a feat/* branch off current main — never leave the main checkout dirty; push and open a PR — a local commit is not delivery; evidence must cite the pushed PR, not just a branch name. (7) Any new server.tool()/MCP tool needs a contract case in scripts/test-contract.mjs — advertised tools without a case fail CI. (5) All mutations flow through store methods with audit logging — no ad-hoc SQL writes. (6) Attach evidence for every ac_id with real command output. If you cannot meet the bar, post a blocked artifact and release — do not report done.",
       "dod": {
         "types": [
           "feature",
@@ -368,6 +380,12 @@
             "pattern": "npm run build|npm test|vitest",
             "severity": "warn",
             "desc": "no build/test run cited in evidence"
+          },
+          {
+            "kind": "pr-link",
+            "pattern": "github\\.com/.+/pull/",
+            "severity": "warn",
+            "desc": "no PR linked in evidence — a local branch is not delivery"
           }
         ]
       },
@@ -378,8 +396,52 @@
           "bug",
           "tdd"
         ],
-        "checklist": "Apply the underwright/underwright review rubric to the implementer's branch/PR on the linked task. Criteria: (1) AGENTS.md conventions \u2014 claimed before work, board updated, artifacts not side channels; (2) build+typecheck actually run \u2014 npm run build output quoted in evidence, UNVERIFIED counts as fail; (3) store-layer changes verified against BOTH SQLite and PostgreSQL semantics \u2014 no engine-only SQL in shared code, IStore methods used, both stores updated when the interface changed; (4) ESM/Node16 hygiene \u2014 .js import suffixes, no undeclared deps, no secrets or host-specific values committed; (5) git hygiene \u2014 feat branch off main, PR open and linked, no orphaned dirty files; (6) mutations through store methods with audit events. Post a review artifact giving each criterion PASS/FAIL/N/A with one-line evidence and an overall verdict, attach report_evidence kind=review citing ac1, then complete_task."
+        "checklist": "Apply the underwright/underwright review rubric to the implementer's branch/PR on the linked task. Criteria: (1) AGENTS.md conventions — claimed before work, board updated, artifacts not side channels; (2) build+typecheck actually run — npm run build output quoted in evidence, UNVERIFIED counts as fail; (3) store-layer changes verified against BOTH SQLite and PostgreSQL semantics — no engine-only SQL in shared code, IStore methods used, both stores updated when the interface changed; (4) ESM/Node16 hygiene — .js import suffixes, no undeclared deps, no secrets or host-specific values committed; (5) git hygiene — feat branch off main, PR open and linked, no orphaned dirty files; (6) mutations through store methods with audit events; (7) MCP surface changes carry contract cases in scripts/test-contract.mjs — every advertised tool exercised; (8) delivery verified — the linked PR exists on the remote at the claimed head SHA; a local-only branch is a FAIL. Post a review artifact giving each criterion PASS/FAIL/N/A with one-line evidence and an overall verdict, attach report_evidence kind=review citing ac1, then complete_task."
       }
+    },
+    "alandennis1024/kraftina": {
+      "enforcement": "block",
+      "prompt": "KRAFTINA RUBRIC (alandennis1024/kraftina — enforced at review against docs/review-rubric.md): (1) Respect the Release-1 architecture — provider logic behind the providers/ adapter contract, business logic in services/ not route handlers, new persisted state via Alembic migration (no silent DDL), domain events through the transactional outbox, feature-gated surfaces return 403 when off. (2) No hardcoded secrets, workspace URLs, tenant IDs, or endpoints — runtime config in backend/config.py / env / kraftina-secrets scope. (3) Tests verified, not assumed — run python -m pytest for backend, npm test for frontend, quote output; e2e/Databricks paths may be UNVERIFIED with an exact reason. (4) Delivered = pushed branch + open PR linked to the issue — local commits don't count. (5) If you cannot meet the bar, post a blocked artifact and release — do not report done.",
+      "dod": {
+        "types": [
+          "feature",
+          "bug",
+          "tdd"
+        ],
+        "evidence": [
+          "test_run"
+        ],
+        "evidence_match": [
+          {
+            "kind": "test_run",
+            "pattern": "pytest|vitest|npm test|npm run build",
+            "severity": "warn",
+            "desc": "no test run cited in evidence"
+          },
+          {
+            "kind": "pr-link",
+            "pattern": "github\\.com/.+/pull/",
+            "severity": "warn",
+            "desc": "no PR linked in evidence — a local branch is not delivery"
+          }
+        ]
+      },
+      "review": {
+        "auto": true,
+        "types": [
+          "feature",
+          "bug",
+          "tdd"
+        ],
+        "checklist": "Apply the kraftina review rubric (docs/review-rubric.md) to the implementer's branch/PR on the linked task. Criteria — PASS/FAIL/N/A + one-line evidence each: (1) Release-1 layering holds — adapter contract not bypassed, services/ not handlers, Alembic migration for persisted state, outbox events, gates still 403 when off; (2) no hardcoded secrets/URLs/tenant IDs; (3) tests present AND actually run — pytest/npm test output quoted, UNVERIFIED only for e2e/Databricks paths with an exact reason; (4) no serious issues — correctness, auth/tenancy, credit-ledger idempotency, breaking /v1 change, data-losing migration, lost outbox events; (5) actually delivered — pushed branch + open PR on the remote, not local-only. Approve only when all five PASS. Post a review artifact with the filled rubric + verdict, attach report_evidence kind=review citing ac1, then complete_task."
+      }
+    }
+  },
+  "automerge": {
+    "underwright/underwright": {
+      "enabled": true,
+      "method": "merge",
+      "delete_branch": false
     }
   }
 }
