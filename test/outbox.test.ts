@@ -7,6 +7,7 @@ import { createHmac } from "node:crypto";
 import { rmSync, writeFileSync } from "node:fs";
 import { SqliteStore } from "../src/store.js";
 import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import { handleEventsHttp } from "../src/server.js";
 import {
   deliverWebhooks, getWebhookSubscribers, matchesEventFilter, outboxEventType, webhookBackoffMs,
@@ -39,12 +40,9 @@ const PG_URL = process.env.UNDERWRIGHT_TEST_DATABASE_URL;
 if (PG_URL) backends.push({
   name: "postgres",
   open: async () => {
-    const s = await PgStore.connect(PG_URL);
-    // Dedicated test DB: reset outbox state and park leftover queued/running jobs so
-    // nextJob() leases the job this suite submits.
-    await (s as any).sql`TRUNCATE outbox_events, outbox_deliveries`;
-    await (s as any).sql`UPDATE jobs SET status='failed', result='parked by outbox test' WHERE status IN ('queued','running')`;
-    return s;
+    // Dedicated test DB, fully reset per test (see helpers/pg-fresh) so
+    // nextJob() leases only the job this suite submits.
+    return await connectFreshPg(PG_URL);
   },
   atomicFail: async (s, title) => {
     const sql = (s as any).sql;

@@ -59,6 +59,7 @@
     "dev": "tsc --watch",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
+    "test:pg": "node scripts/test-pg.mjs",
     "report:coverage": "node scripts/report-coverage.mjs",
     "test:contract": "node scripts/test-contract.mjs",
     "depcruise": "depcruise --config .dependency-cruiser.cjs src"

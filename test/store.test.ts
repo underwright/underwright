@@ -93,8 +93,8 @@ describe("jobs", () => {
 
 describe.skipIf(!process.env.DATABASE_URL)("pg backend", () => {
   it("PgStore implements the same contract", async () => {
-    const { PgStore } = await import("../src/pstore.js");
-    const pg = await PgStore.connect(process.env.DATABASE_URL!);
+    const { connectFreshPg } = await import("./helpers/pg-fresh.js");
+    const pg = await connectFreshPg(process.env.DATABASE_URL!);
     const t = await pg.createTask({ title: "pg-contract", ac_ids: ["a1"] });
     expect(t.id).toMatch(/^task-/);
     expect(await pg.claimTask(t.id, "a")).not.toHaveProperty("error");

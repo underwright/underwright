@@ -30,3 +30,46 @@ jobs:
           UNDERWRIGHT_TASK_ID: ${{ secrets.UNDERWRIGHT_TASK_ID }}
       - run: npm run test:contract
       - run: npm audit --audit-level=high
+  # gh-28: run the PgStore suites against a throwaway Postgres service.
+  # Only the disposable service DB is ever targeted (db name contains "test",
+  # see gh-397). check-pg-ran fails the job if any pg test skips.
+  postgres:
+    name: postgres (${{ matrix.postgres }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["16", "17"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: underwright
+          POSTGRES_PASSWORD: underwright
+          POSTGRES_DB: underwright_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U underwright -d underwright_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://underwright:underwright@localhost:5432/underwright_test
+      UNDERWRIGHT_TEST_DATABASE_URL: postgres://underwright:underwright@localhost:5432/underwright_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm run test:pg
+      - name: Upload pg results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg-results-${{ matrix.postgres }}
+          path: pg-results.json
+          retention-days: 7

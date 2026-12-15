@@ -78,7 +78,9 @@ describe.each(backends)("billing counter + cap gate ($name)", (backend) => {
     await store.billingCharge("other-harness");    // uncapped — no event
     const rows = await store.nodeQuery("SELECT * FROM events WHERE action='billing_cap'", []);
     expect(rows).toHaveLength(1);
-    expect(JSON.parse(rows[0].data)).toMatchObject({ cap: 2, used: 2 });
+    // events.data is TEXT on SQLite and jsonb (already parsed) on Postgres.
+    const data = typeof rows[0].data === "string" ? JSON.parse(rows[0].data) : rows[0].data;
+    expect(data).toMatchObject({ cap: 2, used: 2 });
   });
 
   it("a capped harness merges as exhausted so quotaAllows gates it", async () => {
