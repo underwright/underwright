@@ -146,6 +146,17 @@ describe("agent loop docs", () => {
     expect(harness).toContain("work the board until idle");
     expect(readFileSync(join(root.pathname, "docs/multi-harness.md"), "utf8")).toContain("{{agent_id}}");
   });
+
+  it("requires GitHub writes to carry the agent identity trailer (gh-686)", async () => {
+    const { LAUNCH_PROMPT } = await import("../src/dispatcher.js");
+    expect(LAUNCH_PROMPT).toContain("— {{agent_id}} (job {{job_id}})");
+    const rendered = LAUNCH_PROMPT
+      .replaceAll("{{agent_id}}", "claude@alandennis")
+      .replaceAll("{{host}}", "alandennis")
+      .replaceAll("{{task_id}}", "task-x")
+      .replaceAll("{{job_id}}", "job-y");
+    expect(rendered).toContain("— claude@alandennis (job job-y)");
+  });
 });
 
 for (const backend of ["sqlite", "postgres"] as const) {
