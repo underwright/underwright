@@ -2812,7 +2812,7 @@ export class PgStore implements IStore {
     const day = new Date(now).toISOString().slice(0, 10);
     await this.nodeQuery(
       `INSERT INTO billing_usage(provider,day,invocations) VALUES (?,?,1)
-       ON CONFLICT(provider,day) DO UPDATE SET invocations=invocations+1`,
+       ON CONFLICT(provider,day) DO UPDATE SET invocations=billing_usage.invocations+1`,
       [provider, day],
     );
     const used = await this.billingUsedToday(provider, now);

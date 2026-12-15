@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { SqliteStore } from "../src/store.js";
-import { PgStore } from "../src/pstore.js";
+import { connectFreshPg } from "./helpers/pg-fresh.js";
 import { pickResetDeferral } from "../src/node-dispatch.js";
 import { getDispatchPolicy } from "../src/policy.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -64,8 +64,9 @@ const PG_URL = process.env.UNDERWRIGHT_TEST_DATABASE_URL;
 if (PG_URL) backends.push({
   name: "postgres",
   open: async () => {
-    const s = await PgStore.connect(PG_URL);
-    await (s as any).sql`TRUNCATE dispatch_deferrals, seat_quota_windows, observation_keys, tasks, jobs, events, claims, node_sessions, nodes, node_enrollments CASCADE`;
+    // connectFreshPg truncates every table; the old hand-written list named a
+    // node_sessions table that has never existed on Postgres (gh-28).
+    const s = await connectFreshPg(PG_URL);
     cleanup.push(() => s.close());
     return s;
   },
@@ -148,7 +149,7 @@ describe.each(backends)("reset-window deferral ($name)", (backend) => {
     expect(rows[0].percent_used).toBe(91);
     expect(rows[0].window_key).toBe("5h/tokens");
     await store.ingestObservations({ node: "n", observations: [{ identity: { provider: "claude", seat: "seat-9" }, signal: { type: "seat_state", facts: { state: "available" } } }] });
-    expect(await store.nodeQuery("SELECT COUNT(*) c FROM seat_quota_windows", [])).toEqual([{ c: 1 }]);
+    expect(await store.nodeQuery("SELECT CAST(COUNT(*) AS INTEGER) c FROM seat_quota_windows", [])).toEqual([{ c: 1 }]);
   });
 
   it("defers a deferrable task until the seat's reset", async () => {
@@ -179,7 +180,7 @@ describe.each(backends)("reset-window deferral ($name)", (backend) => {
     const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
     expect(leased.empty).toBeUndefined();
     expect(leased.task_id).toBe(t.id);
-    expect(await store.nodeQuery("SELECT COUNT(*) c FROM dispatch_deferrals", [])).toEqual([{ c: 0 }]);
+    expect(await store.nodeQuery("SELECT CAST(COUNT(*) AS INTEGER) c FROM dispatch_deferrals", [])).toEqual([{ c: 0 }]);
   });
 
   it("seat under threshold dispatches without deferral", async () => {
@@ -190,7 +191,7 @@ describe.each(backends)("reset-window deferral ($name)", (backend) => {
     const t = await store.createTask(task());
     const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
     expect(leased.task_id).toBe(t.id);
-    expect(await store.nodeQuery("SELECT COUNT(*) c FROM dispatch_deferrals", [])).toEqual([{ c: 0 }]);
+    expect(await store.nodeQuery("SELECT CAST(COUNT(*) AS INTEGER) c FROM dispatch_deferrals", [])).toEqual([{ c: 0 }]);
   });
 
   it("release after reset: expired deferral clears and the task dispatches", async () => {
@@ -209,7 +210,7 @@ describe.each(backends)("reset-window deferral ($name)", (backend) => {
     const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
     expect(leased.empty).toBeUndefined();
     expect(leased.task_id).toBe(t.id);
-    expect(await store.nodeQuery("SELECT COUNT(*) c FROM dispatch_deferrals WHERE task_id=?", [t.id])).toEqual([{ c: 0 }]);
+    expect(await store.nodeQuery("SELECT CAST(COUNT(*) AS INTEGER) c FROM dispatch_deferrals WHERE task_id=?", [t.id])).toEqual([{ c: 0 }]);
     expect((await store.nodeQuery("SELECT 1 x FROM events WHERE action='deferral_expired' AND entity_id=?", [t.id]))[0].x).toBe(1);
   });
 

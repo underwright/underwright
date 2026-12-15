@@ -11,21 +11,9 @@
 // Prints one PASS/FAIL line per check and exits 1 on any FAIL.
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { discoverPgTestFiles } from "./pg-test-files.mjs";
 
-export const PG_TEST_FILES = [
-  "test/store.test.ts",
-  "test/dispatcher.test.ts",
-  "test/dependencies.test.ts",
-  "test/digest.test.ts",
-  "test/lease-sweeper.test.ts",
-  "test/speckit.test.ts",
-  "test/webhook.test.ts",
-  "test/node-postgres.test.ts",
-  "test/outbox.test.ts",
-  "test/starvation.test.ts",
-  "test/groom.test.ts",
-  "test/worker-scope.test.ts",
-];
+export const PG_TEST_FILES = discoverPgTestFiles();
 
 export function checkReport(report, expectedFiles = PG_TEST_FILES) {
   const results = [];
