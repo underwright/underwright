@@ -2300,10 +2300,9 @@ export class PgStore implements IStore {
   }
 
   private async taskRouteMeta(id: string) {
-    const [row] = await this.sql<{ type: string; review_of: string | null; review_kind: string | null }[]>`
-      SELECT type, review_of, review_kind FROM tasks WHERE id=${id}`;
-    if (!row) return null;
-    return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null };
+    const [row] = await this.sql<{ type: string; review_of: string | null; review_kind: string | null; spec_ref: string | null }[]>`
+      SELECT type, review_of, review_kind, spec_ref FROM tasks WHERE id=${id}`;
+    return row ?? null;
   }
 
   private async implementerOf(subjectId: string): Promise<string | null> {
@@ -2388,7 +2387,7 @@ export class PgStore implements IStore {
     const rows = await this.sql<{ id: string }[]>`
       SELECT t.id FROM tasks t
       WHERE t.status = 'open' AND t.id <> ${excludeTaskId}
-        AND (t.spec_ref IS NULL OR t.spec_ref NOT LIKE 'uw-mirror:%')
+        AND (t.spec_ref IS NULL OR substr(t.spec_ref, 1, 10) <> 'uw-mirror:')
         AND NOT EXISTS (
           SELECT 1 FROM task_dependencies d
           JOIN tasks b ON b.id = d.blocker_id
@@ -2903,6 +2902,7 @@ export class PgStore implements IStore {
         continue;
       }
       const meta = await this.taskRouteMeta(row.taskId);
+      if (meta?.spec_ref?.startsWith("uw-mirror:")) { await mark("mirror_task"); continue; }
       const next = meta?.type === "review"
         ? chooseReviewer({
           implementer: meta.review_of ? await this.implementerOf(meta.review_of) : null,
@@ -3072,25 +3072,25 @@ export class PgStore implements IStore {
     if (a.type === "node") return { error: "use submit_node_task for node jobs" };
     if (a.type === "agent" ? !a.agent?.executable || !a.agent.prompt : !a.command)
       return { error: "command required, or executable and prompt for agent jobs" };
-    // gh-443: mirror tasks never materialize as agent jobs — see store.ts.
-    if (a.task_id) {
-      const [row] = await this.sql<{ spec_ref: string | null }[]>`SELECT spec_ref FROM tasks WHERE id=${a.task_id}`;
-      if (row?.spec_ref?.startsWith("uw-mirror:")) {
-        await this.log("task", a.task_id, "mirror_route_skip", DISPATCHER_AGENT, {
-          reason: "uw-mirror tasks are never materialized as agent jobs; work happens on the source board",
-          spec_ref: row.spec_ref, submitter: a.agent_id,
-        });
-        return { error: `task ${a.task_id} is a mirror (${row.spec_ref}); agent jobs are refused — work happens on the source board` };
+    return this.atomic(async tx => {
+      if (a.type === "agent" && a.task_id) {
+        const [row] = await tx.sql<{ spec_ref: string | null }[]>`
+          SELECT spec_ref FROM tasks WHERE id=${a.task_id} FOR SHARE`;
+        if (row?.spec_ref?.startsWith("uw-mirror:")) {
+          await tx.log("task", a.task_id, "mirror_route_skip", DISPATCHER_AGENT, {
+            reason: "uw-mirror tasks are never materialized as agent jobs; work happens on the source board",
+            spec_ref: row.spec_ref, submitter: a.agent_id,
+          });
+          return { error: `task ${a.task_id} is a mirror (${row.spec_ref}); agent jobs are refused — work happens on the source board` };
+        }
       }
-    }
-    const id = `job-${randomUUID().slice(0, 8)}`;
-    await this.atomic(async tx => {
+      const id = `job-${randomUUID().slice(0, 8)}`;
       await tx.sql`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
         VALUES (${id},${a.task_id ?? null},${a.agent_id},${a.type},${a.command ?? ""},${a.host ?? null},
         ${a.target_agent_id ?? null},${a.agent ? JSON.stringify(a.agent) : null})`;
       await tx.log("job", id, "submitted", a.agent_id, a);
+      return { id, status: "queued" };
     });
-    return { id, status: "queued" };
   }
 
   async nextJob(agentId: string, host?: string, ttlSeconds = 60) {

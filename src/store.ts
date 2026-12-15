@@ -2531,10 +2531,9 @@ export class SqliteStore implements IStore {
   }
 
   private taskRouteMeta(id: string) {
-    const row = this.db.prepare("SELECT type, review_of, review_kind FROM tasks WHERE id=?").get(id) as
-      { type: string; review_of: string | null; review_kind: string | null } | undefined;
-    if (!row) return null;
-    return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null };
+    const row = this.db.prepare("SELECT type, review_of, review_kind, spec_ref FROM tasks WHERE id=?").get(id) as
+      { type: string; review_of: string | null; review_kind: string | null; spec_ref: string | null } | undefined;
+    return row ?? null;
   }
 
   private implementerOf(subjectId: string): string | null {
@@ -2620,7 +2619,7 @@ export class SqliteStore implements IStore {
     const rows = this.db.prepare(`
       SELECT t.id FROM tasks t
       WHERE t.status = 'open' AND t.id <> ?
-        AND (t.spec_ref IS NULL OR t.spec_ref NOT LIKE 'uw-mirror:%')
+        AND (t.spec_ref IS NULL OR substr(t.spec_ref, 1, 10) <> 'uw-mirror:')
         AND NOT EXISTS (
           SELECT 1 FROM task_dependencies d
           JOIN tasks b ON b.id = d.blocker_id
@@ -2729,6 +2728,7 @@ export class SqliteStore implements IStore {
         continue;
       }
       const meta = this.taskRouteMeta(row.taskId);
+      if (meta?.spec_ref?.startsWith("uw-mirror:")) { mark("mirror_task"); continue; }
       const next = meta?.type === "review"
         ? chooseReviewer({
           implementer: meta.review_of ? this.implementerOf(meta.review_of) : null,
@@ -2997,31 +2997,26 @@ export class SqliteStore implements IStore {
     if (args.type === "node") return { error: "use submit_node_task for node jobs" };
     if (args.type === "agent" ? !args.agent?.executable || !args.agent.prompt : !args.command)
       return { error: "command required, or executable and prompt for agent jobs" };
-    // gh-443: a mirror task must never materialize as an agent job on this
-    // board — the work lives on the source board, and every historical
-    // dispatch burned a full session discovering the worktree mismatch.
-    // Enforced here, at job creation, so out-of-repo producers (uw-watch)
-    // are gated identically to in-repo dispatch. One audit event per
-    // rejection — producers sweep at minute cadence, so this is exactly
-    // one skip per sweep, never a hot loop.
-    if (args.task_id) {
-      const spec = (this.db.prepare("SELECT spec_ref FROM tasks WHERE id=?").get(args.task_id) as { spec_ref?: string | null } | undefined)?.spec_ref;
-      if (spec?.startsWith("uw-mirror:")) {
-        this.log("task", args.task_id, "mirror_route_skip", DISPATCHER_AGENT, {
-          reason: "uw-mirror tasks are never materialized as agent jobs; work happens on the source board",
-          spec_ref: spec, submitter: args.agent_id,
-        });
-        return { error: `task ${args.task_id} is a mirror (${spec}); agent jobs are refused — work happens on the source board` };
+    return this.db.transaction(() => {
+      // Check at job creation so external producers such as uw-watch use the same gate.
+      if (args.type === "agent" && args.task_id) {
+        const row = this.db.prepare("SELECT spec_ref FROM tasks WHERE id=?").get(args.task_id) as
+          { spec_ref: string | null } | undefined;
+        if (row?.spec_ref?.startsWith("uw-mirror:")) {
+          this.log("task", args.task_id, "mirror_route_skip", DISPATCHER_AGENT, {
+            reason: "uw-mirror tasks are never materialized as agent jobs; work happens on the source board",
+            spec_ref: row.spec_ref, submitter: args.agent_id,
+          });
+          return { error: `task ${args.task_id} is a mirror (${row.spec_ref}); agent jobs are refused — work happens on the source board` };
+        }
       }
-    }
-    const id = `job-${randomUUID().slice(0, 8)}`;
-    this.db.transaction(() => {
+      const id = `job-${randomUUID().slice(0, 8)}`;
       this.db.prepare(`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
         VALUES (?,?,?,?,?,?,?,?)`).run(id, args.task_id ?? null, args.agent_id, args.type,
           args.command ?? "", args.host ?? null, args.target_agent_id ?? null, args.agent ? JSON.stringify(args.agent) : null);
       this.log("job", id, "submitted", args.agent_id, args);
+      return { id, status: "queued" };
     }).immediate();
-    return { id, status: "queued" };
   }
 
   nextJob(agentId: string, host?: string, ttlSeconds = 60) {
