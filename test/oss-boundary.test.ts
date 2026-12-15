@@ -25,3 +25,11 @@ it("does not bundle Pro packages or premium implementation modules", () => {
     expect(source, file).not.toMatch(/(?:from\s*|import\s*\(|require\s*\()\s*["']underwright-pro(?:[/'"])/);
   }
 });
+
+it("limits the published tarball to the reviewed file surface", () => {
+  expect(pkg.files).toEqual(["dist/", "README.md", "LICENSE", "scripts/install-agents.sh"]);
+  expect(pkg.bin).toEqual({ underwright: "./dist/cli.js", "uw-runner": "./dist/uw-runner.js" });
+  for (const dep of Object.keys(pkg.dependencies)) {
+    expect(dep, dep).not.toMatch(/(?:^|[^a-z])(?:pro|enterprise|premium)(?:[^a-z]|$)/i);
+  }
+});
