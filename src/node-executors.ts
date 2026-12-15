@@ -6,9 +6,10 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
@@ -31,7 +32,7 @@ export interface NodeTransport {
 /** Locally approved resources: the control plane only ever names ids, never executables or paths. */
 export interface ExecutorConfig {
   inventory?: unknown;                                     // operator-approved readiness probe snapshot
-  workspaces: Record<string, string>;                       // workspace id -> absolute root
+  workspaces: Record<string, string | WorkspaceEntry>;      // workspace id -> absolute root, or {path, base_branch}
   repositories?: Record<string, string>;                    // repository id -> clone URL
   // launch-agent targets. `promptSep` is inserted between the config args and
   // the appended prompt so the prompt can never be parsed as a positional
@@ -62,9 +63,20 @@ export interface ExecutorConfig {
 const entry = z.object({ executable: z.string().min(1).max(4096), args: z.array(z.string().max(4096)).max(64).optional() }).strict();
 const table = <T extends z.ZodTypeAny>(v: T) => z.record(z.string().min(1).max(128), v)
   .refine(r => Object.keys(r).length <= 64, { message: 'at most 64 entries' });
+/** gh-679: a workspace may declare the base branch job worktrees are cut
+ *  from (Aura `develop`, underwright `main`). Plain string entries stay the
+ *  common case; the object form adds base_branch. */
+const workspaceEntrySchema = z.union([
+  z.string().min(1).max(1024).refine(isAbsolute, { message: 'workspace root must be an absolute path' }),
+  z.object({
+    path: z.string().min(1).max(1024).refine(isAbsolute, { message: 'workspace root must be an absolute path' }),
+    base_branch: z.string().min(1).max(128).optional(),
+  }).strict(),
+]);
+export interface WorkspaceEntry { path: string; base_branch?: string }
 export const executorConfigSchema = z.object({
   inventory: z.record(z.string(), z.unknown()).optional(),
-  workspaces: table(z.string().min(1).max(1024).refine(isAbsolute, { message: 'workspace root must be an absolute path' }))
+  workspaces: table(workspaceEntrySchema)
     .refine(r => Object.keys(r).length > 0, { message: 'at least one workspace is required' }),
   repositories: table(z.string().min(1).max(2048)).optional(),
   harnesses: table(entry).optional(),
@@ -136,6 +148,10 @@ const BASE_ENV = ['PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR'];
 export function sanitizedEnv(extra: string[] = [], source: NodeJS.ProcessEnv = process.env) {
   const env: Record<string, string> = {};
   for (const k of [...BASE_ENV, ...extra]) if (!/^UNDERWRIGHT_/.test(k) && source[k] !== undefined) env[k] = source[k]!;
+  // gh-658: a daemon launched without HOME (bare systemd unit, cron, minimal
+  // container) would spawn HOME-less jobs — git/gh/npm then cannot find
+  // credentials or config. Fall back to the passwd-derived home dir.
+  env.HOME ??= homedir();
   return env;
 }
 
@@ -161,7 +177,7 @@ interface Plan {
   executable: string; args: string[]; cwd?: string; env?: Record<string, string>;
   /** Launch context for hooks: where the prompt sits in args, and the job's
    *  workspace/harness/branch (launch-agent only). */
-  launch?: { promptIndex: number; workspace_id: string; harness: string; branch?: string };
+  launch?: { promptIndex: number; workspace_id: string; harness: string; branch?: string; base?: string };
 }
 
 /** Best-effort git plumbing: failures never block a job — the fallback is a
@@ -169,50 +185,222 @@ interface Plan {
 const git = (cwd: string, args: string[]) =>
   execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
-/** Append entries to <gitdir>/info/exclude so worker-injected config files can
- *  never be staged by an agent's `git add -A` (they carry the scoped token). */
+/** Append entries to git's info/exclude so worker-injected config files are
+ *  not staged by an agent's `git add -A`. In a linked worktree `--git-dir` is
+ *  the per-worktree administrative directory, but ignore rules live in the
+ *  common git dir; write both so tests can inspect the worktree path while git
+ *  actually enforces the common one. */
 const exclude = (cwd: string, ...lines: string[]) => {
   try {
-    const dir = join(resolve(cwd, git(cwd, ['rev-parse', '--git-dir'])), 'info');
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, 'exclude'), lines.join('\n') + '\n');
+    const dirs = new Set<string>();
+    for (const flag of ['--git-dir', '--git-common-dir']) {
+      try { dirs.add(join(resolve(cwd, git(cwd, ['rev-parse', flag])), 'info')); } catch { /* try the other spelling */ }
+    }
+    for (const dir of dirs) {
+      mkdirSync(dir, { recursive: true });
+      appendFileSync(join(dir, 'exclude'), lines.join('\n') + '\n');
+    }
   } catch { /* non-repo or odd gitdir — nothing to exclude */ }
 };
 
-/** Project-level MCP client configs for the scoped worker credential. The
- *  token is task+lease-scoped and dies with the job; files are git-excluded so
- *  they cannot leak into a commit. */
-function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>) {
+/** info/exclude does not protect a path that is already tracked. Mark generated
+ *  overrides skip-worktree in this worktree's index so `git add -A` cannot turn
+ *  a job-scoped MCP config into repository content. */
+const skipTracked = (cwd: string, ...paths: string[]) => {
+  for (const path of paths) {
+    try {
+      git(cwd, ['ls-files', '--error-unmatch', '--', path]);
+      git(cwd, ['update-index', '--skip-worktree', '--', path]);
+    } catch { /* untracked or non-repo — info/exclude covers the untracked case */ }
+  }
+};
+
+const writeJson = (path: string, value: unknown) => {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, JSON.stringify(value, null, 2));
+};
+const readJson = (path: string): Record<string, any> => {
+  try {
+    const v = JSON.parse(readFileSync(path, 'utf8'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch { return {}; }
+};
+/** Merge the generated underwright server into an existing JSON MCP config.
+ *  Other servers/settings are operator or repository configuration, not ours
+ *  to discard. */
+const writeMergedMcpJson = (path: string, server: Record<string, unknown>, topKey = 'mcpServers') => {
+  const existing = readJson(path);
+  existing[topKey] = { ...(existing[topKey] && typeof existing[topKey] === 'object' ? existing[topKey] : {}), underwright: server };
+  writeJson(path, existing);
+};
+const toml = (value: string) => JSON.stringify(value);
+/** Insert or replace one TOML table while preserving unrelated tables. This is
+ *  deliberately small: generated config only owns `[mcp_servers.underwright]`. */
+const upsertTomlTable = (path: string, table: string, body: string) => {
+  mkdirSync(dirname(path), { recursive: true });
+  let text = '';
+  try { text = readFileSync(path, 'utf8'); } catch { /* new file */ }
+  const lines = text.split('\n');
+  const header = `[${table}]`;
+  const start = lines.findIndex(l => l.trim() === header);
+  const block = `${header}\n${body.trimEnd()}`.split('\n');
+  if (start >= 0) {
+    let end = lines.length;
+    for (let i = start + 1; i < lines.length; i++) if (lines[i].trimStart().startsWith('[')) { end = i; break; }
+    lines.splice(start, end - start, ...block);
+  } else {
+    if (lines.length && lines[lines.length - 1] === '') lines.pop();
+    lines.push(...block, '');
+  }
+  writeFileSync(path, lines.join('\n'));
+};
+
+/** Project-level MCP client configs for the scoped worker credential. Prefer
+ *  each harness's environment-variable indirection so the generated file does
+ *  not itself become a secret. Antigravity is the exception: its workspace
+ *  config currently does not expand env vars in remote headers, so that one
+ *  file receives the job-scoped token and is aggressively git-protected. */
+function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>, harness?: string): { env: Record<string, string> } {
   const url = worker?.UNDERWRIGHT_MCP_URL, token = worker?.UNDERWRIGHT_TOKEN;
-  if (!url || !token) return;
-  const servers = { mcpServers: { underwright: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } };
-  writeFileSync(join(dir, '.mcp.json'), JSON.stringify(servers, null, 2));
-  mkdirSync(join(dir, '.claude'), { recursive: true });
-  writeFileSync(join(dir, '.claude', 'settings.local.json'), JSON.stringify({ enabledMcpjsonServers: ['underwright'] }, null, 2));
-  mkdirSync(join(dir, '.cursor'), { recursive: true });
-  writeFileSync(join(dir, '.cursor', 'mcp.json'), JSON.stringify(servers, null, 2));
-  exclude(dir, '.mcp.json', '.claude/', '.cursor/');
+  if (!url || !token) return { env: {} };
+  const env: Record<string, string> = {};
+  const claudeServers = { mcpServers: { underwright: { type: 'http', url, headers: { Authorization: 'Bearer ${UNDERWRIGHT_TOKEN}' } } } };
+  writeMergedMcpJson(join(dir, '.mcp.json'), claudeServers.mcpServers.underwright);
+  writeJson(join(dir, '.claude', 'settings.local.json'), { enabledMcpjsonServers: ['underwright'] });
+
+  // Command Code discovers .cursor/mcp.json before .mcp.json but uses Claude's
+  // ${VAR} form rather than Cursor's ${env:VAR}; omit the Cursor shim for it.
+  if (harness !== 'command-code' && harness !== 'cmdc') {
+    writeMergedMcpJson(join(dir, '.cursor', 'mcp.json'), { url, headers: { Authorization: 'Bearer ${env:UNDERWRIGHT_TOKEN}' } });
+  }
+
+  // OpenCode: use its explicit custom-config path rather than overwriting any
+  // project opencode.json. `{env:NAME}` is OpenCode's native interpolation.
+  const mcpDir = join(dir, '.uw', 'mcp');
+  const opencodeConfig = join(mcpDir, 'opencode.json');
+  writeJson(opencodeConfig, {
+    $schema: 'https://opencode.ai/config.json',
+    mcp: { underwright: { type: 'remote', url, enabled: true, oauth: false, headers: { Authorization: 'Bearer {env:UNDERWRIGHT_TOKEN}' } } },
+  });
+  if (harness === 'opencode') env.OPENCODE_CONFIG = opencodeConfig;
+
+  // Cline CLI honors CLINE_MCP_SETTINGS_PATH but performs NO env interpolation
+  // in settings (verified against the 3.0.74 binary: zero `${` sequences) —
+  // embed the scoped token like agy/antigravity.
+  const clineConfig = join(mcpDir, 'cline_mcp_settings.json');
+  writeJson(clineConfig, {
+    mcpServers: { underwright: { type: 'streamableHttp', url, headers: { Authorization: `Bearer ${token}` }, disabled: false } },
+  });
+  if (harness === 'cline') env.CLINE_MCP_SETTINGS_PATH = clineConfig;
+
+  // Codex project config (read for trusted projects) names the bearer env var.
+  upsertTomlTable(join(dir, '.codex', 'config.toml'), 'mcp_servers.underwright',
+    `url = ${toml(url)}\nbearer_token_env_var = "UNDERWRIGHT_TOKEN"`);
+
+  // Grok project config expands ${VAR} at load time.
+  upsertTomlTable(join(dir, '.grok', 'config.toml'), 'mcp_servers.underwright',
+    `url = ${toml(url)}\nheaders = { Authorization = "Bearer \${UNDERWRIGHT_TOKEN}" }`);
+
+  // Kimi Code project config uses bearerTokenEnvVar; trust is required for
+  // project MCP in headless mode.
+  writeMergedMcpJson(join(dir, '.kimi-code', 'mcp.json'), { url, bearerTokenEnvVar: 'UNDERWRIGHT_TOKEN' });
+  if (harness === 'kimi') env.KIMI_CODE_TRUST_WORKSPACE = '1';
+
+  // Antigravity workspace config. No env expansion in remote headers yet, so
+  // this is the only generated config containing the scoped token itself.
+  if (harness === 'agy' || harness === 'antigravity') {
+    writeMergedMcpJson(join(dir, '.agents', 'mcp_config.json'), { serverUrl: url, headers: { Authorization: `Bearer ${token}` }, disabled: false });
+  }
+
+
+  // Perplexity reads workspace MCP servers from .perplexity/settings.json; its
+  // folder-trust gate is off by default, so the file loads unattended.
+  writeJson(join(dir, '.perplexity', 'settings.json'), { mcpServers: { underwright: { url, headers: { Authorization: `Bearer ${token}` } } } });
+
+  // gh-491: copilot loads repo-scoped MCP servers from .copilot/mcp-config.json;
+  // its schema requires a per-server tools allowlist — ["*"] enables all.
+  writeJson(join(dir, '.copilot', 'mcp-config.json'), { mcpServers: { underwright: { type: 'http', url, headers: { Authorization: `Bearer ${token}` }, tools: ['*'] } } });
+  const files = [
+    '.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json',
+    '.codex/config.toml', '.grok/config.toml', '.kimi-code/mcp.json',
+    '.agents/mcp_config.json', '.uw/mcp/opencode.json', '.uw/mcp/cline_mcp_settings.json', '.perplexity/settings.json', '.copilot/mcp-config.json',
+  ];
+  exclude(dir, '.mcp.json', '.claude/', '.cursor/', '.codex/', '.grok/', '.kimi-code/', '.agents/', '.uw/', '.perplexity/', '.copilot/');
+  skipTracked(dir, ...files);
+  return { env };
 }
 
 /** Isolated launch dir per job: a git worktree on branch `uw/<task>` when the
  *  workspace is a repo (retries check out the existing branch, preserving the
  *  prior attempt's commits), else a plain per-job subdir. Returns the launch
- *  cwd after applying the spec's cwd subdir inside it. */
-export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): { cwd: string; branch?: string } {
+ *  cwd after applying the spec's cwd subdir inside it.
+ *
+ *  gh-679: worktrees are cut from `origin/<base>` after a bounded fetch —
+ *  never the parent checkout's HEAD, which may sit on a stale develop or a
+ *  foreign uw/* branch and silently infect every spawned job (the Aura
+ *  shared-five-stale-commits incident). The resume path (existing uw branch)
+ *  is unchanged. baseBranch comes from workspaces.<id>.base_branch; falls
+ *  back to origin/HEAD, then develop, then main. */
+export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string, baseBranch?: string): { cwd: string; branch?: string; env?: Record<string, string>; base?: string } {
   const jobKey = task.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   const taskId = task.worker?.UNDERWRIGHT_TASK_ID ?? jobKey;
   const branch = `uw/${taskId}`.replace(/[^\w/-]/g, '-');
   const dir = join(root, '.uw', 'wt', jobKey);
   mkdirSync(join(root, '.uw', 'wt'), { recursive: true });
+  const remote = resolveRemoteBase(root, baseBranch);
   let onBranch = false;
   try {
-    try { git(root, ['worktree', 'add', '--force', dir, '-b', branch, 'HEAD']); }
+    try {
+      if (remote) {
+        git(root, ['worktree', 'add', '--force', dir, '-b', branch, remote.ref]);
+      } else {
+        git(root, ['worktree', 'add', '--force', dir, '-b', branch, 'HEAD']);
+      }
+    }
     catch { git(root, ['worktree', 'add', '--force', dir, branch]); }   // retry: branch exists — resume it
     onBranch = true;
     exclude(root, '.uw/');                                              // keep the parent checkout's status clean
   } catch { mkdirSync(dir, { recursive: true }); }
-  writeWorkerMcpConfigs(dir, task.worker);
-  return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined };
+  const mcp = writeWorkerMcpConfigs(dir, task.worker, (task.params as any)?.harness);
+  const env = { ...mcp.env };
+  let base: string | undefined;
+  if (remote) {
+    env.UNDERWRIGHT_BASE = remote.name;
+    if (remote.stale) env.UNDERWRIGHT_BASE_STALE = '1';
+    base = remote.name;
+  }
+  return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined, env: Object.keys(env).length ? env : undefined, base };
+}
+
+/** Bounded base-branch resolution + fetch for worktree cuts (gh-679).
+ *  Fetches at most once per FETCH_TTL_MS per repo; a failed fetch falls back
+ *  to the last-known remote tip and marks the base stale — jobs still run. */
+const FETCH_TTL_MS = 60_000;
+const lastFetch = new Map<string, number>();
+export interface RemoteBase { ref: string; name: string; stale: boolean }
+function resolveRemoteBase(root: string, baseBranch?: string): RemoteBase | null {
+  let base = baseBranch;
+  if (!base) {
+    try { base = git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).replace(/^origin\//, ''); } catch { /* fall through */ }
+  }
+  if (!base) {
+    for (const candidate of ['develop', 'main']) {
+      try { git(root, ['rev-parse', '--verify', `origin/${candidate}`]); base = candidate; break; } catch { /* try next */ }
+    }
+  }
+  if (!base) return null;
+  try { git(root, ['rev-parse', '--verify', `origin/${base}`]); } catch { return null; }   // ref absent entirely — not a git remote layout we understand
+  const last = lastFetch.get(root) ?? 0;
+  let stale = false;
+  if (Date.now() - last > FETCH_TTL_MS) {
+    try {
+      execFileSync('git', ['-C', root, 'fetch', '--quiet', 'origin', base], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 });
+      lastFetch.set(root, Date.now());
+    } catch { stale = true; }
+  }
+  let sha = '';
+  try { sha = git(root, ['rev-parse', '--short', `origin/${base}`]); } catch { /* best-effort */ }
+  return { ref: `origin/${base}`, name: `origin/${base}${sha ? `@${sha}` : ''}`, stale };
 }
 
 export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig): Plan {
@@ -223,9 +411,13 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
   const p: any = schema.parse(task.params);
   const workspace = (wid: string) => {
     if (!policy.workspace_ids.includes(wid)) throw new PolicyError(`workspace ${wid} not approved`);
-    const root = cfg.workspaces[wid];
-    if (!root) throw new PolicyError(`workspace ${wid} not configured locally`);
-    return root;
+    const entry = cfg.workspaces[wid];
+    if (!entry) throw new PolicyError(`workspace ${wid} not configured locally`);
+    return typeof entry === 'string' ? entry : entry.path;
+  };
+  const workspaceBase = (wid: string) => {
+    const entry = cfg.workspaces[wid];
+    return typeof entry === 'string' ? undefined : entry?.base_branch;
   };
   const approved = <T>(table: Record<string, T> | undefined, key: string, what: string): T => {
     const v = table && Object.hasOwn(table, key) ? table[key] : undefined;
@@ -250,9 +442,11 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       // (executable `omni`) is left alone. Per-entry `promptSep` overrides.
       const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
       const tail = sep ? [sep, p.prompt] : [p.prompt];
-      const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
+      const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd, workspaceBase(p.workspace_id));
       const args = [...modelArgs, ...(h.args ?? []), ...tail];
-      return { executable: h.executable, args, cwd: prep.cwd, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
+      // gh-447 unconditional kimi trust + gh-368 per-harness config envs
+      const env = { ...(p.harness === "kimi" ? { KIMI_CODE_TRUST_WORKSPACE: "1" } : {}), ...(prep.env ?? {}) };
+      return { executable: h.executable, args, cwd: prep.cwd, env: Object.keys(env).length ? env : undefined, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch, base: prep.base } };
     }
     case 'provision': {
       if (!(policy.repository_ids ?? []).includes(p.repository_id)) throw new PolicyError(`repository ${p.repository_id} not approved`);
@@ -263,7 +457,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
     case 'install-harness': {
       const i = approved(cfg.installers, p.harness, 'installer');
       if (i.executable === 'packaged-install-agents') {
-        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
+        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'kilo', 'perplexity-agent', 'copilot'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
         return { executable: 'bash', args: [fileURLToPath(new URL('../scripts/install-agents.sh', import.meta.url)), 'install', '--agents', p.harness, '--yes', '--no-open'] };
       }
       return { executable: i.executable, args: [...(i.args ?? [])] };
@@ -350,7 +544,7 @@ async function executeWithHooks(task: NodeTask, plan: Plan, cfg: ExecutorConfig,
     job_id: w.UNDERWRIGHT_JOB_ID ?? task.id, attempt_id: w.UNDERWRIGHT_ATTEMPT_ID ?? null,
     task_id: w.UNDERWRIGHT_TASK_ID ?? null, agent_id: w.UNDERWRIGHT_AGENT_ID ?? null,
     task_type: task.type, workspace_id: plan.launch?.workspace_id ?? (task.params as any)?.workspace_id ?? null,
-    cwd: plan.cwd ?? null, branch: plan.launch?.branch ?? null, harness: plan.launch?.harness ?? null,
+    cwd: plan.cwd ?? null, branch: plan.launch?.branch ?? null, base: plan.launch?.base ?? null, harness: plan.launch?.harness ?? null,
     spec_ref: w.UNDERWRIGHT_SPEC_REF ?? null,
   };
   const hookMeta: Record<string, unknown> = {};
@@ -445,7 +639,7 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     let plan: Plan;
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
-    plan.env = task.worker;
+    plan.env = { ...(plan.env ?? {}), ...(task.worker ?? {}) };
     if (!cfg.hooks) return runPlan(plan, cfg, signal);
     return executeWithHooks(task, plan, cfg, signal);
   };

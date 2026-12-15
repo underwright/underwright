@@ -5,6 +5,15 @@
 
 export type IssueKind = "billing" | "rate_limit" | "auth" | "config" | "aborted" | "other";
 
+/** Outcome of a per-harness smoke job (gh-288): attestation means proven. */
+export interface SmokeResult {
+  ok: boolean;
+  at: string;
+  kind?: IssueKind;
+  detail?: string;
+  duration_ms?: number;
+}
+
 export interface ProviderIssue {
   kind: IssueKind;
   count: number;

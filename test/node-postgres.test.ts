@@ -184,3 +184,54 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres dispatch formati
     rmSync(dir, { recursive: true, force: true });
   }
 }, 30000);
+
+// gh-248: Postgres must persist the same capacity classification as SQLite —
+// a rate-limit/quota result is quota_exhausted even when the executor reports
+// the process exit as nonzero.
+it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres quota finish: result classification overrides generic executor outcome', async () => {
+  const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
+  const store = await PgStore.connect(url);
+  let nodeId: string | undefined;
+  try {
+    const secret = nodeSecret();
+    const enrollment: any = await store.createNodeEnrollment({ version: 1, name: 'quota-outcome', platform: 'test', arch: 'test', device_secret_hash: nodeHash(secret) });
+    const approved: any = await store.approveNodeEnrollment(enrollment.id, enrollment.code, { allowed_task_types: ['run-script'], workspace_ids: [] }, 'test');
+    nodeId = approved.node_id;
+    const issued: any = await store.exchangeNodeEnrollment(enrollment.id, secret);
+    const session: any = await store.startNodeSession(issued.token);
+    const queued: any = await store.submitNodeTask({ target_node_id: nodeId, node_spec: { version: 1, kind: 'run-script', payload: { argv: ['true'] } } });
+    const leased: any = await store.pollNodeJob(issued.token, session.session_id, 0);
+    expect(leased.id).toBe(queued.id);
+    await store.finishNodeJob(issued.token, session.session_id, leased.id, leased.lease_token, 'failed',
+      'Reached free model rate limit. Upgrade to Max for higher limits',
+      { outcome_reason: 'exit_nonzero', exit_code: 1 });
+    const row = (await (store as any).nodeQuery('SELECT outcome_reason FROM jobs WHERE id=?', [leased.id]))[0];
+    expect(row.outcome_reason).toBe('quota_exhausted');
+  } finally { if (nodeId) await store.revokeNode(nodeId, 'test-cleanup'); await store.close(); }
+}, 30000);
+
+// gh-470 parity: credential rotation issues a fresh 30-day token, revokes the
+// old one atomically, and refuses non-approved/expired credentials.
+it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres credential rotation parity', async () => {
+  const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
+  const store = await PgStore.connect(url);
+  let nodeId: string | undefined;
+  try {
+    const secret = nodeSecret();
+    const e: any = await store.createNodeEnrollment({ version: 1, name: 'rotate-parity', platform: 'test', arch: 'test', device_secret_hash: nodeHash(secret) });
+    const approved: any = await store.approveNodeEnrollment(e.id, e.code, { allowed_task_types: ['run-script'], workspace_ids: [] }, 'test');
+    nodeId = approved.node_id;
+    const issued: any = await store.exchangeNodeEnrollment(e.id, secret);
+    const rotated: any = await store.rotateNodeCredential(issued.token);
+    expect(rotated.error).toBeUndefined();
+    expect(rotated.token).toMatch(/^uw_node_/);
+    expect(rotated.token).not.toBe(issued.token);
+    expect(Date.parse(rotated.expires_at)).toBeGreaterThan(Date.now() + 29 * 86400 * 1000);
+    expect((await store.authenticateNode(issued.token) as any).error).toBeTruthy();
+    expect((await store.startNodeSession(rotated.token)).session_id).toBeTruthy();
+    const audit = JSON.stringify(await store.auditLog(1000));
+    expect(audit).toContain('credential_rotated');
+    expect(audit).not.toContain(rotated.token);
+    expect((await store.rotateNodeCredential('uw_node_' + '0'.repeat(64)) as any).error).toBeTruthy();
+  } finally { if (nodeId) await store.revokeNode(nodeId, 'test-cleanup'); await store.close(); }
+}, 30000);

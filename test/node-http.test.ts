@@ -172,3 +172,59 @@ it('long-polls node jobs over scoped HTTP, isolates legacy MCP next_job, and dro
   expect(revoked.status).toBe(401);
 });
 
+
+it('gh-656: /login serves an HTML form, form POST sets the session cookie, ?token= exchange and gate unchanged', async () => {
+  const token = 'uw_dash_' + '7'.repeat(32);
+  const { url } = await server(token);
+  const form = (body: string) => fetch(url + '/login', { method: 'POST', redirect: 'manual', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body });
+
+  // AC1: GET /login with no credentials → 200 + HTML form (not the 401 JSON gate).
+  const page = await fetch(url + '/login', { redirect: 'manual' });
+  expect(page.status).toBe(200);
+  expect(page.headers.get('content-type')).toContain('text/html');
+  const html = await page.text();
+  expect(html).toContain('<form method="post" action="/login"');
+  expect(html).toContain('name="token"');
+  expect(html).not.toContain('Invalid token');
+
+  // AC2: valid token → session cookie + redirect to /board, and the cookie opens /board.
+  const ok = await form('token=' + encodeURIComponent(token));
+  expect(ok.status).toBe(303);
+  expect(ok.headers.get('location')).toBe('/board');
+  const cookie = ok.headers.get('set-cookie') ?? '';
+  expect(cookie).toContain('uw_token=');
+  expect(cookie).toContain('HttpOnly');
+  const board = await fetch(url + '/board', { headers: { cookie: cookie.split(';')[0] } });
+  expect(board.status).toBe(200);
+  expect(board.headers.get('x-underwright-dashboard')).toBe('interactive');
+
+  // AC2 negative: wrong / empty token re-renders the form with an error, no cookie, no crash.
+  for (const body of ['token=wrong', 'token=', '']) {
+    const bad = await form(body);
+    expect(bad.status).toBe(401);
+    expect(bad.headers.get('set-cookie')).toBeNull();
+    const badHtml = await bad.text();
+    expect(badHtml).toContain('Invalid token.');
+    expect(badHtml).toContain('<form method="post" action="/login"');
+  }
+  const badQuery = await fetch(url + '/login?token=wrong', { redirect: 'manual' });
+  expect(badQuery.status).toBe(401);
+  expect(await badQuery.text()).toContain('Invalid token.');
+  expect((await form('token=' + 'x'.repeat(9000))).status).toBe(413);
+
+  // AC3: ?token= deep links unchanged — /board?token= renders, /login?token= still exchanges.
+  const deep = await fetch(url + '/board?token=' + token);
+  expect(deep.status).toBe(200);
+  expect(deep.headers.get('x-underwright-dashboard')).toBe('interactive');
+  const exchange = await fetch(url + '/login?token=' + token, { redirect: 'manual' });
+  expect(exchange.status).toBe(303);
+  expect(exchange.headers.get('location')).toBe('/board');
+  expect(exchange.headers.get('set-cookie')).toContain('uw_token=');
+
+  // Gate not opened: other dashboard paths still answer 401 JSON without credentials.
+  for (const path of ['/board', '/', '/inbox/human', '/board?token=wrong']) {
+    const denied = await fetch(url + path, { redirect: 'manual' });
+    expect(denied.status).toBe(401);
+    expect(await denied.text()).toBe('{"error":"unauthorized"}');
+  }
+});

@@ -1,4 +1,5 @@
 import { BUILD_INFO } from "./build-info.js";
+import { assertPolicyConfigured, policyStatus } from "./policy.js";
 import { createWorkerServer } from './node-worker.js';
 import { handleNodeHttp } from "./node-http.js";
 import { nodePolicySchema, nodeSpecSchema } from "./node-protocol.js";
@@ -12,16 +13,18 @@ import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
 import { intakeDigest } from "./intake.js";
 import { startLeaseSweeper, startOutboxDelivery } from "./sweeper.js";
+import { startHelperHarvest } from "./helper-harvest.js";
 import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
-import { handleDashboardRequest, dashboardAuth, sessionCookie, SESSION_COOKIE } from "./dashboard.js";
+import { handleDashboardRequest, dashboardAuth, sessionCookie, renderLoginForm, SESSION_COOKIE } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
-import { initTelemetry } from "./telemetry.js";
+import { initTelemetry, telemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { foldHeadSha, HEAD_SHA_RE } from "./review-sha.js";
 
 /** Adapters wired by the entrypoint (cli.ts / pro serve) — the depcruise
  *  github-adapter-only rule keeps server.ts from importing github.ts. */
@@ -32,12 +35,40 @@ export interface ServeDeps {
   };
   /** gh-64: named hooks for policy `schedule` actions (e.g. a `groom` override). */
   scheduleHooks?: Record<string, ScheduleHook>;
+  /** gh-574: extra HTTP routes registered by plugins (e.g. pro's
+   *  /v1/observations ship ingest). Exact path match, query ignored;
+   *  matched before the dashboard/404 fallthrough. */
+  extraRoutes?: ExtraRoute[];
 }
+
+export interface ExtraRoute {
+  path: string;
+  handler: (store: IStore, req: IncomingMessage, res: ServerResponse, token: string | undefined) => Promise<void> | void;
+}
+
+// gh-574: the plugin surface pro builds on — capacity-plane registration +
+// the policy types providers parse. Also available as underwright/capacity.
+export { registerCapacityProvider, registerJobFailureReporter, localCapacityProvider, resolveCapacityProvider, isoTimestampOrUndefined } from "./capacity.js";
+export type { CapacityProvider, CapacityProviderFactory, CapacitySnapshot, CapacityQuery, JobFailureReport, JobFailureReporter, JobFailureReporterStore } from "./capacity.js";
+export { loadPolicy } from "./policy.js";
+export type { Policy } from "./policy.js";
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
   return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout)(\/|$)/.test(p);
 };
+
+/** gh-656: read a urlencoded /login body, capped small — null when oversized. */
+async function readLoginForm(req: IncomingMessage): Promise<URLSearchParams | null> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length;
+    if (size > 8 * 1024) return null;
+    chunks.push(chunk as Buffer);
+  }
+  return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+}
 
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
 export { openStore };
@@ -107,7 +138,7 @@ Rules of engagement:
     title: z.string(),
     description: z.string().optional(),
     spec_ref: z.string().optional().describe("path or URI of the governing spec"),
-    blocked_by: z.array(z.string()).optional().describe("task ids that must be done before claiming; update replaces the list, [] clears it"),
+    blocked_by: z.array(z.string()).optional().describe("deps that must finish first — task ids, #N, owner/repo#N, or GitHub issue/PR URLs resolve to task ids; [] clears"),
     ac_ids: z.array(z.string()).optional().describe("acceptance criterion ids this task must prove"),
     priority: z.number().int().min(0).max(4).optional(),
     ownership: z.object({ paths: z.array(z.string()).optional(), symbols: z.array(z.string()).optional() }).optional()
@@ -136,7 +167,7 @@ Rules of engagement:
     title: z.string().optional(),
     description: z.string().optional(),
     spec_ref: z.string().optional(),
-    blocked_by: z.array(z.string()).optional().describe("task ids that must be done before claiming; update replaces the list, [] clears it"),
+    blocked_by: z.array(z.string()).optional().describe("deps that must finish first — task ids, #N, owner/repo#N, or GitHub issue/PR URLs resolve to task ids; [] clears"),
     ac_ids: z.array(z.string()).optional(),
     type: z.enum(["feature", "bug", "deploy", "architecture", "docs", "tdd", "triage", "review"]).optional(),
     severity: z.enum(["low", "normal", "high", "critical"]).optional(),
@@ -146,6 +177,12 @@ Rules of engagement:
     const { task_id, actor, ...patch } = a;
     return text(await store.updateTask(task_id, patch, actor ?? "unknown"));
   });
+
+  server.tool("reopen_task", "Return a stored-blocked task to open (gh-571). Refused unless the task is blocked and every blocked_by dependency is finished; logs a status:open audit event and posts a note. Use after the cause of a blocked artifact is resolved.", {
+    task_id: z.string(),
+    actor: z.string().describe("who is reopening the task"),
+    reason: z.string().optional().describe("why the block no longer applies — recorded in the audit event and note"),
+  }, async (a) => text(await store.reopenTask(a.task_id, a.actor ?? "unknown", a.reason)));
 
   server.tool("list_tasks", "List tasks, optionally filtered by status.", {
     status: z.enum(["open", "claimed", "in_review", "done", "blocked"]).optional(),
@@ -263,13 +300,43 @@ Rules of engagement:
     depth: z.number().int().min(1).max(10).optional(),
   }, async ({ name, depth }) => text(codeStore().blastRadius(name, depth)));
 
-  server.tool("register_helper", "Publish a reusable helper (utility, pattern, config, fixture) so other agents reuse it instead of duplicating.", {
+  server.tool("register_helper", "Publish a reusable helper (utility, pattern, config, fixture) so other agents reuse it instead of duplicating. Include `content` (the source) so get_helper can serve it; identical content already in the library is rejected (content-hash dedupe) and returns duplicate_of.", {
     agent_id: z.string(),
     path: z.string(),
     symbol: z.string().optional(),
     kind: z.enum(["util", "pattern", "config", "fixture"]),
     summary: z.string(),
+    content: z.string().max(65536).optional().describe("helper source; stored and served by get_helper"),
+    usage: z.string().max(8000).optional().describe("how to call it: example invocation, args, caveats"),
+    language: z.string().max(32).optional(),
+    status: z.enum(["candidate", "curated"]).optional().describe("default candidate; curated means reviewed"),
   }, async (a) => text(await store.registerHelper(a)));
+
+  server.tool("get_helper", "Fetch a helper's source + metadata from the reuse library by id (or path + symbol). Returns status (candidate|curated) and a stable module specifier (underwright:helper/<id>). Deprecated helpers are refused unless include_deprecated.", {
+    id: z.string().optional(),
+    path: z.string().optional(),
+    symbol: z.string().optional(),
+    include_deprecated: z.boolean().optional(),
+  }, async (a) => text(await store.getHelper(a)));
+
+  server.tool("list_helpers", "List reuse-library helpers (metadata only, no source). Excludes deprecated unless status=deprecated.", {
+    status: z.enum(["candidate", "curated", "deprecated"]).optional(),
+    limit: z.number().int().min(1).max(500).optional(),
+  }, async (a) => text(await store.listHelpers(a)));
+
+  server.tool("curate_helper", "Move a helper through its lifecycle: candidate → curated (reviewed, safe to reuse) → deprecated (never served as fresh).", {
+    id: z.string(),
+    status: z.enum(["candidate", "curated", "deprecated"]),
+    agent_id: z.string(),
+    reason: z.string().max(2000).optional(),
+  }, async (a) => text(await store.curateHelper(a)));
+
+  server.tool("harvest_helpers", "Propose candidate helpers from a job's changed files (scripts/**, utils/**, helpers/**, validators). Duplicates by content hash are reported, not re-registered.", {
+    agent_id: z.string(),
+    job_id: z.string().optional(),
+    task_id: z.string().optional(),
+    files: z.array(z.object({ path: z.string(), content: z.string().max(65536) })).max(100),
+  }, async (a) => text(await store.harvestHelpers(a)));
 
   server.tool("report_evidence", "Attach proof of work to a task: a test run, CI check, review, or coverage result, citing which acceptance criteria it proves. Coverage output is parsed into structured lines/statements/branches/functions percentages.", {
     task_id: z.string(),
@@ -279,7 +346,8 @@ Rules of engagement:
     exit_code: z.number().int().optional(),
     output: z.string().optional().describe("raw output; for kind=coverage pass the vitest text table or coverage-summary.json"),
     ac_ids: z.array(z.string()).optional(),
-  }, async (a) => text(await store.reportEvidence(a)));
+    head_sha: z.string().regex(HEAD_SHA_RE).optional().describe("for kind=review: the PR head commit you reviewed — the automerge gate only accepts reviews of the current head"),
+  }, async (a) => text(await store.reportEvidence(foldHeadSha(a))));
 
   server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence.", {
     task_id: z.string(), agent_id: z.string(),
@@ -383,7 +451,14 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
 export async function serveHttp(dbPath: string, host: string, port: number, token?: string, deps: ServeDeps = {}) {
+  // gh-283: refuse to start on an explicitly configured but missing policy —
+  // DEFAULT_POLICY disables dispatch and the outage looks like idle polls.
+  const policy = assertPolicyConfigured();
   const store = await openStore(dbPath);
+  if (!policy.loaded) {
+    console.error(`[underwright] WARNING: control plane starting without a policy file — ${policy.warning}`);
+    await store.log("policy", policy.path, "policy_missing", "server", policy);
+  }
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? dbPath.replace(/\.[^.]+$/, "") + "-telemetry.jsonl" });
@@ -399,13 +474,18 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-64: declarative policy `schedule` cadences fire from inside the shared
   // control plane (like starvation, not per-agent stdio servers).
   const stopSchedule = startScheduler(store, { hooks: deps.scheduleHooks });
-  const stopAll = async () => { await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  // gh-558: harvest helper candidates from completed jobs, no human prompt.
+  const stopHarvest = startHelperHarvest(store);
+  const stopAll = async () => { await stopHarvest(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
   let nodeRequests = 0;
   const http = createHttpServer(async (req, res) => {
     const reqStart = Date.now();
     res.on("finish", () => {
       const ms = Date.now() - reqStart;
       if (ms > 3000) console.error(`[underwright] slow request: ${req.method} ${req.url} ${ms}ms`);
+      // per-request latency into telemetry — this is what "detect it as it
+      // happens" needs; journal grep only finds the >3s tail after the fact.
+      telemetry().metric("http.request_ms", ms, { method: req.method ?? "", path: (req.url ?? "").split("?")[0], status: res.statusCode });
     });
     if (req.url?.startsWith("/nodes/")) {
       if (nodeRequests >= 32) { res.writeHead(429, { "retry-after": "3" }).end(); return; }
@@ -416,7 +496,22 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
     }
     if (req.url === '/worker/mcp') {
       const workerToken = req.headers.authorization?.match(/^Bearer (uw_worker_[a-f0-9]{64})$/)?.[1];
-      const auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' };
+      // gh-651: same fenced-write handling as the node plane — a standby
+      // serving worker traffic hands back not-leader + leader_url instead of
+      // an unhandled 500 so clients can follow the live plane.
+      let auth: any;
+      try { auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' }; }
+      catch (error) {
+        const emsg = error instanceof Error ? error.message : String(error);
+        if (/\bfenced\b|not the leader|not an HA member/i.test(emsg)) {
+          let leader_url: string | undefined;
+          try { leader_url = await (store as typeof store & { leaderHint?: () => Promise<string | undefined> }).leaderHint?.(); }
+          catch { leader_url = undefined; }
+          res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ error: 'not-leader', ...(leader_url ? { leader_url } : {}) }));
+          return;
+        }
+        throw error;
+      }
       if (auth.error) { res.writeHead(401).end(); return; }
       const server = createWorkerServer(store, workerToken!, auth.scope === 'groom' ? 'groom' : 'task');
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -447,6 +542,13 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       await handleEventsHttp(store, req, res, token);
       return;
     }
+    // gh-574: plugin-registered routes (e.g. pro's /v1/observations) match
+    // on the exact path before the dashboard/404 fallthrough.
+    if (deps.extraRoutes?.length) {
+      const routePath = req.url?.split("?")[0];
+      const route = deps.extraRoutes.find(r => r.path === routePath);
+      if (route) { await route.handler(store, req, res, token); return; }
+    }
     if (token && req.url === "/mcp") {
       const auth = req.headers.authorization;
       if (auth !== `Bearer ${token}`) {
@@ -465,7 +567,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       return;
     }
     if (req.url === "/health") {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO, policy: policyStatus() }));
       return;
     }
     // Interactive dashboard: reads and form-posted mutations share the
@@ -482,17 +584,34 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
         res.writeHead(303, { location: "/board", "set-cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0` }).end();
         return;
       }
-      const auth = dashboardAuth(token, req.headers, url);
-      if (!auth.ok) {
-        res.writeHead(401, { "www-authenticate": "Bearer" }).end('{"error":"unauthorized"}');
-        return;
-      }
+      let auth = dashboardAuth(token, req.headers, url);
       if (url.pathname === "/login") {
-        // Trade ?token= for a session cookie so phone bookmarks/QR links stay token-free afterwards.
+        // gh-656: /login is the one dashboard path served ahead of the token gate.
+        // Any already-valid credential (bearer, ?token=, cookie) keeps the old
+        // token→cookie exchange; otherwise GET renders a form and POST checks it.
+        let attempted = url.searchParams.has("token");
+        if (!auth.ok && req.method === "POST") {
+          const form = await readLoginForm(req);
+          if (form === null) { res.writeHead(413).end(); return; }
+          const submitted = form.get("token") ?? "";
+          attempted = true;
+          if (submitted) auth = dashboardAuth(token, { authorization: `Bearer ${submitted}` }, url);
+        }
+        if (!auth.ok) {
+          const status = attempted ? 401 : 200;
+          res.writeHead(status, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" })
+            .end(renderLoginForm(attempted ? "Invalid token." : undefined));
+          return;
+        }
+        // Trade the token for a session cookie so phone bookmarks/QR links stay token-free afterwards.
         const secure = req.headers["x-forwarded-proto"] === "https" || Boolean((req.socket as { encrypted?: boolean }).encrypted);
         const headers: Record<string, string> = { location: "/board", "cache-control": "no-store" };
         if (token) headers["set-cookie"] = sessionCookie(token, secure);
         res.writeHead(303, headers).end();
+        return;
+      }
+      if (!auth.ok) {
+        res.writeHead(401, { "www-authenticate": "Bearer" }).end('{"error":"unauthorized"}');
         return;
       }
       let body = new URLSearchParams();
