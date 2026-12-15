@@ -37,6 +37,7 @@ export interface AgentInvocation {
   backend: AgentBackend;
   harness?: string;
   server?: string | null;
+  cwd?: string;
 }
 
 const executableBase = (path: string) => path.split(/[\\/]/).pop() ?? path;
@@ -61,12 +62,12 @@ export function agentInvocation(job: any, agentId: string, host: string, context
     const args = ["run", "--harness", harness];
     if (server) args.push("--server", server);
     args.push("-p", prompt);
-    return { executable: "omni", args, backend: "omnigent", harness, server: server ?? null };
+    return { executable: "omni", args, backend: "omnigent", harness, server: server ?? null, cwd: spec.cwd };
   }
   // An explicit {{prompt}} argv slot is optional; by default append the prompt.
   const args = spec.args.map(arg => arg === "{{prompt}}" ? prompt : arg);
   if (!spec.args.includes("{{prompt}}")) args.push(prompt);
-  return { executable: spec.executable, args, backend: "raw", harness };
+  return { executable: spec.executable, args, backend: "raw", harness, cwd: spec.cwd };
 }
 
 const SESSION_MARKER = /omnigent session[:\s]+(\S+)/i;
@@ -114,6 +115,7 @@ export async function executeLeasedJob(job: any, call: JobCall, options: {
   const child = spawn(invocation.executable, invocation.args, {
     shell: job.type !== "agent", detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"],
     ...(env ? { env } : {}),
+    ...(invocation.cwd ? { cwd: invocation.cwd } : {}),
   });
   child.stdout.setEncoding("utf8");
   child.stderr.setEncoding("utf8");
