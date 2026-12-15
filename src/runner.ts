@@ -189,6 +189,48 @@ export async function executeLeasedJob(job: any, call: JobCall, options: {
   }
 }
 
+export interface LocalJobStore {
+  nextJob(agentId: string, host: string, ttlSeconds?: number): Promise<any> | any;
+  renewJob(jobId: string, agentId: string, leaseToken: string, ttlSeconds: number, result: string): Promise<any> | any;
+  finishJob(jobId: string, status: "done" | "failed", result: string, agentId: string, leaseToken: string): Promise<any> | any;
+}
+
+/** Drain the local queue one lease at a time. With `pollMs`, stay resident:
+ *  sleep between polls (abortable via `signal`) and pick up jobs enqueued
+ *  later — this replaces the systemd restart loop. Without it, exit as soon
+ *  as the queue is empty. Returns the number of jobs executed. */
+export async function runLocalJobs(store: LocalJobStore, options: {
+  agentId: string; host: string; signal: AbortSignal; pollMs?: number;
+  output?: (chunk: string) => void; log?: (message: string) => void;
+}) {
+  const log = options.log ?? (m => console.log(m));
+  const call: JobCall = async (name, a) => name === "renew_job"
+    ? store.renewJob(a.job_id as string, a.agent_id as string, a.lease_token as string, a.ttl_seconds as number, a.result as string)
+    : store.finishJob(a.job_id as string, a.status as "done" | "failed", a.result as string, a.agent_id as string, a.lease_token as string);
+  let ran = 0;
+  let idle = false;
+  for (;;) {
+    const job = options.signal.aborted ? null : await store.nextJob(options.agentId, options.host);
+    if (!job) {
+      if (!options.pollMs || options.signal.aborted) {
+        if (!ran && !idle) log("[underwright] no queued jobs");
+        return ran;
+      }
+      if (!idle) { idle = true; log("[underwright] no queued jobs"); }
+      await delay(options.pollMs, undefined, { signal: options.signal }).catch(() => {});
+      continue;
+    }
+    idle = false;
+    ran++;
+    log(`[underwright] running ${job.id}: ${job.command}`);
+    const finished = await executeLeasedJob(job, call, {
+      agentId: options.agentId, host: options.host, signal: options.signal,
+      output: options.output,
+    });
+    log(`[underwright] ${job.id} ${finished?.status ?? "interrupted"}`);
+  }
+}
+
 export async function runSupervisor(call: JobCall, options: {
   agentId: string; host: string; signal: AbortSignal; pollMs?: number; once?: boolean;
 }) {
