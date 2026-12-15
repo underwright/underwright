@@ -296,7 +296,7 @@ export async function deliverWebhooks(store: OutboxStore, subscribers: WebhookSu
   const env = opts.env ?? process.env;
   const batch = opts.batch ?? 50;
   const deadline = opts.budgetMs === undefined ? Infinity : Date.now() + opts.budgetMs;
-  const owner = opts.owner ?? OUTBOX_LEASE_OWNER;
+  const owner = opts.owner ?? `${OUTBOX_LEASE_OWNER}:${randomUUID()}`;
   const leaseMs = opts.leaseMs ?? Math.max(60_000, 3 * (opts.timeoutMs ?? 10_000));
   const lease = (): OutboxLease => {
     const t = now();
@@ -349,6 +349,7 @@ async function deliverOne(store: OutboxStore, sub: WebhookSubscriber, state: Out
       scanned++;
       if (!matchesEventFilter(sub.events, ev.type)) { state.cursor = ev.id; continue; }
       if (sent >= batch || Date.now() >= deadline) break outer;
+      if (!(await save())) return;
       sent++;
       const body = JSON.stringify(ev);
       const headers: Record<string, string> = {

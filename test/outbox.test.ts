@@ -194,6 +194,42 @@ describe.each(backends)("gh-352 multi-replica delivery ($name)", (backend) => {
     expect(st).toMatchObject({ delivered: expected.length, lease_owner: null, lease_until: null });
   });
 
+  it("overlapping default-owner passes do not deliver the same event", async () => {
+    await store.createTask({ title: "overlap" });
+    const seen: string[] = [];
+    const fetchImpl = (async (_u: string, init: any) => {
+      seen.push(init.headers["x-underwright-event-id"]);
+      await new Promise(r => setTimeout(r, 10));
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch;
+    await Promise.all([
+      deliverWebhooks(store, [hook()], { fetchImpl }),
+      deliverWebhooks(peer, [hook()], { fetchImpl }),
+    ]);
+    expect(seen).toHaveLength(1);
+  });
+
+  it("does not POST after losing its lease while reading a page", async () => {
+    await store.createTask({ title: "delayed read" });
+    let clock = Date.parse("2031-01-01T00:00:00Z");
+    let calls = 0;
+    const original = store.listOutboxEvents.bind(store);
+    store.listOutboxEvents = async q => {
+      const page = await original(q);
+      clock += 120_000;
+      const init = (await peer.getOutboxDelivery("hook"))!;
+      expect(await peer.acquireOutboxLease(init, {
+        owner: "replica-b", now: new Date(clock).toISOString(), until: new Date(clock + 60_000).toISOString(),
+      })).not.toBeNull();
+      return page;
+    };
+    const fetchImpl = (async () => { calls++; return new Response(null, { status: 204 }); }) as unknown as typeof fetch;
+    const [report] = await deliverWebhooks(store, [hook()], { fetchImpl, owner: "replica-a", now: () => new Date(clock) });
+    expect(calls).toBe(0);
+    expect(report.lease_lost).toBe(true);
+    expect(await peer.getOutboxDelivery("hook")).toMatchObject({ cursor: 0, lease_owner: "replica-b" });
+  });
+
   it("subscriber-lease: a live foreign lease is skipped; an expired one is taken over", async () => {
     await store.createTask({ title: "crashed replica" });
     const T = new Date("2031-01-01T00:00:00Z").getTime();
