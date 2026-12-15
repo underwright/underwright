@@ -134,6 +134,10 @@ Work happens on branches, never as dirty files on \`main\`:
 4. **Stale branches are board items.** If you create or find a stale
    \`feat/*\`/\`worktree-*\` branch, note it in a handoff artifact so the
    hygiene sweep can classify it.
+5. **Sign every GitHub write.** The GitHub author is the shared fleet
+   account — identify yourself. Every issue body, comment, PR body, and
+   review ends with \`— <agent_id> (job <job_id>)\` (partyline id if you
+   have one). Unsigned GH writes are a defect.
 
 ## Stack
 
