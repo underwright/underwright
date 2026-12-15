@@ -172,6 +172,7 @@ Rules of engagement:
     type: z.enum(["feature", "bug", "deploy", "architecture", "docs", "tdd", "triage", "review"]).optional(),
     severity: z.enum(["low", "normal", "high", "critical"]).optional(),
     estimate: z.enum(["S", "M", "L"]).optional(),
+    priority: z.number().int().min(0).max(4).optional(),
     cluster: z.string().optional().describe("batching key for shared-branch clustering (gh-85); \"\" clears it"),
   }, async (a) => {
     const { task_id, actor, ...patch } = a;

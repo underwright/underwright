@@ -179,6 +179,17 @@ describe("definition of ready", () => {
   });
 });
 
+describe("updateTask priority (gh-688)", () => {
+  it("persists a priority patch and reorders the board", () => {
+    const older = store.createTask({ title: "older" });
+    const newer = store.createTask({ title: "newer" });
+    expect((store.board().tasks as any[]).map(t => t.id)).toEqual([older.id, newer.id]);
+    store.updateTask(newer.id, { priority: 1 }, "triage-bot");
+    expect((store.getTask(newer.id) as any).priority).toBe(1);
+    expect((store.board().tasks as any[]).map(t => t.id)).toEqual([newer.id, older.id]);
+  });
+});
+
 describe("resource locks", () => {
   it("blocks second agent on same resource, allows others", () => {
     expect(store.claimResources(["src/db/**"], "agent-A")).not.toHaveProperty("error");
