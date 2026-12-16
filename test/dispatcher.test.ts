@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import postgres from "postgres";
 import { SqliteStore } from "../src/store.js";
 import { PgStore } from "../src/pstore.js";
 import type { IStore } from "../src/istore.js";
@@ -165,6 +167,7 @@ for (const backend of ["sqlite", "postgres"] as const) {
     let dir: string;
     let policyPath: string;
     let oldPolicy: string | undefined;
+    let pgFixture: { sql: ReturnType<typeof postgres>; schema: string } | undefined;
 
     const basePolicy = {
       dod: { default: { evidence: ["test_run"] } },
@@ -183,13 +186,30 @@ for (const backend of ["sqlite", "postgres"] as const) {
       writePolicy();
       oldPolicy = process.env.UNDERWRIGHT_POLICY;
       process.env.UNDERWRIGHT_POLICY = policyPath;
-      store = backend === "sqlite"
-        ? new SqliteStore(join(dir, "store.db"))
-        : await PgStore.connect(process.env.DATABASE_URL!);
+      if (backend === "sqlite") {
+        store = new SqliteStore(join(dir, "store.db"));
+      } else {
+        const url = new URL(process.env.DATABASE_URL!);
+        const schema = `dispatcher_${randomUUID().replaceAll("-", "")}`;
+        const sql = postgres(url.toString());
+        pgFixture = { sql, schema };
+        await sql`CREATE SCHEMA ${sql(schema)}`;
+        url.searchParams.set("search_path", schema);
+        store = await PgStore.connect(url.toString());
+      }
     });
 
     afterEach(async () => {
-      await store.close();
+      await store?.close();
+      if (pgFixture) {
+        const { sql, schema } = pgFixture;
+        pgFixture = undefined;
+        try {
+          await sql`DROP SCHEMA IF EXISTS ${sql(schema)} CASCADE`;
+        } finally {
+          await sql.end();
+        }
+      }
       if (oldPolicy === undefined) delete process.env.UNDERWRIGHT_POLICY;
       else process.env.UNDERWRIGHT_POLICY = oldPolicy;
       rmSync(dir, { recursive: true, force: true });
@@ -444,6 +464,85 @@ for (const backend of ["sqlite", "postgres"] as const) {
       const sweep = await store.sweepIdleDispatches();
       expect(sweep.reassigned).toEqual([review.id]);
       expect((await store.getTask(review.id)).claim.agent_id).toBe("claude@minipc");
+    });
+
+    it("gh-443: mirror tasks are never dispatched as next-task assignments", async () => {
+      const mirror = await ready("mirror", {
+        priority: 0,
+        spec_ref: "uw-mirror:kraftina:task-abc123",
+        description: "Mirror of /home/alan/code/kraftina task task-abc123 — work happens on the source board.",
+      });
+      const normal = await ready("normal", { priority: 1, spec_ref: "UW-MIRROR:ordinary-spec" });
+      const done = await ready("done", { priority: 2 });
+
+      const result = await finish(done.id);
+      // the mirror outranks everything yet is skipped; the normal task wins
+      expect(result.dispatched).toEqual({ task_id: normal.id, agent_id: "agent-A" });
+      expect((await store.getTask(mirror.id)).claim).toBeNull();
+      const mail = (await store.inbox("agent-A")) as any[];
+      expect(mail.some(m => m.task_id === mirror.id)).toBe(false);
+    });
+
+    it("gh-443: a mirror-only candidate set produces no dispatch and no mail", async () => {
+      await ready("mirror-only", {
+        priority: 0,
+        spec_ref: "uw-mirror:kraftina:task-def456",
+      });
+      const done = await ready("done", { priority: 2 });
+      const result = await finish(done.id);
+      expect(result.dispatched).toBeUndefined();
+      expect((await store.inbox("agent-A")) as any[]).toHaveLength(0);
+    });
+
+    it("gh-443: submitJob refuses agent jobs for mirror tasks with an audit event", async () => {
+      const mirror = await ready("mirror", { spec_ref: "uw-mirror:kraftina:task-ghi789" });
+      const refused = await store.submitJob({
+        task_id: mirror.id, agent_id: "uw-watch", type: "agent",
+        agent: { executable: "claude", prompt: "do it" },
+      } as any);
+      expect(refused).toHaveProperty("error");
+      expect(String((refused as any).error)).toMatch(/mirror/);
+      // no job row materialized
+      const board = await store.board();
+      expect((board.job_counts as any[]).every(j => j.status !== "queued")).toBe(true);
+      // exactly one mirror_route_skip audit event for the rejection
+      const events = (await store.auditLog(50)) as any[];
+      const skips = events.filter(e => e.action === "mirror_route_skip" && e.entity_id === mirror.id);
+      expect(skips).toHaveLength(1);
+    });
+
+    it("gh-443 positive: submitJob still accepts agent jobs for ordinary tasks", async () => {
+      const normal = await ready("normal");
+      const accepted = await store.submitJob({
+        task_id: normal.id, agent_id: "uw-watch", type: "agent",
+        agent: { executable: "claude", prompt: "do it" },
+      } as any);
+      expect(accepted).not.toHaveProperty("error");
+      expect(accepted).toMatchObject({ status: "queued" });
+    });
+
+    it("gh-443: mirrors still accept command jobs without logging an agent rejection", async () => {
+      const mirror = await ready("mirror", { spec_ref: "uw-mirror:kraftina:task-command" });
+      const submitted = await store.submitJob({
+        task_id: mirror.id, agent_id: "agent-A", type: "test", command: "true",
+      });
+      expect(submitted).toMatchObject({ status: "queued" });
+      const events = await store.auditLog(50);
+      expect(events).not.toContainEqual(expect.objectContaining({
+        action: "mirror_route_skip", entity_id: mirror.id,
+      }));
+    });
+
+    it("gh-443: stale dispatcher mail cannot reassign a mirror, and manual claims still work", async () => {
+      await register("codex@laptop");
+      const mirror = await ready("mirror", { spec_ref: "uw-mirror:kraftina:task-stale" });
+      await store.sendMessage("agent-A", "dispatcher", nextTaskMessage(mirror.id), mirror.id);
+
+      expect(await store.sweepIdleDispatches()).toEqual({ reassigned: [], logged: [mirror.id] });
+      expect(await store.sweepIdleDispatches()).toEqual({ reassigned: [], logged: [] });
+      expect((await store.getTask(mirror.id)).claim).toBeNull();
+      expect(await store.inbox("codex@laptop")).toHaveLength(0);
+      expect(await store.claimTask(mirror.id, "human")).toMatchObject({ agent_id: "human" });
     });
   });
 }
