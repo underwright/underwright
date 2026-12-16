@@ -85,6 +85,23 @@ export function harnessOf(agentId: string): string {
   return name.trim().toLowerCase();
 }
 
+/** gh-699 slot-scoped identity: `codex@alandennis:s2` → `codex@alandennis`.
+ *  The provider identity is everything before a `:slot` suffix that follows
+ *  the `@node` part; ids without a slot (interactive sessions, legacy fleet
+ *  ids) and non-fleet ids like `github:<login>` are returned unchanged. */
+export function providerAgentOf(agentId: string): string {
+  const at = agentId.indexOf("@");
+  if (at === -1) return agentId;
+  const colon = agentId.indexOf(":", at);
+  return colon === -1 ? agentId : agentId.slice(0, colon);
+}
+
+/** The `:slot` suffix of a slot-scoped id, or null for bare ids. */
+export function slotOf(agentId: string): string | null {
+  const base = providerAgentOf(agentId);
+  return base === agentId ? null : agentId.slice(base.length + 1);
+}
+
 export function tierOf(agentId: string): number {
   const tier = HARNESS_TIERS[harnessOf(agentId)];
   return tier === undefined ? 1 : tier;

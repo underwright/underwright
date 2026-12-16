@@ -105,7 +105,7 @@ describe("PgStore node poll lock ordering", () => {
       selection: {
         id: "job-417",
         task: { id: "t-417", type: "feature", estimate: "M", ac_ids: '["ac"]', spec_ref: "https://github.com/underwright/underwright/issues/1" },
-        match: { agent_id: "claude@n1", harness: "claude", tier: "standard", model: undefined, workspace: "underwright" },
+        match: { agent_id: "claude@n1:s1", harness: "claude", tier: "standard", model: undefined, workspace: "underwright" },
         spec: { version: 1, kind: "launch-agent", workspace_id: "underwright", payload: { workspace_id: "underwright", harness: "claude", prompt: "x" } },
         capsJson: node.capabilities_json,
       },
@@ -182,11 +182,48 @@ describe("PgStore node poll lock ordering", () => {
     const selection = {
       id: "job-fallback",
       task: { id: "t-fallback", title: "fallback", type: "feature", estimate: "M", ac_ids: ["ac"], spec_ref: "https://github.com/underwright/underwright/issues/1", priority: 2, updated_at: new Date().toISOString() },
-      match: { task: null, workspace: "underwright", harness: "codex", agent_id: "codex@n1", tier: "standard" },
+      match: { task: null, workspace: "underwright", harness: "codex", agent_id: "codex@n1:s1", tier: "standard" },
       spec: { version: 1, kind: "launch-agent", workspace_id: "underwright", payload: { workspace_id: "underwright", harness: "codex", prompt: "x" } },
     };
 
     expect(await store.insertMatchedDispatch("n1", node, selection)).toBe(true);
+  });
+
+  it("gh-699: locked revalidation rejects a slot id taken by a concurrent match", async () => {
+    const node = {
+      name: "n1", state: "approved", policy_json: JSON.stringify({ allowed_task_types: ["launch-agent"], workspace_ids: ["underwright"] }),
+      capabilities_json: JSON.stringify({ max_concurrency: 2, supported_operation_kinds: ["launch-agent"], harnesses: [{ id: "codex", installed: true, auth_status: "ready" }] }),
+      capabilities_observed_at: new Date().toISOString(),
+      session_epoch: "session", session_expires_at: new Date(Date.now() + 60000).toISOString(),
+    };
+    let liveSlot: string | null = null;
+    const inserted: unknown[][] = [];
+    const sql: any = () => Promise.resolve([]);
+    sql.unsafe = (query: string, params: unknown[] = []) => {
+      if (query.includes("SELECT status, type, estimate")) return Promise.resolve([{ status: "open", type: "feature", estimate: "M", ac_ids: ["ac"], spec_ref: "https://github.com/underwright/underwright/issues/1", review_kind: null }]);
+      if (query.includes("SELECT agent_id FROM jobs WHERE target_node_id=") && query.includes("'queued','running'")) return Promise.resolve(liveSlot ? [{ agent_id: liveSlot }] : []);
+      if (query.includes("INSERT INTO jobs")) { inserted.push(params); return Promise.resolve([{ id: "job-slot" }]); }
+      return Promise.resolve([]);
+    };
+    sql.json = (value: unknown) => value;
+    const store = new (PgStore as any)(sql);
+    const selection = (agent_id: string) => ({
+      id: "job-slot",
+      task: { id: "t-slot", title: "slot", type: "feature", estimate: "M", ac_ids: ["ac"], spec_ref: "https://github.com/underwright/underwright/issues/1", priority: 2, updated_at: new Date().toISOString() },
+      match: { task: null, workspace: "underwright", harness: "codex", agent_id, tier: "standard" },
+      spec: { version: 1, kind: "launch-agent", workspace_id: "underwright", payload: { workspace_id: "underwright", harness: "codex", prompt: "x" } },
+    });
+    // another poll formed codex@n1:s1 after this match picked s1 → refuse
+    liveSlot = "codex@n1:s1";
+    expect(await store.insertMatchedDispatch("n1", node, selection("codex@n1:s1"))).toBe(false);
+    // the bare shared id is never a valid unclaimed placement any more
+    liveSlot = null;
+    expect(await store.insertMatchedDispatch("n1", node, selection("codex@n1"))).toBe(false);
+    expect(inserted).toEqual([]);
+    // the fresh free slot is accepted
+    liveSlot = "codex@n1:s1";
+    expect(await store.insertMatchedDispatch("n1", node, selection("codex@n1:s2"))).toBe(true);
+    expect(inserted[0]?.[2]).toBe("codex@n1:s2");
   });
 
   it("rejects a stale launch spec when fresh capabilities drop model arguments", async () => {

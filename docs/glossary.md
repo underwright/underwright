@@ -40,6 +40,14 @@ considers task priority, the agent's in-flight cap
 (`dispatcher.max_tasks_per_agent`), and sends the assigned task id to the
 agent's inbox as `your next task: <id>`. Policy block: `dispatcher`.
 
+## Slot id
+
+The agent id a fleet session runs under: `harness@node:sN` (gh-699), where
+N ≤ the node's attested `max_concurrency`. Concurrent same-provider sessions
+on one node get distinct slot ids; `harnessOf()` still reads the harness
+before `@`. Bare `harness@node` ids remain valid for legacy claims and
+interactive sessions.
+
 ## Job
 
 A durable execution record: `submit_job` enqueues work (type `agent` for agent

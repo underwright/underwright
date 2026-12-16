@@ -8,7 +8,7 @@ import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLa
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { buildFailureObservation, seatGate, seatReturnEtas } from "./metewright-adapter.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, pickSlotAgent, nodeAgentIds, slotAgentIds, attestedMaxConcurrency, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -19,7 +19,7 @@ import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } f
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
-import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
+import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, providerAgentOf, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
 import { dependencyRefCandidates } from "./dep-refs.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
@@ -1201,11 +1201,21 @@ export class SqliteStore implements IStore {
     // ready harness. Tasks claimed to one of these stay dispatchable to this
     // node — mailbox assignment to a fleet agent otherwise parks work forever
     // (node daemons don't read inboxes, and 'claimed' is outside the open pool).
-    const myAgents = new Set<string>();
+    // gh-699: plus each `harness@node:sN` slot id (N = attested
+    // max_concurrency) so concurrent same-provider sessions are distinct.
+    const maxConcurrency = attestedMaxConcurrency(node.capabilities_json);
+    const bases: string[] = [];
     try {
       for (const h of (JSON.parse(node.capabilities_json || "{}").harnesses ?? []) as any[])
-        if (h.installed && h.auth_status === "ready" && !smokeBlocks(h)) myAgents.add(`${h.id}@${node.name ?? nodeId}`);
+        if (h.installed && h.auth_status === "ready" && !smokeBlocks(h)) bases.push(`${h.id}@${node.name ?? nodeId}`);
     } catch { /* capabilities unreadable — matcher decides harness anyway */ }
+    const myAgents = new Set<string>(nodeAgentIds(bases, maxConcurrency));
+    const occupancy = {
+      jobAgents: (s.nodeQuery("SELECT agent_id FROM jobs WHERE target_node_id=? AND status IN ('queued','running')", [nodeId]) as any[]).map(r => r.agent_id as string),
+      claims: myAgents.size
+        ? s.nodeQuery(`SELECT task_id, agent_id FROM claims WHERE lease_expires>? AND agent_id IN (${[...myAgents].map(() => "?").join(",")})`, [now, ...myAgents]) as Array<{ task_id: string; agent_id: string }>
+        : [],
+    };
     // gh-256 WIP gate: above review_wip_limit in_review tasks, only review
     // work may dispatch — feature dispatch pauses until the lane drains.
     const inReview = dispatch.review_wip_limit > 0
@@ -1337,12 +1347,14 @@ export class SqliteStore implements IStore {
         }
         skip(result.skip); continue;
       }
-      const m = result.match;
-      if (m.workspace && denied.has(m.workspace)) { skip("workspace_denied"); continue; }
+      if (result.match.workspace && denied.has(result.match.workspace)) { skip("workspace_denied"); continue; }
       // A task claimed to one of this node's agents must run AS that agent —
       // the worker's claim_task only renews its own claim, so a different
-      // harness would be denied and burn the attempt.
-      if (claim && m.agent_id !== claim.agent_id) { skip("claimed"); continue; }
+      // harness would be denied and burn the attempt. gh-699: unclaimed work
+      // takes a free `harness@node:sN` slot id.
+      const slot = pickSlotAgent(result.match.agent_id, task.id, claim?.agent_id, maxConcurrency, occupancy);
+      if ("skip" in slot) { skip(slot.skip); continue; }
+      const m = { ...result.match, agent_id: slot.agent_id };
       // gh-490: a deferrable task routed to a near-spent seat whose window
       // resets soon gets parked until just-after reset — urgent priorities
       // (below urgent_below_priority) and seats with headroom dispatch now.
@@ -2599,10 +2611,17 @@ export class SqliteStore implements IStore {
     const policy = getDispatcherPolicy(loadPolicy());
     if (!policy.enabled) return null;
     const workload = this.agentWorkload(agentId);
-    const capped = overCap(workload, policy.max_tasks_per_agent);
+    // gh-699: max_tasks_per_agent counts the exact (slot-scoped) id; the
+    // optional max_tasks_per_provider counts every slot of harness@node.
+    const provider = providerAgentOf(agentId);
+    const providerWorkload = policy.max_tasks_per_provider > 0 && provider.includes("@") ? this.providerWorkload(provider) : 0;
+    const agentCapped = overCap(workload, policy.max_tasks_per_agent);
+    const providerCapped = policy.max_tasks_per_provider > 0 && overCap(providerWorkload, policy.max_tasks_per_provider);
+    const capped = agentCapped || providerCapped;
     if (capped) {
       this.log("task", excludeTaskId, "dispatch_capped", DISPATCHER_AGENT, {
         agent_id: agentId, workload, max: policy.max_tasks_per_agent, trigger,
+        ...(providerCapped ? { provider, provider_workload: providerWorkload, provider_max: policy.max_tasks_per_provider } : {}),
       });
     }
     const candidates = this.dispatchCandidates(excludeTaskId);
@@ -2648,6 +2667,16 @@ export class SqliteStore implements IStore {
     const done = (this.db.prepare(
       "SELECT COUNT(DISTINCT entity_id) AS n FROM events WHERE entity_type='task' AND action='completed' AND actor=?"
     ).get(agentId) as any).n as number;
+    return Number(claims) + Number(done);
+  }
+
+  /** gh-699: workload summed across `harness@node` and all its `:slot` ids. */
+  private providerWorkload(provider: string) {
+    const prefix = `${provider}:`;
+    const claims = (this.db.prepare("SELECT COUNT(*) AS n FROM claims WHERE agent_id=? OR substr(agent_id,1,?)=?").get(provider, prefix.length, prefix) as any).n as number;
+    const done = (this.db.prepare(
+      "SELECT COUNT(DISTINCT entity_id) AS n FROM events WHERE entity_type='task' AND action='completed' AND (actor=? OR substr(actor,1,?)=?)"
+    ).get(provider, prefix.length, prefix) as any).n as number;
     return Number(claims) + Number(done);
   }
 
@@ -2703,7 +2732,7 @@ export class SqliteStore implements IStore {
     };
   }
 
-  /** Agents the fleet can execute as right now: harness@node for approved
+  /** Agents the fleet can execute as right now: harness@node:sN slots for approved
    *  nodes that polled recently and attest the harness ready. */
   private liveNodeAgentIds(now = Date.now(), windowMs = 10 * 60_000): Set<string> {
     const ids = new Set<string>();
@@ -2714,8 +2743,13 @@ export class SqliteStore implements IStore {
       const seen = Date.parse(n.last_poll_at ?? n.last_seen_at ?? "");
       if (!Number.isFinite(seen) || seen < now - windowMs) continue;
       try {
-        for (const h of (JSON.parse(n.capabilities_json || "{}").harnesses ?? []) as any[])
-          if (h.installed && h.auth_status === "ready" && !smokeBlocks(h)) ids.add(`${h.id}@${n.name}`);
+        // gh-699: node agents are slot-scoped — reassignment targets a
+        // `harness@node:sN` slot so the formed job runs under its own id.
+        // Quota-dark providers (attested or observed) drop out here too, so
+        // reassignment never parks work on a slot that cannot launch.
+        const maxConcurrency = attestedMaxConcurrency(n.capabilities_json);
+        for (const h of launchableHarnesses(this.capacityCapabilities(n.capabilities_json || "{}", now), [], now))
+          for (const id of slotAgentIds(`${h}@${n.name}`, maxConcurrency)) ids.add(id);
       } catch { continue; }
     }
     return ids;

@@ -110,7 +110,7 @@ it("poll forms a launch-agent job from an eligible task on an empty queue", asyn
   expect(JSON.parse(store.nodeQuery("SELECT node_spec FROM jobs WHERE id=?", [leased.id])[0].node_spec).timeout_seconds).toBe(3600);
   expect(spec.payload.prompt).toContain(t.id);
   expect(spec.payload.prompt).toContain("claude@node");   // agent_id = harness@node
-  expect(leased.agent_id).toBe("claude@node");
+  expect(leased.agent_id).toBe("claude@node:s1");
 
   // second poll: held job is redelivered (idempotent); excluding it proves no
   // duplicate is formed — the live job keeps the task out of dispatch.
@@ -567,11 +567,11 @@ it("idle sweep reassigns to live agents, never to dead interactive ids", async (
   const r = await store.sweepIdleDispatches();
   expect(r.reassigned).toEqual([t.id]);
   const claim = store.db.prepare("SELECT agent_id FROM claims WHERE task_id=?").get(t.id) as { agent_id: string };
-  expect(claim.agent_id).toBe("claude@box");   // live node agent, not the ghost
+  expect(claim.agent_id).toBe("claude@box:s1");   // live node agent, not the ghost
   // and the claim actually delivers through the node's next poll
   const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j.task_id).toBe(t.id);
-  expect(j.agent_id).toBe("claude@box");
+  expect(j.agent_id).toBe("claude@box:s1");
 });
 
 it("a rate-limit failure marks the provider exhausted on every node", async () => {
@@ -582,14 +582,14 @@ it("a rate-limit failure marks the provider exhausted on every node", async () =
   await attest(store, node2);
   const t = await store.createTask(task());
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
-  expect(j1.agent_id).toBe("claude@box");
+  expect(j1.agent_id).toBe("claude@box:s1");
   await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", "You've hit your 5-hour limit");
   // provider-level mark: the OTHER node must also refuse claude, not just
   // back it off locally — the subscription is shared
   const t2 = await store.createTask(task());
   const j2 = await store.pollNodeJob(node2.token, node2.session.session_id, 0);
   expect(j2.task_id).toBe(t2.id);
-  expect(j2.agent_id).toBe("codex@box2");
+  expect(j2.agent_id).toBe("codex@box2:s1");
 });
 
 it("gh-248: a quota-limited launch records quota_exhausted, not a generic harness failure", async () => {
@@ -618,13 +618,13 @@ it("a successful job clears observed provider exhaustion", async () => {
   const t2 = await store.createTask(task());
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
-  expect(j2.agent_id).toBe("claude@box");
+  expect(j2.agent_id).toBe("claude@box:s2");
   await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", "402 Payment Required: usage balance exhausted");
   await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "done", "all good");
   const t3 = await store.createTask(task());
   const j3 = await store.pollNodeJob(node2.token, node2.session.session_id, 0);
   expect(j3.task_id).toBe(t3.id);
-  expect(j3.agent_id).toBe("claude@box2");   // success proved it alive
+  expect(j3.agent_id).toBe("claude@box2:s1");   // success proved it alive
 });
 
 it("a launch failure quarantines the harness on that node only — success self-heals", async () => {
@@ -635,7 +635,7 @@ it("a launch failure quarantines the harness on that node only — success self-
   await attest(store, node2);
   const t1 = await store.createTask(task());
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
-  expect(j1.agent_id).toBe("claude@box");
+  expect(j1.agent_id).toBe("claude@box:s1");
   // config-class failure with no UW-RESULT = harness never ran → quarantine
   await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", "error: unknown option --bogus\ncommand not found");
   const row = store.db.prepare("SELECT state, strikes FROM harness_health WHERE node_id=? AND harness='claude'").get(node.node_id) as any;
@@ -644,12 +644,12 @@ it("a launch failure quarantines the harness on that node only — success self-
   // node-local: box2's claude is unaffected
   const t2 = await store.createTask(task());
   const j2 = await store.pollNodeJob(node2.token, node2.session.session_id, 0);
-  expect(j2.agent_id).toBe("claude@box2");
+  expect(j2.agent_id).toBe("claude@box2:s1");
   // on box, claude is quarantined → next poll routes to codex
   const t3 = await store.createTask(task());
   const j3 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j3.task_id).toBe(t3.id);
-  expect(j3.agent_id).toBe("codex@box");
+  expect(j3.agent_id).toBe("codex@box:s1");
   await store.finishNodeJob(node.token, node.session.session_id, j3.id, j3.lease_token, "done", "ok");
   // retry window expiry makes claude eligible again — the probe job.
   // (the 15-min dispatch-failure backoff must lapse too — backdate j1)
@@ -659,7 +659,7 @@ it("a launch failure quarantines the harness on that node only — success self-
   store.db.prepare("UPDATE harness_health SET retry_at=? WHERE node_id=? AND harness='claude'")
     .run(new Date(Date.now() - 1000).toISOString(), node.node_id);
   const j4 = await store.pollNodeJob(node.token, node.session.session_id, 0);
-  expect(j4.agent_id).toBe("claude@box");   // back on whichever open task
+  expect(j4.agent_id).toBe("claude@box:s1");   // back on whichever open task
   // success clears the quarantine row — self-healed
   await store.finishNodeJob(node.token, node.session.session_id, j4.id, j4.lease_token, "done", "ok");
   const gone = store.db.prepare("SELECT COUNT(*) c FROM harness_health WHERE node_id=? AND harness='claude'").get(node.node_id) as any;
@@ -689,7 +689,7 @@ it("gh-327: hook-decided failures never quarantine the harness or mark quota", a
   ] as const) {
     await store.createTask(task());
     const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
-    expect(j.agent_id).toBe("claude@box");
+    expect(j.agent_id).toBe("claude@box:s1");
     await store.finishNodeJob(node.token, node.session.session_id, j.id, j.lease_token, "failed", text, { outcome_reason: reason });
     expect((store.db.prepare("SELECT outcome_reason FROM jobs WHERE id=?").get(j.id) as any).outcome_reason).toBe(reason);
   }
@@ -708,7 +708,7 @@ it("promotes free_fallback harnesses while any ready harness is quota-blocked", 
   const t = await store.createTask(task());
   const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j.task_id).toBe(t.id);
-  expect(j.agent_id).toBe("devin@box");   // zero-cost promoted ahead of codex
+  expect(j.agent_id).toBe("devin@box:s1");   // zero-cost promoted ahead of codex
 });
 
 it("self-claim pickup delivers for non-top harnesses, not just claude", async () => {
