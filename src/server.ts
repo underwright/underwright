@@ -8,7 +8,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createServer as createHttpServer } from "node:http";
 import { z } from "zod";
-import { openStore } from "./store.js";
+import { openStore, openStoreAt } from "./store.js";
 import type { IStore } from "./istore.js";
 import { indexWorkspace } from "./codeindex.js";
 import { intakeDigest } from "./intake.js";
@@ -71,7 +71,7 @@ async function readLoginForm(req: IncomingMessage): Promise<URLSearchParams | nu
 }
 
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
-export { openStore };
+export { openStore, openStoreAt };
 
 const text = (data: unknown) => ({
   content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],

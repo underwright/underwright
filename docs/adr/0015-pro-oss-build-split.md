@@ -1,6 +1,6 @@
 # ADR-0015: Pro vs OSS build split — separate repo, feature-level gating, declared public surface
 
-Status: accepted · 2026-11-21 · gh-198
+Status: accepted · 2026-11-21 · gh-198 · amended 2026-12-02 · gh-277
 
 ## Context
 
@@ -89,3 +89,30 @@ a pro release never ships against an unpinned OSS version.
   the ratchet; the revisit trigger above is the escape hatch.
 - Anything that smells like license-gating in this repo should fail review:
   it belongs in `underwright-pro`.
+
+## Amendment 2026-12-02 (gh-277): not even in transit
+
+The boundary applies to *published artifacts*, not just to `main`. Working
+Pro implementation code is prohibited anywhere in this public repository —
+on `main`, on development branches, and inside open pull requests — because
+branches and PRs are themselves published. "In transit" is not a loophole:
+code that must not be given away does not become acceptable because it is
+unmerged. gh-197 surfaced this gap: a complete fenced HA implementation sat
+in an open OSS PR while its target was the private pro artifact.
+
+What OSS may carry is a **seam**: minimal public interfaces, types, and
+stubs that Pro builds on. A stub is a file whose bodies throw
+not-implemented or delegate to injected callbacks — anything more is an
+implementation and belongs in `underwright-pro`. Enforcement:
+
+- `scripts/oss-boundary.mjs` (run in `ci.yml` and by
+  `test/oss-boundary.test.ts`) scans `src/` and `test/` for pro-feature
+  signals — HA/leader election, license enforcement, SSO/RBAC, org
+  analytics, tenancy — and rejects any flagged file that contains working
+  logic. Stubs and type-only seams pass.
+- Review: any PR touching those areas requires explicit boundary review
+  sign-off (AGENTS.md "Boundary review"), even when the gate is green —
+  the scanner is a heuristic, not a proof.
+- Branches are audited with `oss-boundary.mjs --base origin/main --ref
+  <branch>`; pro-code-in-transit is closed and deleted with an artifact
+  record, as PR #222 was under gh-277.
