@@ -173,6 +173,18 @@ opencode mcp add underwright \
   --header "Authorization=Bearer ${UNDERWRIGHT_TOKEN}"
 ```
 
+#### Headless mode
+
+```bash
+opencode --headless --print 'underwright task claim ...'
+```
+
+#### Permissions
+
+```bash
+opencode --allowed-tools '*' --allowed-paths '/home/alan/code/uw-main/.uw/wt/job-f6b093ad'
+```
+
 ### agy
 
 ```bash
