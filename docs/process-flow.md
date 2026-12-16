@@ -89,7 +89,13 @@ evidence; docs skip verification entirely.
 ### 4. Dispatch — who gets the work ✅
 
 `policy.dispatcher` (`enabled`, `max_tasks_per_agent`, `idle_minutes`,
-review rules) assigns tasks to agents on completion/release. Model-complexity
+review rules) assigns tasks to agents on completion/release. Fleet node
+agents are slot-scoped (gh-699): a node with `max_concurrency` N runs as
+`harness@node:s1 … :sN`, one id per live session, so claims, jobs, events,
+progress and `your next task:` mail are attributable per slot.
+`max_tasks_per_agent` counts each slot; the optional
+`max_tasks_per_provider` caps all slots of one `harness@node` together.
+Model-complexity
 routing (`policy.model_routing`) maps task signals → light/standard/heavy
 tier → concrete model per harness, passed via `omni --model` or harness
 flags. `policy.watch` gates the budget (`max_inflight`,

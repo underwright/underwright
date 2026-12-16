@@ -152,6 +152,9 @@ export interface DispatcherRule {
   enabled?: boolean;
   /** Completions by the agent plus their active claims. 0 or omitted means no cap. */
   max_tasks_per_agent?: number;
+  /** gh-699: optional ceiling across every slot of one provider identity
+   *  (`harness@node` plus its `harness@node:sN` slots). 0/omitted = none. */
+  max_tasks_per_provider?: number;
   /** How long a "your next task" message may sit while that task is unclaimed. */
   idle_minutes?: number;
   review?: ReviewRoutingRule;
@@ -172,6 +175,8 @@ export interface ReviewRoutingPolicy {
 export interface DispatcherPolicy {
   enabled: boolean;
   max_tasks_per_agent: number;
+  /** gh-699: per-provider ceiling (all slots of `harness@node`); 0 = none. */
+  max_tasks_per_provider: number;
   idle_minutes: number;
   review: ReviewRoutingPolicy;
   /** kinds: operation kinds eligible for automatic requeue; max_attempts:
@@ -528,9 +533,10 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
   const raw = policy.dispatcher;
   const review = reviewRoutingFrom(raw);
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, max_tasks_per_agent: 0, idle_minutes: 15, review, node_retry: { kinds: [], max_attempts: 0 }, billing_daily_caps: {} };
+    return { enabled: false, max_tasks_per_agent: 0, max_tasks_per_provider: 0, idle_minutes: 15, review, node_retry: { kinds: [], max_attempts: 0 }, billing_daily_caps: {} };
   }
   const max = Number(raw.max_tasks_per_agent);
+  const maxProvider = Number(raw.max_tasks_per_provider);
   const idle = Number(raw.idle_minutes);
   const retry = raw.node_retry;
   const caps: Record<string, number> = {};
@@ -541,6 +547,7 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
   return {
     enabled: raw.enabled === true,
     max_tasks_per_agent: Number.isFinite(max) && max > 0 ? Math.floor(max) : 0,
+    max_tasks_per_provider: Number.isFinite(maxProvider) && maxProvider > 0 ? Math.floor(maxProvider) : 0,
     idle_minutes: Number.isFinite(idle) && idle >= 0 ? Math.floor(idle) : 15,
     review,
     node_retry: {

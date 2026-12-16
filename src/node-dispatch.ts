@@ -2,7 +2,7 @@
 // PgStore. When a node polls and has no queued job, the control plane evaluates
 // eligible board tasks against that node's live capabilities and forms a
 // launch-agent job. Nodes stay dumb pullers; routing stays centralized here.
-import { LAUNCH_PROMPT } from "./dispatcher.js";
+import { LAUNCH_PROMPT, providerAgentOf, slotOf } from "./dispatcher.js";
 import {
   getDispatchPolicy,
   getModelRouting,
@@ -86,7 +86,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "workspace_denied" | "deferred_reset" | "deferred_seat_return";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "workspace_denied" | "deferred_reset" | "deferred_seat_return" | "slot_busy";
 
 export interface DispatchMeta {
   eligible: number;
@@ -384,4 +384,68 @@ export function matchTaskToNode(
     }
   }
   return { skip: "no_harness" };
+}
+
+/** gh-699: the slot-scoped agent ids a node can run as for one provider
+ *  identity — `harness@node:s1 … :sN`, N = attested max_concurrency. Ordinal
+ *  slots stand in for seat keys until seat assignment at job formation (#579)
+ *  lands; the ids only need to be unique and attributable per live session. */
+export function slotAgentIds(base: string, maxConcurrency: number): string[] {
+  const n = Math.max(1, Math.floor(maxConcurrency) || 1);
+  return Array.from({ length: n }, (_v, i) => `${base}:s${i + 1}`);
+}
+
+/** Every agent id a node may execute as: bare `harness@node` (legacy claims
+ *  and interactive sessions) plus each slot id. */
+export function nodeAgentIds(bases: Iterable<string>, maxConcurrency: number): string[] {
+  const out: string[] = [];
+  for (const b of bases) out.push(b, ...slotAgentIds(b, maxConcurrency));
+  return out;
+}
+
+/** Live occupancy on a node: agent ids of queued/running jobs and live claims
+ *  (task_id → agent_id). Callers pass raw rows; filtering is by exact id. */
+export interface SlotOccupancy {
+  jobAgents: ReadonlyArray<string | null | undefined>;
+  claims: ReadonlyArray<{ task_id: string; agent_id: string }>;
+}
+
+/**
+ * gh-699: choose the agent id a matched task runs as on this node.
+ *
+ * - Claimed task: runs as the claim holder, which must share the matched
+ *   provider identity. A slot-scoped holder that already has a live job is
+ *   busy — its own session reads the `your next task:` message, so a second
+ *   session under the same id is never formed. Bare legacy claims run as-is.
+ * - Unclaimed task: lowest-numbered slot with no live job and no live claim
+ *   on another task. None free → `slot_busy` (admission bounded by
+ *   max_concurrency worker slots).
+ */
+export function pickSlotAgent(
+  base: string,
+  taskId: string,
+  claimAgent: string | null | undefined,
+  maxConcurrency: number,
+  occ: SlotOccupancy,
+): { agent_id: string } | { skip: "claimed" | "slot_busy" } {
+  const live = new Set(occ.jobAgents.filter((a): a is string => !!a));
+  if (claimAgent) {
+    if (providerAgentOf(claimAgent) !== base) return { skip: "claimed" };
+    if (slotOf(claimAgent) !== null && live.has(claimAgent)) return { skip: "slot_busy" };
+    return { agent_id: claimAgent };
+  }
+  const reserved = new Set(occ.claims.filter(c => c.task_id !== taskId).map(c => c.agent_id));
+  for (const id of slotAgentIds(base, maxConcurrency))
+    if (!live.has(id) && !reserved.has(id)) return { agent_id: id };
+  return { skip: "slot_busy" };
+}
+
+/** Attested max_concurrency from a capabilities JSON (string or object), clamped 1..8. */
+export function attestedMaxConcurrency(capabilities: unknown): number {
+  try {
+    const caps = typeof capabilities === "string" ? JSON.parse(capabilities || "{}") : (capabilities ?? {});
+    const advertised = Number((caps as { max_concurrency?: unknown }).max_concurrency);
+    if (Number.isFinite(advertised)) return Math.max(1, Math.min(8, Math.floor(advertised)));
+  } catch { /* default 1 */ }
+  return 1;
 }
