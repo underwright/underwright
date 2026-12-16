@@ -9,6 +9,8 @@
  *  Idempotent: every insert uses ON CONFLICT DO NOTHING, so it can be rerun
  *  or used for incremental catch-up before a cutover.
  *
+ *  Verify afterwards with scripts/verify-sqlite-pg.mjs (gh-274).
+ *
  *  Usage:
  *    UNDERWRIGHT_DB=./underwright.db DATABASE_URL=postgres://... \
  *      node scripts/sqlite-to-pg.mjs [--dry-run] [--events-since <iso>]
@@ -63,8 +65,16 @@ const sqliteTables = new Set(
   sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name),
 );
 
+// gh-274: tables added since gh-200 (seat_states, outbox_*, node_auth_failures,
+// schedule_firings, ...) are copied too — every table present on both sides
+// that is not explicitly SQLite-only, after the FK-ordered core list.
+const SQLITE_ONLY = /^(search_idx.*|sqlite_.*|github_status|cp_leader|code_.*|sprints|agent_keys)$/;
+const extra = [...pgTables].filter((t) => sqliteTables.has(t) && !ORDER.includes(t) && !SQLITE_ONLY.test(t)).sort();
+// events last: it is the append-only audit trail and the biggest table.
+const TABLES = [...ORDER.filter((t) => t !== "events"), ...extra, "events"];
+
 let totalRows = 0;
-for (const table of ORDER) {
+for (const table of TABLES) {
   if (!pgTables.has(table)) { console.log(`skip ${table}: no PG table`); continue; }
   if (!sqliteTables.has(table)) { console.log(`skip ${table}: no SQLite table`); continue; }
   const liteCols = new Set(sqlite.prepare(`PRAGMA table_info(${q(table)})`).all().map((c) => c.name));
