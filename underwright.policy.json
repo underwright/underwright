@@ -68,7 +68,8 @@
       "stale_days": 14,
       "blocked_reeval_hours": 24,
       "max_per_run": 10,
-      "escalate_to": "human"
+      "escalate_to": "human",
+      "auto_split": "propose"
     }
   },
   "sdlc": {
@@ -347,7 +348,15 @@
       "command-code",
       "opencode",
       "cline"
-    ]
+    ],
+    "decompose": {
+      "enabled": true,
+      "gate_estimates": [
+        "L",
+        "XL"
+      ],
+      "max_children": 8
+    }
   },
   "rubrics": {
     "covasant/Aura": {
