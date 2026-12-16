@@ -1,0 +1,53 @@
+// Review probe for task-4f241595 (review of task-31aa1a24, gh-51 platform auth).
+// Copied into test/ of the branch under review by scripts/review/task-4f241595-validate.sh.
+import { describe, it, expect } from "vitest";
+import { once } from "node:events";
+import { request } from "node:http";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as net from "node:net";
+import { serveHttp } from "../src/server.js";
+import { databricksAuth } from "../src/platform-auth.js";
+
+const DB = join(mkdtempSync(join(tmpdir(), "uw-rev-")), "t.db");
+const USER = { "x-forwarded-email": "ada@example.com" };
+
+async function withServer(rule: any, fn: (port: number) => Promise<void>) {
+  const http = await serveHttp(DB, "127.0.0.1", 0, undefined, rule);
+  try { await fn((http.address() as any).port); }
+  finally { const c = once(http, "close"); http.close(); await c; }
+}
+const raw = (port: number, path: string, headers: Record<string, string> = {}) => new Promise<number>((res, rej) => {
+  request({ host: "127.0.0.1", port, path, headers }, r => { r.resume(); res(r.statusCode!); }).on("error", rej).end();
+});
+
+describe("task-4f241595 platform-auth review", () => {
+  it("POSITIVE: allowed forwarded user reaches /board; anonymous gets 401; dot-segment gated", async () => {
+    await withServer({ mode: "databricks", allowed_users: ["@example.com"] }, async port => {
+      expect(await raw(port, "/board", USER)).toBe(200);
+      expect(await raw(port, "/board")).toBe(401);
+      expect(await raw(port, "/x/../board")).toBe(401);
+      expect(await raw(port, "/board", { "x-forwarded-email": "eve@evil.com" })).toBe(403);
+    });
+  });
+  it("NEGATIVE F1: comma-joined/duplicated X-Forwarded-Email must not pass the @domain allow-list", () => {
+    const r = databricksAuth({ mode: "databricks", allowed_users: ["@example.com"] }, undefined, { "x-forwarded-email": "mallory@evil.com, ada@example.com" } as any);
+    expect(r.ok).toBe(false);
+  });
+  it("NEGATIVE F1 (wire): two X-Forwarded-Email header lines are rejected", async () => {
+    await withServer({ mode: "databricks", allowed_users: ["@example.com"] }, async port => {
+      const out: string = await new Promise(resolve => {
+        const s = net.connect(port, "127.0.0.1", () => s.write("GET /board HTTP/1.1\r\nHost: x\r\nX-Forwarded-Email: mallory@evil.com\r\nX-Forwarded-Email: ada@example.com\r\nConnection: close\r\n\r\n"));
+        let b = ""; s.on("data", d => b += d); s.on("end", () => resolve(b));
+      });
+      expect(out.startsWith("HTTP/1.1 200")).toBe(false);
+    });
+  });
+  it("NEGATIVE F2: cross-site form POST to a dashboard mutation is refused", async () => {
+    await withServer({ mode: "databricks", allowed_users: [] }, async port => {
+      const r = await fetch(`http://127.0.0.1:${port}/tasks`, { method: "POST", redirect: "manual", headers: { ...USER, origin: "https://evil.example", "sec-fetch-site": "cross-site", "content-type": "application/x-www-form-urlencoded" }, body: "title=csrf" });
+      expect(r.status).toBe(403);
+    });
+  });
+});
