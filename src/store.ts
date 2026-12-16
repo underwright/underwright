@@ -66,6 +66,10 @@ export class SqliteStore implements IStore {
       if (statement.reader) return statement.all(...params);
       statement.run(...params);
       return [];
+    } catch (error) {
+      // gh-682: a sqlite error used to propagate with no line naming the query
+      console.error(`[underwright] sqlite query failed: ${error instanceof Error ? error.message : error} — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
+      throw error;
     } finally {
       const ms = Date.now() - t0;
       if (ms > slowMs) console.error(`[underwright] slow query: ${ms}ms — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
@@ -80,6 +84,9 @@ export class SqliteStore implements IStore {
     const t0 = Date.now();
     try {
       return kind === 'all' ? this.db.prepare(query).all(...params) : this.db.prepare(query).get(...params);
+    } catch (error) {
+      console.error(`[underwright] sqlite query failed: ${error instanceof Error ? error.message : error} — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
+      throw error;
     } finally {
       const ms = Date.now() - t0;
       if (ms > slowMs) console.error(`[underwright] slow query: ${ms}ms — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);

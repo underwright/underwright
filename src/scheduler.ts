@@ -242,6 +242,7 @@ export async function runGroomProducer({ store, entry, now, policy }: ScheduleCo
     const groomRows = rows.filter(r => r.status !== "done" && r.id.startsWith(GROOM_ID_PREFIX));
     for (const r of groomRows) {
       if (!store.listArtifacts || !store.postArtifact) break;
+      try {
       const g = await store.getTask!(r.id);
       if (!g || !isGroomTask(g)) continue;
       const arts = (await store.listArtifacts(g.id)) as any[];
@@ -259,11 +260,16 @@ export async function runGroomProducer({ store, entry, now, policy }: ScheduleCo
       await store.postArtifact({ task_id: g.id, agent_id: SCHEDULER_ACTOR, kind: "note", title: GROOM_ESCALATION_TITLE, content: body });
       await store.sendMessage(settings.escalate_to, SCHEDULER_ACTOR, body, g.id);
       escalated.push(g.id);
+      } catch (error) {
+        // gh-682: one bad groom row must not skip the remaining escalations
+        console.error(`[underwright] groom escalation ${r.id}: ${error instanceof Error ? error.message : error}`);
+      }
     }
 
     // 2. Enqueue groom tasks.
     for (const c of candidates) {
       if (created.length >= maxPerRun) { skipped.push({ id: c.id, why: "max_per_run" }); continue; }
+      try {
       const subject = await store.getTask!(c.id);
       if (!subject || subject.claim) { skipped.push({ id: c.id, why: "claimed or missing" }); continue; }
       if (!needsGroom(subject.type, policy)) { skipped.push({ id: c.id, why: `pipeline ${subject.type || "default"} has no groom stage` }); continue; }
@@ -279,6 +285,10 @@ export async function runGroomProducer({ store, entry, now, policy }: ScheduleCo
       if (linked?.error) { skipped.push({ id: c.id, why: `link failed: ${linked.error}` }); continue; }
       await store.log("task", c.id, "groom_enqueued", SCHEDULER_ACTOR, { groom_task_id: id, reason: c.reason, detail: c.detail, schedule: entry.name });
       created.push({ id, subject: c.id, reason: c.reason });
+      } catch (error) {
+        // gh-682: one candidate's store error must not skip the rest of the run
+        skipped.push({ id: c.id, why: `error: ${error instanceof Error ? error.message : error}` });
+      }
     }
   }
 

@@ -46,6 +46,100 @@ function jsonbArray(v: unknown): string[] {
 let pgTokenCache: { v: string; at: number } | null = null;
 let pgTokenMint: Promise<string> | null = null;
 const execFileAsync = promisify(execFile);
+
+/** gh-682: every PG call is timed and logged at the client choke point.
+ *  A PostgresError anywhere in the store used to surface only as a request
+ *  500 — no line carried the failing SQL. Wrap the postgres.Sql handle so
+ *  tagged-template, unsafe, begin and transaction calls all report:
+ *  errors → `pg query failed: <code> <msg> — <sql>` + pg.query_error
+ *  telemetry; slow → the same `slow query` line the SQLite timedRead emits.
+ *  Errors always propagate to the caller unchanged; logging never throws.
+ *  Result thenables are proxied so .execute()/.values()/.stream() keep
+ *  working — only then/catch/finally are wrapped. */
+const PG_SLOW_QUERY_MS = Number(process.env.UNDERWRIGHT_SLOW_QUERY_MS ?? 500);
+const describeSql = (tpl: unknown, values: unknown[]): string => {
+  try {
+    if (typeof tpl === 'string') return tpl.slice(0, 500);
+    if (tpl && Array.isArray(tpl) && 'raw' in tpl) {
+      const s = tpl as TemplateStringsArray;
+      let out = '';
+      for (let i = 0; i < s.length; i++) out += s[i] + (i < values.length ? `$${i + 1}` : '');
+      return out.slice(0, 500);
+    }
+  } catch { /* fall through */ }
+  return '<sql>';
+};
+const reportQuery = (sqlText: () => string, ms: number, err?: unknown) => {
+  try {
+    const e = err as any;
+    if (e) {
+      console.error(`[underwright] pg query failed in ${ms}ms: ${e?.code ?? ''} ${e?.message ?? e} — ${sqlText()}`);
+      telemetry().event('pg.query_error', { code: e?.code ?? 'unknown', ms });
+    } else if (ms >= PG_SLOW_QUERY_MS) {
+      console.error(`[underwright] slow query: ${ms}ms — ${sqlText()}`);
+      telemetry().metric('pg.slow_query_ms', ms);
+    }
+  } catch { /* logging must never break the query path */ }
+};
+const wrapThenable = <T>(q: T, sqlText: () => string): T => {
+  if (!q || typeof (q as any).then !== 'function') return q;
+  const started = Date.now();
+  let reported = false;
+  const done = (err?: unknown) => { if (!reported) { reported = true; reportQuery(sqlText, Date.now() - started, err); } };
+  return new Proxy(q as any, {
+    get(t, prop, recv) {
+      const v = Reflect.get(t, prop, recv);
+      if (typeof v !== 'function') return v;
+      if (prop === 'then') {
+        return (onF?: any, onR?: any) => t.then(
+          (x: any) => { done(); return onF ? onF(x) : x; },
+          (e: any) => { done(e); return onR ? onR(e) : Promise.reject(e); });
+      }
+      if (prop === 'catch') {
+        return (onR?: any) => t.catch((e: any) => { done(e); return onR ? onR(e) : Promise.reject(e); });
+      }
+      if (prop === 'finally') {
+        return (onF?: any) => t.finally(() => { done(); return onF?.(); });
+      }
+      return (...args: any[]) => {
+        const r = v.apply(t, args);
+        return r && typeof r.then === 'function' ? wrapThenable(r, sqlText) : r;
+      };
+    },
+  }) as T;
+};
+export function pgInstrumented(sql: postgres.Sql): postgres.Sql {
+  return new Proxy(sql, {
+    apply(t, thisArg, args) {
+      return wrapThenable(Reflect.apply(t, thisArg, args), () => describeSql(args[0], args.slice(1)));
+    },
+    get(t, prop, recv) {
+      const v = Reflect.get(t, prop, recv);
+      if (typeof v !== 'function') return v;
+      if (prop === 'begin' || prop === 'transaction') {
+        return (...args: any[]) => wrapThenable(v.apply(t, args), () => String(prop).toUpperCase());
+      }
+      if (prop === 'unsafe') {
+        return (str: string, params?: unknown[], opts?: unknown) =>
+          wrapThenable(v.call(t, str, params, opts), () => String(str).slice(0, 500));
+      }
+      // end/reserve/listen/options plumbing passes through uninstrumented.
+      if (prop === 'end' || prop === 'reserve' || prop === 'close' || prop === 'flush') return v.bind(t);
+      // Everything else (sql.json, sql.types, query-building helpers): call
+      // through; wrap a returned query-builder function or thenable.
+      return (...args: any[]) => {
+        const r = v.apply(t, args);
+        if (typeof r === 'function') {
+          return new Proxy(r as any, {
+            apply(tt, ta, aa) { return wrapThenable(Reflect.apply(tt, ta, aa), () => describeSql(aa[0], aa.slice(1))); },
+            get(tt, p2, r2) { return Reflect.get(tt, p2, r2); },
+          });
+        }
+        return r && typeof r.then === 'function' ? wrapThenable(r, () => `sql.${String(prop)}`) : r;
+      };
+    },
+  }) as postgres.Sql;
+}
 function pgPasswordProvider(): (() => Promise<string>) | undefined {
   const cmd = process.env.UW_PG_TOKEN_CMD;
   if (!cmd) return undefined;
@@ -1516,14 +1610,14 @@ export class PgStore implements IStore {
     const pw = pgPasswordProvider();
     // Notices (IF NOT EXISTS DDL fires one per object per connection) must not
     // reach stdout: CLI commands print JSON there and consumers parse it.
-    const sql = postgres(url, {
+    const sql = pgInstrumented(postgres(url, {
       // gh-611: 5 conns was the burst bottleneck — 32-way node gate + MCP calls
       // queued seconds per acquisition. 16 covers the gate with headroom; the
       // pooler host terminates client conns cheaply. Override via UW_PG_POOL_MAX.
       max: Math.max(1, Math.min(64, Number(process.env.UW_PG_POOL_MAX) || 16)),
       onnotice: (n) => console.error("pg notice:", n.message ?? n),
       ...(pw ? { password: pw } : {}),
-    });
+    }));
     await sql.unsafe(DDL);
     await sql.unsafe(NODES_SCHEMA);
     await sql.unsafe(PG_JOBS_MIGRATION);
