@@ -25,6 +25,7 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
+import { pathToFileURL } from "node:url";
 import ts from "typescript";
 
 // Pro module names — matches the tier roster in ADR-0015.
@@ -97,7 +98,7 @@ function analyze(sourceFile) {
         ts.isNamespaceImport(node) || ts.isEnumDeclaration(node) || ts.isBindingElement(node)) {
       if (node.name && ts.isIdentifier(node.name)) declared.add(node.name.text);
       if (node.name && ts.isBindingPattern(node.name)) node.name.elements.forEach(el => {
-        if (ts.isIdentifier(el.name)) declared.add(el.name.text);
+        if (!ts.isOmittedExpression(el) && ts.isIdentifier(el.name)) declared.add(el.name.text);
       });
     }
     ts.forEachChild(node, collectNames);
@@ -253,4 +254,4 @@ function main() {
   console.log(`oss-boundary: clean (${scanned} files scanned${ref ? ` on ${ref} vs ${base}` : ""})`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

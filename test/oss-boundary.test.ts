@@ -111,6 +111,16 @@ it("boundary gate: catches pro code hiding under a neutral file name", () => {
   expect(r.stub).toBe(false);
 });
 
+it("boundary gate: handles omitted elements in array binding patterns", () => {
+  const r = scanSource("src/leader.ts", `
+    export function currentLeader([, leader]: [string, () => string]) {
+      return leader();
+    }
+  `);
+  expect(r.flagged).toBe(true);
+  expect(r.stub).toBe(true);
+});
+
 it("boundary gate: rejects working license enforcement", () => {
   const r = scanSource("src/feature-flags.ts", WORKING_LICENSE);
   expect(r.flagged).toBe(true);
