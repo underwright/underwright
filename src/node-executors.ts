@@ -9,6 +9,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
@@ -136,6 +137,10 @@ const BASE_ENV = ['PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR'];
 export function sanitizedEnv(extra: string[] = [], source: NodeJS.ProcessEnv = process.env) {
   const env: Record<string, string> = {};
   for (const k of [...BASE_ENV, ...extra]) if (!/^UNDERWRIGHT_/.test(k) && source[k] !== undefined) env[k] = source[k]!;
+  // gh-658: a daemon launched without HOME (bare systemd unit, cron, minimal
+  // container) would spawn HOME-less jobs — git/gh/npm then cannot find
+  // credentials or config. Fall back to the passwd-derived home dir.
+  env.HOME ??= homedir();
   return env;
 }
 
