@@ -733,6 +733,16 @@ describe("gh-171: label → task field mapping in syncIssues", () => {
     expect(task.cluster).toBe("billing");
   });
 
+  it("lane key survives re-sync: same cluster label is a no-op, removed label keeps it (gh-669)", async () => {
+    await syncIssues(store, "covasant/Aura", "test-agent", { runner: issueRunner([auraIssue(["sp-5", "cluster:lane-x"])]) });
+    expect(store.getTask("gh-501").cluster).toBe("lane-x");
+    const same = await syncIssues(store, "covasant/Aura", "test-agent", { runner: issueRunner([auraIssue(["sp-5", "cluster:lane-x"])]) });
+    expect(same.updated).toEqual([]);
+    const dropped = await syncIssues(store, "covasant/Aura", "test-agent", { runner: issueRunner([auraIssue(["sp-5"])]) });
+    expect(dropped.updated).toEqual([]);
+    expect(store.getTask("gh-501").cluster).toBe("lane-x");
+  });
+
   it("never rewrites a hand-triaged type; moves type only while it holds the default", async () => {
     await syncIssues(store, "covasant/Aura", "test-agent", {
       runner: issueRunner([auraIssue(["feature"])]),

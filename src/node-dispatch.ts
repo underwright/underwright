@@ -23,6 +23,8 @@ export interface DispatchTask {
   review_kind?: string | null;
   priority: number;
   updated_at: string;
+  /** gh-669: lane key (cluster:<name> label); "" = no lane. */
+  cluster?: string;
 }
 
 /** Edge row: `task_id` waits on `blocker_id`. Callers pass only edges whose
@@ -86,7 +88,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "lane_cap";
 
 export interface DispatchMeta {
   eligible: number;

@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseCoverage, checkCoverage, type CoverageRequirement, type CoverageSummary } from "./coverage.js";
 import { parseSchedule, ScheduleConfigError } from "./schedule-policy.js";
+import { lanePolicyFrom, type LanePolicy } from "./lanes.js";
 
 // Definition-of-Done policy: per task-type requirements evaluated at completion.
 // Enforcement is progressive: "observe" and "warn" annotate results; "block" refuses.
@@ -268,6 +269,11 @@ export interface DispatchRule {
    *  as constrained; horizon_minutes = how far out a reset still defers;
    *  urgent_below_priority = tasks with priority below this never defer. */
   reset_deferral?: { threshold?: number; horizon_minutes?: number; urgent_below_priority?: number };
+  /** gh-669 epic lanes: per-cluster inflight cap. `{ "<cluster>": {
+   *  "max_inflight": n } }` — tasks carrying that cluster dispatch only while
+   *  fewer than n siblings hold a live job (skip_lane_cap otherwise). Absent
+   *  lanes are unlimited; max_inflight 1 = strict serialization. */
+  lanes?: Record<string, { max_inflight?: number }>;
 }
 
 /** gh-175: weights for ranking eligible tasks at dispatch. Higher score
@@ -1056,9 +1062,9 @@ function resetDeferralFrom(raw: DispatchRule["reset_deferral"]): { threshold: nu
   };
 }
 
-export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
+export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts" | "lanes">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number>; lanes: LanePolicy } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED } };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED }, lanes: {} };
   const reviewFirst = d.review_first !== false;
   const scoring = dispatchScoring(d.scoring);
   if (!reviewFirst && d.scoring?.review_boost === undefined) scoring.review_boost = 0;
@@ -1073,6 +1079,7 @@ export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<
     review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
     timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
     reset_deferral: resetDeferralFrom(d.reset_deferral),
+    lanes: lanePolicyFrom(d.lanes),
   };
 }
 

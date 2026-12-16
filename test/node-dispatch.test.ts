@@ -843,3 +843,55 @@ it("poll injects blocker-resolution resume context into launch prompt on re-disp
   expect(prompt).toContain(blocker.id);
   expect(prompt).toContain(blockedArt.id);
 });
+
+// gh-669 epic lanes: policy.dispatch.lanes.<cluster>.max_inflight caps live
+// jobs per cluster at dispatch formation.
+it("lane max_inflight:1 serializes a cluster — sibling waits as skip_lane_cap until the first finishes (gh-669)", async () => {
+  setDispatch({ lanes: { "lane-x": { max_inflight: 1 } } });
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const a = await store.createTask(task({ title: "lane a", cluster: "lane-x" }));
+  const b = await store.createTask(task({ title: "lane b", cluster: "lane-x" }));
+
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.task_id).toBe(a.id);
+  const wait = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
+  expect(wait.empty).toBe(true);
+  expect(wait.match.skipped.lane_cap).toBe(1);
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE status IN ('queued','running')")[0].c).toBe(1);
+
+  // board rollup reflects live state: 2 tasks, 1 in flight, cap 1.
+  const lanes = (await store.board()).lanes;
+  expect(lanes).toEqual([expect.objectContaining({ cluster: "lane-x", total: 2, in_flight: 1, max_inflight: 1, done: 0 })]);
+
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "done", "UW-RESULT ok");
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
+  expect(j2.task_id).toBe(b.id);
+});
+
+it("lane caps leave other clusters and unclustered work unaffected (gh-669)", async () => {
+  setDispatch({ lanes: { "lane-x": { max_inflight: 1 } } });
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node, READY_CAPS([{ id: "claude" }, { id: "codex" }], { max_concurrency: 8 }));
+  const a = await store.createTask(task({ title: "lane a", cluster: "lane-x" }));
+  await store.createTask(task({ title: "lane b", cluster: "lane-x" }));
+  const y1 = await store.createTask(task({ title: "y1", cluster: "lane-y" }));
+  const y2 = await store.createTask(task({ title: "y2", cluster: "lane-y" }));
+  const free = await store.createTask(task({ title: "unclustered" }));
+
+  const seen: string[] = [];
+  const held: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const j = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, held);
+    if (j.empty) { expect(j.match?.skipped.lane_cap).toBe(1); break; }
+    seen.push(j.task_id); held.push(j.id);
+  }
+  // lane-x got one slot; uncapped lane-y ran both in parallel; unclustered ran.
+  expect(seen.sort()).toEqual([a.id, y1.id, y2.id, free.id].sort());
+  const byLane = Object.fromEntries((await store.board()).lanes.map((l: any) => [l.cluster, l]));
+  expect(byLane["lane-x"]).toMatchObject({ in_flight: 1, max_inflight: 1, total: 2 });
+  expect(byLane["lane-y"]).toMatchObject({ in_flight: 2, max_inflight: null, total: 2 });
+  expect(byLane[""]).toBeUndefined();
+});

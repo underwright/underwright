@@ -197,6 +197,21 @@ configs together; otherwise pull-through dispatch skips otherwise ready work
 as `no_workspace`. Use empty-poll `match.skipped` metadata as the operational
 validation signal.
 
+**Epic lanes (gh-669, phase A).** A task's `cluster` (synced from
+`cluster:<name>` labels) is its lane. `dispatch.lanes` caps live jobs per
+lane: `{ "lanes": { "auth-epic": { "max_inflight": 1 } } }` lets only one
+`auth-epic` task hold a queued/running job at a time — siblings wait as
+`lane_cap` in `match.skipped` (`skip_lane_cap` in dispatch telemetry) — while other lanes and unclustered work
+dispatch normally. Absent lanes are unlimited; `max_inflight: 1` is strict
+serialization. Claims alone don't count toward the cap (the job is the unit
+of concurrency). Lanes compose with dependency edges rather than replace
+them: order within a lane still comes from `blocked_by` chains plus gh-175
+scoring, where `direct_dependents`/`transitive_dependents` boosts already
+put blockers first. `board` returns a `lanes` rollup per cluster
+(`total/done/open/claimed/in_review/blocked/in_flight/max_inflight`) as the
+epic progress line. Validate with `node scripts/validate-lanes.mjs` after
+`npm run build`.
+
 ### 5. Work — claim, context, build ✅
 
 The agent claims (lease, not flag — renews, expires, gets reclaimed),

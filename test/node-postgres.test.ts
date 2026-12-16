@@ -235,3 +235,54 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres credential rotat
     expect((await store.rotateNodeCredential('uw_node_' + '0'.repeat(64)) as any).error).toBeTruthy();
   } finally { if (nodeId) await store.revokeNode(nodeId, 'test-cleanup'); await store.close(); }
 }, 30000);
+
+// gh-669: lane cap parity — PgStore.matchForNode honors dispatch.lanes the
+// same way SqliteStore.dispatchToNode does.
+it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)('Postgres lane cap: max_inflight 1 holds a cluster sibling back (gh-669)', async () => {
+  const url = process.env.UNDERWRIGHT_TEST_DATABASE_URL!;
+  const lane = `lane-${Date.now()}`;
+  const dir = mkdtempSync(join(tmpdir(), 'uw-gh669-policy-'));
+  const priorPolicy = process.env.UNDERWRIGHT_POLICY;
+  const policyPath = join(dir, 'policy.json');
+  writeFileSync(policyPath, JSON.stringify({
+    dispatch: {
+      enabled: true, default_workspace: 'underwright',
+      workspaces: { 'underwright/underwright': 'underwright' }, harness_order: ['claude'],
+      lanes: { [lane]: { max_inflight: 1 } },
+    },
+    model_routing: { enabled: false },
+  }));
+  process.env.UNDERWRIGHT_POLICY = policyPath;
+  const store = await PgStore.connect(url);
+  let nodeId = '';
+  try {
+    const secret = nodeSecret();
+    const e: any = await store.createNodeEnrollment({ version: 1, name: 'lane-node', platform: 'test', arch: 'test', device_secret_hash: nodeHash(secret) });
+    const approved: any = await store.approveNodeEnrollment(e.id, e.code, { allowed_task_types: ['launch-agent'], workspace_ids: ['underwright'], repository_ids: [] }, 'test');
+    nodeId = approved.node_id;
+    const issued: any = await store.exchangeNodeEnrollment(e.id, secret);
+    const session: any = await store.startNodeSession(issued.token);
+    await store.putNodeCapabilities(issued.token, session.session_id, 1, {
+      protocol_version: 1, max_concurrency: 2, supported_operation_kinds: ['launch-agent'], features: ['launch-model-flag'],
+      harnesses: [{ id: 'claude', installed: true, auth_status: 'ready', quota: { state: 'available' } }],
+    });
+    const mk = (title: string) => store.createTask({ title, estimate: 'M', ac_ids: ['ac-1'], priority: 0, cluster: lane,
+      spec_ref: 'https://github.com/underwright/underwright/issues/669' });
+    const a: any = await mk('lane a');
+    const b: any = await mk('lane b');
+    const j1: any = await store.pollNodeJob(issued.token, session.session_id, 0);
+    const j2: any = await store.pollNodeJob(issued.token, session.session_id, 0, undefined, j1.id ? [j1.id] : []);
+    const live = await (store as any).nodeQuery(
+      "SELECT DISTINCT task_id FROM jobs WHERE task_id IN (?,?) AND status IN ('queued','running')", [a.id, b.id]);
+    expect(live).toHaveLength(1);
+    if (j2.empty) expect(j2.match?.skipped?.lane_cap ?? 0).toBeGreaterThanOrEqual(1);
+    const rollup = (await store.board()).lanes.find((l: any) => l.cluster === lane);
+    expect(rollup).toMatchObject({ total: 2, in_flight: 1, max_inflight: 1 });
+  } finally {
+    if (nodeId) await store.revokeNode(nodeId, 'test-cleanup');
+    await store.close();
+    if (priorPolicy === undefined) delete process.env.UNDERWRIGHT_POLICY;
+    else process.env.UNDERWRIGHT_POLICY = priorPolicy;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
