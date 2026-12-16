@@ -155,9 +155,17 @@ inbox as part of the work-until-idle loop.
 
 ## Sprint
 
-An optional grouping label on tasks for batching/reporting. Sprints are
-time-boxing metadata, not a scheduling mechanism — dispatch still runs on
-priority and claims.
+A first-class, time-boxed entity (`sprints` table) with a goal, start/end
+dates, and a `planned → active → closed` lifecycle — not a label. Any board
+task (`gh-*` synced issues and board-internal tasks) can be a member;
+membership is recorded in `sprint_tasks` with `added_at`/`removed_at`, and
+events are attributed to a sprint by timestamp against those intervals (no
+sprint field is stamped on events). The sprint report is generated from the
+ledger, never hand-maintained; GitHub labels only mirror it. Velocity is in
+Fibonacci story points (S=1, M=3, L=8 by default; explicit `points:` override,
+13 explicit-only; unestimated items count as zero and are surfaced). Sprints
+are reporting and time-boxing, not a scheduling mechanism — dispatch still
+runs on priority and claims. See ADR-0016 (`docs/adr/0016-sprint-system.md`).
 
 ## Lifecycle
 
