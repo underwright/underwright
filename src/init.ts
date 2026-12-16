@@ -62,6 +62,14 @@ back to agents through the reuse library (\`docs/helper-library.md\`).
    claims it for your \`agent_id\` when you are under the policy cap. If
    you do not hold that claim, \`claim_task\` it yourself. Stop when no
    next-task message arrives — you are idle.
+8. **Don't serialize cluster work in one context.** If your claimed task
+   contains independent parallelizable work — unrelated \`ac_ids\`, disjoint
+   file areas — use your harness's subagent facility where it has one. If
+   the task is epic-shaped (a parent covering several shippable units),
+   decompose it: \`create_task\` the children, wire \`blocked_by\` edges with
+   \`update_task\`, implement the head, and let the dispatcher fan the rest
+   out to the fleet. One seat holding an epic serially is capacity the
+   fleet can't reclaim — splitting turns your context into coordination.
 
 Dispatcher policy lives in \`underwright.policy.json\` under \`dispatcher\`.
 \`enabled\` turns assignment on or off. \`max_tasks_per_agent\` caps how many
