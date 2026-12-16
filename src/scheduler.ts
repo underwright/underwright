@@ -13,7 +13,7 @@
  *  Every firing and outcome is audit-logged under entity_type "schedule". */
 import type { IStore } from "./istore.js";
 import { loadPolicy, type Policy } from "./policy.js";
-import { cronMatches, parseSchedule, type ScheduleAction, type ScheduleEntry } from "./schedule-policy.js";
+import { cronMatches, MIN_INTERVAL_SECONDS, parseSchedule, type ScheduleAction, type ScheduleEntry } from "./schedule-policy.js";
 import { telemetry } from "./telemetry.js";
 import {
   GROOM_ESCALATION_TITLE, GROOM_ID_PREFIX, groomCandidates, groomEscalation, groomSettings, groomTaskSpec,
@@ -77,6 +77,48 @@ function defaultSince(entry: ScheduleEntry) {
   return entry.interval_seconds ? `${Math.max(1, Math.round(entry.interval_seconds / 60))}m` : "24h";
 }
 
+const isObj = (v: unknown): v is Record<string, any> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const posNum = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : undefined;
+
+export const SYNTHESIZED_GROOM_NAME = "groom-cadence";
+
+/** gh-588: `lifecycle.groom` / `sdlc.grooming` declare a grooming cadence
+ *  but nothing turns those knobs into a firing (schedule_firings was empty
+ *  in production while 71 tasks sat untriaged). When `policy.schedule` has
+ *  no groom action, synthesize the entry those blocks describe — the config
+ *  operators already wrote is real intent. An explicit `groom` entry always
+ *  wins, so synthesis can never double-fire. */
+function synthesizedScheduleEntries(policy: Policy, parsed: ScheduleEntry[]): ScheduleEntry[] {
+  if (parsed.some(e => e.action.type === "groom")) return [];
+  const sg = isObj((policy as any).sdlc?.grooming) ? (policy as any).sdlc.grooming : undefined;
+  const lg = isObj((policy as any).lifecycle?.groom) ? (policy as any).lifecycle.groom : undefined;
+  const enabled = lg ? lg.enabled !== false : sg?.enabled === true;
+  if (!enabled) return [];
+  const everyMin = posNum(lg?.every_minutes) ?? posNum(sg?.every_minutes) ?? 60;
+  return [{
+    name: SYNTHESIZED_GROOM_NAME,
+    interval_seconds: Math.max(MIN_INTERVAL_SECONDS, everyMin * 60),
+    action: { type: "groom" },
+  }];
+}
+
+/** gh-588: surface config that looks scheduled but can never fire — the
+ *  missing `schedule` entry hid behind exactly this kind of dead knob. */
+function deadConfigWarnings(policy: Policy, entries: ScheduleEntry[], synthesized: ScheduleEntry[]): string[] {
+  const warnings: string[] = [];
+  const types = new Set([...entries, ...synthesized].map(e => e.action.type));
+  const sdlc = isObj((policy as any).sdlc) ? (policy as any).sdlc : {};
+  if (isObj(sdlc.retro) && sdlc.retro.enabled !== false) {
+    warnings.push(`sdlc.retro declares cadence (every ${sdlc.retro.every_days ?? "?"} days) but no "retro" schedule action type exists — nothing will ever fire it`);
+  }
+  const groomConfigured = isObj(sdlc.grooming) || isObj((policy as any).lifecycle?.groom);
+  const groomExplicitlyOff = isObj(sdlc.grooming) && sdlc.grooming.enabled === false && !isObj((policy as any).lifecycle?.groom);
+  if (groomConfigured && !types.has("groom") && !groomExplicitlyOff) {
+    warnings.push("grooming is configured (sdlc.grooming / lifecycle.groom) but no groom schedule entry exists and no block enables it — untriaged tasks will never be groomed");
+  }
+  return warnings;
+}
+
 const BUILTIN: Record<string, ScheduleHook> = {
   async digest({ store, entry }) {
     if (!store.digest) throw new Error("store does not support digest");
@@ -130,10 +172,15 @@ const BUILTIN: Record<string, ScheduleHook> = {
 };
 
 /** Build a scheduler without timers. `tick(nowMs)` runs one pass and
- *  resolves to the slots this process fired. Exported for tests. */
+ *  resolves to the slots this process fired. `warnings` names policy
+ *  blocks that look scheduled but can never fire (gh-588 dead-config
+ *  detection). Exported for tests. */
 export function createScheduler(store: SchedulerStore, options: SchedulerOptions = {}) {
   const policy = options.policy ?? loadPolicy();
-  const entries = parseSchedule(policy.schedule);
+  const parsed = parseSchedule(policy.schedule);
+  const synthesized = synthesizedScheduleEntries(policy, parsed);
+  const entries = [...parsed, ...synthesized];
+  const warnings = deadConfigWarnings(policy, parsed, synthesized);
   const hooks = options.hooks ?? {};
   const now = options.now ?? Date.now;
   const tickMs = options.tickMs ?? DEFAULT_TICK_MS;
@@ -185,13 +232,19 @@ export function createScheduler(store: SchedulerStore, options: SchedulerOptions
     return fired;
   }
 
-  return { entries, tick };
+  return { entries, tick, warnings };
 }
 
 /** Start the serve-owned scheduler. No-op when policy has no schedule.
  *  Ticks never overlap; stop() waits for an in-flight tick. */
 export function startScheduler(store: SchedulerStore, options: SchedulerOptions = {}) {
-  const { entries, tick } = createScheduler(store, options);
+  const { entries, tick, warnings } = createScheduler(store, options);
+  const onWarnErr = options.onError ?? (e => console.error("[underwright] dead-config audit failed:", e));
+  for (const warning of warnings) {
+    console.error(`[underwright] dead policy config: ${warning}`);
+    void Promise.resolve(store.log("policy", "schedule", "dead_config", SCHEDULER_ACTOR, { warning })).catch(onWarnErr);
+    telemetry().event("dead_config", { warning });
+  }
   if (!entries.length) return async () => {};
   const tickMs = options.tickMs ?? DEFAULT_TICK_MS;
   telemetry().event("scheduler", { status: "started", entries: entries.map(e => e.name).join(","), tick_ms: tickMs });
