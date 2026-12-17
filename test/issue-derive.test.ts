@@ -57,6 +57,26 @@ describe("parseAcceptanceIds: acceptance-section variants", () => {
     expect(long.startsWith("a-kraftina-style-issue")).toBe(true);
   });
 
+  it("gh-605: a leading non-slug code span is prose — slugify the whole bullet", () => {
+    // The gh-597 shape: the bullet opens with a code command, not an id.
+    expect(parseAcceptanceIds(
+      "**Acceptance**\n- [ ] `underwright node enroll` (and service install) records the proxy/leader endpoint"
+    )).toEqual(["underwright-node-enroll-and-service-install"]);
+    for (const id of parseAcceptanceIds("**Acceptance**\n- `some phrase here` does a thing")) {
+      expect(id).toMatch(/^[a-z0-9-]+$/);
+    }
+  });
+
+  it("gh-605: slug-shaped code span + colon or whole bullet stays explicit", () => {
+    expect(parseAcceptanceIds("**Acceptance**\n- `my-id`: text")).toEqual(["my-id"]);
+    expect(parseAcceptanceIds("**Acceptance**\n- `a`, `b`")).toEqual(["a", "b"]);
+    expect(parseAcceptanceIds("**Acceptance**\n- `whole-bullet`")).toEqual(["whole-bullet"]);
+    // bare id + colon (no backticks) unchanged
+    expect(parseAcceptanceIds("**Acceptance**\n- my-id: text")).toEqual(["my-id"]);
+    // code span with spaces + colon is still prose, not an id
+    expect(parseAcceptanceIds("**Acceptance**\n- `some phrase`: text")).toEqual(["some-phrase-text"]);
+  });
+
   it("missing section, empty section, or stray checkboxes elsewhere → no ACs", () => {
     expect(parseAcceptanceIds("just prose\n- [ ] a checkbox outside any AC section")).toEqual([]);
     expect(parseAcceptanceIds("**Acceptance**\n\n**Notes**\n- x")).toEqual([]);
