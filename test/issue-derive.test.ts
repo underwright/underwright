@@ -71,6 +71,8 @@ describe("parseAcceptanceIds: acceptance-section variants", () => {
     expect(parseAcceptanceIds("**Acceptance**\n- `my-id`: text")).toEqual(["my-id"]);
     expect(parseAcceptanceIds("**Acceptance**\n- `a`, `b`")).toEqual(["a", "b"]);
     expect(parseAcceptanceIds("**Acceptance**\n- `whole-bullet`")).toEqual(["whole-bullet"]);
+    // slug-shaped span + trailing prose is still an explicit id (groom convention)
+    expect(parseAcceptanceIds("**Acceptance**\n- `a1` works")).toEqual(["a1"]);
     // bare id + colon (no backticks) unchanged
     expect(parseAcceptanceIds("**Acceptance**\n- my-id: text")).toEqual(["my-id"]);
     // code span with spaces + colon is still prose, not an id

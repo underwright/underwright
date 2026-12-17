@@ -75,10 +75,10 @@ export function parseAcceptanceIds(body: string | null | undefined): string[] {
     const text = item[1].trim();
     if (!text) continue;
     const list = /^`[^`]+`(?:\s*,\s*`[^`]+`)+\s*$/.test(text);
-    // gh-605: a leading code span is an explicit id only when slug-shaped and
-    // followed by `:` or the whole bullet — a prose bullet that merely opens
-    // with code gets slugified from its full text instead.
-    const explicit = /^`([a-z0-9][a-z0-9_-]{0,40})`(?:\s*:\s|\s*$)/.exec(text)
+    // gh-605: a leading code span is an explicit id only when slug-shaped —
+    // a prose bullet that merely opens with a non-slug code span gets
+    // slugified from its full text instead.
+    const explicit = /^`([a-z0-9][a-z0-9_-]{0,40})`/.exec(text)
       ?? /^([a-z0-9][a-z0-9_-]{0,40}):\s/i.exec(text);
     const ids = list ? [...text.matchAll(/`([^`]+)`/g)].map(m => m[1])
       : explicit ? [explicit[1]]
