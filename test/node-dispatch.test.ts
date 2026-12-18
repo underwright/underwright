@@ -209,8 +209,25 @@ it("skips ineligible tasks and explains starvation in match metadata", async () 
 
   const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(res.empty).toBe(true);
-  expect(res.match.eligible).toBe(1);                                   // only the dep-blocked task stays open
+  expect(res.match.eligible).toBe(0);                                   // dep-blocked tasks are excluded from the pool (gh-717)
   expect(res.match.skipped.blocked_deps).toBe(1);
+});
+
+it("gh-717: dep-blocked tasks cannot starve the dispatch window", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const blocker = await store.createTask(task({ title: "shared blocker" }));
+  await store.claimTask(blocker.id, "someone@else");                    // blocker unfinished → all dependents dep-blocked
+  for (let i = 0; i < 30; i++) {                                        // > DISPATCH_CANDIDATE_WINDOW (25)
+    const b = await store.createTask(task({ title: `blocked-${i}`, priority: 0 }));
+    store.updateTask(b.id, { blocked_by: [blocker.id] }, "test");
+  }
+  const runnable = await store.createTask(task({ title: "runnable", priority: 5 }));
+
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.empty).toBeUndefined();                                 // pre-fix: the 25-slot window was all dep-blocked → empty poll
+  expect(leased.task_id).toBe(runnable.id);
 });
 
 it("in_review subject satisfies the dep for review tasks only (gh-179)", async () => {
