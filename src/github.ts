@@ -149,7 +149,27 @@ export async function syncIssues(
         if (!renamed.error) out.migrated.push(id);
       }
     }
-    const task = await store.getTask(id);
+    let task = await store.getTask(id);
+    // gh-321 covered non-primary repos only. When the task under `id` is
+    // bound to a different issue URL — a foreign import, or a same-numbered
+    // issue written while the board's repos were misconfigured — re-key the
+    // occupant under its own repo's namespaced id before proceeding. Without
+    // this, the drift patch and reconcile paths merge two repos' state into
+    // one row (kraftina board composite corruption, 2026-12-17).
+    if (task && task.spec_ref && task.spec_ref !== issue.url) {
+      const fm = String(task.spec_ref).match(/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)/);
+      const fid = fm ? githubTaskId(fm[1], Number(fm[2]), primary) : null;
+      if (fid && fid !== id) {
+        const occupied = await store.getTask(fid);
+        if (!occupied) {
+          const renamed = await store.renameTask(id, fid, actor);
+          if (!renamed.error) out.migrated.push(fid);
+        }
+        task = null;
+      } else {
+        await store.linkTask(id, issue.url);
+      }
+    }
 
     if (!task) {
       if (issue.state === "CLOSED") { out.skipped++; continue; }
