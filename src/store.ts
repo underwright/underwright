@@ -1191,13 +1191,32 @@ export class SqliteStore implements IStore {
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
     const pool = s.nodeQuery(
       `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,cluster FROM tasks
-       WHERE estimate<>'' AND ac_ids<>'[]' AND (
+       WHERE estimate<>'' AND ac_ids<>'[]' AND NOT EXISTS (
+         SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id
+         WHERE d.task_id=tasks.id AND b.status<>'done'
+           AND (tasks.type<>'review' OR b.status<>'in_review')
+       ) AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
            : ""})
        ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
       [...myAgents],
     ) as DispatchTask[];
+    // gh-717: dep-blocked tasks are filtered in the pool so they cannot occupy
+    // the candidate window; report the exclusion count so the wedge stays
+    // visible as skip_blocked_deps in match telemetry.
+    meta.skipped.blocked_deps = Number((s.nodeQuery(
+      `SELECT COUNT(*) c FROM tasks
+       WHERE estimate<>'' AND ac_ids<>'[]' AND EXISTS (
+         SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id
+         WHERE d.task_id=tasks.id AND b.status<>'done'
+           AND (tasks.type<>'review' OR b.status<>'in_review')
+       ) AND (
+         status='open'${myAgents.size
+           ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
+           : ""})`,
+      [...myAgents],
+    ) as Array<{ c: number | string }>)[0]?.c ?? 0);
     // gh-175: rank by fan-out (unfinished dependents), priority, age, review boost.
     const edges = s.nodeQuery(
       "SELECT d.task_id, d.blocker_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id WHERE t.status<>'done'", [],
