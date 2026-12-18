@@ -308,6 +308,17 @@ evidence-gate comment), post status comments + digests
 | Groom | `lifecycle.groom`, `lifecycle.pipelines.<type>.groom`, `schedule[]` action `groom` | staleness windows, per-type stage, cadence |
 | Nodes | node policy per device | op kinds, workspace_ids, repository_ids |
 
+Default label tables (`DEFAULT_GITHUB_LABEL_RULE` in `src/policy.ts`):
+estimate `sp-1`/`sp-2`→S, `sp-3`/`sp-5`→M, `sp-8`/`sp-13`→L; priority
+`p0`–`p4`→0–4; type `bug`/`feature`/`docs`/`tech-debt`/`security`; cluster
+prefix `cluster:`. `derive_from_body` (default on) reads the issue body at
+first import: an `## Acceptance Criteria` section (or `## AC`/`## Acceptance`/
+bold `**Acceptance Criteria:**`) with bullets becomes `ac_ids`, and a
+`**Estimate**: <S|M|L>` line becomes the estimate. Labels re-apply on every
+re-sync — they are the durable write path; hand-set board fields without a
+backing label drift back.
+
+
 ## Anti-patterns this flow assumes
 
 - Never silently stop: blocked → `blocked` artifact + human message + release.
