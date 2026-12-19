@@ -91,6 +91,54 @@ underwright node config validate
 underwright node run --config ~/.config/underwright/node-executors.json
 ```
 
+### Browserless harness authentication (gh-723)
+
+Ubuntu Server and other headless nodes have no local browser. After installing
+harnesses, authenticate the selected seats with the packaged installer's
+browserless mode from an interactive SSH session:
+
+```bash
+bash /path/to/underwright/scripts/install-agents.sh auth --device-auth --agents codex,claude,copilot
+```
+
+`--headless-auth` is an alias. Omitting the flag preserves the legacy
+browser-first behavior; `--browser-auth` selects that behavior explicitly. The
+script never reads, prints, persists, or copies a token or API key. It launches
+only the vendor's own authentication command and reports whether that command
+returned successfully.
+
+`--device-auth` means "no browser is required on this host", not that every
+vendor implements RFC 8628. The current per-vendor paths are:
+
+| Harness | Browserless path |
+|---|---|
+| Codex | `codex login --device-auth` (enable device-code sign-in in ChatGPT security settings if prompted) |
+| Claude | paste-code flow: the CLI prints a URL, open it on a trusted device, and paste the code back on the node |
+| Antigravity | `agy login --no-browser` |
+| Kimi | `kimi login` (native device-code flow) |
+| Grok | `grok login --device-auth` |
+| Cursor | `NO_OPEN_BROWSER=1 agent login` |
+| Kilo account | `kilo account login --device` |
+| Copilot | `copilot login --device-code` |
+| OpenCode | provider-dependent; choose a device/headless or API-key method, for example `opencode auth login openai --method chatgpt-headless` |
+| Cline | provider-dependent; choose a BYOK/API-key option in `cline auth` — there is no universal device-code login |
+| Command Code | `COMMAND_CODE_API_KEY` only in browserless mode; the installer fails clearly when it is unset rather than launching a browser flow |
+| Perplexity pplx / perplexity-agent | `PERPLEXITY_API_KEY` or the vendor CLI's own key prompt; no device-code flow |
+
+For vendors that store credentials after the one-time login, the node service
+uses those credentials normally. For environment-variable-only authentication,
+the long-running daemon must receive the variable itself: add the variable
+*name* to `envAllow` in `node-executors.json` (for example
+`"envAllow": ["COMMAND_CODE_API_KEY", "PERPLEXITY_API_KEY"]`) and provide the
+secret through the service environment, such as a user-owned `EnvironmentFile`
+outside the repository with mode `0600` for a `systemd --user` service. Do not
+commit the value or paste it into a job prompt. Restart the node service after
+changing its environment, then prove the configured harness end to end:
+
+```bash
+underwright node config attest --smoke --harness <id>
+```
+
 ### Readiness means proven (gh-288)
 
 `node config attest --smoke` runs one lightweight unattended job per installed
