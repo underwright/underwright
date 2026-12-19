@@ -184,9 +184,22 @@ An `http://` URL selects the HTTP transport. Flags go before the server name.
 
 ### Kimi Code
 
-Current Kimi Code CLI stores servers in `~/.kimi/mcp.json`. A `url` without
-`transport` means HTTP. `bearerTokenEnvVar` reads the token from the
-environment so the file stays free of the secret.
+Verified against Kimi Code CLI 2.10.1 (`~/.kimi-code/bin/kimi`, installed by
+`scripts/install-agents.sh install --agents kimi`) on 2026-12-19 (gh-46).
+
+**Config layers.** Kimi Code merges MCP servers from three `mcp.json` files,
+read from the binary's `resolveMcpJsonPaths`:
+
+| scope | path | notes |
+|---|---|---|
+| user | `$KIMI_CODE_HOME/mcp.json`, default `~/.kimi-code/mcp.json` | **not** `~/.kimi/` — that directory belongs to the retired `kimi-cli` |
+| repo root | `<git worktree root>/.mcp.json` | the same file Claude reads |
+| project | `<cwd>/.kimi-code/mcp.json` | needs workspace trust (see below); Underwright job worktrees use this one |
+
+A `url` without `transport` means HTTP. `bearerTokenEnvVar` reads the token
+from the environment so the file stays free of the secret. If the variable is
+unset or empty, Kimi refuses the server with `CONFIG_INVALID` instead of
+connecting without auth.
 
 ```json
 {
@@ -199,20 +212,58 @@ environment so the file stays free of the secret.
 }
 ```
 
-```bash
-kimi mcp add --transport http \
-  --header "Authorization: Bearer ${UNDERWRIGHT_TOKEN}" \
-  underwright http://100.120.201.70:8741/mcp
-```
+**Registration.** Kimi Code 2.10.1 has **no `kimi mcp` subcommand**. `kimi
+--help` lists only `export`, `fork`, `provider`, `session`, `acp`, `web`,
+`login`, `doctor`, and similar commands. Write the JSON above to
+`~/.kimi-code/mcp.json` yourself, or use the in-session MCP manager. The
+in-session manager writes to the same user-level file. The
+`kimi mcp add --transport http ...` form from older docs fails on this
+version. `kimi doctor` validates only `config.toml` and `tui.toml`, not
+`mcp.json`.
 
 The `kimi` binary that only prints "kimi-cli is no longer maintained" is the
-old client. It does not load this file. Install Kimi Code CLI, then add the
-server.
+old client. It does not load any of these files. Install Kimi Code CLI, then
+add the server. Run `kimi migrate` to bring legacy `~/.kimi` data across.
 
-Underwright-created job worktrees are intentionally untrusted by the user's
-interactive Kimi config. The node daemon scopes
-`KIMI_CODE_TRUST_WORKSPACE=1` to the launched job process so Kimi loads the
-worker MCP there without trusting the workspace globally.
+**Workspace trust.** Underwright-created job worktrees are intentionally
+untrusted by the user's interactive Kimi config. Kimi ignores the project
+layer (`.kimi-code/mcp.json`) in an untrusted workspace. The node daemon
+scopes `KIMI_CODE_TRUST_WORKSPACE=1` to the launched job process, which makes
+Kimi load the worker MCP there without trusting the workspace globally. Set
+the same variable when you run a job worktree by hand.
+
+**Headless / permissions.**
+
+```bash
+cd <job worktree>
+KIMI_CODE_TRUST_WORKSPACE=1 kimi --auto -p "<prompt>" [--output-format stream-json]
+```
+
+- `-p/--prompt` runs one prompt non-interactively and prints the response.
+- `--auto` is "Never Ask" mode: every tool call runs without approval. Fleet
+  jobs need it because nobody is at the terminal. `-y/--yolo` is "Ask When
+  Needed": risky actions still prompt, so a headless run stalls.
+- `-m <alias>` picks a model from `config.toml` (for example
+  `kimi-code/kimi-for-coding`).
+- `--output-format stream-json` emits JSONL events for a runner to parse.
+- `NATIVE_ARGS` in `src/node-config.ts` has no kimi entry yet, so the node
+  launches kimi through omnigent. A native launch should use
+  `["--auto", "-p"]`.
+
+**Failure modes seen.**
+
+- When the subscription quota is used up, every turn fails with exit 1 and
+  `Prompt turn ended with reason: failed`. stdout gives no reason. Look for
+  the real cause in the per-session log,
+  `~/.kimi-code/sessions/<wd>/<session>/logs/kimi-code.log`:
+  `errorName=quota_exhausted ... statusCode=429` ("monthly usage limit").
+  This limit is monthly, not the weekly quota noted earlier. A runner should
+  treat it as a harness-unavailable failure, not as a task failure.
+- The session log's `llm config ... toolCount=<n>` line counts every tool
+  Kimi sends to the model, built-ins included. The number alone does not
+  prove which MCP servers loaded.
+- For other headless clients (cursor, copilot, opencode, cline), see the
+  generated-config table below.
 
 ### Codex
 
@@ -355,7 +406,7 @@ embedding the `uw_worker_...` token:
 | Cline | `.uw/mcp/cline_mcp_settings.json` + `CLINE_MCP_SETTINGS_PATH` | `${env:UNDERWRIGHT_TOKEN}` |
 | Codex | `.codex/config.toml` | `bearer_token_env_var` |
 | Grok | `.grok/config.toml` | `${UNDERWRIGHT_TOKEN}` |
-| Kimi | `.kimi-code/mcp.json` + `KIMI_CODE_TRUST_WORKSPACE=1` | `bearerTokenEnvVar` |
+| Kimi | `.kimi-code/mcp.json` (project layer) + `KIMI_CODE_TRUST_WORKSPACE=1` | `bearerTokenEnvVar` |
 | Antigravity | `.agents/mcp_config.json` | raw job-scoped token — Antigravity does not currently expand env vars in remote headers |
 
 The generated paths are excluded from git. If a path is already tracked (the
