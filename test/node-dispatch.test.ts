@@ -210,8 +210,8 @@ it("skips ineligible tasks and explains starvation in match metadata", async () 
 
   const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(res.empty).toBe(true);
-  expect(res.match.eligible).toBe(1);                                   // only the dep-blocked task stays open
-  expect(res.match.skipped.blocked_deps).toBe(1);
+  expect(res.match.eligible).toBe(0);                                   // gh-717: dep-blocked task excluded from the pool
+  expect(res.match.skipped.blocked_deps).toBe(1);                       // ...but still reported
 });
 
 it("in_review subject satisfies the dep for review tasks only (gh-179)", async () => {
@@ -884,4 +884,33 @@ it("poll injects blocker-resolution resume context into launch prompt on re-disp
   expect(prompt).toContain("RESUMING AFTER BLOCKER RESOLVED:");
   expect(prompt).toContain(blocker.id);
   expect(prompt).toContain(blockedArt.id);
+});
+
+// gh-717: dep-blocked tasks used to fill the ranked candidate window (ranking
+// boosts unblockers) and starve every runnable task behind them.
+it("gh-717: >window dep-blocked tasks ranking above a runnable task do not starve it", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const runnable = await store.createTask(task({ title: "runnable", priority: 3 }));
+  const blocker = await store.createTask(task({ title: "held blocker", priority: 3 }));
+  await store.claimTask(blocker.id, "someone@else");                    // blocker unfinished, not dispatchable
+  const blocked: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    const t = await store.createTask(task({ title: `blocked ${i}`, priority: 0 }));
+    store.updateTask(t.id, { blocked_by: [blocker.id] }, "test");
+    blocked.push(t.id);
+  }
+  // give each blocked task a dependent so ranking boosts it (fan-out)
+  for (const id of blocked) await store.createTask(task({ title: `dependent of ${id}`, priority: 0, blocked_by: [id] }));
+
+  const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(res.empty).toBeUndefined();
+  expect(res.task_id).toBe(runnable.id);                                // a job formed for the runnable task
+  // negative: with the runnable task leased, nothing dep-blocked ever dispatches
+  const res2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [res.id]);
+  expect(res2.empty).toBe(true);
+  expect(res2.match.formed).toBe(false);
+  expect(res2.match.skipped.blocked_deps).toBe(60);                     // 30 blocked + 30 dependents, still explained
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE task_id<>?", [runnable.id])[0].c).toBe(0);
 });
