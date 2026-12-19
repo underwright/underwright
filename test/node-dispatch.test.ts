@@ -209,8 +209,8 @@ it("skips ineligible tasks and explains starvation in match metadata", async () 
 
   const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(res.empty).toBe(true);
-  expect(res.match.eligible).toBe(1);                                   // only the dep-blocked task stays open
-  expect(res.match.skipped.blocked_deps).toBe(1);
+  expect(res.match.eligible).toBe(0);                                   // gh-717: dep-blocked task excluded from the pool
+  expect(res.match.skipped.blocked_deps).toBe(1);                       // ...but still reported
 });
 
 it("in_review subject satisfies the dep for review tasks only (gh-179)", async () => {
@@ -894,4 +894,51 @@ it("lane caps leave other clusters and unclustered work unaffected (gh-669)", as
   expect(byLane["lane-x"]).toMatchObject({ in_flight: 1, max_inflight: 1, total: 2 });
   expect(byLane["lane-y"]).toMatchObject({ in_flight: 2, max_inflight: null, total: 2 });
   expect(byLane[""]).toBeUndefined();
+});
+
+// gh-717: dep-blocked tasks used to fill the ranked candidate window (ranking
+// boosts unblockers) and starve every runnable task behind them.
+it("gh-717: >window dep-blocked tasks ranking above a runnable task do not starve it", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const runnable = await store.createTask(task({ title: "runnable", priority: 3 }));
+  const blocker = await store.createTask(task({ title: "held blocker", priority: 3 }));
+  await store.claimTask(blocker.id, "someone@else");                    // blocker unfinished, not dispatchable
+  const blocked: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    const t = await store.createTask(task({ title: `blocked ${i}`, priority: 0 }));
+    store.updateTask(t.id, { blocked_by: [blocker.id] }, "test");
+    blocked.push(t.id);
+  }
+  // give each blocked task a dependent so ranking boosts it (fan-out)
+  for (const id of blocked) await store.createTask(task({ title: `dependent of ${id}`, priority: 0, blocked_by: [id] }));
+
+  const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(res.empty).toBeUndefined();
+  expect(res.task_id).toBe(runnable.id);                                // a job formed for the runnable task
+  // negative: with the runnable task leased, nothing dep-blocked ever dispatches
+  const res2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [res.id]);
+  expect(res2.empty).toBe(true);
+  expect(res2.match.formed).toBe(false);
+  expect(res2.match.skipped.blocked_deps).toBe(60);                     // 30 blocked + 30 dependents, still explained
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE task_id<>?", [runnable.id])[0].c).toBe(0);
+});
+
+it("gh-717: review task with in_review subject passes the pool dep filter when blocked_by the subject", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const subj = await store.createTask(task({ title: "subject" }));
+  await store.reportEvidence({ task_id: subj.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
+  await store.setTaskStatus(subj.id, "in_review", "agent-A");
+  const review = await store.createTask(task({ title: "review it", type: "review", review_of: subj.id, review_kind: "code" }));
+  store.updateTask(review.id, { blocked_by: [subj.id] }, "test");
+  const normal = await store.createTask(task({ title: "normal blocked", blocked_by: [subj.id] }));
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.task_id).toBe(review.id);
+  const res2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [leased.id]);
+  expect(res2.empty).toBe(true);
+  expect(res2.match.skipped.blocked_deps).toBe(1);
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE task_id=?", [normal.id])[0].c).toBe(0);
 });
