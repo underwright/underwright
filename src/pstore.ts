@@ -8,7 +8,7 @@ import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLa
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { buildFailureObservation, seatGate, seatReturnEtas } from "./metewright-adapter.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, DISPATCH_DEPS_SATISFIED_SQL, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, deniedLocalWorkspaces, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
@@ -1042,12 +1042,18 @@ export class PgStore implements IStore {
       ? Number(((await this.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'")) as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const pool = (await this.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
-       WHERE estimate<>'' AND ac_ids<>'[]' AND (
+    const eligibleSql = `estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
-           : ""})
+           : ""})`;
+    // gh-717: dep-blocked tasks are excluded in SQL; count them so the match
+    // metadata still explains starvation (skipped.blocked_deps).
+    const depBlocked = Number(((await this.nodeQuery(
+      `SELECT COUNT(*) c FROM tasks WHERE ${eligibleSql} AND NOT ${DISPATCH_DEPS_SATISFIED_SQL}`, [...myAgents],
+    )) as any[])[0]?.c ?? 0);
+    const pool = (await this.nodeQuery(
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
+       WHERE ${eligibleSql} AND ${DISPATCH_DEPS_SATISFIED_SQL}
        ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
       [...myAgents],
     )) as DispatchTask[];
@@ -1058,6 +1064,7 @@ export class PgStore implements IStore {
     const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring).slice(0, DISPATCH_CANDIDATE_WINDOW);
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
+    if (depBlocked > 0) meta.skipped.blocked_deps = depBlocked;
     const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json || "{}") : node.policy_json;
     let capsJson = await this.capacityCapabilities(
       typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {}),
