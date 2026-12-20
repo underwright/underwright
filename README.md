@@ -113,9 +113,21 @@ idempotent issue sync at startup and every interval, with no manual command:
 "github_sync": {
   "enabled": true,
   "interval_minutes": 15,
-  "repos": ["owner/name"]
+  "repos": ["owner/name"],
+  "issue_close": {
+    "covasant/Aura": { "mode": "label_only", "label": "pending-deploy", "base": "develop" }
+  }
 }
 ```
+
+Issue closing is delivery-gated, not task-state-gated. The default
+`on_merged_fix` mode closes only when a fixing PR is merged and its merge
+commit is reachable from the base branch (the repository default branch when
+`base` is omitted). `label_only` never closes; on that same proof it adds the
+configured label and posts one idempotent signed evidence comment. `never`
+performs no close, label, or comment write. Open, missing, closed-unmerged,
+wrong-base, or unreachable PRs produce audit-logged `close_refused` reasons
+instead.
 
 Each run writes `sync_completed` or `sync_failed` to the audit log (and emits a
 `github_sync` telemetry event), so a repo that stops syncing is visible.

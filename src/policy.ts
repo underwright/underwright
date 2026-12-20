@@ -308,12 +308,35 @@ export function dispatchScoring(raw: unknown): DispatchScoring {
   return out;
 }
 
+export type IssueCloseMode = "on_merged_fix" | "label_only" | "never";
+
+/** Per-repo issue-close policy under `github_sync.issue_close`, keyed
+ *  "owner/name" with "*" fallback. `on_merged_fix` closes only after a fixing
+ *  PR is merged and reachable from the base; `label_only` performs the
+ *  label/comment handoff but never closes; `never` performs no write. */
+export interface IssueCloseRule {
+  mode?: IssueCloseMode;
+  /** label applied in label_only mode (default pending-deploy). */
+  label?: string;
+  /** base branch the merge commit must be reachable from; empty means the
+   *  repository default branch. */
+  base?: string;
+}
+
+export interface IssueClosePolicy {
+  mode: IssueCloseMode;
+  label: string;
+  base: string;
+}
+
 export interface GithubSyncRule {
   enabled?: boolean;
   interval_minutes?: number;
   repos?: string[];
   /** gh-321: repo that owns bare `gh-N` task ids; other repos get gh-<slug>-N. */
   primary_repo?: string;
+  /** gh-725: per-repo issue-close behavior, keyed "owner/name" plus "*" fallback. */
+  issue_close?: Record<string, IssueCloseRule>;
 }
 
 export interface GithubSyncPolicy {
@@ -321,6 +344,7 @@ export interface GithubSyncPolicy {
   interval_minutes: number;
   repos: string[];
   primary_repo: string | null;
+  issue_close: Record<string, IssueClosePolicy>;
 }
 
 /** gh-526: Partyline queue → board bridge. See partyline-bridge.ts. */
@@ -557,10 +581,22 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
   };
 }
 
+function issueClosePolicyFrom(entry: IssueCloseRule | undefined): IssueClosePolicy {
+  const raw = entry && typeof entry === "object" ? entry : {};
+  const mode = raw.mode === "on_merged_fix" || raw.mode === "label_only" || raw.mode === "never"
+    ? raw.mode
+    : raw.mode === undefined
+      ? "on_merged_fix"
+      : "never";
+  const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : "pending-deploy";
+  const base = typeof raw.base === "string" ? raw.base.trim() : "";
+  return { mode, label, base };
+}
+
 export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPolicy {
   const raw = policy.github_sync;
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, interval_minutes: 60, repos: [], primary_repo: null };
+    return { enabled: false, interval_minutes: 60, repos: [], primary_repo: null, issue_close: {} };
   }
   const repos = Array.isArray(raw.repos)
     ? [...new Set(raw.repos
@@ -571,12 +607,43 @@ export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPo
   const minutes = Number(raw.interval_minutes);
   const primary = typeof raw.primary_repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(raw.primary_repo.trim())
     ? raw.primary_repo.trim() : null;
+  const issueClose: Record<string, IssueClosePolicy> = {};
+  if (raw.issue_close && typeof raw.issue_close === "object") {
+    for (const [key, entry] of Object.entries(raw.issue_close)) {
+      if (key !== "*" && !/^[\w.-]+\/[\w.-]+$/.test(key)) continue;
+      issueClose[key === "*" ? "*" : key.toLowerCase()] = issueClosePolicyFrom(entry);
+    }
+  }
   return {
     enabled: raw.enabled === true && repos.length > 0,
     interval_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 60,
     repos,
     primary_repo: primary,
+    issue_close: issueClose,
   };
+}
+
+export const DEFAULT_ISSUE_CLOSE_POLICY: IssueClosePolicy = {
+  mode: "on_merged_fix",
+  label: "pending-deploy",
+  base: "",
+};
+
+/** Resolve issue-close behavior for a repo. Exact repo entries win over "*";
+ *  malformed explicit modes fail closed to never rather than inventing a write. */
+export function getIssueClosePolicy(repo: string | null, policy: Policy = loadPolicy()): IssueClosePolicy {
+  const table = policy.github_sync?.issue_close;
+  let entry: IssueCloseRule | undefined;
+  if (table && typeof table === "object") {
+    const wanted = repo?.toLowerCase();
+    const entries = Object.entries(table);
+    entry = (wanted ? entries.find(([key]) => key !== "*" && key.toLowerCase() === wanted)?.[1] : undefined)
+      ?? entries.find(([key]) => key === "*")?.[1]
+      ?? {};
+  } else {
+    entry = {};
+  }
+  return issueClosePolicyFrom(entry);
 }
 
 /** Parse the policy harness_matrix into agents + coverage. Agent preferences
