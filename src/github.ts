@@ -181,11 +181,10 @@ async function reconcileDoneIssue(args: {
     await store.log("task", taskId, "close_refused", actor, audit);
     return "refused";
   }
-  await store.log("task", taskId, "close_gate", actor, audit);
-
   if (closePolicy.mode === "on_merged_fix") {
     const key = closeActionKey(closePolicy.mode, verdict);
     if (await hasCloseAction(store, taskId, key)) return "skipped";
+    await store.log("task", taskId, "close_gate", actor, audit);
     const comment = [
       "Completed via underwright evidence gate.",
       `PR #${verdict.pr} merge commit ${verdict.sha} is reachable from ${verdict.base} (${verdict.compare}).`,
@@ -208,6 +207,7 @@ async function reconcileDoneIssue(args: {
   const key = closeActionKey(closePolicy.mode, verdict, closePolicy.label);
   const actionRecorded = await hasCloseAction(store, taskId, key);
   if (actionRecorded) return "skipped";
+  await store.log("task", taskId, "close_gate", actor, audit);
   const hasLabel = (issue.labels ?? []).some((l) => String(l?.name ?? "").toLowerCase() === closePolicy.label.toLowerCase());
   let wrote = false;
   if (!hasLabel) {
