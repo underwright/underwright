@@ -132,9 +132,30 @@ async function main() {
       check('POS Aura adds pending-deploy exactly once', count(f.calls, 'issue edit 8925 --repo covasant/Aura --add-label pending-deploy') === 1);
       const comments = f.calls.filter((c) => c.cmd.startsWith('issue comment 8925 '));
       check('POS Aura posts one marker comment with PR + merge SHA + open-pending-validation', comments.length === 1 && comments[0].input.includes('<!-- underwright:merged-fix -->') && comments[0].input.includes('#8969') && comments[0].input.includes(SHA) && comments[0].input.includes('left OPEN pending deployed validation') && comments[0].input.includes('— validate-sync'));
+      const discoveryBeforeRepeat = f.calls.filter((c) => c.cmd.startsWith('pr list') || c.cmd.includes('/timeline')).length;
       await syncIssues(store, 'covasant/Aura', 'validate-sync', { runner: f.runner, policy: auraPolicy });
       check('POS Aura repeated sync does not duplicate label/comment', count(f.calls, 'issue edit') === 1 && count(f.calls, 'issue comment') === 1, `edits=${count(f.calls, 'issue edit')} comments=${count(f.calls, 'issue comment')}`);
+      const discoveryAfterRepeat = f.calls.filter((c) => c.cmd.startsWith('pr list') || c.cmd.includes('/timeline')).length;
+      check('POS Aura completed handoff short-circuits repeated PR/timeline discovery', discoveryAfterRepeat === discoveryBeforeRepeat, `before=${discoveryBeforeRepeat} after=${discoveryAfterRepeat}`);
       check('POS label_only_action audit records merged_on_base', auditHas(store, 'label_only_action', 'merged_on_base'));
+      store.close();
+    }
+
+    // POS2c — GitHub repository slugs are case-insensitive: invoking sync as
+    // covasant/aura must still use the covasant/Aura label-only override.
+    {
+      const repo = 'covasant/aura';
+      const store = await doneStore('gh-8925', `https://github.com/${repo}/issues/8925`);
+      const merged = {
+        ...pr(8969, {
+          state: 'MERGED', mergedAt: '2026-12-18T17:06:00Z', mergeCommit: { oid: SHA },
+          title: 'fix(#8925): orphan tables', headRefName: 'fix/8925-orphan-cannot-confirm', body: '',
+        }),
+        url: `https://github.com/${repo}/pull/8969`,
+      };
+      const f = fake({ repo, openIssues: [issue(8925, repo)], prs: [merged], compareStatus: 'ahead' });
+      await syncIssues(store, repo, 'validate-sync', { runner: f.runner, policy: auraPolicy });
+      check('POS lowercase covasant/aura keeps label-only policy', count(f.calls, 'issue close') === 0 && count(f.calls, 'issue edit 8925 --repo covasant/aura --add-label pending-deploy') === 1 && count(f.calls, 'issue comment 8925 ') === 1, `closes=${count(f.calls, 'issue close')} edits=${count(f.calls, 'issue edit')} comments=${count(f.calls, 'issue comment')}`);
       store.close();
     }
 
@@ -171,6 +192,19 @@ async function main() {
       const res = await syncIssues(store, 'covasant/Aura', 'validate-sync', { runner: f.runner, policy: auraPolicy });
       check('NEG #8908 open PR produces zero closes/labels/comments', count(f.calls, 'issue close') === 0 && count(f.calls, 'issue edit') === 0 && count(f.calls, 'issue comment') === 0);
       check('NEG #8908 audit refusal reason is pr_open', res.close_refusals.some((x) => x.issue === 8908) && auditHas(store, 'close_refused', 'pr_open'));
+      store.close();
+    }
+
+    // NEG1b — marker path: an already imported uw:<task> issue follows the
+    // first syncIssues close site and is likewise refused while its PR is open.
+    {
+      const store = await doneStore('gh-8908', 'https://github.com/covasant/Aura/issues/8908');
+      const open = pr(8917, { state: 'OPEN', title: 'fix(#8908): run lakebase sql', body: 'Addresses #8908' });
+      const markerIssue = { ...issue(8908), body: 'Tracked as uw:gh-8908' };
+      const f = fake({ openIssues: [markerIssue], prs: [open] });
+      await syncIssues(store, 'covasant/Aura', 'validate-sync', { runner: f.runner, policy: auraPolicy });
+      check('NEG #8908 marker-path open PR produces zero writes', count(f.calls, 'issue close') === 0 && count(f.calls, 'issue edit') === 0 && count(f.calls, 'issue comment') === 0, `closes=${count(f.calls, 'issue close')} edits=${count(f.calls, 'issue edit')} comments=${count(f.calls, 'issue comment')}`);
+      check('NEG #8908 marker path audits pr_open', auditHas(store, 'close_refused', 'pr_open'));
       store.close();
     }
 
@@ -259,6 +293,29 @@ async function main() {
       check('NEG syncPRs closed-unmerged does not close task', res.closed_tasks.length === 0 && store.getTask('gh-99').status !== 'done', `status=${store.getTask('gh-99').status}`);
       check('NEG syncPRs closed-unmerged blocks with artifact + audit', res.blocked_tasks.includes('gh-99') && store.getTask('gh-99').status === 'blocked' && store.listArtifacts('gh-99').some((a) => String(a.content).includes('closed without merging')) && auditHas(store, 'pr_closed_unmerged', 'pr_closed_unmerged'));
       check('NEG closed-unmerged supplies no pr-link evidence', store.getEvidence('gh-99').length === 0);
+      const reopened = store.reopenTask('gh-99', 'validate-human', 'replacement work is being prepared');
+      check('NEG fixture can reopen the closed-unmerged block', !reopened.error, JSON.stringify(reopened));
+      await syncPRs(store, 'org/repo', 'validate-pr-sync', { runner: f.runner });
+      check('NEG repeated sync does not re-block a human reopen for the same closed PR', store.getTask('gh-99').status === 'open', `status=${store.getTask('gh-99').status}`);
+      store.close();
+    }
+
+    // NEG5a — a closed-unmerged PR with an open replacement sibling does not
+    // park the task at all: the live PR is the active delivery path.
+    {
+      const store = new SqliteStore(join(dir, `case-${seq++}.db`));
+      await store.createTask({ id: 'gh-99', title: 'closed PR fixture' });
+      const closed = {
+        number: 100, title: 'withdrawn fix', body: '', state: 'CLOSED', mergedAt: null,
+        url: 'https://github.com/org/repo/pull/100', labels: [], headRefName: 'feat/gh-99', headRefOid: 'abc1234', baseRefName: 'main',
+      };
+      const open = {
+        number: 101, title: 'replacement fix', body: '', state: 'OPEN', mergedAt: null,
+        url: 'https://github.com/org/repo/pull/101', labels: [], headRefName: 'feat/gh-99-v2', headRefOid: 'def4567', baseRefName: 'main',
+      };
+      const f = fake({ repo: 'org/repo', prs: [closed, open] });
+      const res = await syncPRs(store, 'org/repo', 'validate-pr-sync', { runner: f.runner });
+      check('NEG closed-unmerged with open sibling does not block the task', res.blocked_tasks.length === 0 && store.getTask('gh-99').status !== 'blocked', `status=${store.getTask('gh-99').status} blocked=${res.blocked_tasks.join(',')}`);
       store.close();
     }
 
