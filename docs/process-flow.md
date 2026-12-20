@@ -224,9 +224,10 @@ Auto-spawn as a pipeline stage: gh-90.
 
 ### 8. PR — agent raises the pull request ✅
 
-The worker opens a PR on its feature branch (`gh pr create`), links it via
-`pr-link` evidence, and the PR ⇄ review gate wires status back to the
-task (gh-2). Clustering (one PR for N related tasks, one CI run) is gh-85.
+The worker opens a PR on its feature branch (`gh pr create`) and links that
+relation to the task. `pr-link` is treated as delivery evidence only after
+the linked PR is actually merged; the PR ⇄ review gate wires status back to
+the task (gh-2). Clustering (one PR for N related tasks, one CI run) is gh-85.
 
 ### 9. PR evaluation — CI + rubrics 🟡
 
@@ -250,9 +251,14 @@ condition when gh-89 lands.
 
 ### 11. Close & retro ✅
 
-`github sync`/`github status` close the linked issue on done (with
-evidence-gate comment), post status comments + digests
-(`policy.github_status`: `status_comments`, `digest_hours`, `repo`).
+`github sync` closes a linked issue only after GitHub delivery proof: a
+fixing PR must be merged and its merge commit reachable from the configured
+base branch, or the repository default branch when no base is configured.
+`github_sync.issue_close` selects `on_merged_fix` (default close),
+`label_only` (label + one evidence comment, never close), or `never`; Aura is
+intended to run as `label_only` with `pending-deploy` on `develop` until
+deployed validation closes the issue. `github status` posts status comments +
+digests (`policy.github_status`: `status_comments`, `digest_hours`, `repo`).
 `sdlc.retro`/`sdlc.grooming` run the ceremonies (`policy.sdlc`).
 
 ## Alongside loops (not pipeline stages)
@@ -287,6 +293,7 @@ evidence-gate comment), post status comments + digests
 | Budget | `watch` | inflight cap, daily job cap, USD cap, codex seats, unblock rules |
 | Merge | `automerge` | per-repo opt-in |
 | Intake labels | `github_labels` | per-repo label→field map (sp→estimate, P→priority, cluster:→cluster, type labels); `*` fallback, defaults cover the Aura conventions |
+| Issue close | `github_sync.issue_close` | per-repo `on_merged_fix` / `label_only` / `never`, label and base branch; `*` fallback |
 | Status mirror | `github_status` | issue comments, digest cadence |
 | Ceremonies | `sdlc` | retro days, grooming interval/staleness |
 | Rubrics 📐 | `rubrics` (gh-89) | per-type quality criteria at PR stage |

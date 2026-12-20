@@ -56,7 +56,7 @@ describe("pr-link: syncPRs & linkPR", () => {
     expect(task.priority).toBe(1);
   });
 
-  it("links PR to existing task via uw:task-id marker in body and reports pr-link", async () => {
+  it("links an open PR to its marker task without treating pr-link as delivered", async () => {
     const task = store.createTask({
       id: "task-feat-1",
       title: "Existing task",
@@ -88,22 +88,76 @@ describe("pr-link: syncPRs & linkPR", () => {
 
     const evidence = store.getEvidence("task-feat-1");
     const proven = new Set(evidence.flatMap((e: any) => JSON.parse(e.ac_ids)));
+    expect(proven.has("pr-link")).toBe(false);
+  });
+
+  it("reports pr-link evidence only once the marker PR is merged", async () => {
+    store.createTask({
+      id: "task-feat-merged",
+      title: "Merged task",
+      ac_ids: ["pr-link"],
+    });
+    const mockPrs = [
+      {
+        number: 44,
+        title: "Fix merged task",
+        body: "uw:task-feat-merged\n",
+        url: "https://github.com/org/repo/pull/44",
+        state: "MERGED",
+        mergedAt: "2026-12-19T00:00:00Z",
+        labels: [],
+        headRefName: "patch-merged",
+      },
+    ];
+    const runner = (cmd: string) => {
+      if (cmd.startsWith("pr list")) return mockPrs;
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    await syncPRs(store, "org/repo", "test-agent", { runner });
+    const evidence = store.getEvidence("task-feat-merged");
+    const proven = new Set(evidence.flatMap((e: any) => JSON.parse(e.ac_ids)));
     expect(proven.has("pr-link")).toBe(true);
   });
 
-  it("linkPR directly links task to PR and attaches pr-link evidence", async () => {
+  it("linkPR directly links an open PR without treating it as delivery evidence", async () => {
     const task = store.createTask({
       id: "task-direct-1",
       title: "Direct link task",
       ac_ids: ["pr-link"],
     });
+    const runner = () => ({ number: 99, url: "https://github.com/org/repo/pull/99", state: "OPEN", mergedAt: null, mergeCommit: null });
 
-    await linkPR(store, "task-direct-1", 99, "org/repo", { actor: "test-agent" });
+    const res = await linkPR(store, "task-direct-1", 99, "org/repo", { actor: "test-agent", runner });
 
     const updated = store.getTask("task-direct-1");
     expect(updated.spec_ref).toBe("https://github.com/org/repo/pull/99");
+    expect(res.pr_link_evidence).toBe("withheld_not_merged");
 
     const evidence = store.getEvidence("task-direct-1");
+    const proven = new Set(evidence.flatMap((e: any) => JSON.parse(e.ac_ids)));
+    expect(proven.has("pr-link")).toBe(false);
+    expect(store.auditLog(20).some((e: any) => e.entity_id === "task-direct-1" && e.action === "pr_link_evidence_withheld")).toBe(true);
+  });
+
+  it("linkPR fails closed when the PR state cannot be verified", async () => {
+    store.createTask({ id: "task-direct-unknown", title: "Direct unknown link task", ac_ids: ["pr-link"] });
+    const runner = () => { throw new Error("gh unavailable"); };
+    const res = await linkPR(store, "task-direct-unknown", 99, "org/repo", { actor: "test-agent", runner });
+    expect(res.pr_link_evidence).toBe("withheld_unknown");
+    expect(store.getEvidence("task-direct-unknown")).toEqual([]);
+  });
+
+  it("linkPR reports pr-link evidence when the directly linked PR is already merged", async () => {
+    const task = store.createTask({
+      id: "task-direct-merged",
+      title: "Direct merged link task",
+      ac_ids: ["pr-link"],
+    });
+    const runner = () => ({ number: 99, url: "https://github.com/org/repo/pull/99", state: "MERGED", mergedAt: "2026-12-18T17:06:00Z", mergeCommit: { oid: "abc1234" } });
+
+    const res = await linkPR(store, "task-direct-merged", 99, "org/repo", { actor: "test-agent", runner });
+    expect(res.pr_link_evidence).toBe("reported");
+    const evidence = store.getEvidence("task-direct-merged");
     const proven = new Set(evidence.flatMap((e: any) => JSON.parse(e.ac_ids)));
     expect(proven.has("pr-link")).toBe(true);
   });
