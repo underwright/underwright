@@ -164,6 +164,9 @@ async function reconcileDoneIssue(args: {
     return "refused";
   }
 
+  const priorAction = (await store.listArtifacts(taskId)).some((a: any) => a.title === "close_gate_action");
+  if (priorAction) return "skipped";
+
   const verdict = await closeEligibility(repo, issue.number, closePolicy.base, runner);
   const audit = {
     repo,
@@ -427,9 +430,16 @@ const prIsClosedUnmerged = (pr: PullRequest): boolean =>
   String(pr.state ?? "").toUpperCase() === "CLOSED" && !prIsMerged(pr);
 
 /** gh-725: a closed-unmerged PR is a negative delivery signal, not a success
- *  path. Park the task, post one durable explanation, and audit the reason;
- *  repeated syncs are idempotent. */
-async function recordClosedUnmergedPR(store: IStore, taskId: string, pr: PullRequest, actor: string): Promise<boolean> {
+ *  path. Park the task on first observation, post one durable explanation,
+ *  and audit the reason. Later syncs do not re-block a human reopen, and an
+ *  already-active replacement PR means there is nothing to park. */
+async function recordClosedUnmergedPR(
+  store: IStore,
+  taskId: string,
+  pr: PullRequest,
+  actor: string,
+  options: { hasLiveSibling?: boolean } = {},
+): Promise<boolean> {
   const task = await store.getTask(taskId);
   if (!task || task.status === "done") return false;
   const key = `PR #${pr.number} closed without merging`;
@@ -445,20 +455,24 @@ async function recordClosedUnmergedPR(store: IStore, taskId: string, pr: PullReq
         `${key}; it cannot satisfy delivery evidence.`,
         `url: ${pr.url}`,
         `branch: ${pr.headRefName ?? "unknown"}`,
-        "Reopen or supersede the implementation before this task can complete.",
+        options.hasLiveSibling
+          ? "Another open or merged PR maps to this task, so the task remains active rather than blocked."
+          : "Reopen or supersede the implementation before this task can complete.",
       ].join("\n"),
     });
-  }
-  if (task.status !== "blocked") await store.setTaskStatus(taskId, "blocked", actor);
-  if (!already || task.status !== "blocked") {
     await store.log("task", taskId, "pr_closed_unmerged", actor, {
       pr: pr.number,
       url: pr.url,
       branch: pr.headRefName ?? null,
       reason: "pr_closed_unmerged",
+      active_sibling: options.hasLiveSibling === true,
     });
   }
-  return true;
+  const blocked = !options.hasLiveSibling && (task.status === "blocked" || !already);
+  if (!already && !options.hasLiveSibling && task.status !== "blocked") {
+    await store.setTaskStatus(taskId, "blocked", actor);
+  }
+  return blocked;
 }
 
 function branchTaskRefs(headRefName: string | undefined, repo: string, primary: string): string[] {
@@ -508,6 +522,14 @@ export async function syncPRs(
   // gh-545: open PRs grouped by the task they map to — >1 is a duplicate.
   const openByTask = new Map<string, PullRequest[]>();
   const primary = await githubPrimaryRepo(store, repo, policy);
+  const liveTaskRefs = new Set<string>();
+  for (const pr of prs) {
+    if (pr.state !== "OPEN" && !prIsMerged(pr)) continue;
+    const bodyMarker = pr.body?.match(/uw:([\w-]+)/)?.[1];
+    for (const ref of [...(bodyMarker ? [bodyMarker] : []), ...branchTaskRefs(pr.headRefName, repo, primary)]) {
+      liveTaskRefs.add(ref);
+    }
+  }
 
   for (const pr of prs) {
     try {
@@ -551,8 +573,8 @@ export async function syncPRs(
       }
 
       if (prIsClosedUnmerged(pr) && markerTask.status !== "done") {
-        await recordClosedUnmergedPR(store, marker, pr, actor);
-        if (!out.blocked_tasks.includes(marker)) out.blocked_tasks.push(marker);
+        const blocked = await recordClosedUnmergedPR(store, marker, pr, actor, { hasLiveSibling: liveTaskRefs.has(marker) });
+        if (blocked && !out.blocked_tasks.includes(marker)) out.blocked_tasks.push(marker);
       } else if (prIsMerged(pr) && markerTask.status !== "done") {
         await store.setTaskStatus(marker, "done", actor);
         out.closed_tasks.push(marker);
@@ -605,8 +627,8 @@ export async function syncPRs(
       await store.linkTask(id, pr.url);
     }
     if (prIsClosedUnmerged(pr) && task.status !== "done") {
-      await recordClosedUnmergedPR(store, id, pr, actor);
-      if (!out.blocked_tasks.includes(id)) out.blocked_tasks.push(id);
+      const blocked = await recordClosedUnmergedPR(store, id, pr, actor, { hasLiveSibling: liveTaskRefs.has(id) });
+      if (blocked && !out.blocked_tasks.includes(id)) out.blocked_tasks.push(id);
     } else if (prIsMerged(pr) && task.status !== "done") {
       await store.setTaskStatus(id, "done", actor);
       out.closed_tasks.push(id);

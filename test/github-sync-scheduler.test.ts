@@ -76,7 +76,7 @@ describe("github_sync policy", () => {
         },
       },
     }).issue_close).toEqual({
-      "covasant/Aura": { mode: "label_only", label: "pending-deploy", base: "develop" },
+      "covasant/aura": { mode: "label_only", label: "pending-deploy", base: "develop" },
       "*": { mode: "never", label: "pending-deploy", base: "" },
     });
   });
