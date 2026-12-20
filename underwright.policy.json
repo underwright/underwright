@@ -443,5 +443,17 @@
       "method": "merge",
       "delete_branch": false
     }
+  },
+  "github_sync": {
+    "enabled": false,
+    "interval_minutes": 60,
+    "repos": [],
+    "issue_close": {
+      "covasant/Aura": {
+        "mode": "label_only",
+        "label": "pending-deploy",
+        "base": "develop"
+      }
+    }
   }
 }
