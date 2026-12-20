@@ -605,7 +605,7 @@ export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPo
   if (raw.issue_close && typeof raw.issue_close === "object") {
     for (const [key, entry] of Object.entries(raw.issue_close)) {
       if (key !== "*" && !/^[\w.-]+\/[\w.-]+$/.test(key)) continue;
-      issueClose[key] = issueClosePolicyFrom(entry);
+      issueClose[key === "*" ? "*" : key.toLowerCase()] = issueClosePolicyFrom(entry);
     }
   }
   return {
@@ -627,9 +627,16 @@ export const DEFAULT_ISSUE_CLOSE_POLICY: IssueClosePolicy = {
  *  malformed explicit modes fail closed to never rather than inventing a write. */
 export function getIssueClosePolicy(repo: string | null, policy: Policy = loadPolicy()): IssueClosePolicy {
   const table = policy.github_sync?.issue_close;
-  const entry = table && typeof table === "object"
-    ? ((repo ? table[repo] : undefined) ?? table["*"] ?? {})
-    : {};
+  let entry: IssueCloseRule | undefined;
+  if (table && typeof table === "object") {
+    const wanted = repo?.toLowerCase();
+    const entries = Object.entries(table);
+    entry = (wanted ? entries.find(([key]) => key !== "*" && key.toLowerCase() === wanted)?.[1] : undefined)
+      ?? entries.find(([key]) => key === "*")?.[1]
+      ?? {};
+  } else {
+    entry = {};
+  }
   return issueClosePolicyFrom(entry);
 }
 

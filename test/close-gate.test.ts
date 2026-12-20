@@ -88,6 +88,13 @@ describe("issue-close policy", () => {
     expect(getIssueClosePolicy("covasant/Aura", auraPolicy)).toEqual({
       mode: "label_only", label: "pending-deploy", base: "develop",
     });
+    expect(getIssueClosePolicy("covasant/aura", auraPolicy)).toEqual({
+      mode: "label_only", label: "pending-deploy", base: "develop",
+    });
+    expect(getIssueClosePolicy("covasant/Aura", {
+      dod: {}, enforcement: "observe",
+      github_sync: { issue_close: { "covasant/aura": { mode: "never" } } },
+    })).toEqual({ mode: "never", label: "pending-deploy", base: "" });
   });
 
   it("falls back to safe defaults for malformed modes and supports a wildcard override", () => {
@@ -397,6 +404,48 @@ describe("syncPRs closed-unmerged handling", () => {
     expect(store.getTask("gh-99").status).toBe("blocked");
     expect(store.auditLog(50).some((e: any) => e.action === "pr_closed_unmerged" && String(e.data).includes("100"))).toBe(true);
     expect(store.listArtifacts("gh-99").some((a: any) => String(a.content).includes("closed without merging"))).toBe(true);
+  });
+
+  it("does not re-block a reopened task for the same closed-unmerged PR", async () => {
+    const store = fixture();
+    await store.createTask({ id: "gh-99", title: "closed PR fixture" });
+    const closed = {
+      number: 100, title: "withdrawn fix", body: "", state: "CLOSED", mergedAt: null,
+      url: "https://github.com/org/repo/pull/100", labels: [], headRefName: "feat/gh-99", headRefOid: "abc1234",
+      baseRefName: "main",
+    };
+    const runner = (cmd: string) => {
+      if (cmd.startsWith("pr list")) return [closed];
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    await syncPRs(store, "org/repo", "github-pr-sync", { runner });
+    expect(store.getTask("gh-99").status).toBe("blocked");
+    const reopened = store.reopenTask("gh-99", "human", "superseded manually");
+    expect(reopened.error).toBeUndefined();
+    await syncPRs(store, "org/repo", "github-pr-sync", { runner });
+    expect(store.getTask("gh-99").status).toBe("open");
+  });
+
+  it("does not block a task whose closed-unmerged PR has an open sibling replacement", async () => {
+    const store = fixture();
+    await store.createTask({ id: "gh-99", title: "closed PR fixture" });
+    const closed = {
+      number: 100, title: "withdrawn fix", body: "", state: "CLOSED", mergedAt: null,
+      url: "https://github.com/org/repo/pull/100", labels: [], headRefName: "feat/gh-99", headRefOid: "abc1234",
+      baseRefName: "main",
+    };
+    const open = {
+      number: 101, title: "replacement fix", body: "", state: "OPEN", mergedAt: null,
+      url: "https://github.com/org/repo/pull/101", labels: [], headRefName: "feat/gh-99-v2", headRefOid: "def4567",
+      baseRefName: "main",
+    };
+    const runner = (cmd: string) => {
+      if (cmd.startsWith("pr list")) return [closed, open];
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    const res = await syncPRs(store, "org/repo", "github-pr-sync", { runner });
+    expect(res.blocked_tasks).toEqual([]);
+    expect(store.getTask("gh-99").status).not.toBe("blocked");
   });
 
   it("resolves namespaced uw/groom branches to their gh-<slug>-<n> task", async () => {
