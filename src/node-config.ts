@@ -371,7 +371,7 @@ export async function attestWithSmoke(
     // its result replaces the recorded smoke so a skipped/untrusted MCP
     // blocks "ready" with a classified reason.
     if (results[id].ok) {
-      results[id] = await smokeHarnessMcp(h, { envAllow: config.envAllow, timeoutMs: opts.timeoutMs, run: opts.runMcp ?? opts.run });
+      results[id] = await smokeHarnessMcp({ ...h, id }, { envAllow: config.envAllow, timeoutMs: opts.timeoutMs, run: opts.runMcp ?? opts.run });
     }
     opts.onResult?.(id, results[id]);
   }

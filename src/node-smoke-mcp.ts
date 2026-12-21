@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { classifyFailure, type IssueKind, type SmokeResult } from "./provider-health.js";
-import { runPlan, type NodeResult } from "./node-executors.js";
+import { runPlan, writeWorkerMcpConfigs, type NodeResult } from "./node-executors.js";
 
 export const SMOKE_MCP_FILE = "uw-smoke-mcp.txt";
 export const SMOKE_MCP_TOOL = "smoke_marker";
@@ -85,7 +85,7 @@ const lastLine = (text: string) =>
  *  a scratch worktree carrying an Underwright-style .mcp.json pointed at a
  *  stub server. Pass requires the marker file AND a tools/call at the stub. */
 export async function smokeHarnessMcp(
-  h: { executable: string; args?: string[]; promptSep?: string },
+  h: { id: string; executable: string; args?: string[]; promptSep?: string },
   opts: { envAllow?: string[]; timeoutMs?: number; run?: (plan: { executable: string; args: string[]; cwd: string }) => Promise<NodeResult>; now?: () => number; stub?: SmokeMcpStub } = {},
 ): Promise<SmokeResult> {
   const now = opts.now ?? Date.now;
@@ -93,11 +93,15 @@ export async function smokeHarnessMcp(
   const cwd = mkdtempSync(join(tmpdir(), "uw-smoke-mcp-"));
   const stub = opts.stub ?? await startSmokeMcpStub();
   try {
-    // Same file writeWorkerMcpConfigs produces for real launch-agent jobs.
-    writeFileSync(join(cwd, ".mcp.json"), JSON.stringify({
-      mcpServers: { underwright: { type: "http", url: stub.url, headers: { Authorization: `Bearer ${stub.token}` } } },
-    }, null, 2));
-    const plan = { executable: h.executable, args: [...(h.args ?? []), ...(h.promptSep ? [h.promptSep] : []), SMOKE_MCP_PROMPT], cwd };
+    // gh-723: write the SAME per-harness config set production writes for this
+    // harness id (.mcp.json, .cursor/, .kimi-code/, .agents/ for agy, the
+    // OpenCode/Cline custom paths, ...), not just a generic .mcp.json. A smoke
+    // that only proves .mcp.json loads gives false negatives for harnesses
+    // whose real config lives elsewhere, and false positives for the reverse.
+    const worker = { UNDERWRIGHT_MCP_URL: stub.url, UNDERWRIGHT_TOKEN: stub.token };
+    const mcp = writeWorkerMcpConfigs(cwd, worker, h.id);
+    const env = { ...worker, ...mcp.env };
+    const plan = { executable: h.executable, args: [...(h.args ?? []), ...(h.promptSep ? [h.promptSep] : []), SMOKE_MCP_PROMPT], cwd, env };
     const res = await (opts.run ?? ((p) => runPlan(p, { workspaces: {}, envAllow: opts.envAllow, timeoutMs: opts.timeoutMs ?? 180_000, maxOutput: 8000 })))(plan);
     let wrote = false;
     try { wrote = readFileSync(join(cwd, SMOKE_MCP_FILE), "utf8").includes(stub.marker); } catch { /* not written */ }
