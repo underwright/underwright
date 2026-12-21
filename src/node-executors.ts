@@ -255,7 +255,7 @@ const upsertTomlTable = (path: string, table: string, body: string) => {
  *  not itself become a secret. Antigravity is the exception: its workspace
  *  config currently does not expand env vars in remote headers, so that one
  *  file receives the job-scoped token and is aggressively git-protected. */
-function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>, harness?: string): { env: Record<string, string> } {
+export function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>, harness?: string): { env: Record<string, string> } {
   const url = worker?.UNDERWRIGHT_MCP_URL, token = worker?.UNDERWRIGHT_TOKEN;
   if (!url || !token) return { env: {} };
   const env: Record<string, string> = {};
