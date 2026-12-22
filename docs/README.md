@@ -1,12 +1,13 @@
 # underwright docs
 
-**Control plane for agentic software development.** Agents that underwrite
+**The programmatic SDLC enabler for coding agents.** Agents that underwrite
 their work.
 
-Underwright is an MCP control plane that makes *any* coding agents (Claude
-Code, Copilot, Codex, Devin, or your own) follow a real SDLC: shared tasks
-instead of scattered prompts, claims instead of collisions, evidence instead
-of "looks done to me."
+Underwright is an MCP control plane that makes the SDLC programmatic for
+*any* coding agents (Claude Code, Copilot, Codex, Devin, or your own): every
+stage — intake, claims, work, review, validation, completion — is an API call
+with a durable state transition. Shared tasks instead of scattered prompts,
+claims instead of collisions, evidence instead of "looks done to me."
 
 ## Contents
 
