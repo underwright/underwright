@@ -117,6 +117,9 @@ dependencies. Never write `tasks.status` directly in the database.
 
 ## Git hygiene
 
+For new gh-* work, fetch origin immediately and branch from the exact remote default tip (main for Underwright, develop for Aura). Never start from local HEAD or a cached ref. Only stack on explicitly required unmerged work and name the base and reason in your first artifact. Preserve existing branches on resume.
+Node workspaces can set `workspaces.<id>.base_branch` to the repository default or use a dedicated workspace with the stacked branch override.
+
 Work happens on branches, never as dirty files on `main`:
 
 1. **Branch before editing.** Work in a `feat/gh-<n>-*` branch or a `uw-*`
