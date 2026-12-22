@@ -5,6 +5,7 @@
 - [Node daemon](node-daemon.md)
 - [Node executors](node-executors.md)
 - [Multi-harness](multi-harness.md)
+- [Adding a harness](adding-a-harness.md)
 - [Security: scoped credentials](security.md)
 - [Metewright capacity adapter](metewright-adapter.md)
 - [TLS reverse proxy](tls-reverse-proxy.md)

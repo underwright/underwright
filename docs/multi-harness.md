@@ -2,8 +2,12 @@
 
 One board, many harnesses. Underwright's store is a single SQLite file
 opened by one server process. Claude Code, Cursor, Cline, OpenCode, Codex,
-Kimi Code, Grok, Command Code (`cmdc`), Perplexity (`perplexity-agent`), and agy all talk to that process.
+Kimi Code, Grok, Command Code (`cmdc`), Perplexity (`perplexity-agent`), agy,
+Muse Code, and Genie Code CLI all talk to that process.
 They do not each open the database.
+
+Adding a harness is one registry entry plus the checklist in
+[Adding a harness](adding-a-harness.md). Do not edit the launch maps by hand.
 
 The shared server for this workspace is already running:
 
@@ -540,7 +544,7 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 | Tier | Harnesses | Notes |
 |---|---|---|
 | free | devin (swe-2), cmdc (command-code), opencode (free models) | devin@swe-2 has no marginal cost; cmdc/opencode have usable free tiers |
-| low | codex, grok | subscription/quota-bound |
+| low | codex, grok, cline, muse, genie | subscription or pay-as-you-go, quota-bound |
 | high | claude, agy (Gemini), kimi, copilot | reserve for design/epics/review |
 
 Free tier does not mean unreviewed: free/low-tier implementations still
