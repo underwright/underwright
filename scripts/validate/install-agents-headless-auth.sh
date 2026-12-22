@@ -5,7 +5,7 @@
 # argv are not used and that API-key-only Command Code fails clearly without
 # pretending device auth exists. No vendor network access or real credentials.
 set -uo pipefail
-unset BROWSER NO_OPEN_BROWSER COMMAND_CODE_API_KEY PERPLEXITY_API_KEY
+unset BROWSER NO_OPEN_BROWSER COMMAND_CODE_API_KEY PERPLEXITY_API_KEY META_API_KEY
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRIPT="$ROOT/scripts/install-agents.sh"
@@ -40,14 +40,14 @@ exit 0
 STUB
   chmod +x "$STUB/$name"
 }
-for bin in codex claude agy kimi grok agent kilo copilot command-code cmd cmdc cline opencode perplexity pplx; do
+for bin in codex claude agy kimi grok agent kilo copilot muse command-code cmd cmdc cline opencode perplexity pplx; do
   make_stub "$bin"
 done
 PATH_UNDER_TEST="$STUB:/usr/bin:/bin"
 
 OUT="$TMP/device.out"
 HOME="$HOME_OK" PATH="$PATH_UNDER_TEST" UW_STUB_LOG="$LOG" \
-  bash "$SCRIPT" auth --device-auth --agents codex,claude,antigravity,kimi,grok,cursor,kilo,copilot >"$OUT" 2>&1 </dev/null
+  bash "$SCRIPT" auth --device-auth --agents codex,claude,antigravity,kimi,grok,cursor,kilo,copilot,muse >"$OUT" 2>&1 </dev/null
 rc=$?
 check "device-auth direct vendor flows exit successfully" "$rc" "$(cat "$OUT")"
 
@@ -70,6 +70,13 @@ has_line 'kilo [account] [login] [--device] env BROWSER= NO_OPEN_BROWSER='
 check "kilo uses account device-code login" $? "$(cat "$LOG")"
 has_line 'copilot [login] [--device-code] env BROWSER= NO_OPEN_BROWSER='
 check "copilot uses forced device-code login" $? "$(cat "$LOG")"
+has_line 'muse [login] env BROWSER= NO_OPEN_BROWSER='
+check "muse uses Meta code-approval login in device-auth mode" $? "$(cat "$LOG")"
+
+OUT_LIST="$TMP/list.out"
+HOME="$HOME_OK" PATH="$PATH_UNDER_TEST" bash "$SCRIPT" list >"$OUT_LIST" 2>&1 </dev/null
+grep -Eq '^muse[[:space:]]+Muse Code' "$OUT_LIST"
+check "list advertises the muse agent id" $? "$(cat "$OUT_LIST")"
 
 ALIAS_LOG="$TMP/alias.log"; : > "$ALIAS_LOG"
 OUT_ALIAS="$TMP/alias.out"
@@ -132,6 +139,25 @@ if grep -Fq 'validator-secret-should-not-print' "$OUT_CMD_ENV"; then
   check "command-code API key value is never printed" 1 "$(cat "$OUT_CMD_ENV")"
 else
   check "command-code API key value is never printed" 0
+fi
+
+# Muse with META_API_KEY set must accept that env auth surface (it takes
+# priority over account login) without launching `muse login` or echoing it.
+MUSELOG="$TMP/muse.log"; : > "$MUSELOG"
+OUT_MUSE_ENV="$TMP/muse-env.out"
+HOME="$HOME_OK" PATH="$PATH_UNDER_TEST" UW_STUB_LOG="$MUSELOG" META_API_KEY='validator-secret-should-not-print' \
+  bash "$SCRIPT" auth --device-auth --agents muse >"$OUT_MUSE_ENV" 2>&1 </dev/null
+rc=$?
+check "muse accepts documented META_API_KEY env auth without launching login" "$rc" "$(cat "$OUT_MUSE_ENV")"
+if [[ -s $MUSELOG ]]; then
+  check "muse env-var path does not launch login" 1 "$(cat "$MUSELOG")"
+else
+  check "muse env-var path does not launch login" 0
+fi
+if grep -Fq 'validator-secret-should-not-print' "$OUT_MUSE_ENV"; then
+  check "muse META_API_KEY value is never printed" 1 "$(cat "$OUT_MUSE_ENV")"
+else
+  check "muse META_API_KEY value is never printed" 0
 fi
 
 # The mode is explicit: without --device-auth legacy invocations remain legacy.

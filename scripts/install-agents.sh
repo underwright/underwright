@@ -3,7 +3,8 @@
 # Install, authenticate, verify, and inspect quota/usage for:
 #   Codex CLI, Claude Code, Google Antigravity (agy), Kimi Code CLI,
 #   OpenCode, Command Code, Cline CLI, Grok Build CLI, Cursor Agent,
-#   Kilo Code CLI, Perplexity (pplx + CLI), and GitHub Copilot CLI.
+#   Kilo Code CLI, Perplexity (pplx + CLI), GitHub Copilot CLI,
+#   and Muse Code.
 #
 # Security model:
 #   - This script never asks for, reads, prints, writes, or copies API keys/tokens.
@@ -29,7 +30,7 @@ DEVICE_AUTH=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot muse)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -60,6 +61,9 @@ URL_PERPLEXITY_AGENT_DOCS="https://github.com/NoQuli/perplexity-cli"
 URL_PERPLEXITY_AGENT_USAGE="https://www.perplexity.ai/settings/api"
 URL_COPILOT_DOCS="https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-in-the-cli"
 URL_COPILOT_USAGE="https://github.com/settings/copilot"
+# The Muse launcher is a self-updating script: installing means placing
+# it at ~/.local/bin/muse; the real binary (muse-bin-<version>) lives beside it.
+URL_MUSE_LAUNCHER="https://api.meta.ai/muse-launcher.sh"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -97,7 +101,7 @@ Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
                             command-code,cline,grok,cursor,kilo,
-                            perplexity,perplexity-agent,copilot
+                            perplexity,perplexity-agent,copilot,muse
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -133,7 +137,7 @@ Notes:
   * Browser/API-key authentication remains owned by each vendor CLI. This script never
     receives or stores your credentials.
   * --device-auth means "no browser required on this host", not a promise that every
-    vendor implements RFC 8628. Codex/Kimi/Grok/Kilo/Copilot have device-code paths;
+    vendor implements RFC 8628. Codex/Kimi/Grok/Kilo/Copilot/Muse have device-code paths;
     Claude/Antigravity/Cursor use manual URL/code or no-browser flows; Command Code,
     Cline, OpenCode, and Perplexity are provider- or API-key-dependent.
 EOF
@@ -154,6 +158,7 @@ agent_label() {
     perplexity) echo "Perplexity pplx CLI" ;;
     perplexity-agent) echo "Perplexity CLI" ;;
     copilot) echo "GitHub Copilot CLI" ;;
+    muse) echo "Muse Code" ;;
     *) echo "$1" ;;
   esac
 }
@@ -225,6 +230,7 @@ resolve_bin() {
     perplexity) native_bin pplx 2>/dev/null || true ;;
     perplexity-agent) native_bin perplexity 2>/dev/null || true ;;
     copilot) native_bin copilot 2>/dev/null || true ;;
+    muse) native_bin muse 2>/dev/null || true ;;
   esac
 }
 
@@ -238,6 +244,9 @@ safe_version() {
   [[ -n $bin ]] || { warn "$(agent_label "$agent") is not installed or not on PATH."; return 1; }
   case "$agent" in
     grok) output=$("$bin" version 2>&1 | head -n 2) || output=$("$bin" --version 2>&1 | head -n 2) ;;
+    # The muse launcher auto-installs/updates its binary on any run; a
+    # version probe must never trigger a download or sign-in.
+    muse) output=$(MUSE_NO_AUTO_UPDATE=1 "$bin" --version 2>&1 | head -n 2) ;;
     *) output=$("$bin" --version 2>&1 | head -n 2) ;;
   esac
   ok "$(agent_label "$agent"): ${output:-installed} [$bin]"
@@ -303,6 +312,37 @@ require_writable_npm_prefix() {
   fi
 }
 
+# Muse does not ship a runnable installer script: the downloaded file IS
+# the launcher, and its install dir is its own directory, so it must land at
+# ~/.local/bin/muse itself (running it from a temp dir would install there).
+# MUSE_LAUNCHER_INSTALL=1 then fetches the platform binary next to it; on an
+# unauthenticated host the launcher falls back to its native device-code
+# sign-in during that download. Credentials stay inside the launcher's flow.
+install_muse_launcher() {
+  local label=$1 dest="$HOME/.local/bin/muse" tmp
+  require_curl || return 1
+  mkdir -p "$HOME/.local/bin" || return 1
+  tmp=$(mktemp "$HOME/.local/bin/.muse-launcher.XXXXXXXX" 2>/dev/null) || return 1
+  info "Downloading Muse Code launcher: $URL_MUSE_LAUNCHER"
+  if ! curl --proto '=https' --tlsv1.2 --location --fail --silent --show-error "$URL_MUSE_LAUNCHER" -o "$tmp"; then
+    err "$label launcher download failed."
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! grep -q 'MUSE_LAUNCHER_INSTALL' "$tmp"; then
+    err "$label download does not look like the Muse launcher; refusing to install it."
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 700 "$tmp"
+  if ! mv -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  info "Installing the Muse Code binary (a first run without sign-in may ask you to approve a code on another device)."
+  MUSE_LAUNCHER_INSTALL=1 "$dest"
+}
+
 install_agent() {
   local agent=$1 label bin shim_note=1
   label=$(agent_label "$agent")
@@ -357,6 +397,7 @@ install_agent() {
       require_writable_npm_prefix "$label" || return 1
       npm install --global @github/copilot
       ;;
+    muse) install_muse_launcher "$label" ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -552,6 +593,17 @@ auth_agent() {
         "$bin" login || rc=$?
       fi
       ;;
+    muse)
+      if env_auth_present META_API_KEY; then
+        ok "META_API_KEY is set (value intentionally hidden). It takes priority over the Meta account login; ensure long-running services receive it through their own environment."
+      elif (( DEVICE_AUTH )); then
+        say "Using Muse's Meta account sign-in: approve the printed code in a browser on any trusted device. No browser is needed on this host."
+        "$bin" login || rc=$?
+      else
+        say "Muse signs in with your Meta account by code approval — open the printed page on any trusted device. Headless alternative: export META_API_KEY."
+        "$bin" login || rc=$?
+      fi
+      ;;
   esac
 
   if (( rc == 0 )); then ok "$label authentication flow completed or returned successfully."; else warn "$label authentication flow exited with status $rc."; fi
@@ -653,6 +705,16 @@ verify_auth_agent() {
       print_env_presence COPILOT_GITHUB_TOKEN
       print_env_presence GH_TOKEN
       print_env_presence GITHUB_TOKEN
+      ;;
+    muse)
+      # MUSE_NO_AUTO_UPDATE keeps the probe from downloading or signing in.
+      if MUSE_NO_AUTO_UPDATE=1 "$bin" usage --json >/dev/null 2>&1; then
+        ok "Muse answered an authenticated usage query (no model turn spent)."
+      else
+        rc=$?
+        warn "Muse could not answer a usage query; run 'muse login' (approve the code on any device) or export META_API_KEY, then retry."
+      fi
+      print_env_presence META_API_KEY
       ;;
   esac
 
@@ -774,6 +836,10 @@ quota_agent() {
       say "metewright 'copilot-internal-user-probe' reads plan/quota from api.github.com/copilot_internal/user."
       open_url "$URL_COPILOT_USAGE" || true
       ;;
+    muse)
+      say "Muse reports its subscription allowance directly (no model turn spent):"
+      MUSE_NO_AUTO_UPDATE=1 "$bin" usage || true
+      ;;
   esac
 }
 
@@ -793,6 +859,7 @@ Official references used by this script:
   Perplexity pplx:    $URL_PPLX_DOCS
   Perplexity CLI:     $URL_PERPLEXITY_AGENT_DOCS
   GitHub Copilot CLI: $URL_COPILOT_DOCS
+  Muse Code:         $URL_MUSE_LAUNCHER (self-updating launcher; run `muse --help`)
 EOF
 }
 
