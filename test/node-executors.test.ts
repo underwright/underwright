@@ -129,7 +129,7 @@ describe('node executors', () => {
     execFileSync('git', ['-C', ws, 'add', '.mcp.json']);
     execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked mcp']);
     const t: NodeTask = { id: 'job-tracked', type: 'launch-agent', params: {},
-      worker: { UNDERWRIGHT_TASK_ID: 'gh-1', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'c'.repeat(64) } };
+      worker: { UNDERWRIGHT_TASK_ID: 'local-1', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'c'.repeat(64) } };
     const r = prepareLaunchDir(ws, t, '.');
     // job proceeds; the tracked file gains the underwright entry alongside the
     // repo's own servers, and skip-worktree keeps the override unstaged
@@ -157,7 +157,7 @@ describe('node executors', () => {
     execFileSync('git', ['-C', ws, 'add', '.cursor/mcp.json']);
     execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'tracked cursor']);
     const t: NodeTask = { id: 'job-t2', type: 'launch-agent', params: {},
-      worker: { UNDERWRIGHT_TASK_ID: 'gh-2', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'd'.repeat(64) } };
+      worker: { UNDERWRIGHT_TASK_ID: 'local-2', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'd'.repeat(64) } };
     const r = prepareLaunchDir(ws, t, '.');
     expect(JSON.parse(readFileSync(join(r.cwd, '.cursor', 'mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
     expect(JSON.parse(readFileSync(join(r.cwd, '.mcp.json'), 'utf8')).mcpServers.underwright.url).toBe('http://x/worker/mcp');
@@ -269,10 +269,10 @@ describe('gh-447 workspace trust for unattended launches', () => {
     };
     const reg = createExecutorRegistry(policy, cfg);
     const kimiTask = task('launch-agent', { workspace_id: 'w1', harness: 'kimi', prompt: 'PROMPT-XYZ' });
-    kimiTask.worker = { UNDERWRIGHT_TASK_ID: 'gh-447', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) };
+    kimiTask.worker = { UNDERWRIGHT_TASK_ID: 'local-447', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) };
     const r = await reg.execute(kimiTask);
     expect(r.status).toBe('done');
-    expect(JSON.parse(r.result)).toEqual({ trust: '1', task: 'gh-447' });
+    expect(JSON.parse(r.result)).toEqual({ trust: '1', task: 'local-447' });
     const other = await reg.execute(task('launch-agent', { workspace_id: 'w1', harness: 'other', prompt: 'PROMPT-XYZ' }));
     expect(other.result.trim()).toBe('');
   });
@@ -286,7 +286,7 @@ describe('prepareLaunchDir worker MCP config matrix', () => {
     execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'i']);
     return { ws, execFileSync };
   };
-  const launchTask = (harness: string, taskId = 'gh-368'): NodeTask => ({
+  const launchTask = (harness: string, taskId = 'local-368'): NodeTask => ({
     id: 'job-' + harness,
     type: 'launch-agent',
     params: { harness },
@@ -396,7 +396,7 @@ describe('prepareLaunchDir worker MCP config matrix', () => {
   it('passes harness-specific MCP config env through launch execution while worker identity still wins', async () => {
     const { cfg, policy } = setup();
     cfg.harnesses = { opencode: { executable: node, args: ['-e', 'console.log(JSON.stringify({c:process.env.OPENCODE_CONFIG,t:process.env.UNDERWRIGHT_TOKEN?"set":"missing"}))'] } };
-    const worker = { UNDERWRIGHT_TASK_ID: 'gh-368', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'b'.repeat(64) };
+    const worker = { UNDERWRIGHT_TASK_ID: 'local-368', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'b'.repeat(64) };
     const r = await createExecutorRegistry(policy, cfg).execute({ ...task('launch-agent', { workspace_id: 'w1', harness: 'opencode', prompt: 'P' }), worker });
     expect(r.status).toBe('done');
     const out = JSON.parse(r.result.trim().split('\n')[0]);
@@ -413,9 +413,9 @@ describe('prepareLaunchDir', () => {
     execFileSync('git', ['init', '-q', ws]);
     execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'i']);
     const t: NodeTask = { id: 'job-abc123', type: 'launch-agent', params: {},
-      worker: { UNDERWRIGHT_TASK_ID: 'gh-42', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) } };
+      worker: { UNDERWRIGHT_TASK_ID: 'local-42', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) } };
     const r = prepareLaunchDir(ws, t, '.');
-    expect(r.branch).toBe('uw/gh-42');
+    expect(r.branch).toBe('uw/local-42');
     expect(r.cwd).toContain('.uw');
     expect(existsSync(join(r.cwd, '.mcp.json'))).toBe(true);
     const mcp = JSON.parse((await import('node:fs')).readFileSync(join(r.cwd, '.mcp.json'), 'utf8'));
@@ -472,7 +472,14 @@ describe('prepareLaunchDir', () => {
     expect(r.env?.UNDERWRIGHT_BASE_STALE).toBeUndefined();
     expect(readFileSync(join(r.cwd, 'fresh.txt'), 'utf8')).toBe('fresh\n');   // fetched tip
     expect(existsSync(join(r.cwd, 'poison.txt'))).toBe(false);                 // no parent-HEAD contamination
-    expect(g(r.cwd, ['rev-parse', 'HEAD'])).toBe(g(ws, ['rev-parse', 'origin/develop']));
+    g(remote, ['branch', 'stack/topic']);
+    g(remote, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-m', 'advance again']);
+    const next = prepareLaunchDir(ws, { ...t, id: 'next', worker: { ...t.worker!, UNDERWRIGHT_TASK_ID: 'gh-730' } }, '.');
+    expect(g(next.cwd, ['merge-base', 'HEAD', 'origin/develop'])).toBe(g(remote, ['rev-parse', 'HEAD']));
+    const stack = prepareLaunchDir(ws, { ...t, id: 'stack', worker: { ...t.worker!, UNDERWRIGHT_TASK_ID: 'gh-731' } }, '.', 'stack/topic');
+    expect(stack.base).toBe('origin/stack/topic@' + g(remote, ['rev-parse', 'stack/topic']));
+    expect(g(stack.cwd, ['rev-parse', 'HEAD'])).toBe(g(remote, ['rev-parse', 'stack/topic']));
+    expect(g(r.cwd, ['rev-parse', 'HEAD'])).toBe(g(remote, ['rev-parse', 'stack/topic']));
   });
 
   it('resumes an existing uw/<task> branch instead of recutting it (gh-679)', async () => {
@@ -508,9 +515,10 @@ describe('prepareLaunchDir', () => {
     execFileSync('git', ['init', '-q', ws]);
     execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'i']);
     const t: NodeTask = { id: 'job-local', type: 'launch-agent', params: {},
-      worker: { UNDERWRIGHT_TASK_ID: 'gh-7', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'g'.repeat(64) } };
+      worker: { UNDERWRIGHT_TASK_ID: 'local-7', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'g'.repeat(64) } };
+    expect(() => prepareLaunchDir(ws, { ...t, worker: { ...t.worker!, UNDERWRIGHT_TASK_ID: 'gh-7' } }, '.', 'develop')).toThrow();
     const r = prepareLaunchDir(ws, t, '.', 'develop');
-    expect(r.branch).toBe('uw/gh-7');
+    expect(r.branch).toBe('uw/local-7');
     expect(r.base).toBeUndefined();                                            // no origin — nothing to record
   });
 });

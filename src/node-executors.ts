@@ -404,27 +404,46 @@ export function writeWorkerMcpConfigs(dir: string, worker?: Record<string, strin
  *  foreign uw/* branch and silently infect every spawned job (the Aura
  *  shared-five-stale-commits incident). The resume path (existing uw branch)
  *  is unchanged. baseBranch comes from workspaces.<id>.base_branch; falls
- *  back to origin/HEAD, then develop, then main. */
+ *  back to live origin HEAD for issues and cached hints for other jobs. */
 export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string, baseBranch?: string): { cwd: string; branch?: string; env?: Record<string, string>; base?: string } {
   const jobKey = task.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   const taskId = task.worker?.UNDERWRIGHT_TASK_ID ?? jobKey;
   const branch = `uw/${taskId}`.replace(/[^\w/-]/g, '-');
   const dir = join(root, '.uw', 'wt', jobKey);
   mkdirSync(join(root, '.uw', 'wt'), { recursive: true });
-  const remote = resolveRemoteBase(root, baseBranch);
+  const issue = taskId.startsWith('gh-');
+  const resume = issue && !!git(root, ['branch', '--list', branch]);
+  let remote: RemoteBase | null = null;
+  if (issue && !resume) {
+    const origin = (args: string[]) => execFileSync('git', ['-C', root, ...args], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000,
+    });
+    const base = baseBranch ?? origin(['ls-remote', '--symref', 'origin', 'HEAD'])
+      .match(/^ref: refs\/heads\/(\S+)\s+HEAD$/m)?.[1];
+    if (!base) throw new Error('Cannot resolve origin HEAD for ' + taskId);
+    git(root, ['check-ref-format', 'refs/heads/' + base]);
+    const ref = 'refs/remotes/origin/' + base;
+    origin(['fetch', '--quiet', 'origin', '+refs/heads/' + base + ':' + ref]);
+    const sha = git(root, ['rev-parse', '--verify', ref + '^{commit}']);
+    remote = { ref: sha, name: 'origin/' + base + '@' + sha, stale: false };
+  } else if (!issue) {
+    remote = resolveRemoteBase(root, baseBranch);
+  }
   let onBranch = false;
   try {
     try {
-      if (remote) {
+      if (resume) {
+        git(root, ['worktree', 'add', '--force', dir, branch]);
+      } else if (remote) {
         git(root, ['worktree', 'add', '--force', dir, '-b', branch, remote.ref]);
       } else {
         git(root, ['worktree', 'add', '--force', dir, '-b', branch, 'HEAD']);
       }
     }
-    catch { git(root, ['worktree', 'add', '--force', dir, branch]); }   // retry: branch exists — resume it
+    catch (err) { if (issue) throw err; git(root, ['worktree', 'add', '--force', dir, branch]); }   // retry: branch exists — resume it
     onBranch = true;
     exclude(root, '.uw/');                                              // keep the parent checkout's status clean
-  } catch { mkdirSync(dir, { recursive: true }); }
+  } catch (err) { if (issue) throw err; mkdirSync(dir, { recursive: true }); }
   const mcp = writeWorkerMcpConfigs(dir, task.worker, (task.params as any)?.harness);
   const env = { ...mcp.env };
   let base: string | undefined;

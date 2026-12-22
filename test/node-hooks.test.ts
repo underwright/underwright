@@ -25,7 +25,7 @@ const out = (o: unknown) => `process.stdout.write(${JSON.stringify(JSON.stringif
 // Harness echoes argv + selected env so tests can see prompt_append/env.
 const harness = { executable: node, args: ['-e', 'console.log(JSON.stringify({argv:process.argv.slice(1),extra:process.env.HOOK_EXTRA??null,tok:process.env.UNDERWRIGHT_TOKEN??null})); console.log("UW-RESULT branch=uw/t1 head=abc123 pr=none tests=ok")', '--'] };
 const policy = { allowed_task_types: [...NODE_TASK_TYPES] as any, workspace_ids: ['w1'], repository_ids: [] as string[] };
-const worker = { UNDERWRIGHT_TOKEN: TOKEN, UNDERWRIGHT_MCP_URL: 'http://cp/worker/mcp', UNDERWRIGHT_TASK_ID: 'gh-1', UNDERWRIGHT_AGENT_ID: 'a@h', UNDERWRIGHT_JOB_ID: 'job-1', UNDERWRIGHT_ATTEMPT_ID: 'att-1', UNDERWRIGHT_SPEC_REF: 'https://example.org/issues/1' };
+const worker = { UNDERWRIGHT_TOKEN: TOKEN, UNDERWRIGHT_MCP_URL: 'http://cp/worker/mcp', UNDERWRIGHT_TASK_ID: 'local-1', UNDERWRIGHT_AGENT_ID: 'a@h', UNDERWRIGHT_JOB_ID: 'job-1', UNDERWRIGHT_ATTEMPT_ID: 'att-1', UNDERWRIGHT_SPEC_REF: 'https://example.org/issues/1' };
 const launch = (prompt = 'do it'): NodeTask => ({ id: 't1', type: 'launch-agent', params: { workspace_id: 'w1', harness: 'h', prompt }, worker });
 const reg = (hooks: any, over: any = {}) => createExecutorRegistry(policy, { workspaces: { w1: tmp() }, harnesses: { h: harness }, scripts: { s: { executable: node, args: ['-e', 'console.log("script-ran")'] } }, hooks, ...over });
 const firstLine = (r: { result: string }) => JSON.parse(r.result.trim().split('\n')[0]);
@@ -80,10 +80,10 @@ describe('node hooks: pre_exec (ac2)', () => {
     delete process.env.HOOK_SECRET_PARENT;
     expect(r.status).toBe('done');
     const { input, env } = JSON.parse(readFileSync(dump, 'utf8'));
-    expect(input).toMatchObject({ event: 'pre_exec', job_id: 'job-1', attempt_id: 'att-1', task_id: 'gh-1', agent_id: 'a@h', workspace_id: 'w1', harness: 'h', spec_ref: 'https://example.org/issues/1' });
+    expect(input).toMatchObject({ event: 'pre_exec', job_id: 'job-1', attempt_id: 'att-1', task_id: 'local-1', agent_id: 'a@h', workspace_id: 'w1', harness: 'h', spec_ref: 'https://example.org/issues/1' });
     expect(typeof input.cwd).toBe('string');
     expect('branch' in input).toBe(true);
-    expect(env.UNDERWRIGHT_TASK_ID).toBe('gh-1');
+    expect(env.UNDERWRIGHT_TASK_ID).toBe('local-1');
     expect(env.HOOK_SECRET_PARENT).toBeUndefined();
   });
   it('prompt_append extends the launch prompt and env merges safe vars only', async () => {
@@ -135,7 +135,7 @@ describe('node hooks: post_exec (ac3)', () => {
     const r = await reg({ post_exec: [hook('emit', `require('fs').writeFileSync(${JSON.stringify(dump)}, JSON.stringify(input)); ${out({ metadata: { sprint_event: 'recorded', note: `token=${TOKEN}`, auth: 'Bearer abcdefghijklmnop', outcome_reason: 'spoofed' } })}`)] }).execute(launch());
     expect(r.status).toBe('done');
     const input = JSON.parse(readFileSync(dump, 'utf8'));
-    expect(input).toMatchObject({ event: 'post_exec', status: 'done', exit_code: 0, task_id: 'gh-1', uw_result: { branch: 'uw/t1', head: 'abc123', pr: 'none', tests: 'ok' } });
+    expect(input).toMatchObject({ event: 'post_exec', status: 'done', exit_code: 0, task_id: 'local-1', uw_result: { branch: 'uw/t1', head: 'abc123', pr: 'none', tests: 'ok' } });
     expect('head_sha' in input && 'branch' in input).toBe(true);
     expect(input.result_tail).toContain('UW-RESULT');
     expect(input.result_tail).not.toContain(TOKEN);
