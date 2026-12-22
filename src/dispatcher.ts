@@ -1,6 +1,10 @@
 // Agent dispatcher: pure decisions shared by both stores.
 // Stores claim, message, and audit. This module picks who and when.
 
+import { HARNESS_TIERS } from "./harness-registry.js";
+
+export { HARNESS_TIERS };
+
 export const DISPATCHER_AGENT = "dispatcher";
 export const NEXT_TASK_PREFIX = "your next task: ";
 
@@ -54,24 +58,7 @@ export function chooseReassignAgent(args: {
   return eligible[0]?.id ?? null;
 }
 
-/**
- * Harness cost tiers from docs/multi-harness.md.
- * Review routing prefers a higher tier than the implementer.
- * 0 free, 1 low, 2 high. Unknown harnesses sit in the middle.
- */
-export const HARNESS_TIERS: Readonly<Record<string, number>> = {
-  devin: 0,
-  cmdc: 0,
-  opencode: 0,
-  codex: 1,
-  grok: 1,
-  "perplexity-agent": 1,
-  claude: 2,
-  agy: 2,
-  kimi: 2,
-  copilot: 2, // premium-request quota — aligned with PR #213's retiering
-};
-
+/** 0 free, 1 low, 2 high. Unknown harnesses sit in the middle (`HARNESS_TIERS`). */
 const HIGH_TIER = 2;
 
 const NOT_IMPLEMENTERS = new Set(["human", "github-sync", "sync", "underwright"]);
