@@ -439,6 +439,7 @@ auth_agent() {
     antigravity)
       if (( DEVICE_AUTH )); then
         say "Using agy's documented no-browser login. Open the printed Google authorization URL on any trusted device and paste the authorization code back here."
+        say "Headless service note: current agy builds use file-based token storage when SSH_CONNECTION is present. A systemd service normally lacks that variable; scope a loopback SSH_CONNECTION marker to agy with a wrapper and point the node harness at it, or daemon jobs can fall back to the desktop keyring and report authentication required. See docs/node-daemon.md."
         "$bin" login --no-browser || rc=$?
       else
         say "agy uses the OS secure keyring and opens Google OAuth on first launch."

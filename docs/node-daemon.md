@@ -125,6 +125,26 @@ vendor implements RFC 8628. The current per-vendor paths are:
 | Command Code | `COMMAND_CODE_API_KEY` only in browserless mode; the installer fails clearly when it is unset rather than launching a browser flow |
 | Perplexity pplx / perplexity-agent | `PERPLEXITY_API_KEY` or the vendor CLI's own key prompt; no device-code flow |
 
+Antigravity has one current credential-storage caveat: `agy` selects its
+file-based token store when it detects `SSH_CONNECTION`, while a `systemd`
+service normally does not have that variable. The result can be confusing —
+the same user is authenticated over SSH, but a daemon-spawned `agy` falls back
+to the desktop keyring path and reports `authentication required`. Until the
+vendor exposes an explicit headless credential mode, keep the remote-session
+marker scoped to `agy` with a small wrapper and point the node harness's
+`executable` at that wrapper:
+
+```sh
+#!/bin/sh
+export SSH_CONNECTION="127.0.0.1 0 127.0.0.1 22"
+exec "$HOME/.local/bin/agy" "$@"
+```
+
+Do not export the marker into every node job; it is only a workaround for
+`agy`'s storage-backend selection. Keep `~/.gemini` private (the vendor already
+writes its token files user-only), then prove the configured harness end to end
+with `node config attest --smoke`.
+
 For vendors that store credentials after the one-time login, the node service
 uses those credentials normally. For environment-variable-only authentication,
 the long-running daemon must receive the variable itself: add the variable
