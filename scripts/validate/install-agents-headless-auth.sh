@@ -58,6 +58,8 @@ has_line 'claude [auth] [login] env BROWSER=true NO_OPEN_BROWSER='
 check "claude uses browserless paste-code flow with browser opener suppressed" $? "$(cat "$LOG")"
 has_line 'agy [login] [--no-browser] env BROWSER= NO_OPEN_BROWSER='
 check "antigravity uses documented --no-browser login" $? "$(cat "$LOG")"
+grep -Fq 'SSH_CONNECTION' "$OUT"
+check "antigravity device flow warns about daemon token-storage selection" $? "$(cat "$OUT")"
 has_line 'kimi [login] env BROWSER= NO_OPEN_BROWSER='
 check "kimi uses native device-code login subcommand" $? "$(cat "$LOG")"
 has_line 'grok [login] [--device-auth] env BROWSER= NO_OPEN_BROWSER='
