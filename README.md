@@ -3,14 +3,19 @@
 **The programmatic SDLC enabler for coding agents.** Agents that underwrite their work.
 
 Underwright is an [MCP](https://modelcontextprotocol.io) server — a control
-plane that makes the SDLC programmatic for *any* coding agents (Claude Code,
-Copilot, Codex, Devin, or your own). Intake, decomposition, claims, work,
-review, validation, and completion stop being conventions buried in prompts
-and become API calls with durable state transitions: shared tasks instead of
+plane that makes the software development lifecycle programmatic. Policies,
+readiness and acceptance criteria, evidence requirements, authorization rules,
+and state transitions become executable decisions rather than conventions
+buried in prompts or process documents.
+
+It coordinates *any* coding agents (Claude Code, Copilot, Codex, Devin, Muse,
+or your own) and is evolving toward the same gates for human-, script-, and
+agent-produced changes across software, data, ML, generative-AI, and agentic
+workloads. Intake, decomposition, claims, work, review, validation, and
+completion become API calls with durable state: shared tasks instead of
 scattered prompts, claims instead of collisions, evidence instead of "looks
-done to me." It is not another coding agent; it's the coordination layer
-above them — the process itself, as software agents call rather than
-remember.
+done to me." It is not another coding agent; it is the lifecycle authority
+above the tools that perform the work.
 
 [Docs](https://underwright.github.io/underwright/) ·
 [npm](https://www.npmjs.com/package/underwright) ·
@@ -35,6 +40,25 @@ control plane:
 - **Async jobs** — `submit_job` queues tests/builds/deploys; agents de-register
   and do other work instead of burning inference on polling
 - **Audit log** — every mutation is an event. The compliance trail is free.
+
+## Where Underwright fits
+
+Programmatic SDLC (PSDLC) is often confused with using AI to write software.
+They answer different questions:
+
+| Approach | Primary question | Relationship to Underwright |
+|---|---|---|
+| AI-assisted SDLC / AI-DLC | How does AI help people perform development work? | Complementary. PSDLC governs the resulting work regardless of who or what produced it. |
+| AI lifecycle (AI LC) | How is an AI system itself developed, deployed, and monitored? | Underwright can encode readiness, evaluation, promotion, and operational controls for AI artifacts. |
+| Coding agents and harnesses | How is work executed? | They are replaceable executors. Underwright coordinates them and gates their output; it is not an agent runtime. |
+| Software factories | How is repeatable delivery automated end to end? | A factory may implement PSDLC, but automation alone does not prove an authorized transition occurred. |
+| CI/CD, policy-as-code, and workflow engines | How are checks and pipelines run? | Reused as evaluators and enforcement points. If they already enforce the required contract, Underwright may not be needed. |
+| Metewright | Which agent seats and harnesses have quota available? | A separate capacity service. Capacity never implies work is ready or accepted. |
+| **Underwright** | **May this work advance, under what evidence and authority?** | **The lifecycle registry and gate authority above executors and their tools.** |
+
+That distinction also separates **Ready** from **Dispatchable**: a task can
+satisfy its Definition of Ready while waiting for capacity, and an available
+agent must never make unready work dispatchable.
 
 ## Quick start
 
@@ -269,12 +293,27 @@ checklist for the triager to complete before the task is claimable.
   agent — and every human reviewer — can inspect it.
 - **Local-first.** One SQLite file per workspace; no service required.
   A hosted, multi-repo control plane is the roadmap, not the prerequisite.
+- **Fixed kernel, declarative profiles.** Canonical lifecycle semantics,
+  authority, evidence validity, and auditability stay in tested code.
+  Workload- and platform-specific gates are composed from versioned checks
+  behind interfaces; configuration selects controls, it does not redefine
+  what acceptance means.
+- **Ready is not Dispatchable.** Lifecycle readiness and agent capacity are
+  separate decisions with separate evidence.
 
-## Status
+## Status and trajectory
 
-Early development. Roadmap: git-platform adapters (GitHub/GitLab/ADO),
-Spec Kit–compatible spec pipeline, code indexing for the helper index,
-hosted multi-repo coordination.
+Early development. Today's shipped core is the work registry, claims/leases,
+artifacts, AC-linked evidence, dispatch, GitHub synchronization, delivery
+gates, and audit trail described above.
+
+The current trajectory is to make those gates independently verifiable and
+extensible without surrendering their semantics: an interface-based gate-check
+registry for programmatic DoR/DoD, bounded subprocesses inside canonical
+milestones, artifact-bound evidence with change invalidation, workload
+evidence profiles, lifecycle conformance fixtures, cost captured at every
+stage, and a declarative harness registry. Features described here as
+trajectory are roadmap, not shipped claims.
 
 ## Validation
 
