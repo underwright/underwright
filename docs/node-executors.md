@@ -46,6 +46,9 @@ reviewed `scripts/install-agents.sh install --agents ID --yes --no-open` resourc
 It never runs an authentication action. `bash .../scripts/install-agents.sh list`
 lists supported harness IDs without installing anything. Network installers are
 only run when the administrator submits an explicitly approved install operation.
+Authentication remains a deliberate operator step; on a host without a browser,
+use `scripts/install-agents.sh auth --device-auth` as described in
+`docs/node-daemon.md` before attesting a harness ready.
 
 Launch payloads use `{workspace_id, harness, prompt, cwd?}`; script payloads use
 `{workspace_id, script, args?, cwd?}`; provision uses

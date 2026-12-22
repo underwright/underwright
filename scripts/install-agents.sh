@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# install-ai-agents.sh
+# install-agents.sh
 # Install, authenticate, verify, and inspect quota/usage for:
 #   Codex CLI, Claude Code, Google Antigravity (agy), Kimi Code CLI,
 #   OpenCode, Command Code, Cline CLI, Grok Build CLI, Cursor Agent,
-#   Kilo Code CLI, Perplexity (pplx + CLI), and GitHub Copilot CLI.
+#   Kilo Code CLI, Perplexity (pplx + CLI), GitHub Copilot CLI,
+#   and Muse Code.
 #
 # Security model:
 #   - This script never asks for, reads, prints, writes, or copies API keys/tokens.
@@ -25,10 +26,11 @@ ASSUME_YES=0
 FORCE_INSTALL=0
 INTERACTIVE_QUOTA=0
 OPEN_DASHBOARDS=0
+DEVICE_AUTH=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot muse)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -59,6 +61,9 @@ URL_PERPLEXITY_AGENT_DOCS="https://github.com/NoQuli/perplexity-cli"
 URL_PERPLEXITY_AGENT_USAGE="https://www.perplexity.ai/settings/api"
 URL_COPILOT_DOCS="https://docs.github.com/en/copilot/how-tos/use-copilot-agents/use-copilot-in-the-cli"
 URL_COPILOT_USAGE="https://github.com/settings/copilot"
+# The Muse launcher is a self-updating script: installing means placing
+# it at ~/.local/bin/muse; the real binary (muse-bin-<version>) lives beside it.
+URL_MUSE_LAUNCHER="https://api.meta.ai/muse-launcher.sh"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -79,7 +84,7 @@ section() { printf '\n%s== %s ==%s\n' "$BOLD" "$*" "$RESET"; }
 usage() {
   cat <<'EOF'
 Usage:
-  ./install-ai-agents.sh [action] [options]
+  ./install-agents.sh [action] [options]
 
 Actions:
   all       Install, guide authentication, verify, then report quota/usage (default)
@@ -96,26 +101,31 @@ Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
                             command-code,cline,grok,cursor,kilo,
-                            perplexity,perplexity-agent,copilot
+                            perplexity,perplexity-agent,copilot,muse
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
   --open-dashboards    Open account/provider dashboards when no universal CLI quota exists
   --no-open            Do not open dashboards (the URLs are still printed)
+  --device-auth        Browserless auth for SSH/headless hosts: use vendor device-code
+                       flags where available, otherwise the vendor's documented
+                       no-browser/manual flow. Alias: --headless-auth
+  --browser-auth       Use the legacy browser-first auth commands even on a headless host
   -h, --help           Show this help
 
 Recommended test sequence:
-  chmod +x install-ai-agents.sh
-  ./install-ai-agents.sh install
-  ./install-ai-agents.sh auth
-  ./install-ai-agents.sh verify
-  ./install-ai-agents.sh quota --interactive-quota --open-dashboards
+  chmod +x install-agents.sh
+  ./install-agents.sh install
+  ./install-agents.sh auth
+  ./install-agents.sh verify
+  ./install-agents.sh quota --interactive-quota --open-dashboards
 
 Examples:
-  ./install-ai-agents.sh all
-  ./install-ai-agents.sh install --agents codex,claude,cursor
-  ./install-ai-agents.sh auth --agents antigravity,kimi,opencode
-  ./install-ai-agents.sh quota --interactive-quota
+  ./install-agents.sh all
+  ./install-agents.sh install --agents codex,claude,cursor
+  ./install-agents.sh auth --agents antigravity,kimi,opencode
+  ./install-agents.sh auth --device-auth --agents codex,claude,copilot
+  ./install-agents.sh quota --interactive-quota
 
 Notes:
   * Interactive slash commands cannot be safely scraped without depending on unstable
@@ -126,6 +136,10 @@ Notes:
     providers and directs you to the applicable provider dashboard.
   * Browser/API-key authentication remains owned by each vendor CLI. This script never
     receives or stores your credentials.
+  * --device-auth means "no browser required on this host", not a promise that every
+    vendor implements RFC 8628. Codex/Kimi/Grok/Kilo/Copilot/Muse have device-code paths;
+    Claude/Antigravity/Cursor use manual URL/code or no-browser flows; Command Code,
+    Cline, OpenCode, and Perplexity are provider- or API-key-dependent.
 EOF
 }
 
@@ -144,6 +158,7 @@ agent_label() {
     perplexity) echo "Perplexity pplx CLI" ;;
     perplexity-agent) echo "Perplexity CLI" ;;
     copilot) echo "GitHub Copilot CLI" ;;
+    muse) echo "Muse Code" ;;
     *) echo "$1" ;;
   esac
 }
@@ -215,6 +230,7 @@ resolve_bin() {
     perplexity) native_bin pplx 2>/dev/null || true ;;
     perplexity-agent) native_bin perplexity 2>/dev/null || true ;;
     copilot) native_bin copilot 2>/dev/null || true ;;
+    muse) native_bin muse 2>/dev/null || true ;;
   esac
 }
 
@@ -228,6 +244,9 @@ safe_version() {
   [[ -n $bin ]] || { warn "$(agent_label "$agent") is not installed or not on PATH."; return 1; }
   case "$agent" in
     grok) output=$("$bin" version 2>&1 | head -n 2) || output=$("$bin" --version 2>&1 | head -n 2) ;;
+    # The muse launcher auto-installs/updates its binary on any run; a
+    # version probe must never trigger a download or sign-in.
+    muse) output=$(MUSE_NO_AUTO_UPDATE=1 "$bin" --version 2>&1 | head -n 2) ;;
     *) output=$("$bin" --version 2>&1 | head -n 2) ;;
   esac
   ok "$(agent_label "$agent"): ${output:-installed} [$bin]"
@@ -293,6 +312,37 @@ require_writable_npm_prefix() {
   fi
 }
 
+# Muse does not ship a runnable installer script: the downloaded file IS
+# the launcher, and its install dir is its own directory, so it must land at
+# ~/.local/bin/muse itself (running it from a temp dir would install there).
+# MUSE_LAUNCHER_INSTALL=1 then fetches the platform binary next to it; on an
+# unauthenticated host the launcher falls back to its native device-code
+# sign-in during that download. Credentials stay inside the launcher's flow.
+install_muse_launcher() {
+  local label=$1 dest="$HOME/.local/bin/muse" tmp
+  require_curl || return 1
+  mkdir -p "$HOME/.local/bin" || return 1
+  tmp=$(mktemp "$HOME/.local/bin/.muse-launcher.XXXXXXXX" 2>/dev/null) || return 1
+  info "Downloading Muse Code launcher: $URL_MUSE_LAUNCHER"
+  if ! curl --proto '=https' --tlsv1.2 --location --fail --silent --show-error "$URL_MUSE_LAUNCHER" -o "$tmp"; then
+    err "$label launcher download failed."
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! grep -q 'MUSE_LAUNCHER_INSTALL' "$tmp"; then
+    err "$label download does not look like the Muse launcher; refusing to install it."
+    rm -f "$tmp"
+    return 1
+  fi
+  chmod 700 "$tmp"
+  if ! mv -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  info "Installing the Muse Code binary (a first run without sign-in may ask you to approve a code on another device)."
+  MUSE_LAUNCHER_INSTALL=1 "$dest"
+}
+
 install_agent() {
   local agent=$1 label bin shim_note=1
   label=$(agent_label "$agent")
@@ -347,6 +397,7 @@ install_agent() {
       require_writable_npm_prefix "$label" || return 1
       npm install --global @github/copilot
       ;;
+    muse) install_muse_launcher "$label" ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -382,6 +433,20 @@ launch_tui_instruction() {
   "$bin"
 }
 
+env_auth_present() {
+  local var=$1
+  [[ -n ${!var:-} ]]
+}
+
+require_auth_tty() {
+  local label=$1 command_line=$2
+  if [[ ! -t 0 ]]; then
+    warn "$label needs an interactive terminal for its native browserless auth flow. Run manually: $command_line"
+    return 1
+  fi
+  return 0
+}
+
 auth_agent() {
   local agent=$1 label bin rc=0
   label=$(agent_label "$agent")
@@ -395,59 +460,149 @@ auth_agent() {
 
   case "$agent" in
     codex)
-      say "Recommended: browser/device sign-in with your ChatGPT account."
-      "$bin" login || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Using ChatGPT device-code sign-in. Enable device-code sign-in in ChatGPT security settings if the CLI reports that it is disabled."
+        "$bin" login --device-auth || rc=$?
+      else
+        say "Recommended: browser/device sign-in with your ChatGPT account."
+        "$bin" login || rc=$?
+      fi
       ;;
     claude)
-      say "Recommended: browser login with your Claude account."
-      "$bin" auth login || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Claude Code does not currently expose a true device-code flow. Its browserless paste-code flow will print a URL; open it on any trusted device, then paste the displayed code back into the Claude prompt here."
+        BROWSER=true "$bin" auth login || rc=$?
+      else
+        say "Recommended: browser login with your Claude account."
+        "$bin" auth login || rc=$?
+      fi
       ;;
     antigravity)
-      say "agy uses the OS secure keyring and opens Google OAuth on first launch."
-      say "For SSH it prints a device URL/code. For Gemini API-key mode, configure the official CLI yourself; do not paste a key into this script."
-      launch_tui_instruction "$label" "$bin" "complete the displayed sign-in; after the TUI opens, use /usage to verify, then /exit" || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Using agy's documented no-browser login. Open the printed Google authorization URL on any trusted device and paste the authorization code back here."
+        say "Headless service note: current agy builds use file-based token storage when SSH_CONNECTION is present. A systemd service normally lacks that variable; scope a loopback SSH_CONNECTION marker to agy with a wrapper and point the node harness at it, or daemon jobs can fall back to the desktop keyring and report authentication required. See docs/node-daemon.md."
+        "$bin" login --no-browser || rc=$?
+      else
+        say "agy uses the OS secure keyring and opens Google OAuth on first launch."
+        say "For SSH it prints a device URL/code. For Gemini API-key mode, configure the official CLI yourself; do not paste a key into this script."
+        launch_tui_instruction "$label" "$bin" "complete the displayed sign-in; after the TUI opens, use /usage to verify, then /exit" || rc=$?
+      fi
       ;;
     kimi)
-      say "Kimi supports OAuth device-code login or API-key entry inside its own /login panel."
-      launch_tui_instruction "$label" "$bin" "/login (complete the flow), then /usage, then /exit" || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Using Kimi's native RFC 8628 device-code login. Open the printed verification URL on any trusted device and enter the displayed code."
+        "$bin" login || rc=$?
+      else
+        say "Kimi supports OAuth device-code login or API-key entry inside its own /login panel."
+        launch_tui_instruction "$label" "$bin" "/login (complete the flow), then /usage, then /exit" || rc=$?
+      fi
       ;;
     opencode)
-      say "Choose a provider in OpenCode's native prompt. Provider credentials are stored by OpenCode, not this script."
-      "$bin" auth login || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "OpenCode authentication is provider-specific. In its native picker choose a device-code/headless method when one is offered, or an API-key method. Example for an OpenAI/ChatGPT subscription: opencode auth login openai --method chatgpt-headless"
+        require_auth_tty "$label" "opencode auth login" && "$bin" auth login || rc=$?
+      else
+        say "Choose a provider in OpenCode's native prompt. Provider credentials are stored by OpenCode, not this script."
+        "$bin" auth login || rc=$?
+      fi
       ;;
     command-code)
-      say "Command Code opens a browser for OAuth; its own prompt also supports an account API key."
-      "$bin" login || rc=$?
+      if (( DEVICE_AUTH )); then
+        if env_auth_present COMMAND_CODE_API_KEY; then
+          ok "COMMAND_CODE_API_KEY is set (value intentionally hidden). Ensure long-running services receive it through their own environment; this script does not persist it."
+        else
+          err "Command Code does not provide a device-code OAuth flow. Browserless headless authentication uses COMMAND_CODE_API_KEY."
+          say "Create an API key in Command Code Studio ($URL_COMMAND_CODE_STUDIO), then export COMMAND_CODE_API_KEY in the shell or service environment yourself. This script did not launch 'cmd login' because that flow may open a browser."
+          rc=1
+        fi
+      else
+        say "Command Code opens a browser for OAuth; its own prompt also supports an account API key."
+        "$bin" login || rc=$?
+      fi
       ;;
     cline)
-      say "Cline's native auth wizard lets you choose Cline, ClinePass, BYOK cloud providers, or local models."
-      "$bin" auth || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Cline has no universal device-code login. For browserless setup choose a BYOK/provider-key option in Cline's native wizard; Cline account OAuth may still require a browser."
+        require_auth_tty "$label" "cline auth" && "$bin" auth || rc=$?
+      else
+        say "Cline's native auth wizard lets you choose Cline, ClinePass, BYOK cloud providers, or local models."
+        "$bin" auth || rc=$?
+      fi
       ;;
     grok)
-      say "Grok opens browser OAuth. In a headless session, run 'grok login --device-auth'."
-      "$bin" login || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Using Grok's device-code authentication."
+        "$bin" login --device-auth || rc=$?
+      else
+        say "Grok opens browser OAuth. In a headless session, run 'grok login --device-auth'."
+        "$bin" login || rc=$?
+      fi
       ;;
     cursor)
-      say "Cursor opens its browser login. Set NO_OPEN_BROWSER=1 yourself for a printed URL in headless environments."
-      "$bin" login || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Using Cursor's no-browser login. Open the printed URL on any trusted device and complete the Cursor sign-in there."
+        NO_OPEN_BROWSER=1 "$bin" login || rc=$?
+      else
+        say "Cursor opens its browser login. Set NO_OPEN_BROWSER=1 yourself for a printed URL in headless environments."
+        "$bin" login || rc=$?
+      fi
       ;;
     kilo)
-      say "Kilo manages providers and credentials with 'kilo auth' (Kilo account sign-in or your own provider keys via /connect in the TUI)."
-      "$bin" auth || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Using Kilo account device-code sign-in. If you use your own provider keys instead of a Kilo account, run 'kilo auth' afterward and configure the provider natively."
+        "$bin" account login --device || rc=$?
+      else
+        say "Kilo manages providers and credentials with 'kilo auth' (Kilo account sign-in or your own provider keys via /connect in the TUI)."
+        "$bin" auth || rc=$?
+      fi
       ;;
     perplexity)
-      say "pplx 'auth login' stores a Perplexity API key interactively (rejects piped input)."
-      say "Keys: $URL_PPLX_API_ACCOUNT — non-interactive alternative: export PERPLEXITY_API_KEY."
-      "$bin" auth login || rc=$?
+      if (( DEVICE_AUTH )); then
+        if env_auth_present PERPLEXITY_API_KEY; then
+          ok "PERPLEXITY_API_KEY is set (value intentionally hidden). Ensure long-running services receive it through their own environment; this script does not persist it."
+        else
+          say "pplx is API-key-only; it does not use a browser or device-code flow. Its native prompt stores the key without this script reading it."
+          require_auth_tty "$label" "pplx auth login" && "$bin" auth login || rc=$?
+        fi
+      else
+        say "pplx 'auth login' stores a Perplexity API key interactively (rejects piped input)."
+        say "Keys: $URL_PPLX_API_ACCOUNT — non-interactive alternative: export PERPLEXITY_API_KEY."
+        "$bin" auth login || rc=$?
+      fi
       ;;
     perplexity-agent)
-      say "Perplexity authenticates with a PERPLEXITY_API_KEY (perplexity.ai/settings/api); inside the TUI, /auth prompts for it."
-      launch_tui_instruction "$label" "$bin" "/auth (enter your Perplexity API key), then /stats to verify, then exit" || rc=$?
+      if (( DEVICE_AUTH )); then
+        if env_auth_present PERPLEXITY_API_KEY; then
+          ok "PERPLEXITY_API_KEY is set (value intentionally hidden). Ensure long-running services receive it through their own environment; this script does not persist it."
+        else
+          say "The packaged perplexity-agent harness currently uses API-key entry in its native TUI rather than device-code OAuth. Enter the key only in the vendor CLI prompt."
+          launch_tui_instruction "$label" "$bin" "/auth (enter your Perplexity API key), then /stats to verify, then exit" || rc=$?
+        fi
+      else
+        say "Perplexity authenticates with a PERPLEXITY_API_KEY (perplexity.ai/settings/api); inside the TUI, /auth prompts for it."
+        launch_tui_instruction "$label" "$bin" "/auth (enter your Perplexity API key), then /stats to verify, then exit" || rc=$?
+      fi
       ;;
     copilot)
-      say "Copilot uses GitHub OAuth — browser flow on a desktop, device-code flow automatically on SSH/CI."
-      say "Headless alternative: export COPILOT_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN (checked in that order)."
-      "$bin" login || rc=$?
+      if (( DEVICE_AUTH )); then
+        say "Using GitHub OAuth device-code authentication. Open the printed verification URL on any trusted device and enter the one-time code."
+        "$bin" login --device-code || rc=$?
+      else
+        say "Copilot uses GitHub OAuth — browser flow on a desktop, device-code flow automatically on SSH/CI."
+        say "Headless alternative: export COPILOT_GITHUB_TOKEN, GH_TOKEN, or GITHUB_TOKEN (checked in that order)."
+        "$bin" login || rc=$?
+      fi
+      ;;
+    muse)
+      if env_auth_present META_API_KEY; then
+        ok "META_API_KEY is set (value intentionally hidden). It takes priority over the Meta account login; ensure long-running services receive it through their own environment."
+      elif (( DEVICE_AUTH )); then
+        say "Using Muse's Meta account sign-in: approve the printed code in a browser on any trusted device. No browser is needed on this host."
+        "$bin" login || rc=$?
+      else
+        say "Muse signs in with your Meta account by code approval — open the printed page on any trusted device. Headless alternative: export META_API_KEY."
+        "$bin" login || rc=$?
+      fi
       ;;
   esac
 
@@ -550,6 +705,16 @@ verify_auth_agent() {
       print_env_presence COPILOT_GITHUB_TOKEN
       print_env_presence GH_TOKEN
       print_env_presence GITHUB_TOKEN
+      ;;
+    muse)
+      # MUSE_NO_AUTO_UPDATE keeps the probe from downloading or signing in.
+      if MUSE_NO_AUTO_UPDATE=1 "$bin" usage --json >/dev/null 2>&1; then
+        ok "Muse answered an authenticated usage query (no model turn spent)."
+      else
+        rc=$?
+        warn "Muse could not answer a usage query; run 'muse login' (approve the code on any device) or export META_API_KEY, then retry."
+      fi
+      print_env_presence META_API_KEY
       ;;
   esac
 
@@ -671,6 +836,10 @@ quota_agent() {
       say "metewright 'copilot-internal-user-probe' reads plan/quota from api.github.com/copilot_internal/user."
       open_url "$URL_COPILOT_USAGE" || true
       ;;
+    muse)
+      say "Muse reports its subscription allowance directly (no model turn spent):"
+      MUSE_NO_AUTO_UPDATE=1 "$bin" usage || true
+      ;;
   esac
 }
 
@@ -690,6 +859,7 @@ Official references used by this script:
   Perplexity pplx:    $URL_PPLX_DOCS
   Perplexity CLI:     $URL_PERPLEXITY_AGENT_DOCS
   GitHub Copilot CLI: $URL_COPILOT_DOCS
+  Muse Code:         $URL_MUSE_LAUNCHER (self-updating launcher; run `muse --help`)
 EOF
 }
 
@@ -731,6 +901,8 @@ while [[ $# -gt 0 ]]; do
     --interactive-quota) INTERACTIVE_QUOTA=1; shift ;;
     --open-dashboards) OPEN_DASHBOARDS=1; shift ;;
     --no-open) OPEN_DASHBOARDS=0; shift ;;
+    --device-auth|--headless-auth) DEVICE_AUTH=1; shift ;;
+    --browser-auth) DEVICE_AUTH=0; shift ;;
     -h|--help) usage; exit 0 ;;
     *) err "Unknown option: $1"; usage; exit 2 ;;
   esac
@@ -742,6 +914,10 @@ case "$ACTION" in
 esac
 
 parse_selected_agents
+
+if [[ ($ACTION == auth || $ACTION == all) && $DEVICE_AUTH == 0 && (-n ${SSH_CONNECTION:-} || -n ${SSH_TTY:-}) ]]; then
+  info "SSH session detected: use --device-auth for browserless device/manual authentication flows."
+fi
 
 case "$ACTION" in
   help) usage ;;
