@@ -278,7 +278,12 @@ for (const backend of ["sqlite", "postgres"] as const) {
     ] as const)("preserves %s on release (scoped=%s)", async (status, scoped) => {
       const held = await ready("explicit status");
       await store.claimTask(held.id, "agent-A");
-      await store.setTaskStatus(held.id, status, "agent-A");
+      // in_review requires delivery evidence (UNDELIVERED_IN_REVIEW gate);
+      // without it setTaskStatus refuses and release opens a claimed task.
+      await store.reportEvidence({
+        task_id: held.id, agent_id: "agent-A", kind: "test_run", exit_code: 0, ac_ids: ["ac"],
+      });
+      expect(await store.setTaskStatus(held.id, status, "agent-A")).toEqual({ id: held.id, status });
 
       expect((await store.releaseTask(held.id, "agent-A", scoped) as any).released).toBe(held.id);
       expect(await store.getTask(held.id)).toMatchObject({ status, claim: null });
