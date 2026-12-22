@@ -43,9 +43,13 @@ so a crashed job kills only its own slot. Omit it (or use an operator
 
 The packaged installer resolves relative to the installed module and runs the
 reviewed `scripts/install-agents.sh install --agents ID --yes --no-open` resource.
-It never runs an authentication action. `bash .../scripts/install-agents.sh list`
+It never runs an authentication action. The allowlist is
+`PACKAGED_INSTALL_HARNESSES` from `src/harness-registry.ts` (muse and genie
+included). `bash .../scripts/install-agents.sh list`
 lists supported harness IDs without installing anything. Network installers are
 only run when the administrator submits an explicitly approved install operation.
+To add an id, follow [Adding a harness](adding-a-harness.md) — one registry
+entry, not a new array in this module.
 Authentication remains a deliberate operator step; on a host without a browser,
 use `scripts/install-agents.sh auth --device-auth` as described in
 `docs/node-daemon.md` before attesting a harness ready.

@@ -80,8 +80,9 @@ workspaces: the server references the id, the node resolves the clone URL.
 
 An agent CLI/runtime the control plane can launch: claude, codex, kimi,
 command-code (cmdc), antigravity (agy), opencode, grok, cursor, devin, cline,
-copilot. The harness registry (`docs/harness-registry.md`) is the canonical
-roster. `require_different_harness` on review guarantees the reviewer is a
+copilot, muse, genie. The roster and launch args live in `src/harness-registry.ts`.
+Adding one is the checklist in `docs/adding-a-harness.md`.
+`require_different_harness` on review guarantees the reviewer is a
 different harness *family* than the author.
 
 ## Omnigent
