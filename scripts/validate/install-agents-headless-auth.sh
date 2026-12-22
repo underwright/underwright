@@ -5,7 +5,7 @@
 # argv are not used and that API-key-only Command Code fails clearly without
 # pretending device auth exists. No vendor network access or real credentials.
 set -uo pipefail
-unset BROWSER NO_OPEN_BROWSER COMMAND_CODE_API_KEY PERPLEXITY_API_KEY META_API_KEY
+unset BROWSER NO_OPEN_BROWSER COMMAND_CODE_API_KEY PERPLEXITY_API_KEY META_API_KEY DATABRICKS_TOKEN DATABRICKS_CLIENT_SECRET DATABRICKS_HOST
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SCRIPT="$ROOT/scripts/install-agents.sh"
@@ -40,14 +40,14 @@ exit 0
 STUB
   chmod +x "$STUB/$name"
 }
-for bin in codex claude agy kimi grok agent kilo copilot muse command-code cmd cmdc cline opencode perplexity pplx; do
+for bin in codex claude agy kimi grok agent kilo copilot muse command-code cmd cmdc cline opencode perplexity pplx genie databricks; do
   make_stub "$bin"
 done
 PATH_UNDER_TEST="$STUB:/usr/bin:/bin"
 
 OUT="$TMP/device.out"
 HOME="$HOME_OK" PATH="$PATH_UNDER_TEST" UW_STUB_LOG="$LOG" \
-  bash "$SCRIPT" auth --device-auth --agents codex,claude,antigravity,kimi,grok,cursor,kilo,copilot,muse >"$OUT" 2>&1 </dev/null
+  bash "$SCRIPT" auth --device-auth --agents codex,claude,antigravity,kimi,grok,cursor,kilo,copilot,muse,genie >"$OUT" 2>&1 </dev/null
 rc=$?
 check "device-auth direct vendor flows exit successfully" "$rc" "$(cat "$OUT")"
 
@@ -72,11 +72,15 @@ has_line 'copilot [login] [--device-code] env BROWSER= NO_OPEN_BROWSER='
 check "copilot uses forced device-code login" $? "$(cat "$LOG")"
 has_line 'muse [login] env BROWSER= NO_OPEN_BROWSER='
 check "muse uses Meta code-approval login in device-auth mode" $? "$(cat "$LOG")"
+has_line 'databricks [auth] [login] [--use-device-code] env BROWSER= NO_OPEN_BROWSER='
+check "genie uses Databricks device-code login" $? "$(cat "$LOG")"
 
 OUT_LIST="$TMP/list.out"
 HOME="$HOME_OK" PATH="$PATH_UNDER_TEST" bash "$SCRIPT" list >"$OUT_LIST" 2>&1 </dev/null
 grep -Eq '^muse[[:space:]]+Muse Code' "$OUT_LIST"
 check "list advertises the muse agent id" $? "$(cat "$OUT_LIST")"
+grep -Eq '^genie[[:space:]]+Genie Code CLI' "$OUT_LIST"
+check "list advertises the genie agent id" $? "$(cat "$OUT_LIST")"
 
 ALIAS_LOG="$TMP/alias.log"; : > "$ALIAS_LOG"
 OUT_ALIAS="$TMP/alias.out"
@@ -158,6 +162,23 @@ if grep -Fq 'validator-secret-should-not-print' "$OUT_MUSE_ENV"; then
   check "muse META_API_KEY value is never printed" 1 "$(cat "$OUT_MUSE_ENV")"
 else
   check "muse META_API_KEY value is never printed" 0
+fi
+
+# Genie device-auth calls the Databricks CLI. A token sitting in the environment
+# must never be printed, and it must not be passed as an argument.
+GENIELOG="$TMP/genie.log"; : > "$GENIELOG"
+OUT_GENIE="$TMP/genie-secret.out"
+HOME="$HOME_OK" PATH="$PATH_UNDER_TEST" UW_STUB_LOG="$GENIELOG" \
+  DATABRICKS_TOKEN='validator-secret-should-not-print' DATABRICKS_CLIENT_SECRET='validator-secret-should-not-print' \
+  bash "$SCRIPT" auth --device-auth --agents genie >"$OUT_GENIE" 2>&1 </dev/null
+rc=$?
+check "genie device-auth still runs when a Databricks secret is set" "$rc" "$(cat "$OUT_GENIE")"
+grep -Fq 'databricks [auth] [login] [--use-device-code] env' "$GENIELOG"
+check "genie device-auth argv is databricks auth login --use-device-code" $? "$(cat "$GENIELOG")"
+if grep -Fq 'validator-secret-should-not-print' "$OUT_GENIE" "$GENIELOG"; then
+  check "genie Databricks secret value is never printed" 1 "out=$(cat "$OUT_GENIE") log=$(cat "$GENIELOG")"
+else
+  check "genie Databricks secret value is never printed" 0
 fi
 
 # The mode is explicit: without --device-auth legacy invocations remain legacy.
