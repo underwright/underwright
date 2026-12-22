@@ -75,6 +75,7 @@ export const SEAT_REMEDIATION_HINTS: Record<string, string> = {
   perplexity: "run `pplx auth login`, or export PERPLEXITY_API_KEY (perplexity.ai/settings/api)",
   "perplexity-agent": "export PERPLEXITY_API_KEY, or /auth inside the TUI",
   copilot: "run `copilot login --device-code` on headless nodes, or export COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN",
+  muse: "run `muse login` and approve the code in a browser on any device, or export META_API_KEY",
 };
 
 export function seatRemediationHint(provider: string): string {
