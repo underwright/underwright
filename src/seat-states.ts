@@ -1,3 +1,7 @@
+import { SEAT_REMEDIATION_HINTS } from "./harness-registry.js";
+
+export { SEAT_REMEDIATION_HINTS };
+
 /** gh-487: subscription-seat state vocabulary + transition classifier.
  *  Metewright `ship` batches carry seat_state observations; a change vs the
  *  last recorded state maps to one seat.* outbox event. Steady state and
@@ -59,25 +63,7 @@ export function seatTransitionAction(from: string | null | undefined, to: string
   return null;
 }
 
-/** gh-488: per-provider re-auth hints, mirroring install-agents.sh auth_agent —
- *  the task body a human or node-side actor needs when a seat reports expired. */
-export const SEAT_REMEDIATION_HINTS: Record<string, string> = {
-  codex: "run `codex login --device-auth` on headless nodes (or `codex login` on a desktop)",
-  claude: "run `claude auth login` and use its browserless paste-code flow on headless nodes",
-  antigravity: "run `agy login --no-browser` on headless nodes (or `agy login` on a desktop)",
-  kimi: "run `kimi login` for the native device-code flow",
-  opencode: "run `opencode auth login` and choose the provider's device/headless or API-key method",
-  "command-code": "export COMMAND_CODE_API_KEY for headless auth, or run `cmd login`/`cmdc login` on a desktop",
-  cline: "run `cline auth` and choose a provider/API-key flow; there is no universal device-code login",
-  grok: "run `grok login --device-auth` in a headless session (or `grok login` on a desktop)",
-  cursor: "run `NO_OPEN_BROWSER=1 agent login` for a printed URL in headless sessions",
-  kilo: "run `kilo account login --device` for Kilo account device auth, or `kilo auth` for provider keys",
-  perplexity: "run `pplx auth login`, or export PERPLEXITY_API_KEY (perplexity.ai/settings/api)",
-  "perplexity-agent": "export PERPLEXITY_API_KEY, or /auth inside the TUI",
-  copilot: "run `copilot login --device-code` on headless nodes, or export COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN",
-  muse: "run `muse login` and approve the code in a browser on any device, or export META_API_KEY",
-};
-
+/** gh-488: per-provider re-auth hints, derived from the harness registry. */
 export function seatRemediationHint(provider: string): string {
   return SEAT_REMEDIATION_HINTS[provider] ?? "re-run the provider's native auth/login flow";
 }

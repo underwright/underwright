@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
+import { PACKAGED_INSTALL_HARNESSES } from './harness-registry.js';
 
 export type { ExecutorHooks, HookSpec } from './node-hooks.js';
 
@@ -457,7 +458,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
     case 'install-harness': {
       const i = approved(cfg.installers, p.harness, 'installer');
       if (i.executable === 'packaged-install-agents') {
-        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'kilo', 'perplexity-agent', 'copilot'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
+        if (!PACKAGED_INSTALL_HARNESSES.includes(p.harness)) throw new PolicyError('unsupported packaged harness');
         return { executable: 'bash', args: [fileURLToPath(new URL('../scripts/install-agents.sh', import.meta.url)), 'install', '--agents', p.harness, '--yes', '--no-open'] };
       }
       return { executable: i.executable, args: [...(i.args ?? [])] };

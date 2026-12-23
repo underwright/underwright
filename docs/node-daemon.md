@@ -190,6 +190,9 @@ a hand-edited entry lacks them:
 | command-code (`cmdc`) | `-t --yolo --print` | print mode alone withholds tool use |
 | cursor (`agent`) | `-p --force --trust` | `--force` alone still prompts to trust the job worktree |
 | devin | `--permission-mode dangerous --respect-workspace-trust false --print` | non-interactive worktrees must bypass the trust prompt and permission gate |
+| cline | `--yolo` | unsupervised runs; `--auto-approve true` is also accepted |
+| muse | `exec --yolo` | headless `exec` still asks for approval without `--yolo` |
+| genie | `exec --dangerously-bypass-approvals-and-sandbox` | headless `exec` keeps the sandbox and approval prompts without this flag |
 | omni-routed (codex, kimi, agy, opencode, pi …) | `run --harness <name> -p` | omnigent applies its own unattended policy |
 
 Native Devin launches insert `--` before the prompt (the config may override

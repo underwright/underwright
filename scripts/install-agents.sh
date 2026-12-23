@@ -4,7 +4,7 @@
 #   Codex CLI, Claude Code, Google Antigravity (agy), Kimi Code CLI,
 #   OpenCode, Command Code, Cline CLI, Grok Build CLI, Cursor Agent,
 #   Kilo Code CLI, Perplexity (pplx + CLI), GitHub Copilot CLI,
-#   and Muse Code.
+#   Muse Code, and Genie Code CLI (Databricks).
 #
 # Security model:
 #   - This script never asks for, reads, prints, writes, or copies API keys/tokens.
@@ -30,7 +30,7 @@ DEVICE_AUTH=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot muse)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot muse genie)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -64,6 +64,10 @@ URL_COPILOT_USAGE="https://github.com/settings/copilot"
 # The Muse launcher is a self-updating script: installing means placing
 # it at ~/.local/bin/muse; the real binary (muse-bin-<version>) lives beside it.
 URL_MUSE_LAUNCHER="https://api.meta.ai/muse-launcher.sh"
+# Genie Code CLI authenticates through the Databricks CLI (OAuth U2M only).
+URL_GENIE_DOCS="https://docs.databricks.com/aws/en/genie-code/genie-code-cli"
+URL_GENIE_BUDGETS="https://docs.databricks.com/aws/en/genie/budgets"
+URL_GENIE_INSTALL="https://github.com/databricks/genie-code-cli/releases/latest/download/install.sh"
 
 # Add common user-level installer locations to this process only.
 export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cursor/bin:$PATH"
@@ -101,7 +105,7 @@ Options:
   --agents LIST        Comma-separated IDs, or "all"
                        IDs: codex,claude,antigravity,kimi,opencode,
                             command-code,cline,grok,cursor,kilo,
-                            perplexity,perplexity-agent,copilot,muse
+                            perplexity,perplexity-agent,copilot,muse,genie
   -y, --yes            Skip install/update confirmation prompts
   --force              Run installers even when an agent is already installed
   --interactive-quota  Open native TUIs for slash-command quota panels, one at a time
@@ -138,8 +142,9 @@ Notes:
     receives or stores your credentials.
   * --device-auth means "no browser required on this host", not a promise that every
     vendor implements RFC 8628. Codex/Kimi/Grok/Kilo/Copilot/Muse have device-code paths;
-    Claude/Antigravity/Cursor use manual URL/code or no-browser flows; Command Code,
-    Cline, OpenCode, and Perplexity are provider- or API-key-dependent.
+    Genie uses Databricks CLI "auth login --use-device-code"; Claude/Antigravity/Cursor
+    use manual URL/code or no-browser flows; Command Code, Cline, OpenCode, and
+    Perplexity are provider- or API-key-dependent.
 EOF
 }
 
@@ -159,6 +164,7 @@ agent_label() {
     perplexity-agent) echo "Perplexity CLI" ;;
     copilot) echo "GitHub Copilot CLI" ;;
     muse) echo "Muse Code" ;;
+    genie) echo "Genie Code CLI" ;;
     *) echo "$1" ;;
   esac
 }
@@ -231,6 +237,7 @@ resolve_bin() {
     perplexity-agent) native_bin perplexity 2>/dev/null || true ;;
     copilot) native_bin copilot 2>/dev/null || true ;;
     muse) native_bin muse 2>/dev/null || true ;;
+    genie) native_bin genie 2>/dev/null || true ;;
   esac
 }
 
@@ -398,6 +405,7 @@ install_agent() {
       npm install --global @github/copilot
       ;;
     muse) install_muse_launcher "$label" ;;
+    genie) run_official_installer "$label" "$URL_GENIE_INSTALL" ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -604,6 +612,39 @@ auth_agent() {
         "$bin" login || rc=$?
       fi
       ;;
+    genie)
+      # Genie Code CLI uses a Databricks CLI OAuth profile. It does not accept a
+      # personal access token or a client secret, and this script never prints one.
+      if env_auth_present DATABRICKS_TOKEN || env_auth_present DATABRICKS_CLIENT_SECRET; then
+        ok "A Databricks token or client secret is set (value intentionally hidden). Genie Code CLI does not use it; authentication stays on the Databricks CLI OAuth user-to-machine flow."
+      fi
+      local dbx
+      local -a host_args=()
+      dbx=$(native_bin databricks 2>/dev/null || true)
+      if [[ -n ${DATABRICKS_HOST:-} ]]; then
+        host_args=(--host "$DATABRICKS_HOST" --profile "${DATABRICKS_CONFIG_PROFILE:-DEFAULT}")
+      else
+        say "Set DATABRICKS_HOST to the workspace URL so the profile is bound. Device-code login requires that host, and a workspace admin must enable device-code authorization."
+      fi
+      if [[ -z $dbx ]]; then
+        err "Databricks CLI (databricks) is not installed. Genie signs in through it: databricks auth login --host <workspace-url> --profile <name> --use-device-code"
+        rc=1
+      elif (( DEVICE_AUTH )); then
+        say "Using Databricks OAuth device-code sign-in. Approve the code in a browser on any trusted device, then paste the confirmation code here."
+        if ((${#host_args[@]})); then
+          "$dbx" auth login "${host_args[@]}" --use-device-code || rc=$?
+        else
+          "$dbx" auth login --use-device-code || rc=$?
+        fi
+      else
+        say "Databricks CLI opens a browser for OAuth user-to-machine login. On a headless host, re-run with --device-auth."
+        if ((${#host_args[@]})); then
+          "$dbx" auth login "${host_args[@]}" || rc=$?
+        else
+          "$dbx" auth login || rc=$?
+        fi
+      fi
+      ;;
   esac
 
   if (( rc == 0 )); then ok "$label authentication flow completed or returned successfully."; else warn "$label authentication flow exited with status $rc."; fi
@@ -715,6 +756,17 @@ verify_auth_agent() {
         warn "Muse could not answer a usage query; run 'muse login' (approve the code on any device) or export META_API_KEY, then retry."
       fi
       print_env_presence META_API_KEY
+      ;;
+    genie)
+      # `databricks auth env` prints access tokens. `auth profiles` does not.
+      local dbx
+      dbx=$(native_bin databricks 2>/dev/null || true)
+      if [[ -n $dbx ]] && "$dbx" auth profiles >/dev/null 2>&1; then
+        ok "Databricks CLI answered auth profiles. Genie uses the profile you select at startup."
+      else
+        rc=1
+        warn "No Databricks CLI profile visible. Run 'databricks auth login --host <workspace-url> --profile <name> --use-device-code', then retry."
+      fi
       ;;
   esac
 
@@ -840,6 +892,13 @@ quota_agent() {
       say "Muse reports its subscription allowance directly (no model turn spent):"
       MUSE_NO_AUTO_UPDATE=1 "$bin" usage || true
       ;;
+    genie)
+      say "Genie Code CLI shares Genie pay-as-you-go billing and the free monthly Genie allowance."
+      say "Usage lands in system.billing.usage with usage_metadata.genie.surface = GENIE_CODE_CLI."
+      say "Budgets and cost controls: $URL_GENIE_BUDGETS"
+      say "CLI reference: $URL_GENIE_DOCS"
+      open_url "$URL_GENIE_BUDGETS" || true
+      ;;
   esac
 }
 
@@ -860,6 +919,7 @@ Official references used by this script:
   Perplexity CLI:     $URL_PERPLEXITY_AGENT_DOCS
   GitHub Copilot CLI: $URL_COPILOT_DOCS
   Muse Code:         $URL_MUSE_LAUNCHER (self-updating launcher; run `muse --help`)
+  Genie Code CLI:    $URL_GENIE_DOCS (install: $URL_GENIE_INSTALL; budgets: $URL_GENIE_BUDGETS)
 EOF
 }
 
