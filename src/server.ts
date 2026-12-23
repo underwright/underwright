@@ -22,6 +22,8 @@ import { handleDashboardRequest, dashboardAuth, sessionCookie, renderLoginForm, 
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry, telemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
+import { guardedListener } from "./http-guard.js";
+import { installPgRejectionGuard, withPgOperation } from "./pg-ops.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -479,8 +481,11 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-558: harvest helper candidates from completed jobs, no human prompt.
   const stopHarvest = startHelperHarvest(store);
   const stopAll = async () => { await stopHarvest(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  // gh-737: a transient PG rejection that escapes every handler is logged
+  // and survived instead of exiting the leader.
+  installPgRejectionGuard();
   let nodeRequests = 0;
-  const http = createHttpServer(async (req, res) => {
+  const http = createHttpServer(guardedListener(async (req, res) => {
     const reqStart = Date.now();
     res.on("finish", () => {
       const ms = Date.now() - reqStart;
@@ -492,7 +497,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
     if (req.url?.startsWith("/nodes/")) {
       if (nodeRequests >= 32) { res.writeHead(429, { "retry-after": "3" }).end(); return; }
       nodeRequests++;
-      try { await handleNodeHttp(store, req, res, Boolean(token)); }
+      try { await withPgOperation("node", () => handleNodeHttp(store, req, res, Boolean(token))); }
       finally { nodeRequests--; }
       return;
     }
@@ -502,7 +507,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       // serving worker traffic hands back not-leader + leader_url instead of
       // an unhandled 500 so clients can follow the live plane.
       let auth: any;
-      try { auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' }; }
+      try { auth = workerToken ? await withPgOperation("worker-write", () => store.workerTool(workerToken, 'board', {})) : { error: 'unauthorized' }; }
       catch (error) {
         const emsg = error instanceof Error ? error.message : String(error);
         if (/\bfenced\b|not the leader|not an HA member/i.test(emsg)) {
@@ -644,7 +649,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       return;
     }
     res.writeHead(404).end();
-  });
+  }));
   http.requestTimeout = 40000;
   http.headersTimeout = 10000;
   http.maxConnections = 128;
