@@ -19,6 +19,10 @@
       "types": "./dist/schema.d.ts",
       "import": "./dist/schema.js"
     },
+    "./node": {
+      "types": "./dist/node-run.d.ts",
+      "import": "./dist/node-run.js"
+    },
     "./capacity": {
       "types": "./dist/capacity.d.ts",
       "import": "./dist/capacity.js"
