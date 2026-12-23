@@ -3,6 +3,7 @@ import { NODE_STALE_MS } from "./node-protocol.js";
 import { deliverWebhooks, getWebhookSubscribers, type OutboxStore } from "./outbox.js";
 import { loadPolicy } from "./policy.js";
 import { SWEEPER_ACTOR } from "./delivery.js";
+import { withPgOperation } from "./pg-ops.js";
 
 /** gh-326: push outbox events to policy webhook subscribers on their own
  *  timer, so a slow subscriber never delays lease/dispatch sweeps. Started
@@ -20,7 +21,7 @@ export function startOutboxDelivery(
   const tick = () => {
     if (stopped || running) return;
     running = true;
-    pending = (async () => {
+    pending = withPgOperation("outbox", async () => {
       try {
         const subscribers = getWebhookSubscribers(loadPolicy());
         if (subscribers.length) await deliverWebhooks(store, subscribers, { budgetMs: Math.max(1_000, intervalMs * 2) });
@@ -29,7 +30,7 @@ export function startOutboxDelivery(
       } finally {
         running = false;
       }
-    })();
+    });
   };
   const timer = setInterval(tick, intervalMs);
   timer.unref();
@@ -114,7 +115,7 @@ export function startLeaseSweeper(
   const tick = () => {
     if (stopped || running) return;
     running = true;
-    pending = (async () => {
+    pending = withPgOperation("sweep", async () => {
       try {
         try {
           await store.sweepExpiredClaims();
@@ -149,7 +150,7 @@ export function startLeaseSweeper(
       } finally {
         running = false;
       }
-    })();
+    });
   };
   const timer = setInterval(tick, intervalMs);
   timer.unref();

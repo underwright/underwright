@@ -24,6 +24,8 @@ import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv }
 import { initTelemetry, telemetry } from "./telemetry.js";
 import { startMetewrightAdapter } from "./metewright.js";
 import { startLoopWatch } from "./loopwatch.js";
+import { guardedListener } from "./http-guard.js";
+import { installPgRejectionGuard, withPgOperation } from "./pg-ops.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -544,10 +546,13 @@ async function serveHttpStore(store: IStore, host: string, port: number, token: 
   // gh-136: control-plane telemetry — UNDERWRIGHT_TELEMETRY=file|stdout|off,
   // UNDERWRIGHT_TELEMETRY_FILE overrides the default JSONL path beside the DB.
   initTelemetry({ file: process.env.UNDERWRIGHT_TELEMETRY_FILE ?? telemetryFile });
+  // gh-737: a transient PG rejection that escapes every handler is logged
+  // and survived instead of exiting the leader.
+  installPgRejectionGuard();
   const stopLoops = opts.loops === false ? null : startControlPlaneLoops(store, deps);
   const readiness = opts.readiness;
   let nodeRequests = 0;
-  const http = createHttpServer(async (req, res) => {
+  const http = createHttpServer(guardedListener(async (req, res) => {
     // HA gate: only the elected leader serves the fleet. Standbys answer
     // /ha/readiness and /health, and refuse everything else with a
     // retryable 503 carrying the leader's advertised URL.
@@ -583,7 +588,7 @@ async function serveHttpStore(store: IStore, host: string, port: number, token: 
     if (req.url?.startsWith("/nodes/")) {
       if (nodeRequests >= 32) { res.writeHead(429, { "retry-after": "3" }).end(); return; }
       nodeRequests++;
-      try { await handleNodeHttp(store, req, res, Boolean(token)); }
+      try { await withPgOperation("node", () => handleNodeHttp(store, req, res, Boolean(token))); }
       catch (error) {
         if (isFencedError(error) && !res.headersSent) {
           res.writeHead(503, { "content-type": "application/json", "retry-after": "3" })
@@ -599,7 +604,7 @@ async function serveHttpStore(store: IStore, host: string, port: number, token: 
       // serving worker traffic hands back not-leader + leader_url instead of
       // an unhandled 500 so clients can follow the live plane.
       let auth: any;
-      try { auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' }; }
+      try { auth = workerToken ? await withPgOperation("worker-write", () => store.workerTool(workerToken, 'board', {})) : { error: 'unauthorized' }; }
       catch (error) {
         if (isFencedError(error)) {
           let leader_url: string | undefined;
@@ -720,7 +725,7 @@ async function serveHttpStore(store: IStore, host: string, port: number, token: 
       return;
     }
     res.writeHead(404).end();
-  });
+  }));
   http.requestTimeout = 40000;
   http.headersTimeout = 10000;
   http.maxConnections = 128;

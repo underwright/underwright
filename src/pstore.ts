@@ -17,6 +17,7 @@ import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-he
 import { getMetewrightCapacityConfig, isoTimestampOrUndefined, metewrightQuotaOverlay, reportMetewrightFailureAsync } from "./metewright.js";
 import { resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
+import { currentPgOperation, lockTablesSql, pgOperationLabel, retryTransient } from "./pg-ops.js";
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
@@ -47,6 +48,109 @@ function jsonbArray(v: unknown): string[] {
 let pgTokenCache: { v: string; at: number } | null = null;
 let pgTokenMint: Promise<string> | null = null;
 const execFileAsync = promisify(execFile);
+
+/** gh-682: every PG call is timed and logged at the client choke point.
+ *  A PostgresError anywhere in the store used to surface only as a request
+ *  500 — no line carried the failing SQL. Wrap the postgres.Sql handle so
+ *  tagged-template, unsafe, begin and transaction calls all report:
+ *  errors → `pg query failed: <code> <msg> — <sql>` + pg.query_error
+ *  telemetry; slow → the same `slow query` line the SQLite timedRead emits.
+ *  Errors always propagate to the caller unchanged; logging never throws.
+ *  Result thenables are proxied so .execute()/.values()/.stream() keep
+ *  working — only then/catch/finally are wrapped. */
+const PG_SLOW_QUERY_MS = Number(process.env.UNDERWRIGHT_SLOW_QUERY_MS ?? 500);
+const describeSql = (tpl: unknown, values: unknown[]): string => {
+  try {
+    if (typeof tpl === 'string') return tpl.slice(0, 500);
+    if (tpl && Array.isArray(tpl) && 'raw' in tpl) {
+      const s = tpl as TemplateStringsArray;
+      let out = '';
+      for (let i = 0; i < s.length; i++) out += s[i] + (i < values.length ? `$${i + 1}` : '');
+      return out.slice(0, 500);
+    }
+  } catch { /* fall through */ }
+  return '<sql>';
+};
+const reportQuery = (sqlText: () => string, ms: number, err?: unknown, op?: string) => {
+  try {
+    const e = err as any;
+    if (e) {
+      // gh-737: name the owning operation (syncIssues/renameTask, sweep/…)
+      // and stamp it on the error so a late handler can still report it.
+      const label = op ?? 'unknown';
+      if (e && typeof e === 'object' && !e.uwOp) e.uwOp = label;
+      console.error(`[underwright] pg query failed in ${ms}ms: ${e?.code ?? ''} ${e?.message ?? e} [op=${label}] — ${sqlText()}`);
+      telemetry().event('pg.query_error', { code: e?.code ?? 'unknown', ms, op: label });
+    } else if (ms >= PG_SLOW_QUERY_MS) {
+      console.error(`[underwright] slow query: ${ms}ms — ${sqlText()}`);
+      telemetry().metric('pg.slow_query_ms', ms);
+    }
+  } catch { /* logging must never break the query path */ }
+};
+const wrapThenable = <T>(q: T, sqlText: () => string, op = currentPgOperation()): T => {
+  if (!q || typeof (q as any).then !== 'function') return q;
+  const started = Date.now();
+  let reported = false;
+  const done = (err?: unknown) => { if (!reported) { reported = true; reportQuery(sqlText, Date.now() - started, err, op); } };
+  return new Proxy(q as any, {
+    get(t, prop, recv) {
+      const v = Reflect.get(t, prop, recv);
+      if (typeof v !== 'function') return v;
+      if (prop === 'then') {
+        return (onF?: any, onR?: any) => t.then(
+          (x: any) => { done(); return onF ? onF(x) : x; },
+          (e: any) => { done(e); return onR ? onR(e) : Promise.reject(e); });
+      }
+      if (prop === 'catch') {
+        return (onR?: any) => t.catch((e: any) => { done(e); return onR ? onR(e) : Promise.reject(e); });
+      }
+      if (prop === 'finally') {
+        return (onF?: any) => t.finally(() => { done(); return onF?.(); });
+      }
+      return (...args: any[]) => {
+        const r = v.apply(t, args);
+        return r && typeof r.then === 'function' ? wrapThenable(r, sqlText, op) : r;
+      };
+    },
+  }) as T;
+};
+export function pgInstrumented(sql: postgres.Sql): postgres.Sql {
+  return new Proxy(sql, {
+    apply(t, thisArg, args) {
+      return wrapThenable(Reflect.apply(t, thisArg, args), () => describeSql(args[0], args.slice(1)));
+    },
+    get(t, prop, recv) {
+      const v = Reflect.get(t, prop, recv);
+      if (typeof v !== 'function') return v;
+      if (prop === 'begin' || prop === 'transaction') {
+        // gh-737: label the transaction with its caller and re-run it on
+        // 40P01/40001 — the server already rolled the failed attempt back.
+        return (...args: any[]) => {
+          const op = pgOperationLabel();
+          return wrapThenable(retryTransient(() => v.apply(t, args), op), () => `${String(prop).toUpperCase()} [${op}]`, op);
+        };
+      }
+      if (prop === 'unsafe') {
+        return (str: string, params?: unknown[], opts?: unknown) =>
+          wrapThenable(v.call(t, str, params, opts), () => String(str).slice(0, 500));
+      }
+      // end/reserve/listen/options plumbing passes through uninstrumented.
+      if (prop === 'end' || prop === 'reserve' || prop === 'close' || prop === 'flush') return v.bind(t);
+      // Everything else (sql.json, sql.types, query-building helpers): call
+      // through; wrap a returned query-builder function or thenable.
+      return (...args: any[]) => {
+        const r = v.apply(t, args);
+        if (typeof r === 'function') {
+          return new Proxy(r as any, {
+            apply(tt, ta, aa) { return wrapThenable(Reflect.apply(tt, ta, aa), () => describeSql(aa[0], aa.slice(1))); },
+            get(tt, p2, r2) { return Reflect.get(tt, p2, r2); },
+          });
+        }
+        return r && typeof r.then === 'function' ? wrapThenable(r, () => `sql.${String(prop)}`) : r;
+      };
+    },
+  }) as postgres.Sql;
+}
 function pgPasswordProvider(): (() => Promise<string>) | undefined {
   const cmd = process.env.UW_PG_TOKEN_CMD;
   if (!cmd) return undefined;
@@ -228,7 +332,7 @@ export class PgStore implements IStore {
   private async nodeTransaction(work: (s: PgStore) => Promise<any>): Promise<any> {
     return this.sql.begin(async sql => {
       // Serialize enrollment quotas and auth transitions across control-plane replicas.
-      await sql.unsafe('LOCK TABLE node_enrollments, nodes, node_tokens, node_workers, node_rate_limits, task_dependencies IN SHARE ROW EXCLUSIVE MODE');
+      await sql.unsafe(lockTablesSql(['node_enrollments', 'nodes', 'node_tokens', 'node_workers', 'node_rate_limits', 'task_dependencies']));
       return work(new PgStore(sql as unknown as postgres.Sql));
     });
   }
@@ -506,7 +610,7 @@ export class PgStore implements IStore {
     const spec = parsed.data;
     return this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
-      await sql.unsafe('LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE');
+      await sql.unsafe(lockTablesSql(['jobs']));
       const targetId = args.target_node_id ?? selectNode(
         (await s.nodeQuery("SELECT id,policy_json,capabilities_json,capabilities_observed_at,last_seen_at FROM nodes WHERE state='approved'"))
           .map((n: any) => ({ ...n, policy_json: typeof n.policy_json === "string" ? n.policy_json : JSON.stringify(n.policy_json), capabilities_json: typeof n.capabilities_json === "string" ? n.capabilities_json : JSON.stringify(n.capabilities_json ?? {}) })) as NodeCandidate[],
@@ -720,7 +824,7 @@ export class PgStore implements IStore {
   async sweepExpiredNodeJobs() {
     return this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
-      await sql.unsafe('LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE');
+      await sql.unsafe(lockTablesSql(['jobs']));
       const expired = await s.nodeQuery(
         "SELECT * FROM jobs WHERE type='node' AND status='running' AND lease_expires<=now()", []) as any[];
       // Opt-in requeue for retryable kinds; outcome_unknown stays deliberate by default.
@@ -1533,13 +1637,13 @@ export class PgStore implements IStore {
   static async connect(url: string) {
     // Notices (IF NOT EXISTS DDL fires one per object per connection) must not
     // reach stdout: CLI commands print JSON there and consumers parse it.
-    const sql = pgClient(url, {
+    const sql = pgInstrumented(pgClient(url, {
       // gh-611: 5 conns was the burst bottleneck — 32-way node gate + MCP calls
       // queued seconds per acquisition. 16 covers the gate with headroom; the
       // pooler host terminates client conns cheaply. Override via UW_PG_POOL_MAX.
       max: Math.max(1, Math.min(64, Number(process.env.UW_PG_POOL_MAX) || 16)),
       onnotice: (n) => console.error("pg notice:", n.message ?? n),
-    });
+    }));
     await sql.unsafe(DDL);
     await sql.unsafe(NODES_SCHEMA);
     await sql.unsafe(PG_JOBS_MIGRATION);
@@ -1641,7 +1745,7 @@ export class PgStore implements IStore {
   private async dependencyTransaction(work: (store: PgStore) => Promise<any>): Promise<any> {
     return this.sql.begin(async sql => {
       // Serialize graph edits with claim/completion checks across server instances.
-      await sql`LOCK TABLE task_dependencies IN SHARE ROW EXCLUSIVE MODE`;
+      await sql.unsafe(lockTablesSql(['task_dependencies']));
       return work(new PgStore(sql as unknown as postgres.Sql));
     });
   }
@@ -1961,6 +2065,11 @@ export class PgStore implements IStore {
   async renameTask(oldId: string, newId: string, actor: string): Promise<any> {
     if (oldId === newId) return { error: 'same task id' };
     return this.atomic(async s => {
+      // gh-737: this rewrites task_dependencies AND node_workers. Taking them
+      // row-by-row (deps first) inverted nodeTransaction's order and
+      // deadlocked github_sync against node worker writes; lock both up
+      // front in the canonical order instead.
+      await s.sql.unsafe(lockTablesSql(['node_workers', 'task_dependencies']));
       if (!(await s.nodeQuery('SELECT id FROM tasks WHERE id=?', [oldId]))[0]) return { error: `task ${oldId} not found` };
       if ((await s.nodeQuery('SELECT id FROM tasks WHERE id=?', [newId]))[0]) return { error: `task ${newId} already exists` };
       await s.nodeQuery(`INSERT INTO tasks (id,title,description,spec_ref,ac_ids,type,severity,estimate,cluster,review_of,review_kind,status,priority,ownership,created_by,created_at,updated_at)
