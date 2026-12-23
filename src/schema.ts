@@ -77,6 +77,20 @@ export const JOBS_INDEXES = `
 CREATE INDEX IF NOT EXISTS jobs_target_node ON jobs(target_node_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dedupe ON jobs(target_node_id, dedupe_key)
   WHERE status IN ('queued','running') AND dedupe_key IS NOT NULL AND target_node_id IS NOT NULL;
+-- gh-348: pull-through dispatch is fleet-global per task, not per node. Keep
+-- the oldest live dispatch attempt and retire later duplicates before creating
+-- the partial unique index; the loser may already be running and will stop
+-- when its next lease renewal is refused.
+UPDATE jobs SET status='failed', finished_at=datetime('now'), outcome_reason='duplicate_dispatch',
+  result='superseded by an older live dispatch job for the same task'
+WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running')
+  AND EXISTS (
+    SELECT 1 FROM jobs older
+    WHERE older.task_id=jobs.task_id AND older.type='node' AND substr(older.dedupe_key,1,9)='dispatch:'
+      AND older.status IN ('queued','running') AND older.rowid < jobs.rowid
+  );
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dispatch_task ON jobs(task_id)
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS jobs_expired_leases ON jobs(type, status, lease_expires);
 CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action);
 CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at);
@@ -243,6 +257,25 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS result_metadata TEXT;
 CREATE INDEX IF NOT EXISTS jobs_target_node ON jobs(target_node_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dedupe ON jobs(target_node_id, dedupe_key)
   WHERE status IN ('queued','running') AND dedupe_key IS NOT NULL AND target_node_id IS NOT NULL;
+-- gh-348: same fleet-global dispatch uniqueness migration for Postgres. Keep
+-- the oldest live attempt; later duplicates are failed so their next renewal
+-- stops the duplicate child instead of silently overwriting shared work.
+WITH ranked AS (
+  SELECT id, row_number() OVER (PARTITION BY task_id ORDER BY created_at ASC, id ASC) AS rn
+  FROM jobs
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running')
+)
+UPDATE jobs j SET status='failed', finished_at=now(), outcome_reason='duplicate_dispatch',
+  result='superseded by an older live dispatch job for the same task'
+FROM ranked r WHERE j.id=r.id AND r.rn > 1;
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dispatch_task ON jobs(task_id)
+  WHERE type='node' AND substr(dedupe_key,1,9)='dispatch:' AND status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS jobs_active_node_task ON jobs(task_id)
+  WHERE type='node' AND status IN ('queued','running');
+CREATE INDEX IF NOT EXISTS jobs_node_dispatch_recent_failures ON jobs(target_node_id, finished_at)
+  WHERE type='node' AND status='failed' AND substr(dedupe_key,1,9)='dispatch:';
+CREATE INDEX IF NOT EXISTS jobs_node_task_finished ON jobs(task_id, finished_at)
+  WHERE type='node' AND status IN ('failed','done');
 UPDATE jobs SET status='queued' WHERE status='running' AND lease_expires IS NULL AND type <> 'node';
 `;
 
@@ -262,6 +295,11 @@ BEGIN
   END LOOP;
 END $$;
 ALTER TABLE artifacts ADD CONSTRAINT artifacts_kind_check CHECK (kind IN (${ARTIFACT_KIND_SQL}));
+`;
+
+// gh-530: Add other_strikes column to harness_health for tracking unclassifiable instant failures.
+export const PG_HARNESS_HEALTH_MIGRATION = `
+ALTER TABLE harness_health ADD COLUMN IF NOT EXISTS other_strikes INTEGER NOT NULL DEFAULT 0;
 `;
 
 /** Portable additive node enrollment schema. ISO timestamps sort consistently on both stores. */
@@ -301,6 +339,115 @@ CREATE TABLE IF NOT EXISTS node_auth_failures (
   last_seen_at TEXT NOT NULL,
   next_retry_at TEXT NOT NULL
 );
+/** gh-487: last-observed subscription-seat state per (provider, account, seat,
+ *  node), fed by Metewright ship batches; transitions emit seat.* outbox events.
+ *  observation_keys dedups shipped batches by metewright idempotency key.
+ *  gh-560: facts/doc/observation_id carry the raw signal alongside the state. */
+CREATE TABLE IF NOT EXISTS seat_states (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  detail TEXT,
+  updated_at TEXT NOT NULL,
+  facts TEXT,
+  doc TEXT,
+  observation_id TEXT,
+  PRIMARY KEY (provider, account_key, seat, node)
+);
+/** gh-566: Metewright return-to-rotation estimate per seat — when a down
+ *  seat is projected back into rotation, with the estimator's confidence.
+ *  Companion to seat_states (additive on existing databases); a live report
+ *  clears the row. */
+CREATE TABLE IF NOT EXISTS seat_return_estimates (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  returns_at TEXT NOT NULL,
+  confidence TEXT,
+  observed_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (provider, account_key, seat, node)
+);
+CREATE TABLE IF NOT EXISTS observation_keys (
+  idempotency_key TEXT PRIMARY KEY,
+  received_at TEXT NOT NULL
+);
+/** gh-436: journal of every accepted observation (raw doc + index columns)
+ *  so the failure stream is auditable and downstream consumers can replay
+ *  — dedup already guaranteed by observation_keys. */
+CREATE TABLE IF NOT EXISTS observation_journal (
+  id TEXT PRIMARY KEY,
+  signal_type TEXT,
+  provider TEXT,
+  seat TEXT,
+  observed_at TEXT,
+  received_at TEXT NOT NULL,
+  doc TEXT NOT NULL
+);
+/** gh-489: per-request-billing harnesses (perplexity/pplx) have no vendor
+ *  quota window — the daily invocation counter IS the budget. Auditable in
+ *  the store, not in memory; day keys are UTC. */
+CREATE TABLE IF NOT EXISTS billing_usage (
+  provider TEXT NOT NULL,
+  day TEXT NOT NULL,
+  invocations INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (provider, day)
+);
+/** gh-490: latest quota-window reads per seat (fed by metewright ship
+ *  quota_usage signals). window_key = duration/limit_kind/model so a seat's
+ *  5h and weekly windows stay distinct.
+ *  gh-560: unit/used_value/limit_value/remaining carry the absolute counters
+ *  the probe reported (percent_used stays a real percent: used/limit*100);
+ *  facts is the parsed signal.facts JSON, doc the raw observation, and
+ *  observation_id joins back to observation_journal. */
+CREATE TABLE IF NOT EXISTS seat_quota_windows (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  window_key TEXT NOT NULL,
+  percent_used REAL,
+  reset_at TEXT,
+  observed_at TEXT NOT NULL,
+  unit TEXT,
+  used_value REAL,
+  limit_value REAL,
+  remaining REAL,
+  facts TEXT,
+  doc TEXT,
+  observation_id TEXT,
+  PRIMARY KEY (provider, account_key, seat, node, window_key)
+);
+/** gh-560: latest observation of ANY signal type per seat — a queryable
+ *  surface for signals without a dedicated projection (account_details,
+ *  failure_observation, collector_health, ...). quota_usage/seat_state rows
+ *  land here too so one table answers "what did this seat last report". */
+CREATE TABLE IF NOT EXISTS seat_signal_latest (
+  provider TEXT NOT NULL,
+  account_key TEXT NOT NULL DEFAULT '',
+  seat TEXT NOT NULL,
+  node TEXT NOT NULL DEFAULT '',
+  signal_type TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  unit TEXT,
+  facts TEXT,
+  doc TEXT NOT NULL,
+  observation_id TEXT,
+  PRIMARY KEY (provider, account_key, seat, node, signal_type)
+);
+/** gh-490: tasks parked until a constrained seat's reset passes — a timed
+ *  deferral, not a drop; the formation loop clears the row at defer_until. */
+CREATE TABLE IF NOT EXISTS dispatch_deferrals (
+  task_id TEXT PRIMARY KEY,
+  harness TEXT NOT NULL,
+  defer_until TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 /** Provider-level quota exhaustion observed from job results — keyed by
  *  provider (harness id), not node+harness, because subscription quota is
  *  per-account: claude exhausted on one node is exhausted fleet-wide. */
@@ -315,12 +462,14 @@ CREATE TABLE IF NOT EXISTS provider_quota (
 /** Node-local harness breakage observed from job results — keyed (node,
  *  harness) because a broken install/auth is the node's problem, not the
  *  account's. state='broken' with retry_at = next permitted attempt
- *  (escalating backoff); a successful job clears the row — self-healing. */
+ *  (escalating backoff); a successful job clears the row — self-healing.
+ *  other_strikes tracks unclassifiable instant failures separately. */
 CREATE TABLE IF NOT EXISTS harness_health (
   node_id TEXT NOT NULL,
   harness TEXT NOT NULL,
   state TEXT NOT NULL,
   strikes INTEGER NOT NULL DEFAULT 0,
+  other_strikes INTEGER NOT NULL DEFAULT 0,
   retry_at TEXT,
   last_error TEXT,
   source_job_id TEXT,
@@ -347,7 +496,10 @@ CREATE TABLE IF NOT EXISTS schedule_firings (
 /** gh-326: durable event outbox. One row per canonical lifecycle transition,
  *  written by Store.log() inside the same transaction as the state change.
  *  `id` is the monotonic cursor consumers tail with GET /events?after=<id>;
- *  `outbox_deliveries` holds each webhook subscriber's cursor + retry state. */
+ *  `outbox_deliveries` holds each webhook subscriber's cursor + retry state.
+ *  gh-352: `lease_owner`/`lease_until` are a per-subscriber delivery lease so
+ *  several control-plane replicas on one store never deliver the same
+ *  subscriber concurrently (ISO-8601 text, compared lexically). */
 export const OUTBOX_SCHEMA_SQLITE = `
 CREATE TABLE IF NOT EXISTS outbox_events (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -370,7 +522,9 @@ CREATE TABLE IF NOT EXISTS outbox_deliveries (
   last_error      TEXT,
   delivered       INTEGER NOT NULL DEFAULT 0,
   dead_lettered   INTEGER NOT NULL DEFAULT 0,
-  updated_at      TEXT NOT NULL
+  updated_at      TEXT NOT NULL,
+  lease_owner     TEXT,
+  lease_until     TEXT
 );
 `;
 
@@ -402,7 +556,33 @@ CREATE TABLE IF NOT EXISTS outbox_deliveries (
   last_error      TEXT,
   delivered       INTEGER NOT NULL DEFAULT 0,
   dead_lettered   INTEGER NOT NULL DEFAULT 0,
-  updated_at      TEXT NOT NULL
-
+  updated_at      TEXT NOT NULL,
+  lease_owner     TEXT,
+  lease_until     TEXT
 );
+ALTER TABLE outbox_deliveries ADD COLUMN IF NOT EXISTS lease_owner TEXT;
+ALTER TABLE outbox_deliveries ADD COLUMN IF NOT EXISTS lease_until TEXT;
+`;
+
+// gh-558: reuse library. Helpers carry their source (content), a content hash
+// for dedupe, and a lifecycle status (candidate → curated → deprecated). Both
+// backends add these columns from this one list (SQLite: user_version
+// migration; Postgres: ADD COLUMN IF NOT EXISTS) so the shapes cannot drift.
+export const HELPER_STATUSES = ["candidate", "curated", "deprecated"] as const;
+export type HelperStatus = typeof HELPER_STATUSES[number];
+export const HELPER_LIBRARY_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["content", "TEXT NOT NULL DEFAULT ''"],
+  ["content_hash", "TEXT NOT NULL DEFAULT ''"],
+  ["status", "TEXT NOT NULL DEFAULT 'candidate'"],
+  ["usage", "TEXT NOT NULL DEFAULT ''"],
+  ["language", "TEXT NOT NULL DEFAULT ''"],
+  ["source_job_id", "TEXT"],
+  ["source_task_id", "TEXT"],
+  ["updated_at", "TEXT"],
+];
+// Partial unique index: one helper per content hash; legacy metadata-only
+// rows (empty hash) are exempt. Same DDL is valid on SQLite and Postgres.
+export const HELPERS_INDEXES = `
+CREATE UNIQUE INDEX IF NOT EXISTS helpers_content_hash ON helpers(content_hash) WHERE content_hash <> '';
+CREATE INDEX IF NOT EXISTS helpers_status ON helpers(status);
 `;

@@ -120,6 +120,34 @@ it("poll forms a launch-agent job from an eligible task on an empty queue", asyn
   expect(again.match.skipped.live_job).toBe(1);
 });
 
+it("gh-424: pull-through dispatch treats an active legacy agent job as live work", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task());
+  store.nodeQuery(
+    `INSERT INTO jobs (id,task_id,agent_id,type,command,runner_id,dedupe_key)
+     VALUES (?,?,?,'agent','',?,?)`,
+    ["job-legacy-live", t.id, "local-runner", "local-runner", `manual:${t.id}`],
+  );
+
+  const polled = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(polled.empty).toBe(true);
+  expect(polled.match.skipped.live_job).toBe(1);
+});
+
+it("gh-348: the jobs schema rejects a second active dispatch job for one task across nodes", async () => {
+  const { store } = fixture();
+  const t = await store.createTask(task());
+  const insert = (id: string, nodeId: string) => store.nodeQuery(
+    `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key)
+     VALUES (?,?,?,'node','',?,?,'dispatch:'||?)`,
+    [id, t.id, `claude@${nodeId}`, nodeId, '{}', t.id],
+  );
+  insert('job-first', 'node-a');
+  expect(() => insert('job-second', 'node-b')).toThrow();
+});
+
 it("resolves heavy tier model for L tasks and falls back per harness", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
@@ -181,8 +209,8 @@ it("skips ineligible tasks and explains starvation in match metadata", async () 
 
   const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(res.empty).toBe(true);
-  expect(res.match.eligible).toBe(1);                                   // only the dep-blocked task stays open
-  expect(res.match.skipped.blocked_deps).toBe(1);
+  expect(res.match.eligible).toBe(0);                                   // gh-717: dep-blocked task excluded from the pool
+  expect(res.match.skipped.blocked_deps).toBe(1);                       // ...but still reported
 });
 
 it("in_review subject satisfies the dep for review tasks only (gh-179)", async () => {
@@ -353,7 +381,7 @@ it("cooldown expires — ISO-format finished_at older than the window does not p
   expect(j2.task_id).toBe(t.id);
 });
 
-it("done job without completion evidence parks the task blocked, not in_review (gh-286)", async () => {
+it("done job without completion evidence gets one re-dispatch, then blocks (gh-286, gh-527)", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
   await attest(store, node);
@@ -361,18 +389,41 @@ it("done job without completion evidence parks the task blocked, not in_review (
 
   const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j1.task_id).toBe(t.id);
+  // the dispatcher claims the task for the dispatched agent before the job
+  // runs — a live dispatch finishes while status='claimed', not 'open'
+  expect(store.claimTask(t.id, j1.agent_id).error).toBeUndefined();
   // Worker jobs hold no board credential, so 'done' means "exited clean", not
-  // "task closed". Without evidence nothing was delivered: the task leaves
-  // the dispatch pool (no quota burn) as visible 'blocked' work — never as a
-  // silent in_review fossil.
+  // "task closed". A first silent finish pins the worker's output on the task
+  // as draft evidence and leaves it open for exactly one re-dispatch — the
+  // retry starts from real state instead of a cold re-launch.
   await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "done", "could not reach the board");
 
   const row = store.db.prepare("SELECT status FROM tasks WHERE id=?").get(t.id) as { status: string };
-  expect(row.status).toBe("blocked");
+  expect(row.status).toBe("open");
+  // the grace path released the dispatch claim — re-dispatch waits for the
+  // finished-job cooldown, not the 30-minute claim lease
+  expect(store.db.prepare("SELECT COUNT(*) n FROM claims WHERE task_id=?").get(t.id)).toEqual({ n: 0 });
+  const draft = store.db.prepare("SELECT kind, content FROM artifacts WHERE task_id=? AND kind='note' AND title='draft-evidence'").get(t.id) as any;
+  expect(draft.kind).toBe("note");
+  expect(draft.content).toContain("could not reach the board");
   // no rubric review is spawned for undelivered work
   expect(store.db.prepare("SELECT COUNT(*) n FROM tasks WHERE type='review'").get()).toEqual({ n: 0 });
 
-  // and it must not come back through dispatch, even after the cooldown window
+  // the task re-dispatches once the finished-job window passes
+  const old = new Date(Date.now() - 10 * 60_000).toISOString();
+  store.db.prepare("UPDATE jobs SET finished_at=? WHERE id=?").run(old, j1.id);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(t.id);
+
+  // a second silent finish now leaves the pool as visible 'blocked' work —
+  // never a silent in_review fossil, never an infinite re-dispatch loop. It
+  // must fire while the task is 'claimed' by the re-dispatch, which is every
+  // in-lease finish in production.
+  expect(store.claimTask(t.id, j2.agent_id).error).toBeUndefined();
+  await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "done", "still no board");
+  expect((store.getTask(t.id) as any).status).toBe("blocked");
+  const ev = store.db.prepare("SELECT action FROM events WHERE entity_type='task' AND entity_id=? ORDER BY id DESC LIMIT 1").get(t.id) as any;
+  expect(ev.action).toBe("blocked");
   const again = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(again.empty).toBe(true);
 });
@@ -497,6 +548,22 @@ it("a rate-limit failure marks the provider exhausted on every node", async () =
   const j2 = await store.pollNodeJob(node2.token, node2.session.session_id, 0);
   expect(j2.task_id).toBe(t2.id);
   expect(j2.agent_id).toBe("codex@box2");
+});
+
+it("gh-248: a quota-limited launch records quota_exhausted, not a generic harness failure", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store, "box");
+  await attest(store, node);
+  const t = await store.createTask(task());
+  const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  await store.finishNodeJob(node.token, node.session.session_id, j.id, j.lease_token, "failed",
+    "Error: Agent error: Reached free model rate limit. Upgrade to Max for higher limits",
+    { outcome_reason: "exit_nonzero", exit_code: 1 });
+  expect((store.db.prepare("SELECT outcome_reason FROM jobs WHERE id=?").get(j.id) as any).outcome_reason).toBe("quota_exhausted");
+  expect((store.db.prepare("SELECT status FROM tasks WHERE id=?").get(t.id) as any).status).toBe("open");
+  const quota = store.db.prepare("SELECT state,reason,resets_at FROM provider_quota WHERE provider='claude'").get() as any;
+  expect(quota).toMatchObject({ state: "exhausted", reason: "rate_limit" });
+  expect(Date.parse(quota.resets_at)).toBeGreaterThan(Date.now() + 60 * 60_000);
 });
 
 it("a successful job clears observed provider exhaustion", async () => {
@@ -775,4 +842,103 @@ it("poll injects blocker-resolution resume context into launch prompt on re-disp
   expect(prompt).toContain("RESUMING AFTER BLOCKER RESOLVED:");
   expect(prompt).toContain(blocker.id);
   expect(prompt).toContain(blockedArt.id);
+});
+
+// gh-669 epic lanes: policy.dispatch.lanes.<cluster>.max_inflight caps live
+// jobs per cluster at dispatch formation.
+it("lane max_inflight:1 serializes a cluster — sibling waits as skip_lane_cap until the first finishes (gh-669)", async () => {
+  setDispatch({ lanes: { "lane-x": { max_inflight: 1 } } });
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const a = await store.createTask(task({ title: "lane a", cluster: "lane-x" }));
+  const b = await store.createTask(task({ title: "lane b", cluster: "lane-x" }));
+
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.task_id).toBe(a.id);
+  const wait = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
+  expect(wait.empty).toBe(true);
+  expect(wait.match.skipped.lane_cap).toBe(1);
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE status IN ('queued','running')")[0].c).toBe(1);
+
+  // board rollup reflects live state: 2 tasks, 1 in flight, cap 1.
+  const lanes = (await store.board()).lanes;
+  expect(lanes).toEqual([expect.objectContaining({ cluster: "lane-x", total: 2, in_flight: 1, max_inflight: 1, done: 0 })]);
+
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "done", "UW-RESULT ok");
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
+  expect(j2.task_id).toBe(b.id);
+});
+
+it("lane caps leave other clusters and unclustered work unaffected (gh-669)", async () => {
+  setDispatch({ lanes: { "lane-x": { max_inflight: 1 } } });
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node, READY_CAPS([{ id: "claude" }, { id: "codex" }], { max_concurrency: 8 }));
+  const a = await store.createTask(task({ title: "lane a", cluster: "lane-x" }));
+  await store.createTask(task({ title: "lane b", cluster: "lane-x" }));
+  const y1 = await store.createTask(task({ title: "y1", cluster: "lane-y" }));
+  const y2 = await store.createTask(task({ title: "y2", cluster: "lane-y" }));
+  const free = await store.createTask(task({ title: "unclustered" }));
+
+  const seen: string[] = [];
+  const held: string[] = [];
+  for (let i = 0; i < 5; i++) {
+    const j = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, held);
+    if (j.empty) { expect(j.match?.skipped.lane_cap).toBe(1); break; }
+    seen.push(j.task_id); held.push(j.id);
+  }
+  // lane-x got one slot; uncapped lane-y ran both in parallel; unclustered ran.
+  expect(seen.sort()).toEqual([a.id, y1.id, y2.id, free.id].sort());
+  const byLane = Object.fromEntries((await store.board()).lanes.map((l: any) => [l.cluster, l]));
+  expect(byLane["lane-x"]).toMatchObject({ in_flight: 1, max_inflight: 1, total: 2 });
+  expect(byLane["lane-y"]).toMatchObject({ in_flight: 2, max_inflight: null, total: 2 });
+  expect(byLane[""]).toBeUndefined();
+});
+
+// gh-717: dep-blocked tasks used to fill the ranked candidate window (ranking
+// boosts unblockers) and starve every runnable task behind them.
+it("gh-717: >window dep-blocked tasks ranking above a runnable task do not starve it", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const runnable = await store.createTask(task({ title: "runnable", priority: 3 }));
+  const blocker = await store.createTask(task({ title: "held blocker", priority: 3 }));
+  await store.claimTask(blocker.id, "someone@else");                    // blocker unfinished, not dispatchable
+  const blocked: string[] = [];
+  for (let i = 0; i < 30; i++) {
+    const t = await store.createTask(task({ title: `blocked ${i}`, priority: 0 }));
+    store.updateTask(t.id, { blocked_by: [blocker.id] }, "test");
+    blocked.push(t.id);
+  }
+  // give each blocked task a dependent so ranking boosts it (fan-out)
+  for (const id of blocked) await store.createTask(task({ title: `dependent of ${id}`, priority: 0, blocked_by: [id] }));
+
+  const res = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(res.empty).toBeUndefined();
+  expect(res.task_id).toBe(runnable.id);                                // a job formed for the runnable task
+  // negative: with the runnable task leased, nothing dep-blocked ever dispatches
+  const res2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [res.id]);
+  expect(res2.empty).toBe(true);
+  expect(res2.match.formed).toBe(false);
+  expect(res2.match.skipped.blocked_deps).toBe(60);                     // 30 blocked + 30 dependents, still explained
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE task_id<>?", [runnable.id])[0].c).toBe(0);
+});
+
+it("gh-717: review task with in_review subject passes the pool dep filter when blocked_by the subject", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const subj = await store.createTask(task({ title: "subject" }));
+  await store.reportEvidence({ task_id: subj.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
+  await store.setTaskStatus(subj.id, "in_review", "agent-A");
+  const review = await store.createTask(task({ title: "review it", type: "review", review_of: subj.id, review_kind: "code" }));
+  store.updateTask(review.id, { blocked_by: [subj.id] }, "test");
+  const normal = await store.createTask(task({ title: "normal blocked", blocked_by: [subj.id] }));
+  const leased = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(leased.task_id).toBe(review.id);
+  const res2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [leased.id]);
+  expect(res2.empty).toBe(true);
+  expect(res2.match.skipped.blocked_deps).toBe(1);
+  expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE task_id=?", [normal.id])[0].c).toBe(0);
 });

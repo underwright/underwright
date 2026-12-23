@@ -87,6 +87,23 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(await store.claimTask(c.id, "a")).not.toHaveProperty("error");
     });
 
+    it("gh-196: a review task whose subject is in_review is claimable (dispatch/claim dep parity)", async () => {
+      // Regression for the live stall: dispatch admitted review tasks whose
+      // subject reached in_review (gh-179), while claimTask still counted the
+      // subject as unfinished — dispatchable but unclaimable.
+      const subject = await store.createTask({ title: "subject" });
+      await store.reportEvidence({ task_id: subject.id, agent_id: "impl", kind: "test_run", output: "ok" });
+      await store.setTaskStatus(subject.id, "in_review", "impl");
+      const review = await store.createTask({ title: "review", type: "review", blocked_by: [subject.id] });
+      expect((await store.getTask(review.id)).unfinished_blockers).toEqual([]);
+      const claim = await store.claimTask(review.id, "reviewer") as any;
+      expect(claim.error).toBeUndefined();
+      expect(claim.agent_id).toBe("reviewer");
+      // non-review dependents still wait for 'done'
+      const follower = await store.createTask({ title: "follower", blocked_by: [subject.id] });
+      expect((await store.claimTask(follower.id, "w") as any).error).toContain(subject.id);
+    });
+
     it("reports blocker progress and publishes one unblocked event on the final completion", async () => {
       const a = await store.createTask({ title: "a" });
       const b = await store.createTask({ title: "b" });
@@ -186,6 +203,55 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(mail[0].body).toContain("unblocked");
       expect(mail[0].body).toContain("dependencies cleared");
       expect((await store.auditLog(100)).some(e => e.entity_id === b.id && e.action === "unblocked")).toBe(true);
+    });
+
+    it("reopen_task returns a dep-free stored-blocked task to open with a status:open audit event (gh-571)", async () => {
+      const t = await store.createTask({ title: "parked" });
+      await store.setTaskStatus(t.id, "blocked", "escalation");
+      expect(await store.getTask(t.id)).toMatchObject({ status: "blocked", unfinished_blockers: [] });
+      const r = await store.reopenTask(t.id, "triage", "cause resolved");
+      expect(r).toMatchObject({ id: t.id, status: "open", reopened: true });
+      expect(await store.getTask(t.id)).toHaveProperty("status", "open");
+      const ev = (await store.auditLog(100)).filter(e => e.entity_id === t.id && e.action === "status:open");
+      expect(ev).toHaveLength(1);
+      const data = typeof ev[0].data === "string" ? JSON.parse(ev[0].data) : ev[0].data;
+      expect(data).toMatchObject({ from: "blocked", reopened: true, reason: "cause resolved" });
+      expect(ev[0].actor).toBe("triage");
+      expect(await store.claimTask(t.id, "a")).not.toHaveProperty("error");
+    });
+
+    it("reopen_task refuses a blocked task with an unfinished blocker, and non-blocked tasks (gh-571)", async () => {
+      const a = await store.createTask({ title: "blocker" });
+      const b = await store.createTask({ title: "dependent", blocked_by: [a.id] });
+      expect(b.status).toBe("blocked");
+      await store.setTaskStatus(b.id, "blocked", "escalation"); // stored blocked, not just dep-derived
+      const r = await store.reopenTask(b.id, "triage");
+      expect(r.error).toContain(a.id);
+      expect(await store.getTask(b.id)).toHaveProperty("status", "blocked");
+      expect((await store.auditLog(100)).some(e => e.entity_id === b.id && e.action === "status:open")).toBe(false);
+      expect((await store.reopenTask(a.id, "triage")).error).toContain("not blocked");
+      expect((await store.reopenTask("missing-task", "triage")).error).toContain("not found");
+    });
+
+    it("update_task(blocked_by=[]) reopens a dep-free stored-blocked task under watch.unblock policy (gh-571)", async () => {
+      const policyPath = join(dir, "unblock-policy.json");
+      writeFileSync(policyPath, JSON.stringify({
+        dod: {}, enforcement: "observe",
+        watch: { unblock: { enabled: true, rules: [{ dep_satisfied: true, action: "reopen" }] } },
+      }));
+      process.env.UNDERWRIGHT_POLICY = policyPath;
+      const t = await store.createTask({ title: "parked no deps" });
+      await store.setTaskStatus(t.id, "blocked", "escalation");
+      expect(await store.updateTask(t.id, { blocked_by: [] }, "triage")).toMatchObject({ status: "open", blocked_by: [] });
+      const ev = (await store.auditLog(100)).filter(e => e.entity_id === t.id && e.action === "unblocked");
+      expect(ev).toHaveLength(1);
+    });
+
+    it("update_task(blocked_by=[]) leaves a dep-free blocked task blocked when the reopen policy is off (gh-571)", async () => {
+      const t = await store.createTask({ title: "parked no deps, no policy" });
+      await store.setTaskStatus(t.id, "blocked", "escalation");
+      expect(await store.updateTask(t.id, { blocked_by: [] }, "triage")).toHaveProperty("status", "blocked");
+      expect((await store.auditLog(100)).some(e => e.entity_id === t.id && e.action === "unblocked")).toBe(false);
     });
 
     it("notifies watchers when reportEvidence records ci_check, review, or deploy evidence (gh-324)", async () => {

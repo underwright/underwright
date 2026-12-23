@@ -49,6 +49,24 @@ throwaway node, fires max_concurrency+1 concurrent polls (exactly
 max_concurrency leases; the poll at capacity returns 204), then revokes the
 node. Run it with `UW_BASE_URL` and `UNDERWRIGHT_TOKEN` set.
 
+## Poll-loop error resilience (gh-379)
+
+The poll loop treats HTTP error responses (`status >= 400`, other than the
+re-auth pair 401/409) as errors, not empty polls: it logs
+`node.poll outcome=error status=<n>` to the daemon telemetry file and backs off
+exponentially with jitter (1 s doubling, `retry-after` honoured) before
+re-polling. A healthy response — job or held-empty 204 — resets the backoff,
+and a 204 re-polls immediately with no added delay. Before this, a store-stall
+500 or load-shedding 429 (whose body is empty) was misclassified as an empty
+poll and the loop hot-spun at ~10 polls/s/slot — 442k polls/day storms hitting
+the control plane hardest exactly when it was already failing.
+
+Validate a deployed daemon with:
+
+```
+node scripts/validate-gh-379.mjs
+```
+
 ## Operator runbook
 
 ### Before enrolling: check what already exists
@@ -71,6 +89,74 @@ underwright node config attest --smoke                      # prove each harness
 underwright node config set-auth <h> ready --quota exhausted --resets "<ISO>"  # quota-capped seats
 underwright node config validate
 underwright node run --config ~/.config/underwright/node-executors.json
+```
+
+### Browserless harness authentication (gh-723)
+
+Ubuntu Server and other headless nodes have no local browser. After installing
+harnesses, authenticate the selected seats with the packaged installer's
+browserless mode from an interactive SSH session:
+
+```bash
+bash /path/to/underwright/scripts/install-agents.sh auth --device-auth --agents codex,claude,copilot
+```
+
+`--headless-auth` is an alias. Omitting the flag preserves the legacy
+browser-first behavior; `--browser-auth` selects that behavior explicitly. The
+script never reads, prints, persists, or copies a token or API key. It launches
+only the vendor's own authentication command and reports whether that command
+returned successfully.
+
+`--device-auth` means "no browser is required on this host", not that every
+vendor implements RFC 8628. The current per-vendor paths are:
+
+| Harness | Browserless path |
+|---|---|
+| Codex | `codex login --device-auth` (enable device-code sign-in in ChatGPT security settings if prompted) |
+| Claude | paste-code flow: the CLI prints a URL, open it on a trusted device, and paste the code back on the node |
+| Antigravity | `agy login --no-browser` |
+| Kimi | `kimi login` (native device-code flow) |
+| Grok | `grok login --device-auth` |
+| Cursor | `NO_OPEN_BROWSER=1 agent login` |
+| Kilo account | `kilo account login --device` |
+| Copilot | `copilot login --device-code` |
+| OpenCode | provider-dependent; choose a device/headless or API-key method, for example `opencode auth login openai --method chatgpt-headless` |
+| Cline | provider-dependent; choose a BYOK/API-key option in `cline auth` — there is no universal device-code login |
+| Command Code | `COMMAND_CODE_API_KEY` only in browserless mode; the installer fails clearly when it is unset rather than launching a browser flow |
+| Perplexity pplx / perplexity-agent | `PERPLEXITY_API_KEY` or the vendor CLI's own key prompt; no device-code flow |
+
+Antigravity has one current credential-storage caveat: `agy` selects its
+file-based token store when it detects `SSH_CONNECTION`, while a `systemd`
+service normally does not have that variable. The result can be confusing —
+the same user is authenticated over SSH, but a daemon-spawned `agy` falls back
+to the desktop keyring path and reports `authentication required`. Until the
+vendor exposes an explicit headless credential mode, keep the remote-session
+marker scoped to `agy` with a small wrapper and point the node harness's
+`executable` at that wrapper:
+
+```sh
+#!/bin/sh
+export SSH_CONNECTION="127.0.0.1 0 127.0.0.1 22"
+exec "$HOME/.local/bin/agy" "$@"
+```
+
+Do not export the marker into every node job; it is only a workaround for
+`agy`'s storage-backend selection. Keep `~/.gemini` private (the vendor already
+writes its token files user-only), then prove the configured harness end to end
+with `node config attest --smoke`.
+
+For vendors that store credentials after the one-time login, the node service
+uses those credentials normally. For environment-variable-only authentication,
+the long-running daemon must receive the variable itself: add the variable
+*name* to `envAllow` in `node-executors.json` (for example
+`"envAllow": ["COMMAND_CODE_API_KEY", "PERPLEXITY_API_KEY"]`) and provide the
+secret through the service environment, such as a user-owned `EnvironmentFile`
+outside the repository with mode `0600` for a `systemd --user` service. Do not
+commit the value or paste it into a job prompt. Restart the node service after
+changing its environment, then prove the configured harness end to end:
+
+```bash
+underwright node config attest --smoke --harness <id>
 ```
 
 ### Readiness means proven (gh-288)
@@ -99,11 +185,20 @@ a hand-edited entry lacks them:
 | Harness | Args | Why |
 |---|---|---|
 | claude | `-p --dangerously-skip-permissions` | `-p` alone refuses every tool call (`--permission-mode bypassPermissions` also accepted) |
-| cursor (`agent`) | `-p --force` | without `--force` edits are proposed, never applied |
 | copilot | `-p --allow-all-tools` | tool calls otherwise need interactive approval |
-| grok | `--single` | single-prompt mode already runs tools unattended |
-| devin | `-p` | operator choice — permissions are account-side policy; the smoke job proves it |
+| grok | `--permission-mode bypassPermissions --single` | current Grok CLI otherwise blocks tool writes pending approval |
+| command-code (`cmdc`) | `-t --yolo --print` | print mode alone withholds tool use |
+| cursor (`agent`) | `-p --force --trust` | `--force` alone still prompts to trust the job worktree |
+| devin | `--permission-mode dangerous --respect-workspace-trust false --print` | non-interactive worktrees must bypass the trust prompt and permission gate |
+| cline | `--yolo` | unsupervised runs; `--auto-approve true` is also accepted |
+| muse | `exec --yolo` | headless `exec` still asks for approval without `--yolo` |
+| genie | `exec --dangerously-bypass-approvals-and-sandbox` | headless `exec` keeps the sandbox and approval prompts without this flag |
 | omni-routed (codex, kimi, agy, opencode, pi …) | `run --harness <name> -p` | omnigent applies its own unattended policy |
+
+Native Devin launches insert `--` before the prompt (the config may override
+with `promptSep`). Smoke attestation uses the same separator, so a config that
+merely starts Devin but cannot operate in an untrusted scratch directory is
+demoted instead of reported ready.
 
 To fix a node whose jobs fail with tool-permission refusals: correct the
 harness args (`node config remove harnesses claude && node config add harness

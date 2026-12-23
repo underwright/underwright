@@ -12,6 +12,9 @@ it("declares only the reviewed OSS public entrypoints", () => {
     // gh-279: the daemon entrypoint + injected-updater types — the pro seam
     // for remote node update. Interface only; no updater ships in OSS.
     "./node": { types: "./dist/node-run.d.ts", import: "./dist/node-run.js" },
+    // gh-574: the CapacityProvider seam pro registers through
+    "./capacity": { types: "./dist/capacity.d.ts", import: "./dist/capacity.js" },
+    "./seats": { types: "./dist/seats.d.ts", import: "./dist/seats.js" },
   });
 });
 

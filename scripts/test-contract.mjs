@@ -23,34 +23,47 @@ async function matrix(token) {
   let exited;
   let logs = '';
   try {
-    // Reserve a scratch port, then release it immediately before booting the CLI.
-    const reservation = createServer();
-    reservation.listen(0, '127.0.0.1');
-    await once(reservation, 'listening');
-    const port = reservation.address().port;
-    await new Promise((resolve, reject) => reservation.close(e => e ? reject(e) : resolve()));
-    const base = `http://127.0.0.1:${port}`;
     writeFileSync(join(dir, 'gh'), '#!/bin/sh\nif echo " $* " | grep -q -- " --json "; then echo "[]"; fi\n');
     chmodSync(join(dir, 'gh'), 0o755);
-    child = spawn(process.execPath, ['dist/cli.js', 'serve', '--http', `127.0.0.1:${port}`], {
-      cwd: root,
-      env: { ...process.env, DATABASE_URL: '', UNDERWRIGHT_DB: join(dir, 'scratch.db'),
-        UNDERWRIGHT_POLICY: join(dir, 'no-policy.json'), UNDERWRIGHT_TOKEN: token ?? '',
-        PATH: `${dir}:${process.env.PATH}` },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    exited = new Promise(resolve => {
-      child.once('exit', (code, signal) => resolve({ code, signal }));
-      child.once('error', error => resolve({ error }));
-    });
-    child.stdout.on('data', chunk => { logs += chunk; });
-    child.stderr.on('data', chunk => { logs += chunk; });
-    const deadline = Date.now() + 120_000;
-    while (!logs.includes('MCP over HTTP at')) {
+    writeFileSync(join(dir, 'no-policy.json'), '{"dod":{}}\n');
+    // Reserve a scratch port, then release it immediately before booting the
+    // CLI. The gap between close() and the child binding races other work on
+    // the runner — retry a few times when the child dies on EADDRINUSE.
+    let base;
+    for (let attempt = 1; ; attempt++) {
+      const reservation = createServer();
+      reservation.listen(0, '127.0.0.1');
+      await once(reservation, 'listening');
+      const port = reservation.address().port;
+      await new Promise((resolve, reject) => reservation.close(e => e ? reject(e) : resolve()));
+      base = `http://127.0.0.1:${port}`;
+      logs = '';
+      child = spawn(process.execPath, ['dist/cli.js', 'serve', '--http', `127.0.0.1:${port}`], {
+        cwd: root,
+        env: { ...process.env, DATABASE_URL: '', UNDERWRIGHT_DB: join(dir, 'scratch.db'),
+          UNDERWRIGHT_POLICY: join(dir, 'no-policy.json'), UNDERWRIGHT_TOKEN: token ?? '',
+          PATH: `${dir}:${process.env.PATH}` },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      exited = new Promise(resolve => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+        child.once('error', error => resolve({ error }));
+      });
+      child.stdout.on('data', chunk => { logs += chunk; });
+      child.stderr.on('data', chunk => { logs += chunk; });
+      const deadline = Date.now() + 120_000;
+      while (!logs.includes('MCP over HTTP at')) {
+        if (child.exitCode !== null || child.signalCode !== null) break;
+        assert(Date.now() < deadline, `server startup timed out: ${logs}`);
+        await delay(50);
+      }
+      // 'exit' fires before stdio flushes — wait for 'close' so a startup
+      // failure's stderr (e.g. EADDRINUSE) is actually in `logs` before judging.
+      await Promise.race([once(child, 'close').catch(() => {}), delay(1500)]);
+      if (logs.includes('MCP over HTTP at')) break;
+      if (/EADDRINUSE/.test(logs) && attempt < 5) continue;
       assert.equal(child.exitCode, null, `server exited: ${logs}`);
       assert.equal(child.signalCode, null, `server killed: ${logs}`);
-      assert(Date.now() < deadline, `server startup timed out: ${logs}`);
-      await delay(50);
     }
     const request = (path, options = {}) => fetch(`${base}${path}`, {
       ...options, signal: AbortSignal.timeout(10_000),
@@ -250,6 +263,20 @@ async function matrix(token) {
     assert(speckitRes.ac_ids.includes('http-ac'));
     assert.match((await call('register_helper', { agent_id: agent, path: 'contract/helper.ts',
       symbol: 'matrixhelper', kind: 'fixture', summary: 'matrixhelper HTTP fixture' })).id, /^hlp-/);
+    const hlp2 = await call('register_helper', { agent_id: agent, path: 'contract/helper2.ts',
+      symbol: 'matrixhelper2', kind: 'fixture', summary: 'matrixhelper2 HTTP fixture', content: 'export const x = 1;' });
+    assert.match(hlp2.id, /^hlp-/);
+    const hlpGot = await call('get_helper', { id: hlp2.id });
+    assert.equal(hlpGot.id, hlp2.id);
+    assert.equal(hlpGot.content, 'export const x = 1;');
+    assert.equal(hlpGot.status, 'candidate');
+    assert.equal(hlpGot.module, `underwright:helper/${hlp2.id}`);
+    assert((await call('list_helpers', {})).some(h => h.id === hlp2.id));
+    assert.equal((await call('curate_helper', { id: hlp2.id, status: 'curated', agent_id: agent })).status, 'curated');
+    await call('curate_helper', { id: hlp2.id, status: 'deprecated', agent_id: agent });
+    assert.match((await call('get_helper', { id: hlp2.id })).error, /deprecated/);
+    assert.deepEqual(await call('harvest_helpers', { agent_id: agent, job_id: 'contract-job', files: [] }),
+      { job_id: 'contract-job', proposed: [], duplicates: [], skipped: [] });
     assert((await call('search_context', { query: 'matrixhelper', kinds: ['helper'] })).some(h => h.entity_type === 'helper'));
 
     await call('index_code', { root: join(root, 'src'), agent_id: agent });
@@ -273,6 +300,9 @@ async function matrix(token) {
     assert.match((await call('claim_task', { task_id: dependent.id, agent_id: other }, second)).error, /blocked by/);
     assert.equal((await call('update_task', { task_id: dependent.id, actor: agent, blocked_by: [] })).status, 'open');
     await call('update_task', { task_id: dependent.id, actor: agent, blocked_by: [task_id] });
+    // gh-571: reopen_task refusals — unfinished blockers reject; non-blocked status rejects.
+    assert.match((await call('reopen_task', { task_id: dependent.id, actor: agent })).error, /unfinished blockers/);
+    assert.match((await call('reopen_task', { task_id, actor: agent, reason: 'n/a' })).error, /not blocked/);
     await call('watch_task', { task_id: dependent.id, agent_id: other }, second);
 
     const job = await call('submit_job', { task_id, agent_id: agent, type: 'test', command: 'echo contract' });
@@ -338,7 +368,7 @@ async function matrix(token) {
     assert((await call('audit_log', { limit: 100 })).some(e => e.entity_id === task_id && e.action === 'completed'));
     const board = await call('board', {}, second);
     assert.equal(board.tasks.find(t => t.id === task_id).status, 'done');
-    assert.equal(board.helpers_registered, 1);
+    assert.equal(board.helpers_registered, 2);
     assert(board.job_counts.some(j => j.status === 'queued' && j.n === 1));
     const digest = await call('digest', { since: '24h', to_agent: other, from_agent: agent }, first);
     assert.equal(digest.sent_to, other);

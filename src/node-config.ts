@@ -1,82 +1,27 @@
 import { copyFileSync, existsSync, fsyncSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, isAbsolute, delimiter } from "node:path";
+import { dirname, join, isAbsolute, delimiter } from "node:path";
 import { configHash, runPlan, type ExecutorConfig, type ExecutorConfigDoc, type NodeResult } from "./node-executors.js";
-import { classifyFailure, parseResetAt, type IssueKind } from "./provider-health.js";
+import { classifyFailure, parseResetAt, type IssueKind, type SmokeResult } from "./provider-health.js";
 import { executorHooksSchema } from "./node-hooks.js";
+import { governedWhich } from "./probe-cache.js";
+import { smokeHarnessMcp } from "./node-smoke-mcp.js";
+import {
+  HARNESS_BINARIES,
+  NATIVE_ARGS,
+  OMNI_HARNESSES,
+  PER_REQUEST_BILLING_HARNESSES,
+  PROMPT_SEP,
+  unattendedIssue,
+} from "./harness-registry.js";
+
+export { NATIVE_ARGS, PER_REQUEST_BILLING_HARNESSES, unattendedIssue };
 
 export const DEFAULT_NODE_CONFIG_PATH = join(homedir(), ".config", "underwright", "node-executors.json");
 
-/** Candidate executables per harness id, in preference order. `agent` is Cursor's CLI. */
-const HARNESS_BINARIES: Record<string, string[]> = {
-  claude: ["claude"],
-  codex: ["codex"],
-  grok: ["grok"],
-  agy: ["agy", "antigravity"],
-  kimi: ["kimi"],
-  "command-code": ["cmdc", "command-code"],
-  cursor: ["agent", "cursor-agent"],
-  devin: ["devin"],
-  copilot: ["copilot"],
-  opencode: ["opencode"],
-  pi: ["pi"],
-};
-
 /** Args that put each native CLI in unattended single-prompt mode (prompt is
- *  appended last). Fleet jobs run with nobody at the terminal, so every CLI
- *  that gates tool use behind an interactive approval must be told to skip it
- *  — otherwise the job "runs" and every edit/command is refused (gh-288).
- *  - claude: `-p` alone refuses tool use; needs --dangerously-skip-permissions
- *    (or `--permission-mode bypassPermissions`).
- *  - cursor (`agent`): `-p` without `--force` proposes edits but never applies them.
- *  - copilot: `-p` without `--allow-all-tools` refuses tool calls.
- *  - grok: `--single` runs tools without confirmation; no extra flag.
- *  - devin: operator choice — its permission model is account-side policy,
- *    so we ship the single-prompt form only and the smoke job proves it.
- *  Omni-routed harnesses inherit omnigent's own unattended policy. */
-export const NATIVE_ARGS: Record<string, string[]> = {
-  claude: ["-p", "--dangerously-skip-permissions"],
-  grok: ["--single"],
-  cursor: ["-p", "--force"],
-  copilot: ["-p", "--allow-all-tools"],
-  devin: ["-p"],
-};
-
-/** Per native harness: does this argv let the CLI use tools unattended? */
-const UNATTENDED: Record<string, { ok: (args: string[]) => boolean; hint: string }> = {
-  claude: {
-    ok: (a) => a.includes("--dangerously-skip-permissions") || a.includes("--permission-mode=bypassPermissions")
-      || a.some((x, i) => x === "--permission-mode" && a[i + 1] === "bypassPermissions"),
-    hint: "--dangerously-skip-permissions",
-  },
-  cursor: { ok: (a) => a.some((x) => x === "--force" || x === "-f" || x === "--yolo"), hint: "--force" },
-  copilot: { ok: (a) => a.some((x) => x === "--allow-all-tools" || x === "--allow-all" || x === "--yolo"), hint: "--allow-all-tools" },
-};
-
-/** True when the harness entry invokes the vendor CLI directly (not via omni). */
-const isNative = (id: string, executable: string) => (HARNESS_BINARIES[id] ?? []).includes(basename(executable ?? ""));
-
-/** Missing-unattended-flag diagnosis for a harness entry, or null when fine/unknown. */
-export function unattendedIssue(id: string, h: { executable?: string; args?: string[] } | undefined): string | null {
-  const rule = UNATTENDED[id];
-  if (!rule || !h?.executable || !isNative(id, h.executable)) return null;
-  return rule.ok(h.args ?? []) ? null
-    : `harness "${id}" args lack ${rule.hint} — non-interactive jobs will have every tool call refused (recommended: ${JSON.stringify(NATIVE_ARGS[id])})`;
-}
-
-/** Separator placed between a harness's config args and the appended prompt so
- *  the prompt binds to the prompt positional, never a PATH one (gh-247). */
-const PROMPT_SEP: Record<string, string> = {
-  devin: "--",
-};
-
-/** Harness id → omnigent's harness name (verified against omnigent 0.22.0's
- *  supported list; command-code and plain 'opencode' are NOT omnigent-covered). */
-const OMNI_HARNESSES: Record<string, string> = {
-  codex: "codex", kimi: "kimi", grok: "grok", cursor: "cursor",
-  agy: "antigravity", opencode: "opencode-native", copilot: "copilot",
-  devin: "devin-native", pi: "pi",
-};
+ *  appended last). Derived from the harness registry, including the bypass
+ *  flag each CLI needs so a fleet job is not stuck on an approval prompt. */
 
 const KNOWN_SECTIONS = new Set([
   "workspaces", "repositories", "harnesses", "installers", "scripts",
@@ -98,13 +43,9 @@ export interface ConfigReport {
 
 export const which = (executable: string, pathEnv = process.env.PATH ?? ""): string | null => {
   if (executable === "packaged-install-agents") return executable;
-  if (executable.includes("/")) return existsSync(executable) ? executable : null;
-  for (const dir of pathEnv.split(delimiter)) {
-    if (!dir) continue;
-    const full = join(dir, executable);
-    try { if (statSync(full).isFile()) return full; } catch { /* keep scanning */ }
-  }
-  return null;
+  // gh-300: resolutions are cached per (exe, PATH) under the probe governor —
+  // TTL, failure backoff, load-shed, and telemetry live in probe-cache.ts.
+  return governedWhich(executable, pathEnv);
 };
 
 /** Validate an ExecutorConfig against the host it would run on. */
@@ -123,9 +64,10 @@ export function validateConfig(config: unknown, pathEnv?: string): ConfigReport 
   if (!c.workspaces || typeof c.workspaces !== "object" || !Object.keys(c.workspaces).length) {
     issues.push({ level: "error", section: "workspaces", message: "workspaces is required and must be a non-empty object" });
   } else {
-    for (const [id, root] of Object.entries(c.workspaces)) {
+    for (const [id, ws] of Object.entries(c.workspaces)) {
+      const root = typeof ws === "string" ? ws : (ws as any)?.path;
       if (typeof root !== "string" || !isAbsolute(root)) {
-        issues.push({ level: "error", section: "workspaces", id, message: `workspace root must be absolute: ${JSON.stringify(root)}` });
+        issues.push({ level: "error", section: "workspaces", id, message: `workspace root must be absolute: ${JSON.stringify(ws)}` });
       } else if (!existsSync(root)) {
         issues.push({ level: "error", section: "workspaces", id, message: `workspace path does not exist: ${root}` });
       }
@@ -252,15 +194,6 @@ export function initConfig(opts: { workspaces?: Record<string, string>; concurre
   };
 }
 
-/** Outcome of a per-harness smoke job (gh-288): attestation means proven. */
-export interface SmokeResult {
-  ok: boolean;
-  at: string;
-  kind?: IssueKind;
-  detail?: string;
-  duration_ms?: number;
-}
-
 export const SMOKE_MARKER = "UW-SMOKE-OK";
 export const SMOKE_FILE = "uw-smoke.txt";
 /** Exercises the path that breaks in production: an unattended file write. A
@@ -273,14 +206,14 @@ const lastLine = (text: string) =>
 /** Run one lightweight end-to-end job through the harness exactly as a fleet
  *  job would (same argv shape, sanitized env, envAllow) in a scratch dir. */
 export async function smokeHarness(
-  h: { executable: string; args?: string[] },
+  h: { executable: string; args?: string[]; promptSep?: string },
   opts: { envAllow?: string[]; timeoutMs?: number; run?: (plan: { executable: string; args: string[]; cwd: string }) => Promise<NodeResult>; now?: () => number } = {},
 ): Promise<SmokeResult> {
   const now = opts.now ?? Date.now;
   const started = now();
   const cwd = mkdtempSync(join(tmpdir(), "uw-smoke-"));
   try {
-    const plan = { executable: h.executable, args: [...(h.args ?? []), SMOKE_PROMPT], cwd };
+    const plan = { executable: h.executable, args: [...(h.args ?? []), ...(h.promptSep ? [h.promptSep] : []), SMOKE_PROMPT], cwd };
     const res = await (opts.run ?? ((p) => runPlan(p, { workspaces: {}, envAllow: opts.envAllow, timeoutMs: opts.timeoutMs ?? 180_000, maxOutput: 8000 })))(plan);
     let wrote = false;
     try { wrote = readFileSync(join(cwd, SMOKE_FILE), "utf8").includes(SMOKE_MARKER); } catch { /* not written */ }
@@ -295,6 +228,11 @@ export async function smokeHarness(
     rmSync(cwd, { recursive: true, force: true });
   }
 }
+
+/** gh-489: harnesses that bill per request (no plan window to observe).
+ *  Attestation stamps billing:"per_request" so dispatch can apply
+ *  dispatcher.billing_daily_caps against the billing_usage counter.
+ *  The set is derived in the harness registry. */
 
 /** Refresh inventory.harnesses from what actually resolves on this host.
  *  `smoke` carries fresh smoke results by harness id: a pass is what flips a
@@ -331,6 +269,9 @@ export function attestHarnesses(config: ExecutorConfig, pathEnv = process.env.PA
       installed,
       auth_status,
       quota,
+      ...(keep?.billing ?? (PER_REQUEST_BILLING_HARNESSES.has(id) ? "per_request" : undefined)
+        ? { billing: keep?.billing ?? "per_request" }
+        : {}),
       ...(result ? { smoke: result } : {}),
     };
   });
@@ -340,7 +281,7 @@ export function attestHarnesses(config: ExecutorConfig, pathEnv = process.env.PA
 /** Smoke every installed harness (or `only`), then attest with the results. */
 export async function attestWithSmoke(
   config: ExecutorConfig,
-  opts: { pathEnv?: string; only?: string[]; timeoutMs?: number; run?: NonNullable<Parameters<typeof smokeHarness>[1]>["run"]; onResult?: (id: string, r: SmokeResult) => void } = {},
+  opts: { pathEnv?: string; only?: string[]; timeoutMs?: number; run?: NonNullable<Parameters<typeof smokeHarness>[1]>["run"]; runMcp?: NonNullable<Parameters<typeof smokeHarnessMcp>[1]>["run"]; onResult?: (id: string, r: SmokeResult) => void } = {},
 ): Promise<ExecutorConfig> {
   const pathEnv = opts.pathEnv ?? process.env.PATH ?? "";
   const results: Record<string, SmokeResult> = {};
@@ -348,6 +289,13 @@ export async function attestWithSmoke(
     if (opts.only?.length && !opts.only.includes(id)) continue;
     if (!h?.executable || !which(h.executable, pathEnv)) continue;
     results[id] = await smokeHarness(h, { envAllow: config.envAllow, timeoutMs: opts.timeoutMs, run: opts.run });
+    // gh-453: a file-write pass alone doesn't prove the scoped worker MCP
+    // loads. Only harnesses that can write files advance to the MCP check —
+    // its result replaces the recorded smoke so a skipped/untrusted MCP
+    // blocks "ready" with a classified reason.
+    if (results[id].ok) {
+      results[id] = await smokeHarnessMcp({ ...h, id }, { envAllow: config.envAllow, timeoutMs: opts.timeoutMs, run: opts.runMcp ?? opts.run });
+    }
     opts.onResult?.(id, results[id]);
   }
   return attestHarnesses(config, pathEnv, results);

@@ -23,6 +23,8 @@ export interface DispatchTask {
   review_kind?: string | null;
   priority: number;
   updated_at: string;
+  /** gh-669: lane key (cluster:<name> label); "" = no lane. */
+  cluster?: string;
 }
 
 /** Edge row: `task_id` waits on `blocker_id`. Callers pass only edges whose
@@ -34,11 +36,20 @@ export interface DependencyEdge { task_id: string; blocker_id: string }
 export const DISPATCH_CANDIDATE_POOL = 200;
 /** How many ranked candidates the matcher walks per poll. */
 export const DISPATCH_CANDIDATE_WINDOW = 25;
+/** gh-717: portable SQL predicate (outer table unaliased `tasks`) true when
+ *  every blocker of the task is satisfied — `done`, or `in_review` when the
+ *  task is a review (gh-179). Applied in the candidate-pool query so
+ *  dep-blocked tasks can't occupy the ranked window and starve runnable work;
+ *  the matcher loop keeps its own check for the fetch→match race. */
+export const DISPATCH_DEPS_SATISFIED_SQL =
+  `NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id
+     WHERE d.task_id=tasks.id AND b.status<>'done' AND NOT (tasks.type='review' AND b.status='in_review'))`;
 
 /** gh-175: rank eligible tasks by dependency fan-out, priority, age and
  *  review boost (weights from policy `dispatch.scoring`). Stable: equal
- *  scores keep priority ASC, updated_at ASC (FIFO) order. Blocked-task
- *  exclusion stays in the matcher loop — ranking never admits a task. */
+ *  scores keep priority ASC, updated_at ASC (FIFO) order. Dep-blocked tasks
+ *  are excluded before ranking (DISPATCH_DEPS_SATISFIED_SQL, gh-717) and
+ *  re-checked in the matcher loop — ranking never admits a task. */
 export function rankDispatchCandidates<T extends DispatchTask>(
   tasks: T[],
   edges: DependencyEdge[],
@@ -86,12 +97,19 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "lane_cap";
 
 export interface DispatchMeta {
   eligible: number;
   considered: number;
   skipped: Partial<Record<SkipReason, number>>;
+  /** gh-283: policy dispatch.enabled is false — no matching was attempted. */
+  disabled?: boolean;
+}
+
+/** gh-283: node.poll outcome — a dispatch-disabled poll is not "empty". */
+export function pollOutcome(meta: { disabled?: boolean } | null | undefined): "empty" | "dispatch_disabled" {
+  return meta?.disabled ? "dispatch_disabled" : "empty";
 }
 
 /** Flatten skip counters into telemetry attrs (skip_no_workspace: 2, …). */
@@ -99,6 +117,7 @@ export function matchAttrs(meta: DispatchMeta & { formed?: boolean }): Record<st
   const out: Record<string, number | boolean> = { eligible: meta.eligible, considered: meta.considered };
   for (const [k, v] of Object.entries(meta.skipped)) out[`skip_${k}`] = v as number;
   if (meta.formed !== undefined) out.formed = meta.formed;
+  if (meta.disabled) out.dispatch_disabled = true;
   return out;
 }
 
@@ -120,7 +139,7 @@ export function workspaceForTask(task: DispatchTask, workspaces: Record<string, 
  *  one node's job blocks it on every node until resets_at or a success. */
 export function mergeObservedQuota(
   capabilitiesJson: string,
-  observed: ReadonlyMap<string, { state?: string; resets_at?: string | null }>,
+  observed: ReadonlyMap<string, { state?: string; resets_at?: string | null; observed_at?: string | null }>,
 ): string {
   if (!observed.size) return capabilitiesJson;
   try {
@@ -129,10 +148,60 @@ export function mergeObservedQuota(
     let changed = false;
     for (const h of caps.harnesses) {
       const o = h?.id ? observed.get(h.id) : undefined;
-      if (o?.state === "exhausted") { h.quota = { state: "exhausted", ...(o.resets_at ? { resets_at: o.resets_at } : {}) }; changed = true; }
+      if (o?.state === "exhausted") { h.quota = { state: "exhausted", ...(o.resets_at ? { resets_at: o.resets_at } : {}), ...(o.observed_at ? { observed_at: o.observed_at } : {}) }; changed = true; }
     }
     return changed ? JSON.stringify(caps) : capabilitiesJson;
   } catch { return capabilitiesJson; }
+}
+
+/** gh-490: pick the quota window that should defer this harness — the
+ *  most-used seat_quota_windows row at/over threshold whose reset lands
+ *  inside the horizon — or null. Rows come from the store. */
+export function pickResetDeferral(
+  rows: Array<{ percent_used: number | null; reset_at: string | null }>,
+  threshold: number, horizonMs: number, now = Date.now(),
+): { reset_at: string; percent_used: number } | null {
+  let best: { reset_at: string; percent_used: number } | null = null;
+  for (const r of rows) {
+    if (r.percent_used == null || r.percent_used < threshold || !r.reset_at) continue;
+    const ts = Date.parse(r.reset_at);
+    if (!Number.isFinite(ts) || ts <= now || ts > now + horizonMs) continue;
+    if (!best || r.percent_used > best.percent_used) best = { reset_at: r.reset_at, percent_used: r.percent_used };
+  }
+  return best;
+}
+
+/** gh-566: hypothetical capabilities with the named seat-return gates opened
+ *  — each listed harness's quota reverts to the node's raw attestation so the
+ *  matcher can answer "which returning seat would this task take once it's
+ *  back in rotation" without trusting the estimate itself. */
+export function reopenSeatGates(overlaidJson: string, rawJson: string, harnesses: ReadonlySet<string>): string {
+  if (!harnesses.size) return overlaidJson;
+  try {
+    const overlaid = JSON.parse(overlaidJson || "{}");
+    if (!Array.isArray(overlaid.harnesses)) return overlaidJson;
+    let raw: { harnesses?: Array<{ id?: string; quota?: unknown }> } = {};
+    try { raw = JSON.parse(rawJson || "{}"); } catch { /* attestation unreadable — quotas clear */ }
+    const rawQuota = new Map<string, unknown>();
+    for (const h of raw.harnesses ?? []) if (h?.id) rawQuota.set(h.id, h.quota);
+    let changed = false;
+    for (const h of overlaid.harnesses) {
+      if (!h?.id || !harnesses.has(h.id)) continue;
+      const attested = rawQuota.get(h.id);
+      if (attested === undefined) delete h.quota;
+      else h.quota = attested;
+      changed = true;
+    }
+    return changed ? JSON.stringify(overlaid) : overlaidJson;
+  } catch { return overlaidJson; }
+}
+
+/** gh-489: billing class of one harness inside a capabilities JSON blob. */
+export function nodeInventoryBillingClass(capabilitiesJson: string, harnessId: string): string | null {
+  try {
+    const h = (JSON.parse(capabilitiesJson || "{}")?.harnesses ?? []).find((x: any) => x?.id === harnessId);
+    return h?.billing ?? null;
+  } catch { return null; }
 }
 
 /** Node's launchable harnesses: attested, installed, auth ready, quota open,

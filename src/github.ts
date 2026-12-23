@@ -3,10 +3,22 @@ import type { CreateTaskArgs, IStore, TaskStatus } from "./istore.js";
 import {
   getAutoMergePolicy,
   getGithubLabelRule,
+  getGithubSyncPolicy,
+  getIssueClosePolicy,
   labelsToTaskFields,
   loadPolicy,
+  type IssueClosePolicy,
   type Policy,
 } from "./policy.js";
+import { repoSlugOf, githubTaskId, githubPrimaryRepo } from "./github-ids.js";
+import { tierOf } from "./dispatcher.js";
+import { deriveIssueFields } from "./issue-derive.js";
+import { closeEligibility, MERGED_FIX_COMMENT_MARKER, type CloseGateVerdict } from "./close-gate.js";
+import { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS } from "./review-gate.js";
+
+export { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS };
+
+export { repoSlugOf, githubTaskId, githubPrimaryRepo };
 
 // GitHub adapter v1: issue & PR sync + review gates via the `gh` CLI.
 // Requires `gh` to be installed and authenticated — no token plumbing here.
@@ -39,8 +51,10 @@ export type PullRequest = {
   state: string;
   labels: { name: string }[];
   headRefName?: string;
+  headRefOid?: string;
   baseRefName?: string;
   mergedAt?: string | null;
+  mergeCommit?: { oid?: string } | null;
 };
 
 export interface CheckStatus {
@@ -79,6 +93,164 @@ export async function listOpenIssues(repo: string, options: { runner?: GhRunner 
     { number: number; title: string; body: string; url: string }[];
 }
 
+const CLOSE_GATE_ACTION_TITLE = "close_gate_action";
+
+/** Read-only `gh` memoization for one sync pass. The close gate otherwise
+ *  re-fetches the same 1000-PR inventory once per done/open issue. Mutations
+ *  and stdin-bearing calls always pass through. */
+function cachingGhRunner(runner: GhRunner): GhRunner {
+  const cache = new Map<string, any>();
+  return (cmd: string, input?: string) => {
+    const cacheable = input === undefined && (
+      cmd.startsWith("pr list ") || cmd.startsWith("pr view ") || cmd.startsWith("api repos/")
+    );
+    if (!cacheable) return runner(cmd, input);
+    if (!cache.has(cmd)) cache.set(cmd, runner(cmd, input));
+    return cache.get(cmd);
+  };
+}
+
+function shellArg(s: string): string {
+  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+function closeActionKey(mode: string, verdict: CloseGateVerdict, label = ""): string {
+  return `${mode}:issue-pr:${verdict.pr}:sha:${verdict.sha}:label:${label}`;
+}
+
+async function hasCloseAction(store: IStore, taskId: string, key: string): Promise<boolean> {
+  const artifacts = await store.listArtifacts(taskId);
+  return artifacts.some((a: any) => a.title === CLOSE_GATE_ACTION_TITLE && String(a.content ?? "").includes(key));
+}
+
+async function recordCloseAction(
+  store: IStore,
+  taskId: string,
+  actor: string,
+  key: string,
+  content: string[]
+): Promise<void> {
+  await store.postArtifact({
+    task_id: taskId,
+    agent_id: actor,
+    kind: "note",
+    title: CLOSE_GATE_ACTION_TITLE,
+    content: [key, ...content].join("\n"),
+  });
+}
+
+type DoneIssueResult = "closed" | "labeled" | "refused" | "skipped";
+
+/** gh-725 shared write gate for both legacy close sites. Board/task state can
+ *  only trigger evaluation; it can never prove delivery. The write itself is
+ *  idempotent per mode+PR+merge-SHA through a task artifact, with GitHub label
+ *  state and the comment marker as second copies of the same fact. */
+async function reconcileDoneIssue(args: {
+  store: IStore;
+  repo: string;
+  taskId: string;
+  issue: Issue;
+  actor: string;
+  runner: GhRunner;
+  policy: Policy;
+}): Promise<DoneIssueResult> {
+  const { store, repo, taskId, issue, actor, runner, policy } = args;
+  const closePolicy: IssueClosePolicy = getIssueClosePolicy(repo, policy);
+  if (closePolicy.mode === "never") {
+    await store.log("task", taskId, "close_refused", actor, {
+      repo, issue: issue.number, mode: closePolicy.mode, reason: "policy_never",
+    });
+    return "refused";
+  }
+
+  const priorAction = (await store.listArtifacts(taskId)).some((a: any) => a.title === "close_gate_action");
+  if (priorAction) return "skipped";
+
+  const verdict = await closeEligibility(repo, issue.number, closePolicy.base, runner);
+  const audit = {
+    repo,
+    issue: issue.number,
+    mode: closePolicy.mode,
+    reason: verdict.reason,
+    pr: verdict.pr ?? null,
+    sha: verdict.sha ?? null,
+    base: verdict.base ?? closePolicy.base ?? null,
+    compare: verdict.compare ?? null,
+    candidates: verdict.candidates,
+    errors: verdict.errors,
+  };
+  if (!verdict.eligible) {
+    await store.log("task", taskId, "close_refused", actor, audit);
+    return "refused";
+  }
+  if (closePolicy.mode === "on_merged_fix") {
+    const key = closeActionKey(closePolicy.mode, verdict);
+    if (await hasCloseAction(store, taskId, key)) return "skipped";
+    await store.log("task", taskId, "close_gate", actor, audit);
+    const comment = [
+      "Completed via underwright evidence gate.",
+      `PR #${verdict.pr} merge commit ${verdict.sha} is reachable from ${verdict.base} (${verdict.compare}).`,
+      `— ${actor}`,
+    ].join(" ");
+    await runner(`issue close ${issue.number} --repo ${repo} --comment ${shellArg(comment)}`);
+    await recordCloseAction(store, taskId, actor, key, [
+      `closed issue #${issue.number}`,
+      `pr: #${verdict.pr}`,
+      `merge_sha: ${verdict.sha}`,
+      `base: ${verdict.base}`,
+    ]);
+    return "closed";
+  }
+
+  // label_only: never close. Before the first action artifact, reconcile
+  // whichever external half is missing. Once that artifact exists it is the
+  // exactly-once fence: repeated syncs must not reissue writes merely because
+  // GitHub eventually reads the issue as still OPEN.
+  const key = closeActionKey(closePolicy.mode, verdict, closePolicy.label);
+  const actionRecorded = await hasCloseAction(store, taskId, key);
+  if (actionRecorded) return "skipped";
+  await store.log("task", taskId, "close_gate", actor, audit);
+  const hasLabel = (issue.labels ?? []).some((l) => String(l?.name ?? "").toLowerCase() === closePolicy.label.toLowerCase());
+  let wrote = false;
+  if (!hasLabel) {
+    await runner(`issue edit ${issue.number} --repo ${repo} --add-label ${shellArg(closePolicy.label)}`);
+    wrote = true;
+  }
+  if (!verdict.evidenceCommentPresent) {
+    const body = [
+      MERGED_FIX_COMMENT_MARKER,
+      "",
+      `Merged fix evidence: PR #${verdict.pr} merged with merge SHA \`${verdict.sha}\`; the merge commit is reachable from \`${verdict.base}\` (compare: \`${verdict.compare}\`).`,
+      "",
+      `Underwright issue-close policy for \`${repo}\` is \`label_only\`: added \`${closePolicy.label}\` and left OPEN pending deployed validation.`,
+      "",
+      `— ${actor}`,
+    ].join("\n");
+    await runner(`issue comment ${issue.number} --repo ${repo} --body-file -`, body);
+    wrote = true;
+  }
+  if (!actionRecorded) {
+    await recordCloseAction(store, taskId, actor, key, [
+      `label-only issue #${issue.number}`,
+      `label: ${closePolicy.label}${hasLabel ? " (already present)" : ""}`,
+      `comment: ${verdict.evidenceCommentPresent ? "already present" : "posted"}`,
+      `pr: #${verdict.pr}`,
+      `merge_sha: ${verdict.sha}`,
+      `base: ${verdict.base}`,
+    ]);
+  }
+  await store.log("task", taskId, "label_only_action", actor, {
+    ...audit,
+    label: closePolicy.label,
+    label_already_present: hasLabel,
+    comment_already_present: verdict.evidenceCommentPresent,
+    wrote,
+    action_recorded: actionRecorded,
+  });
+  return wrote || !actionRecorded ? "labeled" : "skipped";
+}
+
 /** Import open issues as tasks; close tasks whose issues were closed;
  *  close issues whose tasks are done. Labels map onto task fields
  *  (sp→estimate, P→priority, cluster:→cluster, type labels→type) via the
@@ -91,7 +263,11 @@ export async function syncIssues(
   options: { runner?: GhRunner; policy?: Policy } = {}
 ) {
   const runner = options.runner ?? defaultGhRunner;
-  const labelRule = getGithubLabelRule(repo, options.policy ?? loadPolicy());
+  // One read-model snapshot for every close-gate evaluation in this pass;
+  // write commands pass through unmemoized.
+  const gateRunner = cachingGhRunner(runner);
+  const policy = options.policy ?? loadPolicy();
+  const labelRule = getGithubLabelRule(repo, policy);
   // --state all is capped newest-first, so on repos where open+closed exceed
   // the limit older opens never import (3586 issues on covasant/Aura vs cap
   // 1000 → ~500 open missed). Fetch opens (bounded at 2000) and recent closes
@@ -101,9 +277,23 @@ export async function syncIssues(
     ...(await runner(`issue list --repo ${repo} --state open --limit 2000 --json ${fields}`) as Issue[]),
     ...(await runner(`issue list --repo ${repo} --state closed --limit 1000 --json ${fields}`) as Issue[]),
   ];
-  const out = { imported: 0, updated: [] as string[], closed_tasks: [] as string[], closed_issues: [] as number[], skipped: 0 };
+  const out = {
+    imported: 0,
+    updated: [] as string[],
+    closed_tasks: [] as string[],
+    closed_issues: [] as number[],
+    labeled_issues: [] as number[],
+    close_refusals: [] as { issue: number; taskId: string }[],
+    skipped: 0,
+    migrated: [] as string[],
+    errors: [] as { item: string; error: string }[],
+  };
+  // gh-321: bare gh-N belongs to the primary repo; every other repo's issues
+  // live under gh-<slug>-N. Resolved once per sync — never per issue.
+  const primary = await githubPrimaryRepo(store, repo, policy);
 
   for (const issue of issues) {
+    try {
     // Marker link: "uw:<task-id>" in the body binds the issue to an existing
     // task instead of importing a duplicate.
     const marker = issue.body?.match(/uw:([\w-]+)/)?.[1];
@@ -115,27 +305,65 @@ export async function syncIssues(
           await store.setTaskStatus(marker, "done", actor);
           out.closed_tasks.push(marker);
         } else if (task.status === "done" && issue.state === "OPEN") {
-          await runner(`issue close ${issue.number} --repo ${repo} --comment "Completed via underwright evidence gate."`);
-          out.closed_issues.push(issue.number);
+          const action = await reconcileDoneIssue({ store, repo, taskId: marker, issue, actor, runner: gateRunner, policy });
+          if (action === "closed") out.closed_issues.push(issue.number);
+          else if (action === "labeled") out.labeled_issues.push(issue.number);
+          else if (action === "refused") out.close_refusals.push({ issue: issue.number, taskId: marker });
         }
         out.skipped++;
         continue;
       }
     }
 
-    const id = `gh-${issue.number}`;
-    const task = await store.getTask(id);
+    const id = githubTaskId(repo, issue.number, primary);
+    // Migration: a bare gh-N whose spec_ref is this issue's URL is foreign
+    // state parked on a primary-reserved id (the gh-321 corruption shape).
+    // Re-key it under the namespaced id — history follows the row, and the
+    // primary repo's next sync re-imports its own issue N cleanly.
+    if (repo !== primary) {
+      const bare = await store.getTask(`gh-${issue.number}`);
+      if (bare && bare.spec_ref === issue.url) {
+        const renamed = await store.renameTask(bare.id, id, actor);
+        if (!renamed.error) out.migrated.push(id);
+      }
+    }
+    let task = await store.getTask(id);
+    // gh-321 covered non-primary repos only. When the task under `id` is
+    // bound to a different issue URL — a foreign import, or a same-numbered
+    // issue written while the board's repos were misconfigured — re-key the
+    // occupant under its own repo's namespaced id before proceeding. Without
+    // this, the drift patch and reconcile paths merge two repos' state into
+    // one row (kraftina board composite corruption, 2026-12-17).
+    if (task && task.spec_ref && task.spec_ref !== issue.url) {
+      const fm = String(task.spec_ref).match(/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)/);
+      const fid = fm ? githubTaskId(fm[1], Number(fm[2]), primary) : null;
+      if (fid && fid !== id) {
+        const occupied = await store.getTask(fid);
+        if (!occupied) {
+          const renamed = await store.renameTask(id, fid, actor);
+          if (!renamed.error) out.migrated.push(fid);
+        }
+        task = null;
+      } else {
+        await store.linkTask(id, issue.url);
+      }
+    }
 
     if (!task) {
       if (issue.state === "CLOSED") { out.skipped++; continue; }
       const mapped = labelsToTaskFields(issue.labels, labelRule);
+      // gh-568: new tasks only — derive ac_ids/estimate from the issue's own
+      // structure. Re-sync below never touches ac_ids, so triage survives.
+      const derived = labelRule.derive_from_body ? deriveIssueFields(issue) : {};
+      const estimate = mapped.estimate ?? derived.estimate;
       await store.createTask({
         id,
         title: `[#${issue.number}] ${issue.title}`,
         description: issue.body ?? "",
         spec_ref: issue.url,
         priority: mapped.priority ?? 2,
-        ...(mapped.estimate ? { estimate: mapped.estimate } : {}),
+        ...(derived.ac_ids ? { ac_ids: derived.ac_ids } : {}),
+        ...(estimate ? { estimate } : {}),
         ...(mapped.type ? { type: mapped.type } : {}),
         ...(mapped.cluster ? { cluster: mapped.cluster } : {}),
         created_by: actor,
@@ -158,20 +386,112 @@ export async function syncIssues(
       out.updated.push(id);
     }
 
-    // Reconcile: issue closed → task done; task done → close issue.
+    // Reconcile: issue closed → task done; task done → evaluate the
+    // delivery-gated close/label write.
     if (issue.state === "CLOSED" && task.status !== "done") {
       await store.setTaskStatus(id, "done", actor);
       out.closed_tasks.push(id);
     } else if (task.status === "done" && issue.state === "OPEN") {
-      await runner(`issue close ${issue.number} --repo ${repo} --comment "Completed via underwright evidence gate."`);
-      out.closed_issues.push(issue.number);
+      const action = await reconcileDoneIssue({ store, repo, taskId: id, issue, actor, runner: gateRunner, policy });
+      if (action === "closed") out.closed_issues.push(issue.number);
+      else if (action === "labeled") out.labeled_issues.push(issue.number);
+      else if (action === "refused") out.close_refusals.push({ issue: issue.number, taskId: id });
+    }
+    } catch (error) {
+      // gh-682: one bad issue must not abort the pass — a deadlock or transient
+      // failure here used to silently kill every later item in the sync.
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`[underwright] syncIssues ${repo} #${issue.number}: ${msg}`);
+      out.errors.push({ item: `issue-${issue.number}`, error: msg });
+    }
+  }
+  if (out.errors.length) {
+    try { await store.log("sync", repo, "sync_partial", actor, { errors: out.errors }); } catch { /* never mask the result */ }
+  }
+
+  // gh-626: reconcile non-gh-* rows (groom/review/mirror tasks) whose spec_ref
+  // points at a closed issue. The gh-N keying above can't see them, so they
+  // sat blocked forever after their issue's work landed elsewhere.
+  const closedUrls = new Set(issues.filter(i => i.state === "CLOSED").map(i => i.url));
+  if (closedUrls.size) {
+    for (const t of await store.listTasks()) {
+      if (t.status !== "done" && t.spec_ref && closedUrls.has(t.spec_ref)) {
+        await store.setTaskStatus(t.id, "done", actor);
+        out.closed_tasks.push(t.id);
+      }
     }
   }
   return out;
 }
 
+const prIsMerged = (pr: PullRequest): boolean =>
+  String(pr.state ?? "").toUpperCase() === "MERGED" || !!pr.mergedAt;
+const prIsClosedUnmerged = (pr: PullRequest): boolean =>
+  String(pr.state ?? "").toUpperCase() === "CLOSED" && !prIsMerged(pr);
+
+/** gh-725: a closed-unmerged PR is a negative delivery signal, not a success
+ *  path. Park the task on first observation, post one durable explanation,
+ *  and audit the reason. Later syncs do not re-block a human reopen, and an
+ *  already-active replacement PR means there is nothing to park. */
+async function recordClosedUnmergedPR(
+  store: IStore,
+  taskId: string,
+  pr: PullRequest,
+  actor: string,
+  options: { hasLiveSibling?: boolean } = {},
+): Promise<boolean> {
+  const task = await store.getTask(taskId);
+  if (!task || task.status === "done") return false;
+  const key = `PR #${pr.number} closed without merging`;
+  const artifacts = await store.listArtifacts(taskId);
+  const already = artifacts.some((a: any) => a.title === "pr_closed_unmerged" && String(a.content ?? "").includes(key));
+  if (!already) {
+    await store.postArtifact({
+      task_id: taskId,
+      agent_id: actor,
+      kind: "note",
+      title: "pr_closed_unmerged",
+      content: [
+        `${key}; it cannot satisfy delivery evidence.`,
+        `url: ${pr.url}`,
+        `branch: ${pr.headRefName ?? "unknown"}`,
+        options.hasLiveSibling
+          ? "Another open or merged PR maps to this task, so the task remains active rather than blocked."
+          : "Reopen or supersede the implementation before this task can complete.",
+      ].join("\n"),
+    });
+    await store.log("task", taskId, "pr_closed_unmerged", actor, {
+      pr: pr.number,
+      url: pr.url,
+      branch: pr.headRefName ?? null,
+      reason: "pr_closed_unmerged",
+      active_sibling: options.hasLiveSibling === true,
+    });
+  }
+  const blocked = !options.hasLiveSibling && (task.status === "blocked" || !already);
+  if (!already && !options.hasLiveSibling && task.status !== "blocked") {
+    await store.setTaskStatus(taskId, "blocked", actor);
+  }
+  return blocked;
+}
+
+function branchTaskRefs(headRefName: string | undefined, repo: string, primary: string): string[] {
+  if (!headRefName) return [];
+  const refs: string[] = [];
+  const taskRef = headRefName.match(/(?:^|\/)(task-[a-f0-9]+)(?:[-_]|$)/)?.[1];
+  if (taskRef) refs.push(taskRef);
+  const explicit = headRefName.match(/(?:^|\/)(?:groom-)?(gh(?:-[a-z0-9]+)*-\d+)(?:[-_]|$)/)?.[1];
+  if (explicit) refs.push(explicit);
+  const issueNumber = headRefName.match(/(?:^|\/)(?:fix|feat)\/(?:gh-)?(\d+)(?:[-_]|$)/)?.[1];
+  if (issueNumber) {
+    const inferred = githubTaskId(repo, Number(issueNumber), primary);
+    if (!refs.includes(inferred)) refs.push(inferred);
+  }
+  return refs;
+}
+
 /** Import and map PRs to tasks; link PRs with marker or branch references;
- *  report pr-link evidence when acceptance criteria require it;
+ *  report pr-link as delivery evidence only once that linked PR is merged;
  *  evaluate auto-merge when repo is opted in via policy. */
 export async function syncPRs(
   store: IStore,
@@ -183,71 +503,103 @@ export async function syncPRs(
   const policy = options.policy ?? loadPolicy();
   const amPolicy = getAutoMergePolicy(repo, policy);
   const prs = (await runner(
-    `pr list --repo ${repo} --state all --limit 1000 --json number,title,body,url,state,labels,headRefName,baseRefName,mergedAt`
+    `pr list --repo ${repo} --state all --limit 1000 --json number,title,body,url,state,labels,headRefName,headRefOid,baseRefName,mergedAt`
   )) as PullRequest[];
 
   const out = {
     imported: 0,
     linked: [] as { taskId: string; pr: number }[],
     closed_tasks: [] as string[],
+    blocked_tasks: [] as string[],
     merged: [] as { taskId: string; pr: number }[],
     conflicts: [] as { taskId: string; pr: number }[],
+    duplicates: [] as { taskId: string; prs: number[]; flagged: boolean }[],
+    reviews_requested: [] as { taskId: string; pr: number; review_id: string; reason: string }[],
+    awaiting_acceptance: [] as { taskId: string; pr: number }[],
     skipped: 0,
+    errors: [] as { item: string; error: string }[],
   };
+  // gh-545: open PRs grouped by the task they map to — >1 is a duplicate.
+  const openByTask = new Map<string, PullRequest[]>();
+  const primary = await githubPrimaryRepo(store, repo, policy);
+  const liveTaskRefs = new Set<string>();
+  for (const pr of prs) {
+    if (pr.state !== "OPEN" && !prIsMerged(pr)) continue;
+    const bodyMarker = pr.body?.match(/uw:([\w-]+)/)?.[1];
+    for (const ref of [...(bodyMarker ? [bodyMarker] : []), ...branchTaskRefs(pr.headRefName, repo, primary)]) {
+      liveTaskRefs.add(ref);
+    }
+  }
 
   for (const pr of prs) {
+    try {
     const bodyMarker = pr.body?.match(/uw:([\w-]+)/)?.[1];
-    const branchMarker = pr.headRefName?.match(/(?:feat\/|fix\/)?((?:task-[a-f0-9]+|gh-\d+))/)?.[1];
-    const marker = bodyMarker ?? branchMarker;
+    const refs = [...(bodyMarker ? [bodyMarker] : []), ...branchTaskRefs(pr.headRefName, repo, primary)];
+    let marker: string | undefined;
+    let markerTask: any;
+    for (const ref of refs) {
+      const found = await store.getTask(ref);
+      if (found) { marker = ref; markerTask = found; break; }
+    }
 
-    if (marker) {
-      const task = await store.getTask(marker);
-      if (task) {
-        if (task.spec_ref !== pr.url) {
-          await store.linkTask(marker, pr.url);
-        }
-        if (task.ac_ids && (task.ac_ids as string[]).includes("pr-link")) {
-          const existing = await store.getEvidence(marker);
-          const proven = new Set(
-            existing.flatMap((e: any) =>
-              typeof e.ac_ids === "string" ? JSON.parse(e.ac_ids) : e.ac_ids
-            )
-          );
-          if (!proven.has("pr-link")) {
-            await store.reportEvidence({
-              task_id: marker,
-              agent_id: actor,
-              kind: "ci_check",
-              command: `gh pr view ${pr.number}`,
-              exit_code: 0,
-              output: `Linked to PR ${pr.url}`,
-              ac_ids: ["pr-link"],
-            });
-          }
-        }
-        out.linked.push({ taskId: marker, pr: pr.number });
-
-        if ((pr.state === "MERGED" || pr.state === "CLOSED") && task.status !== "done") {
-          await store.setTaskStatus(marker, "done", actor);
-          out.closed_tasks.push(marker);
-        } else if (pr.state === "OPEN" && amPolicy.enabled) {
-          const mRes = await autoMergePR(store, repo, marker, {
-            actor,
-            runner,
-            policy,
-            prNumber: pr.number,
-            mergeable: (pr as any).mergeable,
-            mergeStateStatus: (pr as any).mergeStateStatus,
-          });
-          if (mRes.merged) {
-            out.merged.push({ taskId: marker, pr: pr.number });
-            out.closed_tasks.push(marker);
-          } else if (mRes.conflict) {
-            out.conflicts.push({ taskId: marker, pr: pr.number });
-          }
-        }
-        continue;
+    if (marker && markerTask) {
+      if (markerTask.spec_ref !== pr.url) {
+        await store.linkTask(marker, pr.url);
       }
+      if (prIsMerged(pr) && markerTask.ac_ids && (markerTask.ac_ids as string[]).includes("pr-link")) {
+        const existing = await store.getEvidence(marker);
+        const proven = new Set(
+          existing.flatMap((e: any) =>
+            typeof e.ac_ids === "string" ? JSON.parse(e.ac_ids) : e.ac_ids
+          )
+        );
+        if (!proven.has("pr-link")) {
+          await store.reportEvidence({
+            task_id: marker,
+            agent_id: actor,
+            kind: "ci_check",
+            command: `gh pr view ${pr.number}`,
+            exit_code: 0,
+            output: `Merged delivery PR linked: ${pr.url}`,
+            ac_ids: ["pr-link"],
+          });
+        }
+      }
+      out.linked.push({ taskId: marker, pr: pr.number });
+      if (pr.state === "OPEN") {
+        const group = openByTask.get(marker) ?? [];
+        group.push(pr);
+        openByTask.set(marker, group);
+      }
+
+      if (prIsClosedUnmerged(pr) && markerTask.status !== "done") {
+        const blocked = await recordClosedUnmergedPR(store, marker, pr, actor, { hasLiveSibling: liveTaskRefs.has(marker) });
+        if (blocked && !out.blocked_tasks.includes(marker)) out.blocked_tasks.push(marker);
+      } else if (prIsMerged(pr) && markerTask.status !== "done") {
+        await store.setTaskStatus(marker, "done", actor);
+        out.closed_tasks.push(marker);
+      } else if (pr.state === "OPEN" && amPolicy.enabled) {
+        await requestReviewIfNeeded(store, marker, pr, actor, out);
+        const mRes = await autoMergePR(store, repo, marker, {
+          actor,
+          runner,
+          policy,
+          prNumber: pr.number,
+          headSha: pr.headRefOid,
+          mergeable: (pr as any).mergeable,
+          mergeStateStatus: (pr as any).mergeStateStatus,
+        });
+        if (mRes.merged) {
+          out.merged.push({ taskId: marker, pr: pr.number });
+          out.closed_tasks.push(marker);
+        } else if (mRes.conflict) {
+          out.conflicts.push({ taskId: marker, pr: pr.number });
+        }
+      } else if (pr.state === "OPEN") {
+        const sRes = await stageForAcceptance(store, repo, marker, { actor, runner, policy, pr });
+        if (sRes.staged) out.awaiting_acceptance.push({ taskId: marker, pr: pr.number });
+      }
+      continue;
     }
 
     const id = `pr-${pr.number}`;
@@ -274,15 +626,20 @@ export async function syncPRs(
     if (task.spec_ref !== pr.url) {
       await store.linkTask(id, pr.url);
     }
-    if ((pr.state === "MERGED" || pr.state === "CLOSED") && task.status !== "done") {
+    if (prIsClosedUnmerged(pr) && task.status !== "done") {
+      const blocked = await recordClosedUnmergedPR(store, id, pr, actor, { hasLiveSibling: liveTaskRefs.has(id) });
+      if (blocked && !out.blocked_tasks.includes(id)) out.blocked_tasks.push(id);
+    } else if (prIsMerged(pr) && task.status !== "done") {
       await store.setTaskStatus(id, "done", actor);
       out.closed_tasks.push(id);
     } else if (pr.state === "OPEN" && amPolicy.enabled) {
+      await requestReviewIfNeeded(store, id, pr, actor, out);
       const mRes = await autoMergePR(store, repo, id, {
         actor,
         runner,
         policy,
         prNumber: pr.number,
+        headSha: pr.headRefOid,
         mergeable: (pr as any).mergeable,
         mergeStateStatus: (pr as any).mergeStateStatus,
       });
@@ -294,15 +651,108 @@ export async function syncPRs(
       } else {
         out.skipped++;
       }
+    } else if (pr.state === "OPEN") {
+      const sRes = await stageForAcceptance(store, repo, id, { actor, runner, policy, pr });
+      if (sRes.staged) out.awaiting_acceptance.push({ taskId: id, pr: pr.number });
+      else out.skipped++;
     } else {
       out.skipped++;
+    }
+    } catch (error) {
+      // gh-682: one bad PR must not abort the pass — a deadlock here used to
+      // strand every later PR's review spawn and automerge eval silently.
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`[underwright] syncPRs ${repo} #${pr.number}: ${msg}`);
+      out.errors.push({ item: `pr-${pr.number}`, error: msg });
+    }
+  }
+  if (out.errors.length) {
+    try { await store.log("sync", repo, "sync_partial", actor, { errors: out.errors }); } catch { /* never mask the result */ }
+  }
+
+  const mergedNow = new Set(out.merged.map((m) => m.pr));
+  for (const [taskId, all] of openByTask) {
+    try {
+      const group = all.filter((p) => !mergedNow.has(p.number));
+      if (group.length < 2) continue;
+      const res = await flagDuplicatePRs(store, taskId, group, actor);
+      out.duplicates.push({ taskId, prs: res.prs, flagged: res.flagged });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      console.error(`[underwright] syncPRs ${repo} dup-flag ${taskId}: ${msg}`);
+      out.errors.push({ item: `dup-${taskId}`, error: msg });
     }
   }
 
   return out;
 }
 
-/** Directly link a task to a PR URL or number, reporting pr-link evidence if required. */
+export const DUPLICATE_PR_TITLE = "duplicate_pr";
+
+/** gh-545: record a `duplicate_pr` note on a task when several open PRs map
+ *  to it. Visibility only — nothing is blocked or closed. Idempotent per set of
+ *  PR numbers, so repeated sync cycles don't spam the task; a changed set
+ *  (new racer, or one closed) posts a fresh note. */
+export async function flagDuplicatePRs(
+  store: IStore,
+  taskId: string,
+  prs: Pick<PullRequest, "number" | "url" | "title" | "headRefName">[],
+  actor = "github-pr-sync"
+): Promise<{ flagged: boolean; prs: number[] }> {
+  const sorted = [...prs].sort((a, b) => a.number - b.number);
+  const numbers = sorted.map((p) => p.number);
+  if (numbers.length < 2) return { flagged: false, prs: numbers };
+  const signature = `open-prs: ${numbers.map((n) => `#${n}`).join(",")}`;
+  const existing = await store.listArtifacts(taskId);
+  if (existing.some((a: any) => a.title === DUPLICATE_PR_TITLE && String(a.content ?? "").includes(signature))) {
+    return { flagged: false, prs: numbers };
+  }
+  const lines = sorted.map(
+    (p) => `- #${p.number} ${p.url}${p.headRefName ? ` (branch ${p.headRefName})` : ""}${p.title ? ` — ${p.title}` : ""}`
+  );
+  await store.postArtifact({
+    task_id: taskId,
+    agent_id: actor,
+    kind: "note",
+    title: DUPLICATE_PR_TITLE,
+    content: [
+      `${numbers.length} open PRs map to task ${taskId} — only one can merge.`,
+      signature,
+      ...lines,
+      "",
+      "Pick one to carry forward and close the rest (or rebase them onto the winner).",
+    ].join("\n"),
+  });
+  return { flagged: true, prs: numbers };
+}
+
+/** gh-543 spawn-on-PR: an open PR on an opted-in repo with no fresh, qualified
+ *  review gets a review task — including PRs whose task already closed. */
+async function requestReviewIfNeeded(
+  store: IStore,
+  taskId: string,
+  pr: PullRequest,
+  actor: string,
+  out: { reviews_requested: { taskId: string; pr: number; review_id: string; reason: string }[] },
+) {
+  const task = await store.getTask(taskId);
+  if (!task || task.type === "review") return;
+  const verdict = await evaluateReviewGate(store, task, pr.headRefOid ?? null);
+  if (!REVIEW_RESPAWN_REASONS.has(verdict.reason ?? "")) return;
+  const res = await ensureFreshReview(store, taskId, {
+    actor,
+    headSha: pr.headRefOid ?? null,
+    prNumber: pr.number,
+    prUrl: pr.url,
+    reason: verdict.reason!,
+  });
+  if (res.review_id && res.spawned) {
+    out.reviews_requested.push({ taskId, pr: pr.number, review_id: res.review_id, reason: verdict.reason! });
+  }
+}
+
+/** Directly link a task to a PR URL or number. Linking is only a relation;
+ *  pr-link delivery evidence is reported after checking that the PR is merged. */
 export async function linkPR(
   store: IStore,
   taskId: string,
@@ -311,6 +761,7 @@ export async function linkPR(
   options: { actor?: string; runner?: GhRunner } = {}
 ) {
   const actor = options.actor ?? "github-adapter";
+  const runner = options.runner ?? defaultGhRunner;
   const prUrl =
     typeof prNumberOrUrl === "number" || /^\d+$/.test(String(prNumberOrUrl))
       ? `https://github.com/${repo}/pull/${prNumberOrUrl}`
@@ -321,19 +772,45 @@ export async function linkPR(
 
   await store.linkTask(taskId, prUrl);
 
+  let evidence: "reported" | "withheld_not_merged" | "withheld_unknown" | "not_required" = "not_required";
   if (task.ac_ids && (task.ac_ids as string[]).includes("pr-link")) {
-    await store.reportEvidence({
-      task_id: taskId,
-      agent_id: actor,
-      kind: "ci_check",
-      command: `linkPR ${taskId} -> ${prUrl}`,
-      exit_code: 0,
-      output: `Linked task ${taskId} to ${prUrl}`,
-      ac_ids: ["pr-link"],
-    });
+    const number = Number(String(prNumberOrUrl).match(/(?:pull\/)?(\d+)(?:[/?#].*)?$/)?.[1]);
+    const effectiveRepo = repo ?? prUrl.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\//)?.[1];
+    let merged = false;
+    let stateKnown = false;
+    if (Number.isInteger(number) && effectiveRepo) {
+      try {
+        const detail = await runner(
+          `pr view ${number} --repo ${effectiveRepo} --json number,url,state,mergedAt,mergeCommit`
+        ) as PullRequest;
+        merged = prIsMerged(detail) || !!detail?.mergeCommit?.oid;
+        stateKnown = true;
+      } catch {
+        merged = false;
+      }
+    }
+    if (merged) {
+      await store.reportEvidence({
+        task_id: taskId,
+        agent_id: actor,
+        kind: "ci_check",
+        command: `gh pr view ${number}`,
+        exit_code: 0,
+        output: `Merged delivery PR linked: ${prUrl}`,
+        ac_ids: ["pr-link"],
+      });
+      evidence = "reported";
+    } else {
+      evidence = stateKnown ? "withheld_not_merged" : "withheld_unknown";
+      await store.log("task", taskId, "pr_link_evidence_withheld", actor, {
+        pr: Number.isInteger(number) ? number : null,
+        url: prUrl,
+        reason: evidence === "withheld_unknown" ? "pr_state_unavailable" : "pr_not_merged",
+      });
+    }
   }
 
-  return { linked: taskId, url: prUrl };
+  return { linked: taskId, url: prUrl, pr_link_evidence: evidence };
 }
 
 /** Check PR check-runs / CI status, gating task completion on required checks.
@@ -526,6 +1003,36 @@ export async function postEvidenceComment(
   return { posted: `${target}#${number}` };
 }
 
+type ReviewVerdict =
+  | { ok: true; authorAgent: string | null; independentReview: any }
+  | { ok: false; reason: "missing_review" | "self_review"; authorAgent: string | null };
+
+/** Independent-review check shared by the automerge gate and the gh-544
+ *  acceptance stage: a passing kind=review evidence row from an agent other
+ *  than the task's implementer. */
+async function reviewVerdict(store: IStore, task: any, actor: string): Promise<ReviewVerdict> {
+  const evidence = await store.getEvidence(task.id);
+  const systemActors = new Set(["github-adapter", "github-pr-sync", "github-sync", actor]);
+  const nonReviewAuthor = evidence.find(
+    (e: any) => e.kind !== "review" && e.kind !== "ci_check" && e.agent_id && !systemActors.has(e.agent_id)
+  )?.agent_id;
+  const createdByAuthor =
+    task.created_by && !["human", "github-sync", "github-pr-sync", "cli"].includes(task.created_by)
+      ? task.created_by
+      : null;
+  const authorAgent: string | null = task.claim?.agent_id ?? nonReviewAuthor ?? createdByAuthor ?? null;
+
+  const reviews = evidence.filter(
+    (e: any) =>
+      e.kind === "review" &&
+      (e.exit_code === null || e.exit_code === undefined || e.exit_code === 0)
+  );
+  if (reviews.length === 0) return { ok: false, reason: "missing_review", authorAgent };
+  const independentReview = reviews.find((e: any) => !authorAgent || e.agent_id !== authorAgent);
+  if (!independentReview) return { ok: false, reason: "self_review", authorAgent };
+  return { ok: true, authorAgent, independentReview };
+}
+
 export interface AutoMergeResult {
   merged: boolean;
   skipped?: boolean;
@@ -535,6 +1042,7 @@ export interface AutoMergeResult {
   taskId?: string;
   gate?: CheckGateResult;
   error?: string;
+  head_sha?: string | null;
 }
 
 /** Evaluate PR gate and independent review evidence for a task's linked PR;
@@ -549,6 +1057,8 @@ export async function autoMergePR(
     runner?: GhRunner;
     policy?: Policy;
     prNumber?: number | string;
+    /** PR head commit; fetched via `gh pr view --json headRefOid` when omitted. */
+    headSha?: string | null;
     mergeable?: string;
     mergeStateStatus?: string;
   } = {}
@@ -585,30 +1095,31 @@ export async function autoMergePR(
     return { merged: false, reason: "checks_not_green", pr: prNumber, taskId, gate };
   }
 
-  const evidence = await store.getEvidence(taskId);
-  const systemActors = new Set(["github-adapter", "github-pr-sync", "github-sync", actor]);
-  const nonReviewAuthor = evidence.find(
-    (e: any) => e.kind !== "review" && e.kind !== "ci_check" && e.agent_id && !systemActors.has(e.agent_id)
-  )?.agent_id;
-  const createdByAuthor =
-    task.created_by && !["human", "github-sync", "github-pr-sync", "cli"].includes(task.created_by)
-      ? task.created_by
-      : null;
-  const authorAgent: string | null = task.claim?.agent_id ?? nonReviewAuthor ?? createdByAuthor ?? null;
-
-  const reviews = evidence.filter(
-    (e: any) =>
-      e.kind === "review" &&
-      (e.exit_code === null || e.exit_code === undefined || e.exit_code === 0)
-  );
-  if (reviews.length === 0) {
-    return { merged: false, reason: "missing_review", pr: prNumber, taskId, gate };
+  let headSha = options.headSha ?? null;
+  if (!headSha) {
+    try {
+      const view = await runner(`pr view ${prNumber} --repo ${repo} --json headRefOid`);
+      headSha = typeof view?.headRefOid === "string" ? view.headRefOid : null;
+    } catch {
+      headSha = null;
+    }
   }
 
-  const independentReview = reviews.find((e: any) => !authorAgent || e.agent_id !== authorAgent);
-  if (!independentReview) {
-    return { merged: false, reason: "self_review", pr: prNumber, taskId, gate };
+  const verdict = await evaluateReviewGate(store, task, headSha, actor);
+  const authorAgent = verdict.author;
+  if (!verdict.ok) {
+    if (REVIEW_RESPAWN_REASONS.has(verdict.reason ?? "")) {
+      await ensureFreshReview(store, taskId, {
+        actor,
+        headSha,
+        prNumber,
+        prUrl: `https://github.com/${repo}/pull/${prNumber}`,
+        reason: verdict.reason!,
+      });
+    }
+    return { merged: false, reason: verdict.reason, pr: prNumber, taskId, gate, head_sha: headSha };
   }
+  const independentReview = verdict.review!;
 
   const handleConflict = async (errMsg: string): Promise<AutoMergeResult> => {
     const comment = `Auto-merge aborted for PR #${prNumber} (task \`${taskId}\`): merge conflict detected (${errMsg}). Leaving to assigned agent to resolve.`;
@@ -656,7 +1167,10 @@ export async function autoMergePR(
     method: amPolicy.method,
     merged_by: actor,
     reviewer: independentReview.agent_id,
+    reviewer_tier: tierOf(independentReview.agent_id),
     author: authorAgent,
+    author_tier: authorAgent ? tierOf(authorAgent) : null,
+    head_sha: headSha,
   });
 
   if (task.ac_ids && (task.ac_ids as string[]).includes("automerge")) {
@@ -676,4 +1190,156 @@ export async function autoMergePR(
   }
 
   return { merged: true, pr: prNumber, taskId, gate };
+}
+
+/** gh-544: PR label + artifact title marking the user-acceptance stage. */
+export const AWAITING_ACCEPTANCE = "awaiting-acceptance";
+
+export interface AcceptanceResult {
+  staged?: boolean;
+  merged?: boolean;
+  reason?: string;
+  pr?: number;
+  taskId: string;
+  gate?: CheckGateResult;
+  error?: string;
+}
+
+function prNumberFor(task: any, explicit?: number | string): number | null {
+  if (explicit !== undefined && explicit !== null && String(explicit) !== "") return Number(explicit);
+  const m = String(task?.spec_ref ?? "").match(/\/pull\/(\d+)/);
+  return m ? Number(m[1]) : null;
+}
+
+/** gh-544: with automerge off for `repo`, a PR that would pass the merge gate
+ *  (green checks + independent review) halts at a user-acceptance stage:
+ *  labelled `awaiting-acceptance`, recorded as an artifact + `awaiting_acceptance`
+ *  audit event, and the human is messaged with the accept command. This path
+ *  never issues `gh pr merge` — only acceptPR does, on an explicit action. */
+export async function stageForAcceptance(
+  store: IStore,
+  repo: string,
+  taskId: string,
+  options: { actor?: string; runner?: GhRunner; policy?: Policy; pr?: PullRequest; prNumber?: number | string } = {}
+): Promise<AcceptanceResult> {
+  const actor = options.actor ?? "github-pr-sync";
+  const runner = options.runner ?? defaultGhRunner;
+  const policy = options.policy ?? loadPolicy();
+  if (getAutoMergePolicy(repo, policy).enabled) {
+    return { staged: false, reason: "automerge_enabled", taskId };
+  }
+  const task = await store.getTask(taskId);
+  if (!task) return { staged: false, reason: "task_not_found", taskId, error: `task ${taskId} not found` };
+  const prNumber = prNumberFor(task, options.pr?.number ?? options.prNumber);
+  if (prNumber === null) return { staged: false, reason: "no_pr_linked", taskId };
+
+  // Idempotence: once per PR head. The label is the GitHub-side marker; the
+  // artifact is the board-side record (survives label removal / label failure).
+  if (options.pr?.labels?.some((l) => l.name === AWAITING_ACCEPTANCE)) {
+    return { staged: false, reason: "already_staged", pr: prNumber, taskId };
+  }
+  const head = options.pr?.headRefOid ?? "";
+  const prior = (await store.listArtifacts(taskId)).filter(
+    (a: any) => a.kind === "note" && a.title === AWAITING_ACCEPTANCE && String(a.content).includes(`PR #${prNumber} `)
+  );
+  if (prior.some((a: any) => !head || String(a.content).includes(`head=${head}`))) {
+    return { staged: false, reason: "already_staged", pr: prNumber, taskId };
+  }
+
+  // Review check first: it is local, so PRs without a review cost no gh call
+  // and leave no ci_check evidence behind on every sync.
+  const rv = await reviewVerdict(store, task, actor);
+  if (!rv.ok) return { staged: false, reason: rv.reason, pr: prNumber, taskId };
+  const gate = await checkPRGate(store, repo, taskId, { actor, runner });
+  if (!gate.ok) return { staged: false, reason: "checks_not_green", pr: prNumber, taskId, gate };
+
+  let labelError: string | undefined;
+  try {
+    await runner(
+      `label create ${AWAITING_ACCEPTANCE} --repo ${repo} --color FBCA04 --description "Green + reviewed; waiting for explicit user acceptance" --force`
+    );
+    await runner(`pr edit ${prNumber} --repo ${repo} --add-label ${AWAITING_ACCEPTANCE}`);
+  } catch (err: any) {
+    labelError = err?.message ?? String(err);
+  }
+
+  const reviewer = rv.independentReview.agent_id;
+  const acceptCmd = `underwright github accept --repo ${repo} --task ${taskId}`;
+  const summary =
+    `PR #${prNumber} (${repo}) for ${taskId} is awaiting acceptance: checks ${gate.passed}/${gate.total} green, ` +
+    `independently reviewed by ${reviewer}${rv.authorAgent ? ` (author ${rv.authorAgent})` : ""}. ` +
+    `automerge is off — nothing merges until you accept: ${acceptCmd}`;
+  await store.postArtifact({
+    task_id: taskId,
+    agent_id: actor,
+    kind: "note",
+    title: AWAITING_ACCEPTANCE,
+    content: `PR #${prNumber} head=${head || "unknown"}\n${summary}${labelError ? `\nlabel error: ${labelError}` : ""}`,
+  });
+  await store.log("task", taskId, "awaiting_acceptance", actor, {
+    repo,
+    pr: prNumber,
+    head: head || null,
+    reviewer,
+    author: rv.authorAgent,
+    ...(labelError ? { label_error: labelError } : {}),
+  });
+  await store.sendMessage("human", actor, summary, taskId);
+  await store.notifyWatchers(taskId, `task ${taskId}: PR #${prNumber} → awaiting user acceptance (no merge until accepted)`);
+  return { staged: true, reason: "awaiting_acceptance", pr: prNumber, taskId, gate };
+}
+
+/** gh-544 explicit accept action: re-verifies the gate (green checks +
+ *  independent review), merges via `gh pr merge`, and records an `accepted`
+ *  audit event naming the accepting actor. The task's own implementer cannot
+ *  accept their own PR. */
+export async function acceptPR(
+  store: IStore,
+  repo: string,
+  taskId: string,
+  options: { actor: string; runner?: GhRunner; policy?: Policy; prNumber?: number | string }
+): Promise<AcceptanceResult> {
+  const actor = String(options.actor ?? "").trim();
+  const runner = options.runner ?? defaultGhRunner;
+  const policy = options.policy ?? loadPolicy();
+  if (!actor) return { merged: false, reason: "actor_required", taskId, error: "accept requires an explicit actor" };
+  const task = await store.getTask(taskId);
+  if (!task) return { merged: false, reason: "task_not_found", taskId, error: `task ${taskId} not found` };
+  const prNumber = prNumberFor(task, options.prNumber);
+  if (prNumber === null) return { merged: false, reason: "no_pr_linked", taskId, error: `task ${taskId} has no linked pull request` };
+
+  const refuse = async (reason: string, gate?: CheckGateResult): Promise<AcceptanceResult> => {
+    await store.log("task", taskId, "accept_refused", actor, { repo, pr: prNumber, reason });
+    return { merged: false, reason, pr: prNumber, taskId, gate, error: `accept refused: ${reason}` };
+  };
+  const rv = await reviewVerdict(store, task, actor);
+  if (!rv.ok) return refuse(rv.reason);
+  if (rv.authorAgent && rv.authorAgent === actor) return refuse("self_accept");
+  const gate = await checkPRGate(store, repo, taskId, { actor, runner });
+  if (!gate.ok) return refuse("checks_not_green", gate);
+
+  const am = getAutoMergePolicy(repo, policy);
+  const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${am.method}${am.delete_branch ? " --delete-branch" : ""}`;
+  try {
+    await runner(mergeCmd);
+  } catch (err: any) {
+    const msg = err?.message ?? String(err);
+    await store.log("task", taskId, "accept_failed", actor, { repo, pr: prNumber, error: msg });
+    return { merged: false, reason: "merge_failed", pr: prNumber, taskId, gate, error: msg };
+  }
+  try {
+    await runner(`pr edit ${prNumber} --repo ${repo} --remove-label ${AWAITING_ACCEPTANCE}`);
+  } catch {
+    // label may never have been applied; the merge is what matters
+  }
+  await store.log("task", taskId, "accepted", actor, {
+    repo,
+    pr: prNumber,
+    method: am.method,
+    accepted_by: actor,
+    reviewer: rv.independentReview.agent_id,
+    author: rv.authorAgent,
+  });
+  if (task.status !== "done") await store.setTaskStatus(taskId, "done", actor);
+  return { merged: true, reason: "accepted", pr: prNumber, taskId, gate };
 }

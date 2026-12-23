@@ -32,8 +32,8 @@ export type NodeError = { error: string; status_code: number; retry_after?: numb
 export interface NodeAuthContext { remote_addr?: string; user_agent?: string; presented_node_id?: string; presented_build_time?: string }
 export interface NodePrincipal { node_id: string; token_id: string; expires_at: string; session_id: string | null; policy: NodePolicy }
 export interface NodeEnrollment { id: string; code: string; expires_at: string; retry_after: number }
-export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean }
-export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean() }).strict();
+export interface NodeCredential { version: 1; url: string; node_id: string; token: string; expires_at: string; insecure_transport: boolean; urls?: string[] }
+export const nodeCredentialSchema = z.object({ version: z.literal(1), url: z.string().url(), node_id: z.string(), token: z.string().regex(/^uw_node_[a-f0-9]{64}$/), expires_at: z.string().datetime(), insecure_transport: z.boolean(), urls: z.array(z.string().url()).optional() }).strict();
 export const NODE_RESULT_LIMIT = 64000;
 export const NODE_CONFIG_PAYLOAD_LIMIT = 32768;
 /** Daemon feature token: this daemon can apply configure-node pushes. */
@@ -48,6 +48,10 @@ export const NODE_POLL_MAX_WAIT = 25;
  *  poll/renew and aborted every running child once an hour). */
 export const NODE_SESSION_SECONDS = 3600;
 export const NODE_LEASE_SECONDS = 60;
+/** gh-470: node credentials hard-expire after this TTL; the daemon rotates
+ *  once inside the renewal window so an approved node never lapses. */
+export const NODE_CREDENTIAL_TTL_SECONDS = 30 * 86400;
+export const NODE_CREDENTIAL_RENEW_SECONDS = 7 * 86400;
 export const nodeSpecSchema = z.object({
   version: z.literal(1),
   kind: z.enum(NODE_JOB_KINDS),
@@ -134,6 +138,7 @@ export const NODE_DISPATCH_THROTTLE_MS = 3_000;
  *  saturated the event loop (~1.7k queries + ~280 WAL commits/sec fleet-wide).
  *  500ms keeps pickup latency sub-second with 10× less churn. */
 export const NODE_POLL_RETRY_MS = 500;
+export const NODE_POLL_RETRY_MAX_MS = 4_000;
 export const nodeHeartbeatSchema = z.object({
   session_id: z.string().min(1).max(64),
   capabilities_version: z.number().int().nonnegative().optional(),
@@ -146,6 +151,10 @@ export const nodeHarnessSchema = z.object({
   version: z.string().max(64).default('unknown'),
   installed: z.boolean().default(false),
   auth_status: z.enum(['ready', 'missing', 'unknown']).default('unknown'),
+  /** gh-489: billing class — "per_request" harnesses (pplx) bill per call, so
+   *  there is no vendor quota window to observe; dispatcher.billing_daily_caps
+   *  is the local spend guard enforced against billing_usage. */
+  billing: z.enum(['per_request']).optional(),
   quota: z.object({
     state: z.enum(['available', 'unknown', 'stale', 'exhausted']).default('unknown'),
     observed_at: z.string().optional(),
@@ -218,6 +227,8 @@ export function projectNode(node: any, now = Date.now()) {
   })) : [];
   return {
     id: node.id, name: node.name, state: node.state, liveness,
+    credential_expires_at: isoTimestamp(node.credential_expires_at),
+    credential_expires_in_days: node.credential_expires_at ? Math.round((Date.parse(node.credential_expires_at) - now) / 86400) / 1000 : null,
     last_seen_at, last_heartbeat_age_ms: last_seen_at ? now - Date.parse(last_seen_at) : null,
     last_poll_at, poll_liveness,
     current_job_id: node.current_job_id ?? null,

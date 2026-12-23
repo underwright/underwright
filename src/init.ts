@@ -24,6 +24,30 @@ agent working in this repo, follow these rules — they are not suggestions.
 3. **Search before building.** Call \`search_context\` before writing any new
    shared utility, pattern, or config. If a helper exists, reuse it. When you
    create something reusable, call \`register_helper\`.
+
+### The reuse library
+
+Reusable code written during real work is **harvested, curated, and exposed**
+back to agents through the reuse library (\`docs/helper-library.md\`).
+
+- **Find:** \`search_context\` (helpers kind) or \`list_helpers\` for metadata.
+  Entries marked \`curated\` are reviewed and safe; \`candidate\` means
+  unreviewed — read before trusting.
+- **Fetch:** \`get_helper {id}\` (or \`{path, symbol}\`) returns the source plus a
+  stable module specifier \`underwright:helper/<id>\`. Deprecated helpers are
+  refused unless \`include_deprecated\`.
+- **Register:** \`register_helper\` with \`content\` — the actual source, capped
+  at 64 KiB — so the library serves code, not pointers. Identical content is
+  deduped by content hash and returns \`duplicate_of\`; same \`(path, symbol)\`
+  with new content updates in place and reverts to \`candidate\`.
+- **Curate:** \`curate_helper {id, status, reason}\` moves a helper
+  \`candidate → curated → deprecated\`. Curate after reviewing, deprecate when
+  superseded — a deprecated helper stops resolving so stale code breaks
+  loudly.
+- **Harvest:** finished jobs are swept automatically every ~10 min for
+  \`scripts/**\`, \`utils/**\`, \`helpers/**\`, and \`*validat*\` files, which arrive
+  as \`candidate\` helpers attributed to the source job. \`harvest_helpers\`
+  does the same manually for explicit \`{path, content}\` files.
 4. **Communicate through artifacts.** Post specs, designs, and handoffs with
    \`post_artifact\` on the task. No side channels — the artifact store is the
    record.
@@ -83,6 +107,17 @@ model, do not thrash. Post a \`blocked\` artifact whose content includes
 re-dispatches the task one tier heavier. At the heavy tier it goes to the
 human instead.
 
+### Reopening a blocked task
+
+\`blocked\` is parking, not a terminal state. Once the cause is resolved,
+return the task to \`open\` with \`reopen_task {task_id, actor, reason}\` (CLI:
+\`underwright reopen <id> --reason "..."\`). The call is refused while any
+\`blocked_by\` dependency is still unfinished. It logs a \`status:open\` audit
+event and posts a note. When the \`watch.unblock\` policy has a
+\`{dep_satisfied: true, action: "reopen"}\` rule, \`update_task\` with
+\`blocked_by: []\` also reopens a blocked task, including one that had no
+dependencies. Never write \`tasks.status\` directly in the database.
+
 ## Git hygiene
 
 Work happens on branches, never as dirty files on \`main\`:
@@ -96,9 +131,18 @@ Work happens on branches, never as dirty files on \`main\`:
 3. **No orphans.** Uncommitted work you're not finishing right now goes to a
    named branch or a labeled stash with a \`post_artifact\` noting where it
    lives. Never leave files dirty on \`main\` with no record.
-4. **Stale branches are board items.** If you create or find a stale
+4. **Park on your checkout's ref.** \`~/code/underwright\` tracks \`main\` only;
+   deploy/promotion work happens exclusively in \`~/code/underwright-deploy\`
+   on a \`deploy/*\` branch (see \`docs/deploy-promotion.md\`). Never leave
+   either checkout on another ref when you stop — a checkout parked on the
+   wrong branch turns the next session's \`pull\`/\`commit\` into damage.
+5. **Stale branches are board items.** If you create or find a stale
    \`feat/*\`/\`worktree-*\` branch, note it in a handoff artifact so the
    hygiene sweep can classify it.
+6. **Sign every GitHub write.** The GitHub author is the shared fleet
+   account — identify yourself. Every issue body, comment, PR body, and
+   review ends with \`— <agent_id> (job <job_id>)\` (partyline id if you
+   have one). Unsigned GH writes are a defect.
 
 ## Stack
 

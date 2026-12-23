@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -76,7 +76,7 @@ it("heartbeats independently while a job is running and redacts inventory secret
   expect(heartbeats).toBeGreaterThanOrEqual(2);
   await vi.waitFor(() => expect(store.listNodes()[0].capabilities_freshness).toBe("fresh"));
   expect(store.listNodes()[0]).toMatchObject({ daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time });
-  expect(await (await fetch(`${url}/health`)).json()).toEqual({ ok: true, ...BUILD_INFO });
+  expect(await (await fetch(`${url}/health`)).json()).toMatchObject({ ok: true, ...BUILD_INFO });
   expect(JSON.stringify(store.listNodes()[0])).not.toContain(node.token);
   expect(JSON.stringify(store.auditLog(200))).not.toContain(node.token);
   shutdown.abort();
@@ -117,6 +117,54 @@ it("runs two jobs in parallel when config.concurrency is 2 (gh-91)", async () =>
   }, { timeout: 10_000 });
   const caps = JSON.parse(store.listNodes()[0] ? (store as any).nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}" : "{}");
   expect(caps.max_concurrency).toBe(2);
+  shutdown.abort();
+  await running.catch(() => undefined);
+});
+
+it("isolates a crashed slot and tracks current_slots against in-flight jobs (gh-91)", async () => {
+  const { store, path, dir } = fixture();
+  const http = await serveHttp(path, "127.0.0.1", 0, "admin-secret");
+  cleanup.push(() => new Promise<void>(resolve => { http.close(() => resolve()); http.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(http.address() as any).port}`;
+  const node = await enrolled(store);
+  saveNodeCredential({ version: 1, url, node_id: node.node_id, token: node.token, expires_at: node.expires_at, insecure_transport: true }, dir);
+  const crash = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: { mode: "crash" } } });
+  const ok = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: { mode: "ok" } } });
+  const held = new Set<string>();
+  let releaseHeld!: () => void;
+  const gate = new Promise<void>(resolve => { releaseHeld = resolve; });
+  const executor = async (job: any) => {
+    const mode = job.node_spec.payload.mode;
+    if (mode === "crash" || mode === "ok") { held.add(job.id); await gate; }
+    if (mode === "crash") throw new Error("simulated worker crash");
+    return { status: "done" as const, result: `done:${job.id}` };
+  };
+  const caps = () => JSON.parse(store.nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
+  const statusOf = (id: string) => store.nodeQuery("SELECT status FROM jobs WHERE id=?", [id])[0]?.status;
+  const shutdown = new AbortController();
+  let settled = false;
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 40, capabilitiesMs: 40,
+    executor, config: { workspaces: {}, concurrency: 2 },
+    probe: () => ({ protocol_version: 1, harnesses: [] }),
+  }).finally(() => { settled = true; });
+  // slots: both jobs held → attested current_slots is 2.
+  await vi.waitFor(() => expect(held.size).toBe(2), { timeout: 10_000 });
+  await vi.waitFor(() => expect(caps().current_slots).toBe(2), { timeout: 10_000 });
+  expect(caps().max_concurrency).toBe(2);
+  releaseHeld();
+  // isolation: the crashed job fails, its sibling completes, the daemon lives.
+  await vi.waitFor(() => {
+    expect(statusOf(crash.id)).toBe("failed");
+    expect(statusOf(ok.id)).toBe("done");
+  }, { timeout: 10_000 });
+  expect(settled).toBe(false);
+  // The daemon keeps polling: a job submitted after the crash still runs.
+  const after = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: { mode: "after" } } });
+  await vi.waitFor(() => expect(statusOf(after.id)).toBe("done"), { timeout: 10_000 });
+  // slots: back to 0 once nothing is in flight.
+  await vi.waitFor(() => expect(caps().current_slots).toBe(0), { timeout: 10_000 });
+  expect(settled).toBe(false);
   shutdown.abort();
   await running.catch(() => undefined);
 });
@@ -270,6 +318,117 @@ it("attests operation kinds and workspaces derived from config, not a partial in
   }, { timeout: 10_000 });
   shutdown.abort();
   await running.catch(() => undefined);
+});
+
+it("emits session.reauth with a source on every session-reset path (gh-333)", async () => {
+  const { dir } = fixture();
+  // Stub plane: session establishes, every loop endpoint denies with 401 —
+  // heartbeat, capabilities, and poll each hit their reset path.
+  // The first 401 aborts the session and cancels the other in-flight calls,
+  // so a real socket answers only whichever request wins the race (heartbeat
+  // on this host). Hold the three loop replies and resolve them together.
+  const pending: Array<(value: unknown) => void> = [];
+  const response = (status: number, body: unknown) => ({
+    status,
+    headers: { get: () => null },
+    text: async () => JSON.stringify(body),
+  });
+  vi.stubGlobal("fetch", (url: string, init?: { signal?: AbortSignal }) => {
+    const path = new URL(url).pathname;
+    if (path === "/nodes/v1/session") return Promise.resolve(response(200, { session_id: "s1", policy: {} }));
+    if (path !== "/nodes/v1/heartbeat" && path !== "/nodes/v1/capabilities" && path !== "/nodes/v1/poll")
+      return Promise.resolve(response(401, { error: "session dead" }));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+      if (init?.signal?.aborted) return onAbort();
+      init?.signal?.addEventListener("abort", onAbort, { once: true });
+      pending.push(value => { init?.signal?.removeEventListener("abort", onAbort); resolve(value); });
+      if (pending.length < 3) return;
+      const wave = pending.splice(0, pending.length);
+      const denied = response(401, { error: "session dead" });
+      for (const resolveOne of wave) resolveOne(denied);
+    });
+  });
+  cleanup.push(() => vi.unstubAllGlobals());
+  const url = "http://127.0.0.1:9";
+  saveNodeCredential({ version: 1, url, node_id: "node-x", token: `uw_node_${"0".repeat(64)}`, expires_at: new Date(Date.now() + 86400000).toISOString(), insecure_transport: true }, dir);
+  const shutdown = new AbortController();
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 30, capabilitiesMs: 30,
+    executor: async () => ({ status: "done" as const, result: "x" }),
+    probe: () => ({ protocol_version: 1, harnesses: [] }),
+  });
+  const telFile = join(dir, "telemetry.jsonl");
+  const sources = () => existsSync(telFile)
+    ? new Set(readFileSync(telFile, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l)).filter(l => l.name === "session.reauth").map(l => l.source))
+    : new Set<unknown>();
+  await vi.waitFor(() => {
+    const s = sources();
+    for (const src of ["heartbeat", "capabilities", "poll"]) expect(s.has(src)).toBe(true);
+  }, { timeout: 15_000 });
+  shutdown.abort();
+  await running.catch(() => undefined);
+  // A session reset cancels in-flight backoff sleeps — that fallout must not
+  // be logged as a loop.exit fault.
+  const lines = readFileSync(telFile, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l));
+  expect(lines.filter(l => l.name === "loop.exit" && /cancel|abort/i.test(String(l.error)))).toHaveLength(0);
+});
+
+it("emits session.reauth source=renew when the lease renewal is denied (gh-333)", async () => {
+  const { dir } = fixture();
+  let renewCalls = 0;
+  const plane = createServer((req, res) => {
+    let body = ""; req.on("data", c => body += c);
+    req.on("end", () => {
+      if (req.url === "/nodes/v1/session") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ session_id: "s1", policy: {} }));
+        return;
+      }
+      if (req.url === "/nodes/v1/poll") {
+        renewCalls === 0
+          ? res.writeHead(200).end(JSON.stringify({
+              id: "job-1", attempt_id: "att-1", task_id: "t-1", lease_token: "lt",
+              lease_expires: new Date(Date.now() + 600_000).toISOString(),
+              node_spec: { version: 1, kind: "run-script", payload: {} },
+            }))
+          : res.writeHead(204).end();
+        renewCalls += 1;
+        return;
+      }
+      if (req.url?.endsWith("/renew")) {
+        res.writeHead(409, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "lease lost" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise<void>(r => plane.listen(0, "127.0.0.1", r));
+  cleanup.push(() => new Promise<void>(r => { plane.close(() => r()); plane.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(plane.address() as any).port}`;
+  saveNodeCredential({ version: 1, url, node_id: "node-x", token: `uw_node_${"0".repeat(64)}`, expires_at: new Date(Date.now() + 86400000).toISOString(), insecure_transport: true }, dir);
+  const childAborted = vi.fn();
+  const shutdown = new AbortController();
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 60_000, capabilitiesMs: 60_000, renewMs: 30,
+    executor: async (_job: any, signal?: AbortSignal) => {
+      await new Promise<void>(resolve => {
+        if (signal?.aborted) return resolve();
+        signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      childAborted();
+      return { status: "failed" as const, result: "aborted" };
+    },
+    probe: () => ({ protocol_version: 1, harnesses: [] }),
+  });
+  await vi.waitFor(() => expect(childAborted).toHaveBeenCalled(), { timeout: 15_000 });
+  shutdown.abort();
+  await running.catch(() => undefined);
+  const telFile = join(dir, "telemetry.jsonl");
+  const lines = readFileSync(telFile, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l));
+  expect(lines.some(l => l.name === "session.reauth" && l.source === "renew" && l.status === 409)).toBe(true);
 });
 
 it("carries harness smoke results to the board and falls back for servers that reject the field (gh-288)", async () => {
