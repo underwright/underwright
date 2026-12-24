@@ -56,7 +56,7 @@ describe("pr-link: syncPRs & linkPR", () => {
     expect(task.priority).toBe(1);
   });
 
-  it("links PR to existing task via uw:task-id marker in body and reports pr-link", async () => {
+  it("links an open PR to its marker task without treating pr-link as delivered", async () => {
     const task = store.createTask({
       id: "task-feat-1",
       title: "Existing task",
@@ -88,22 +88,76 @@ describe("pr-link: syncPRs & linkPR", () => {
 
     const evidence = store.getEvidence("task-feat-1");
     const proven = new Set(evidence.flatMap((e: any) => JSON.parse(e.ac_ids)));
+    expect(proven.has("pr-link")).toBe(false);
+  });
+
+  it("reports pr-link evidence only once the marker PR is merged", async () => {
+    store.createTask({
+      id: "task-feat-merged",
+      title: "Merged task",
+      ac_ids: ["pr-link"],
+    });
+    const mockPrs = [
+      {
+        number: 44,
+        title: "Fix merged task",
+        body: "uw:task-feat-merged\n",
+        url: "https://github.com/org/repo/pull/44",
+        state: "MERGED",
+        mergedAt: "2026-12-19T00:00:00Z",
+        labels: [],
+        headRefName: "patch-merged",
+      },
+    ];
+    const runner = (cmd: string) => {
+      if (cmd.startsWith("pr list")) return mockPrs;
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    await syncPRs(store, "org/repo", "test-agent", { runner });
+    const evidence = store.getEvidence("task-feat-merged");
+    const proven = new Set(evidence.flatMap((e: any) => JSON.parse(e.ac_ids)));
     expect(proven.has("pr-link")).toBe(true);
   });
 
-  it("linkPR directly links task to PR and attaches pr-link evidence", async () => {
+  it("linkPR directly links an open PR without treating it as delivery evidence", async () => {
     const task = store.createTask({
       id: "task-direct-1",
       title: "Direct link task",
       ac_ids: ["pr-link"],
     });
+    const runner = () => ({ number: 99, url: "https://github.com/org/repo/pull/99", state: "OPEN", mergedAt: null, mergeCommit: null });
 
-    await linkPR(store, "task-direct-1", 99, "org/repo", { actor: "test-agent" });
+    const res = await linkPR(store, "task-direct-1", 99, "org/repo", { actor: "test-agent", runner });
 
     const updated = store.getTask("task-direct-1");
     expect(updated.spec_ref).toBe("https://github.com/org/repo/pull/99");
+    expect(res.pr_link_evidence).toBe("withheld_not_merged");
 
     const evidence = store.getEvidence("task-direct-1");
+    const proven = new Set(evidence.flatMap((e: any) => JSON.parse(e.ac_ids)));
+    expect(proven.has("pr-link")).toBe(false);
+    expect(store.auditLog(20).some((e: any) => e.entity_id === "task-direct-1" && e.action === "pr_link_evidence_withheld")).toBe(true);
+  });
+
+  it("linkPR fails closed when the PR state cannot be verified", async () => {
+    store.createTask({ id: "task-direct-unknown", title: "Direct unknown link task", ac_ids: ["pr-link"] });
+    const runner = () => { throw new Error("gh unavailable"); };
+    const res = await linkPR(store, "task-direct-unknown", 99, "org/repo", { actor: "test-agent", runner });
+    expect(res.pr_link_evidence).toBe("withheld_unknown");
+    expect(store.getEvidence("task-direct-unknown")).toEqual([]);
+  });
+
+  it("linkPR reports pr-link evidence when the directly linked PR is already merged", async () => {
+    const task = store.createTask({
+      id: "task-direct-merged",
+      title: "Direct merged link task",
+      ac_ids: ["pr-link"],
+    });
+    const runner = () => ({ number: 99, url: "https://github.com/org/repo/pull/99", state: "MERGED", mergedAt: "2026-12-18T17:06:00Z", mergeCommit: { oid: "abc1234" } });
+
+    const res = await linkPR(store, "task-direct-merged", 99, "org/repo", { actor: "test-agent", runner });
+    expect(res.pr_link_evidence).toBe("reported");
+    const evidence = store.getEvidence("task-direct-merged");
     const proven = new Set(evidence.flatMap((e: any) => JSON.parse(e.ac_ids)));
     expect(proven.has("pr-link")).toBe(true);
   });
@@ -733,6 +787,16 @@ describe("gh-171: label → task field mapping in syncIssues", () => {
     expect(task.cluster).toBe("billing");
   });
 
+  it("lane key survives re-sync: same cluster label is a no-op, removed label keeps it (gh-669)", async () => {
+    await syncIssues(store, "covasant/Aura", "test-agent", { runner: issueRunner([auraIssue(["sp-5", "cluster:lane-x"])]) });
+    expect(store.getTask("gh-501").cluster).toBe("lane-x");
+    const same = await syncIssues(store, "covasant/Aura", "test-agent", { runner: issueRunner([auraIssue(["sp-5", "cluster:lane-x"])]) });
+    expect(same.updated).toEqual([]);
+    const dropped = await syncIssues(store, "covasant/Aura", "test-agent", { runner: issueRunner([auraIssue(["sp-5"])]) });
+    expect(dropped.updated).toEqual([]);
+    expect(store.getTask("gh-501").cluster).toBe("lane-x");
+  });
+
   it("never rewrites a hand-triaged type; moves type only while it holds the default", async () => {
     await syncIssues(store, "covasant/Aura", "test-agent", {
       runner: issueRunner([auraIssue(["feature"])]),
@@ -849,5 +913,85 @@ describe("gh-626: spec_ref reconcile for non-gh-* tasks", () => {
       runner: runner([], [issue(9, "CLOSED")]),
     });
     expect(store.getTask("task-mirror-3").status).toBe("open");
+  });
+});
+
+describe("gh-682: per-item error isolation in sync loops", () => {
+  const issue = (n: number, state: "OPEN" | "CLOSED") => ({
+    number: n, title: `issue ${n}`, body: "", state,
+    url: `https://github.com/org/repo/issues/${n}`, labels: [],
+  });
+  const issuesRunner = (open: any[], closed: any[] = []) => (cmd: string) => {
+    if (cmd.startsWith("issue list") && cmd.includes("--state open")) return open;
+    if (cmd.startsWith("issue list") && cmd.includes("--state closed")) return closed;
+    throw new Error(`Unexpected command: ${cmd}`);
+  };
+  const prRunner = (prs: any[]) => (cmd: string) => {
+    if (cmd.startsWith("pr list")) return prs;
+    throw new Error(`Unexpected command: ${cmd}`);
+  };
+  const pr = (n: number, branch: string) => ({
+    number: n, title: `pr ${n}`, body: "", state: "OPEN",
+    url: `https://github.com/org/repo/pull/${n}`, labels: [],
+    headRefName: branch, headRefOid: "abc1234", baseRefName: "main", mergedAt: null,
+  });
+  const throwingGetTask = (failId: string) => new Proxy(store as any, {
+    get(t, prop, recv) {
+      if (prop === "getTask") return (id: string) => {
+        if (id === failId) throw new Error("deadlock detected");
+        return t.getTask(id);
+      };
+      const v = Reflect.get(t, prop, recv);
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+
+  it("syncIssues continues past a throwing item and reports errors[]", async () => {
+    const res = await syncIssues(throwingGetTask("gh-5") as any, "org/repo", "github-sync", {
+      runner: issuesRunner([issue(3, "OPEN"), issue(5, "OPEN"), issue(9, "OPEN")]),
+    });
+    expect(res.imported).toBe(2);                                    // 3 + 9 landed
+    expect(res.errors).toEqual([{ item: "issue-5", error: "deadlock detected" }]);
+    expect(store.getTask("gh-3")).toBeTruthy();
+    expect(store.getTask("gh-9")).toBeTruthy();
+  });
+
+  it("syncPRs continues past a throwing item and reports errors[]", async () => {
+    const res = await syncPRs(throwingGetTask("gh-7") as any, "org/repo", "github-pr-sync", {
+      runner: prRunner([pr(1, "feat/gh-1"), pr(2, "feat/gh-7"), pr(3, "feat/other")]),
+    });
+    expect(res.errors).toEqual([{ item: "pr-2", error: "deadlock detected" }]);
+    expect(store.getTask("pr-1")).toBeTruthy();                     // marker-matched import ran
+    expect(res.imported).toBe(2);                                   // pr-1 (marker task absent) + pr-3 (unmatched)
+    expect(store.getTask("pr-3")).toBeTruthy();
+  });
+
+  it("pgInstrumented logs failing queries and propagates the error", async () => {
+    const { pgInstrumented } = await import("../src/pstore.js");
+    const lines: string[] = [];
+    const origErr = console.error;
+    console.error = (...a: any[]) => { lines.push(a.join(" ")); };
+    try {
+      const ok: any = (() => Promise.resolve([{ n: 1 }])) as any;
+      ok.unsafe = (s: string) => Promise.resolve([{ n: 2 }]);
+      const wrappedOk = pgInstrumented(ok);
+      expect(await wrappedOk`select 1`).toEqual([{ n: 1 }]);
+      expect(await wrappedOk.unsafe("select 2")).toEqual([{ n: 2 }]);
+      expect(lines.filter(l => l.includes("pg query failed"))).toEqual([]);
+
+      const boom = Object.assign(new Error("deadlock detected"), { code: "40P01" });
+      const bad: any = (() => Promise.reject(boom)) as any;
+      bad.unsafe = (s: string) => Promise.reject(boom);
+      const wrappedBad = pgInstrumented(bad);
+      await expect(wrappedBad`update t set x=1 where id=${1}`).rejects.toThrow("deadlock detected");
+      await expect(wrappedBad.unsafe("delete from t")).rejects.toThrow("deadlock detected");
+      const failures = lines.filter(l => l.includes("pg query failed"));
+      expect(failures.length).toBe(2);
+      expect(failures[0]).toContain("40P01");
+      expect(failures[0]).toContain("update t set x=1 where id=$1");
+      expect(failures[1]).toContain("delete from t");
+    } finally {
+      console.error = origErr;
+    }
   });
 });

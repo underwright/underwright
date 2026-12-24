@@ -2,7 +2,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 export const NODE_SCOPES = ['session', 'poll', 'heartbeat', 'capabilities', 'renew', 'finish'] as const;
-export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node'] as const;
+export const NODE_JOB_KINDS = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node', 'update'] as const;
 /** Kinds a daemon advertises in supported_operation_kinds. configure-node is
  *  gated by policy.allow_remote_config + the "configure-node" feature token
  *  instead, so older servers keep accepting newer daemons' inventories. */
@@ -15,6 +15,10 @@ export const nodePolicySchema = z.object({
    *  config controls workspace roots and the script allowlist (= arbitrary
    *  code execution on the node), so this defaults to false. */
   allow_remote_config: z.boolean().default(false),
+  /** gh-279: opt in to control-plane-triggered daemon self-updates. The
+   *  applied update replaces the running dist, so this defaults to false
+   *  and is never implied by allowed_task_types. */
+  allow_remote_update: z.boolean().default(false),
 }).strict();
 export type NodePolicy = z.input<typeof nodePolicySchema>;
 export const nodeEnrollmentSchema = z.object({
@@ -37,6 +41,10 @@ export const NODE_RESULT_LIMIT = 64000;
 export const NODE_CONFIG_PAYLOAD_LIMIT = 32768;
 /** Daemon feature token: this daemon can apply configure-node pushes. */
 export const NODE_FEATURE_CONFIGURE = 'configure-node';
+/** Daemon feature token: this daemon carries an injected updater and can
+ *  apply update jobs (gh-279). The updater is never OSS code — an OSS daemon
+ *  attests no token and update jobs cannot route to it. */
+export const NODE_FEATURE_UPDATE = 'update';
 export const NODE_POLL_MAX_WAIT = 25;
 /** gh-333: node session TTL. Sliding — every authenticated heartbeat extends it,
  *  so a live daemon's session never hard-expires mid-job (which 401'd every
@@ -96,7 +104,7 @@ export const ENROLL_TOKEN_TTL_SECONDS = 7 * 86400;
 export const ENROLL_TOKEN_APPROVAL_SECONDS = 86400;
 export const enrollTokenMintSchema = z.object({
   label: z.string().trim().min(1).max(128),
-  policy: nodePolicySchema.default({ allowed_task_types: ['launch-agent'], workspace_ids: [], repository_ids: [], allow_remote_config: false }),
+  policy: nodePolicySchema.default({ allowed_task_types: ['launch-agent'], workspace_ids: [], repository_ids: [], allow_remote_config: false, allow_remote_update: false }),
   ttl_seconds: z.number().int().min(300).max(30 * 86400).default(ENROLL_TOKEN_TTL_SECONDS),
 }).strict();
 export type EnrollTokenMintInput = z.input<typeof enrollTokenMintSchema>;
@@ -356,6 +364,15 @@ export function nodeSpecAllowed(
     try {
       const features = JSON.parse(capabilitiesJson || "{}").features;
       return Array.isArray(features) && features.includes(NODE_FEATURE_CONFIGURE);
+    } catch { return false; }
+  }
+  if (spec.kind === 'update') {
+    // gh-279: same triple gate as configure-node — per-node opt-in plus a
+    // daemon attesting the update feature; never implied by allowed_task_types.
+    if (policy.allow_remote_update !== true) return false;
+    try {
+      const features = JSON.parse(capabilitiesJson || "{}").features;
+      return Array.isArray(features) && features.includes(NODE_FEATURE_UPDATE);
     } catch { return false; }
   }
   if (!policy.allowed_task_types.includes(spec.kind as NodePolicy["allowed_task_types"][number])) return false;

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, existsSync, writeFileSync, chmodSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createExecutorRegistry, effectiveTimeoutMs, containedPath, redact, sanitizedEnv, type NodeTask, type NodeTransport } from '../src/node-executors.js';
 
@@ -181,7 +181,11 @@ describe('node executors', () => {
   });
   it('redacts credentials and filters env', () => {
     expect(redact('Bearer abcdefghijkl token=xyz uw_node_' + 'a'.repeat(64))).not.toMatch(/abcdefghijkl|xyz|aaaaaaaa/);
-    expect(Object.keys(sanitizedEnv([], { PATH: '/x', FOO: 'y' }))).toEqual(['PATH']);
+    // gh-658: absent HOME falls back to os.homedir() (HOME-less daemons still
+    // give jobs resolvable credentials); an explicit source HOME is preserved.
+    const noHome = sanitizedEnv([], { PATH: '/x', FOO: 'y' });
+    expect(noHome).toEqual({ PATH: '/x', HOME: homedir() });
+    expect(sanitizedEnv([], { PATH: '/x', HOME: '/h' }).HOME).toBe('/h');
   });
 });
 
@@ -434,5 +438,79 @@ describe('prepareLaunchDir', () => {
     expect(cop.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
     expect(cop.mcpServers.underwright.tools).toEqual(['*']);
     execFileSync('git', ['-C', r.cwd, 'check-ignore', '-q', '.copilot/mcp-config.json']);
+  });
+
+  it('cuts the worktree from origin/<base>, not the parked parent HEAD (gh-679)', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const g = (cwd: string, args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+    // origin with a develop trunk
+    const remote = tmp();
+    execFileSync('git', ['init', '-q', '-b', 'develop', remote]);
+    writeFileSync(join(remote, 'trunk.txt'), 'base\n');
+    g(remote, ['add', 'trunk.txt']);
+    g(remote, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'base']);
+    // workspace clone parked on a foreign branch carrying a poison commit —
+    // the Aura incident: the parent checkout's HEAD must never leak into jobs
+    const ws = join(tmp(), 'ws');
+    execFileSync('git', ['clone', '-q', remote, ws]);
+    g(ws, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'checkout', '-q', '-b', 'uw/foreign']);
+    writeFileSync(join(ws, 'poison.txt'), 'stale\n');
+    g(ws, ['add', 'poison.txt']);
+    g(ws, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'foreign']);
+    // advance develop on origin after the clone — the job must see the fresh tip
+    writeFileSync(join(remote, 'fresh.txt'), 'fresh\n');
+    g(remote, ['add', 'fresh.txt']);
+    g(remote, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'advance']);
+    const t: NodeTask = { id: 'job-remote', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-679', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'e'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.', 'develop');
+    expect(r.branch).toBe('uw/gh-679');
+    expect(r.base).toMatch(/^origin\/develop@[0-9a-f]+$/);
+    expect(r.env?.UNDERWRIGHT_BASE).toBe(r.base);
+    expect(r.env?.UNDERWRIGHT_BASE_STALE).toBeUndefined();
+    expect(readFileSync(join(r.cwd, 'fresh.txt'), 'utf8')).toBe('fresh\n');   // fetched tip
+    expect(existsSync(join(r.cwd, 'poison.txt'))).toBe(false);                 // no parent-HEAD contamination
+    expect(g(r.cwd, ['rev-parse', 'HEAD'])).toBe(g(ws, ['rev-parse', 'origin/develop']));
+  });
+
+  it('resumes an existing uw/<task> branch instead of recutting it (gh-679)', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { readFileSync } = await import('node:fs');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const remote = tmp();
+    execFileSync('git', ['init', '-q', '-b', 'develop', remote]);
+    writeFileSync(join(remote, 'trunk.txt'), 'base\n');
+    execFileSync('git', ['-C', remote, 'add', 'trunk.txt']);
+    execFileSync('git', ['-C', remote, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'base']);
+    const ws = join(tmp(), 'ws');
+    execFileSync('git', ['clone', '-q', remote, ws]);
+    // a prior attempt's branch with its own commit — retry must reattach, not recut
+    execFileSync('git', ['-C', ws, 'branch', 'uw/gh-680']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'checkout', '-q', 'uw/gh-680']);
+    writeFileSync(join(ws, 'attempt1.txt'), 'wip\n');
+    execFileSync('git', ['-C', ws, 'add', 'attempt1.txt']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'wip']);
+    execFileSync('git', ['-C', ws, 'checkout', '-q', 'develop']);
+    const t: NodeTask = { id: 'job-resume', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-680', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'f'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.', 'develop');
+    expect(r.branch).toBe('uw/gh-680');
+    expect(readFileSync(join(r.cwd, 'attempt1.txt'), 'utf8')).toBe('wip\n');   // prior work preserved
+    expect(existsSync(join(r.cwd, 'fresh.txt'))).toBe(false);                  // resumed branch, not remote tip
+  });
+
+  it('falls back to HEAD when the workspace has no usable remote base', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const ws = tmp();
+    execFileSync('git', ['init', '-q', ws]);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'i']);
+    const t: NodeTask = { id: 'job-local', type: 'launch-agent', params: {},
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-7', UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'g'.repeat(64) } };
+    const r = prepareLaunchDir(ws, t, '.', 'develop');
+    expect(r.branch).toBe('uw/gh-7');
+    expect(r.base).toBeUndefined();                                            // no origin — nothing to record
   });
 });

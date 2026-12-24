@@ -38,6 +38,7 @@ describe("github_sync policy", () => {
       interval_minutes: 60,
       repos: [],
       primary_repo: null,
+      issue_close: {},
     });
   });
 
@@ -50,7 +51,7 @@ describe("github_sync policy", () => {
         interval_minutes: 7,
         repos: [" acme/widgets ", "acme/widgets", "not-a-slug", 42 as unknown as string],
       },
-    })).toEqual({ enabled: true, interval_minutes: 7, repos: ["acme/widgets"], primary_repo: null });
+    })).toEqual({ enabled: true, interval_minutes: 7, repos: ["acme/widgets"], primary_repo: null, issue_close: {} });
   });
 
   it("falls back to an hourly interval and stays off without valid repos", () => {
@@ -58,7 +59,26 @@ describe("github_sync policy", () => {
       dod: {},
       enforcement: "observe",
       github_sync: { enabled: true, interval_minutes: 0, repos: ["bad repo"] },
-    })).toEqual({ enabled: false, interval_minutes: 60, repos: [], primary_repo: null });
+    })).toEqual({ enabled: false, interval_minutes: 60, repos: [], primary_repo: null, issue_close: {} });
+  });
+
+  it("parses per-repo issue-close overrides and drops malformed repo keys", () => {
+    expect(getGithubSyncPolicy({
+      dod: {},
+      enforcement: "observe",
+      github_sync: {
+        enabled: true,
+        repos: ["covasant/Aura"],
+        issue_close: {
+          "covasant/Aura": { mode: "label_only", label: "pending-deploy", base: "develop" },
+          "bad key": { mode: "never" },
+          "*": { mode: "never" },
+        },
+      },
+    }).issue_close).toEqual({
+      "covasant/aura": { mode: "label_only", label: "pending-deploy", base: "develop" },
+      "*": { mode: "never", label: "pending-deploy", base: "" },
+    });
   });
 });
 

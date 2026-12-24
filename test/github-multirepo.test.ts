@@ -90,6 +90,38 @@ it("a foreign-owned bare gh-N migrates to the namespaced id with history intact"
   expect(store.getTask("gh-5").spec_ref).toContain(`/${A}/`);
 });
 
+it("same-numbered foreign occupant under a primary id re-keys to its own repo", async () => {
+  writePolicy([A, B], A);
+  // kraftina corruption shape (2026-12-17): B synced while misconfigured as
+  // primary wrote B's issue 4 onto bare gh-4. A's sync must re-key the
+  // occupant and import its own issue — never merge the two rows.
+  await store.createTask({ id: "gh-4", title: "[#4] kraftina thing", spec_ref: `https://github.com/${B}/issues/4`, created_by: "test" });
+  const res = await syncIssues(store, A, "sync", { runner: runnerFor({ [A]: [issue(A, 4)] }) });
+  expect(res.migrated).toEqual(["gh-kraftina-4"]);
+  expect(store.getTask("gh-kraftina-4").title).toBe("[#4] kraftina thing");
+  expect(store.getTask("gh-kraftina-4").spec_ref).toContain(`/${B}/`);
+  const fresh = store.getTask("gh-4");
+  expect(fresh.spec_ref).toBe(`https://github.com/${A}/issues/4`);
+  expect(res.imported).toBe(1);
+});
+
+it("occupied namespaced target records an error instead of clobbering either row", async () => {
+  writePolicy([A, B], A);
+  await store.createTask({ id: "gh-6", title: "foreign", spec_ref: `https://github.com/${B}/issues/6`, created_by: "t" });
+  await store.createTask({ id: "gh-kraftina-6", title: "real kraftina 6", spec_ref: `https://github.com/${B}/issues/6`, created_by: "t" });
+  const res = await syncIssues(store, A, "sync", { runner: runnerFor({ [A]: [issue(A, 6)] }) });
+  expect(res.errors.length).toBeGreaterThan(0);
+  expect(store.getTask("gh-kraftina-6").title).toBe("real kraftina 6");
+  expect(store.getTask("gh-6").spec_ref).toContain(`/${B}/`);
+});
+
+it("non-github spec_ref occupant relinks to the issue URL", async () => {
+  writePolicy([A], A);
+  await store.createTask({ id: "gh-9", title: "foreign", spec_ref: "https://example.com/spec/9", created_by: "t" });
+  await syncIssues(store, A, "sync", { runner: runnerFor({ [A]: [issue(A, 9)] }) });
+  expect(store.getTask("gh-9").spec_ref).toBe(`https://github.com/${A}/issues/9`);
+});
+
 it("primary resolution: explicit policy > repos[0] > existing gh-* spec_refs > synced repo", async () => {
   writePolicy([B], B);
   const runner = runnerFor({ [A]: [issue(A, 3)] });

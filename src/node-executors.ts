@@ -9,13 +9,15 @@ import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { z } from 'zod';
 import type { NodePolicy } from './node-protocol.js';
 import { hooksFor, parseUwResult, postExecOutputSchema, preExecOutputSchema, redactDeep, runHook, safeHookEnv, type ExecutorHooks, type HookSpec } from './node-hooks.js';
+import { PACKAGED_INSTALL_HARNESSES } from './harness-registry.js';
 
 export type { ExecutorHooks, HookSpec } from './node-hooks.js';
 
-export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node'] as const;
+export const NODE_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script', 'configure-node', 'update'] as const;
 export type NodeTaskType = (typeof NODE_TASK_TYPES)[number];
 
 export interface NodeTask { id: string; type: NodeTaskType; params: unknown; lease_expires?: string; worker?: Record<string, string> }
@@ -31,7 +33,7 @@ export interface NodeTransport {
 /** Locally approved resources: the control plane only ever names ids, never executables or paths. */
 export interface ExecutorConfig {
   inventory?: unknown;                                     // operator-approved readiness probe snapshot
-  workspaces: Record<string, string>;                       // workspace id -> absolute root
+  workspaces: Record<string, string | WorkspaceEntry>;      // workspace id -> absolute root, or {path, base_branch}
   repositories?: Record<string, string>;                    // repository id -> clone URL
   // launch-agent targets. `promptSep` is inserted between the config args and
   // the appended prompt so the prompt can never be parsed as a positional
@@ -55,6 +57,12 @@ export interface ExecutorConfig {
   /** gh-151: daemon hook that persists + hot-reloads a validated pushed
    *  config. Absent = this runner cannot apply configure-node. */
   applyConfig?: (plan: ConfigurePlan) => Promise<NodeResult>;
+  /** gh-279: daemon hook that applies a validated self-update (the
+   *  underwright-pro seam — OSS ships no updater). Absent = this runner
+   *  cannot apply update. A result with `metadata.update_applied === true`
+   *  asks the daemon to upload the receipt then exit, so the supervisor
+   *  restarts it on the new dist and the next attestation closes the loop. */
+  applyUpdate?: (plan: UpdatePlan) => Promise<NodeResult>;
 }
 
 /** Wire schema for a node-executors.json document (gh-151). Strict: a push
@@ -62,9 +70,20 @@ export interface ExecutorConfig {
 const entry = z.object({ executable: z.string().min(1).max(4096), args: z.array(z.string().max(4096)).max(64).optional() }).strict();
 const table = <T extends z.ZodTypeAny>(v: T) => z.record(z.string().min(1).max(128), v)
   .refine(r => Object.keys(r).length <= 64, { message: 'at most 64 entries' });
+/** gh-679: a workspace may declare the base branch job worktrees are cut
+ *  from (Aura `develop`, underwright `main`). Plain string entries stay the
+ *  common case; the object form adds base_branch. */
+const workspaceEntrySchema = z.union([
+  z.string().min(1).max(1024).refine(isAbsolute, { message: 'workspace root must be an absolute path' }),
+  z.object({
+    path: z.string().min(1).max(1024).refine(isAbsolute, { message: 'workspace root must be an absolute path' }),
+    base_branch: z.string().min(1).max(128).optional(),
+  }).strict(),
+]);
+export interface WorkspaceEntry { path: string; base_branch?: string }
 export const executorConfigSchema = z.object({
   inventory: z.record(z.string(), z.unknown()).optional(),
-  workspaces: table(z.string().min(1).max(1024).refine(isAbsolute, { message: 'workspace root must be an absolute path' }))
+  workspaces: table(workspaceEntrySchema)
     .refine(r => Object.keys(r).length > 0, { message: 'at least one workspace is required' }),
   repositories: table(z.string().min(1).max(2048)).optional(),
   harnesses: table(entry).optional(),
@@ -87,6 +106,11 @@ export function configHash(config: unknown): string {
 
 export interface ConfigurePlan { config: ExecutorConfigDoc; hash: string }
 
+/** gh-279: a validated update request. `version` is the exact release to
+ *  install, or null — pull the latest. What "latest" resolves to and how the
+ *  dist is swapped is the injected updater's business, never OSS. */
+export interface UpdatePlan { version: string | null }
+
 /** Zod failure carrying the issue list into the failed receipt. */
 export class ConfigValidationError extends Error {
   constructor(readonly issues: { path: string; message: string }[]) { super('config validation failed'); }
@@ -101,6 +125,16 @@ export function planConfigureNode(task: NodeTask): ConfigurePlan {
   if (!parsed.success) throw new ConfigValidationError(parsed.error.issues.map(i => ({ path: i.path.join('.'), message: i.message })));
   const config = parsed.data.config;
   return { config, hash: configHash(config) };
+}
+
+/** gh-279: plan an update job — schema-validate only, nothing is fetched or
+ *  staged here. The policy gate (allow_remote_update) is enforced server-side
+ *  at submit and again at lease time. */
+export function planUpdateNode(task: NodeTask): UpdatePlan {
+  if (task.type !== 'update') throw new PolicyError('not an update task');
+  const parsed = schemas['update'].safeParse(task.params);
+  if (!parsed.success) throw new ConfigValidationError(parsed.error.issues.map(i => ({ path: i.path.join('.'), message: i.message })));
+  return { version: parsed.data.version ?? null };
 }
 
 export class PolicyError extends Error {}
@@ -130,12 +164,19 @@ const schemas = {
   'install-harness': z.object({ harness: id }).strict(),
   'run-script': z.object({ workspace_id: id, script: id, args: argv, cwd: subdir }).strict(),
   'configure-node': z.object({ config: z.lazy(() => executorConfigSchema) }).strict(),
+  // gh-279: an exact release (semver, optional prerelease) or a dist-tag
+  // ("latest", "next", …). Absent = latest. Never a URL, path, or arg.
+  'update': z.object({ version: z.string().regex(/^(?:\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?|[a-z][a-z0-9-]{0,31})$/).max(64).optional() }).strict(),
 } as const;
 
 const BASE_ENV = ['PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR'];
 export function sanitizedEnv(extra: string[] = [], source: NodeJS.ProcessEnv = process.env) {
   const env: Record<string, string> = {};
   for (const k of [...BASE_ENV, ...extra]) if (!/^UNDERWRIGHT_/.test(k) && source[k] !== undefined) env[k] = source[k]!;
+  // gh-658: a daemon launched without HOME (bare systemd unit, cron, minimal
+  // container) would spawn HOME-less jobs — git/gh/npm then cannot find
+  // credentials or config. Fall back to the passwd-derived home dir.
+  env.HOME ??= homedir();
   return env;
 }
 
@@ -161,7 +202,7 @@ interface Plan {
   executable: string; args: string[]; cwd?: string; env?: Record<string, string>;
   /** Launch context for hooks: where the prompt sits in args, and the job's
    *  workspace/harness/branch (launch-agent only). */
-  launch?: { promptIndex: number; workspace_id: string; harness: string; branch?: string };
+  launch?: { promptIndex: number; workspace_id: string; harness: string; branch?: string; base?: string };
 }
 
 /** Best-effort git plumbing: failures never block a job — the fallback is a
@@ -244,7 +285,7 @@ const upsertTomlTable = (path: string, table: string, body: string) => {
  *  not itself become a secret. Antigravity is the exception: its workspace
  *  config currently does not expand env vars in remote headers, so that one
  *  file receives the job-scoped token and is aggressively git-protected. */
-function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>, harness?: string): { env: Record<string, string> } {
+export function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>, harness?: string): { env: Record<string, string> } {
   const url = worker?.UNDERWRIGHT_MCP_URL, token = worker?.UNDERWRIGHT_TOKEN;
   if (!url || !token) return { env: {} };
   const env: Record<string, string> = {};
@@ -317,35 +358,92 @@ function writeWorkerMcpConfigs(dir: string, worker?: Record<string, string>, har
 /** Isolated launch dir per job: a git worktree on branch `uw/<task>` when the
  *  workspace is a repo (retries check out the existing branch, preserving the
  *  prior attempt's commits), else a plain per-job subdir. Returns the launch
- *  cwd after applying the spec's cwd subdir inside it. */
-export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string): { cwd: string; branch?: string; env?: Record<string, string> } {
+ *  cwd after applying the spec's cwd subdir inside it.
+ *
+ *  gh-679: worktrees are cut from `origin/<base>` after a bounded fetch —
+ *  never the parent checkout's HEAD, which may sit on a stale develop or a
+ *  foreign uw/* branch and silently infect every spawned job (the Aura
+ *  shared-five-stale-commits incident). The resume path (existing uw branch)
+ *  is unchanged. baseBranch comes from workspaces.<id>.base_branch; falls
+ *  back to origin/HEAD, then develop, then main. */
+export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string, baseBranch?: string): { cwd: string; branch?: string; env?: Record<string, string>; base?: string } {
   const jobKey = task.id.replace(/[^a-zA-Z0-9_-]/g, '-');
   const taskId = task.worker?.UNDERWRIGHT_TASK_ID ?? jobKey;
   const branch = `uw/${taskId}`.replace(/[^\w/-]/g, '-');
   const dir = join(root, '.uw', 'wt', jobKey);
   mkdirSync(join(root, '.uw', 'wt'), { recursive: true });
+  const remote = resolveRemoteBase(root, baseBranch);
   let onBranch = false;
   try {
-    try { git(root, ['worktree', 'add', '--force', dir, '-b', branch, 'HEAD']); }
+    try {
+      if (remote) {
+        git(root, ['worktree', 'add', '--force', dir, '-b', branch, remote.ref]);
+      } else {
+        git(root, ['worktree', 'add', '--force', dir, '-b', branch, 'HEAD']);
+      }
+    }
     catch { git(root, ['worktree', 'add', '--force', dir, branch]); }   // retry: branch exists — resume it
     onBranch = true;
     exclude(root, '.uw/');                                              // keep the parent checkout's status clean
   } catch { mkdirSync(dir, { recursive: true }); }
   const mcp = writeWorkerMcpConfigs(dir, task.worker, (task.params as any)?.harness);
-  return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined, env: mcp.env };
+  const env = { ...mcp.env };
+  let base: string | undefined;
+  if (remote) {
+    env.UNDERWRIGHT_BASE = remote.name;
+    if (remote.stale) env.UNDERWRIGHT_BASE_STALE = '1';
+    base = remote.name;
+  }
+  return { cwd: containedPath(dir, cwdSub), branch: onBranch ? branch : undefined, env: Object.keys(env).length ? env : undefined, base };
+}
+
+/** Bounded base-branch resolution + fetch for worktree cuts (gh-679).
+ *  Fetches at most once per FETCH_TTL_MS per repo; a failed fetch falls back
+ *  to the last-known remote tip and marks the base stale — jobs still run. */
+const FETCH_TTL_MS = 60_000;
+const lastFetch = new Map<string, number>();
+export interface RemoteBase { ref: string; name: string; stale: boolean }
+function resolveRemoteBase(root: string, baseBranch?: string): RemoteBase | null {
+  let base = baseBranch;
+  if (!base) {
+    try { base = git(root, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).replace(/^origin\//, ''); } catch { /* fall through */ }
+  }
+  if (!base) {
+    for (const candidate of ['develop', 'main']) {
+      try { git(root, ['rev-parse', '--verify', `origin/${candidate}`]); base = candidate; break; } catch { /* try next */ }
+    }
+  }
+  if (!base) return null;
+  try { git(root, ['rev-parse', '--verify', `origin/${base}`]); } catch { return null; }   // ref absent entirely — not a git remote layout we understand
+  const last = lastFetch.get(root) ?? 0;
+  let stale = false;
+  if (Date.now() - last > FETCH_TTL_MS) {
+    try {
+      execFileSync('git', ['-C', root, 'fetch', '--quiet', 'origin', base], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000 });
+      lastFetch.set(root, Date.now());
+    } catch { stale = true; }
+  }
+  let sha = '';
+  try { sha = git(root, ['rev-parse', '--short', `origin/${base}`]); } catch { /* best-effort */ }
+  return { ref: `origin/${base}`, name: `origin/${base}${sha ? `@${sha}` : ''}`, stale };
 }
 
 export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig): Plan {
   if (task.type === 'configure-node') throw new PolicyError('configure-node is applied by the daemon, not spawned');
+  if (task.type === 'update') throw new PolicyError('update is applied by the daemon, not spawned');
   if (!policy.allowed_task_types.includes(task.type)) throw new PolicyError(`task type ${task.type} not allowed for this node`);
   const schema = schemas[task.type];
   if (!schema) throw new PolicyError('unknown task type');
   const p: any = schema.parse(task.params);
   const workspace = (wid: string) => {
     if (!policy.workspace_ids.includes(wid)) throw new PolicyError(`workspace ${wid} not approved`);
-    const root = cfg.workspaces[wid];
-    if (!root) throw new PolicyError(`workspace ${wid} not configured locally`);
-    return root;
+    const entry = cfg.workspaces[wid];
+    if (!entry) throw new PolicyError(`workspace ${wid} not configured locally`);
+    return typeof entry === 'string' ? entry : entry.path;
+  };
+  const workspaceBase = (wid: string) => {
+    const entry = cfg.workspaces[wid];
+    return typeof entry === 'string' ? undefined : entry?.base_branch;
   };
   const approved = <T>(table: Record<string, T> | undefined, key: string, what: string): T => {
     const v = table && Object.hasOwn(table, key) ? table[key] : undefined;
@@ -370,11 +468,11 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       // (executable `omni`) is left alone. Per-entry `promptSep` overrides.
       const sep = h.promptSep ?? (h.executable.split('/').pop() === 'devin' ? '--' : undefined);
       const tail = sep ? [sep, p.prompt] : [p.prompt];
-      const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd);
+      const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd, workspaceBase(p.workspace_id));
       const args = [...modelArgs, ...(h.args ?? []), ...tail];
       // gh-447 unconditional kimi trust + gh-368 per-harness config envs
       const env = { ...(p.harness === "kimi" ? { KIMI_CODE_TRUST_WORKSPACE: "1" } : {}), ...(prep.env ?? {}) };
-      return { executable: h.executable, args, cwd: prep.cwd, env: Object.keys(env).length ? env : undefined, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch } };
+      return { executable: h.executable, args, cwd: prep.cwd, env: Object.keys(env).length ? env : undefined, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch, base: prep.base } };
     }
     case 'provision': {
       if (!(policy.repository_ids ?? []).includes(p.repository_id)) throw new PolicyError(`repository ${p.repository_id} not approved`);
@@ -385,7 +483,7 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
     case 'install-harness': {
       const i = approved(cfg.installers, p.harness, 'installer');
       if (i.executable === 'packaged-install-agents') {
-        if (!['codex', 'claude', 'antigravity', 'kimi', 'opencode', 'command-code', 'cline', 'grok', 'cursor', 'kilo', 'perplexity-agent', 'copilot'].includes(p.harness)) throw new PolicyError('unsupported packaged harness');
+        if (!PACKAGED_INSTALL_HARNESSES.includes(p.harness)) throw new PolicyError('unsupported packaged harness');
         return { executable: 'bash', args: [fileURLToPath(new URL('../scripts/install-agents.sh', import.meta.url)), 'install', '--agents', p.harness, '--yes', '--no-open'] };
       }
       return { executable: i.executable, args: [...(i.args ?? [])] };
@@ -472,7 +570,7 @@ async function executeWithHooks(task: NodeTask, plan: Plan, cfg: ExecutorConfig,
     job_id: w.UNDERWRIGHT_JOB_ID ?? task.id, attempt_id: w.UNDERWRIGHT_ATTEMPT_ID ?? null,
     task_id: w.UNDERWRIGHT_TASK_ID ?? null, agent_id: w.UNDERWRIGHT_AGENT_ID ?? null,
     task_type: task.type, workspace_id: plan.launch?.workspace_id ?? (task.params as any)?.workspace_id ?? null,
-    cwd: plan.cwd ?? null, branch: plan.launch?.branch ?? null, harness: plan.launch?.harness ?? null,
+    cwd: plan.cwd ?? null, branch: plan.launch?.branch ?? null, base: plan.launch?.base ?? null, harness: plan.launch?.harness ?? null,
     spec_ref: w.UNDERWRIGHT_SPEC_REF ?? null,
   };
   const hookMeta: Record<string, unknown> = {};
@@ -564,6 +662,18 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
       if (!cfg.applyConfig) return { status: 'failed', result: 'denied: this runner cannot apply configure-node', metadata: { config_applied: false } };
       return cfg.applyConfig(plan);
     }
+    if (task.type === 'update') {
+      let plan: UpdatePlan;
+      try { plan = planUpdateNode(task); }
+      catch (e) {
+        if (e instanceof ConfigValidationError) return { status: 'failed', result: `update spec rejected: ${JSON.stringify(e.issues)}`.slice(0, 8000), metadata: { update_applied: false, issues: e.issues.slice(0, 20) } };
+        return { status: 'failed', result: 'invalid task parameters' };
+      }
+      // gh-279: the updater is injected (underwright-pro). No hook = a clean
+      // failed receipt — the node keeps running its current dist.
+      if (!cfg.applyUpdate) return { status: 'failed', result: 'denied: this runner cannot apply update', metadata: { update_applied: false } };
+      return cfg.applyUpdate(plan);
+    }
     let plan: Plan;
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
@@ -618,5 +728,20 @@ export function checkConfigurePush(spec: { kind: string; payload?: Record<string
     return { config_hash: plan.hash, sections: Object.keys(plan.config).sort() };
   } catch (e) {
     return { error: 'invalid configure-node config', status_code: 400, issues: e instanceof ConfigValidationError ? e.issues.slice(0, 20) : [] };
+  }
+}
+
+/** gh-279 submit-side gate shared by both stores: update is admin-only, must
+ *  name its target (never auto-routed), and the payload must pass the wire
+ *  schema before it is queued. Returns the resolved target or an error. */
+export function checkUpdatePush(spec: { kind: string; payload?: Record<string, unknown> }, targetNodeId: string | undefined, agentId: string | undefined):
+  { error: string; status_code: number; issues?: { path: string; message: string }[] } | { target: string } {
+  if ((agentId ?? 'admin') !== 'admin') return { error: 'update requires admin scope', status_code: 403 };
+  if (!targetNodeId) return { error: 'update requires an explicit target_node_id', status_code: 400 };
+  try {
+    const plan = planUpdateNode({ id: 'submit', type: 'update', params: spec.payload });
+    return { target: plan.version ?? 'latest' };
+  } catch (e) {
+    return { error: 'invalid update spec', status_code: 400, issues: e instanceof ConfigValidationError ? e.issues.slice(0, 20) : [] };
   }
 }

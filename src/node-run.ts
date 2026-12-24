@@ -1,8 +1,8 @@
 /** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
 import { BUILD_INFO } from "./build-info.js";
-import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult } from './node-executors.js';
+import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult, type UpdatePlan } from './node-executors.js';
 import { applyNodeConfig } from './node-config.js';
-import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE } from './node-protocol.js';
+import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE, NODE_FEATURE_UPDATE } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { arch, platform } from "node:os";
@@ -13,6 +13,9 @@ import { initTelemetry } from "./telemetry.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
+/** gh-279: the node-daemon seam underwright-pro builds on — re-exported so
+ *  the injected updater is typed entirely from the public "./node" surface. */
+export type { ConfigurePlan, ExecutorConfig, NodeResult, UpdatePlan } from './node-executors.js';
 
 /** gh-651: the lockfile records holder liveness ({pid, started_at,
  *  last_ok_at}) so a second `node run` can tell "another daemon is healthy"
@@ -215,6 +218,12 @@ export async function runNode(opts: {
   configPath?: string;
   /** PATH used to validate/attest pushed configs (tests). */
   pathEnv?: string;
+  /** gh-279: injected self-updater — the underwright-pro seam (OSS ships no
+   *  updater). When set the daemon attests the "update" feature and applies
+   *  update jobs. A result carrying metadata.update_applied === true ends the
+   *  daemon: the receipt is uploaded first, then runNode resolves "restart"
+   *  so the caller can exit for a supervised restart onto the new dist. */
+  applyUpdate?: (plan: UpdatePlan) => Promise<NodeResult>;
   renewMs?: number;
   probe?: NodeProbe;
   heartbeatMs?: number;
@@ -224,7 +233,7 @@ export async function runNode(opts: {
    *  control-plane contact — the service manager restarts us fresh. `0`
    *  disables; env UNDERWRIGHT_NODE_WATCHDOG_MS; default 10 min. */
   contactWatchdogMs?: number;
-} = {}) {
+} = {}): Promise<"restart" | undefined> {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
   const lock = acquireDaemonLock(dir);
@@ -261,7 +270,9 @@ export async function runNode(opts: {
   const activeJobs = new Set<string>();
   const backoff = async (error: any, sig: AbortSignal) => {
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
-    await sleep(wait * 1000, sig);
+    // gh-333: a session reset cancels this sleep — that is fallout, not a loop
+    // fault, so it must not surface as a loop.exit error.
+    await sleep(wait * 1000, sig).catch((e) => { if (!sig.aborted) throw e; });
   };
   let sessionFailures = 0;
   let credentialFingerprint = nodeCredentialFingerprint(cred.token);
@@ -334,6 +345,9 @@ export async function runNode(opts: {
         }
         sessionFailures = 0;
         session_id = session.session_id;
+        // gh-279: set when an update job applied — the work loop ends the
+        // session after uploading the receipt and runNode resolves "restart".
+        let restartAfterUpdate = false;
         const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
           if (!config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
@@ -341,6 +355,7 @@ export async function runNode(opts: {
             timeoutMs: effectiveTimeoutMs(config.timeoutMs, job.node_spec.timeout_seconds),
             onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
             applyConfig: opts.configPath ? applyPushedConfig : undefined,
+            applyUpdate: opts.applyUpdate,
           });
           let worker: Record<string, string> | undefined;
           if (job.node_spec.kind === 'launch-agent') {
@@ -358,7 +373,7 @@ export async function runNode(opts: {
               const active_job_ids = [...activeJobs];
               const phase = activeJobs.size ? "running" : "idle";
               const result = await plane("/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
-              if ([401, 409].includes(result.status)) { sessionAbort.abort(); return; }
+              if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "heartbeat", status: result.status }); sessionAbort.abort(); return; }
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
           }
@@ -376,7 +391,7 @@ export async function runNode(opts: {
             probed.supported_operation_kinds = configSupportedKinds(config);
             probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
           }
-          const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : [])];
+          const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : []), ...(opts.applyUpdate ? [NODE_FEATURE_UPDATE] : [])];
           const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
           capabilities_version += 1;
           let result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
@@ -389,7 +404,7 @@ export async function runNode(opts: {
             const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
             result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
           }
-          if ([401, 409].includes(result.status)) sessionAbort.abort();
+          if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "capabilities", status: result.status }); sessionAbort.abort(); }
           // Surface silent attestation failures — a schema/policy rejection
           // otherwise retries invisibly forever while heartbeats keep the
           // node looking healthy (the 19h stale-capability incident).
@@ -452,7 +467,7 @@ export async function runNode(opts: {
             let held = false;
             try {
               job = await plane("/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
-              if ([401, 409].includes(job.status)) { tel.event("session.reauth", { slot, status: job.status }); sessionAbort.abort(); return; }
+              if ([401, 409].includes(job.status)) { tel.event("session.reauth", { source: "poll", slot, status: job.status }); sessionAbort.abort(); return; }
               // Error responses (500 store stalls, 429 load-shedding, 400,
               // 503) have no job id — treating them as empty polls hot-spun
               // the fleet at ~10 polls/s/slot exactly when the plane was
@@ -501,7 +516,7 @@ export async function runNode(opts: {
                       // the child — the lease is gone or ours no longer. Anything
                       // else (5xx/429/empty) is transient server trouble; keep
                       // running and retry on the next tick.
-                      if ([401, 403, 409].includes(r.status)) childAbort.abort();
+                      if ([401, 403, 409].includes(r.status)) { tel.event("session.reauth", { source: "renew", status: r.status, job_id: job.id }); childAbort.abort(); }
                       else if (!r.error && r.lease_expires) { expires = Date.parse(r.lease_expires); renewSilentSince = undefined; }
                       else renewSilentSince ??= Date.now();
                     })
@@ -525,7 +540,12 @@ export async function runNode(opts: {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
                 result_metadata: boundMetadata(finished.metadata),
               });
-              if (receipt.error) { if ([401, 409].includes(receipt.status)) sessionAbort.abort(); else throw new Error('finish failed'); }
+              if (receipt.error) { if ([401, 409].includes(receipt.status)) { tel.event("session.reauth", { source: "finish", status: receipt.status, job_id: job.id }); sessionAbort.abort(); } else throw new Error('finish failed'); }
+              // gh-279: the applied update already swapped the dist and its
+              // receipt is safely on the control plane — exit so the
+              // supervisor restarts the daemon on the new build. The next
+              // attestation's daemon_version/build_time closes the loop.
+              else if (finished?.metadata?.update_applied === true) { restartAfterUpdate = true; sessionAbort.abort(); return; }
             } catch (error) {
               if (sessionAbort.signal.aborted) return;
               await backoff(error, sessionAbort.signal);
@@ -540,6 +560,7 @@ export async function runNode(opts: {
         const failure = settled.find(r => r.status === 'rejected');
         // A rejection with neither abort fired is a real fault — propagate it.
         if (failure?.status === 'rejected' && !signal.aborted && !sessionAbort.signal.aborted) throw failure.reason;
+        if (restartAfterUpdate) return 'restart';
         if (!signal.aborted) {
           console.error("[underwright-node] session ended; re-authenticating");
           await sleep(1000, signal).catch(() => undefined);
