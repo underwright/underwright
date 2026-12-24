@@ -123,6 +123,14 @@ Rules of engagement:
   server.tool("set_node_policy", "Replace an approved node's policy (administrator only). Set allow_remote_config:true to let submit_node_task push configure-node configs to it; allow_remote_update:true for update jobs.", {
     node_id: z.string().max(64), policy: nodePolicySchema,
   }, async a => admin(() => store.setNodePolicy(a.node_id, a.policy, "admin")));
+  server.tool("set_pinned_build", "Pin the fleet-wide desired daemon build (administrator only). Nodes with allow_remote_update consume the pin on heartbeat, verify the artifact (checksum/signature) before swapping, and publish convergence; a failing node keeps its current build and keeps serving. Audited as pin_set.", {
+    version: z.string().max(64),
+    artifact_url: z.string().url().max(2048).optional(),
+    artifact_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    artifact_signature: z.string().regex(/^hmac-sha256:[a-f0-9]{64}$/).optional(),
+  }, async a => admin(() => store.setPinnedBuild({ ...a, actor: "admin" })));
+  server.tool("get_pinned_build", "Read the fleet desired-build pin and per-node convergence — attested daemon_version vs pin, plus each node's published pin_status (administrator only).", {},
+    async () => admin(() => store.getPinnedBuild()));
   server.tool("submit_node_task", "Queue a node-targeted job. Omit target_node_id to route to the best eligible approved node. configure-node and update kinds are admin-only and always need an explicit target_node_id. Legacy next_job consumers never receive these leases.", {
     target_node_id: z.string().min(1).max(64).optional(),
     node_spec: nodeSpecSchema,

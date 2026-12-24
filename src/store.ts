@@ -1,5 +1,5 @@
 import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
-import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
@@ -694,6 +694,64 @@ export class SqliteStore implements IStore {
       s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allow_remote_update: { from: before.allow_remote_update === true, to: parsed.data.allow_remote_update }, allowed_task_types: parsed.data.allowed_task_types });
       return { node_id: id, policy: parsed.data };
     });
+  }
+
+  /** gh-279: set (or replace) the fleet desired-build pin. Nodes consume it
+   *  on heartbeat; the pin_set audit row is the evidence of who pinned what. */
+  setPinnedBuild(input: { version: string; actor: string; artifact_url?: string; artifact_sha256?: string; artifact_signature?: string }): any {
+    if (!input?.actor) return nodeError('actor required', 400);
+    const { actor, ...pin } = input;
+    const parsed = pinnedBuildSchema.safeParse(pin);
+    if (!parsed.success) return nodeError('invalid pinned build', 400);
+    const set_at = new Date().toISOString();
+    return this.nodeTransaction((s: any) => {
+      const before = (s.nodeQuery('SELECT version FROM node_build_pin WHERE id=?', [NODE_PIN_ALL]))[0];
+      s.nodeQuery(
+        `INSERT INTO node_build_pin(id,version,artifact_url,artifact_sha256,artifact_signature,set_by,set_at)
+         VALUES(?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET version=excluded.version,artifact_url=excluded.artifact_url,
+           artifact_sha256=excluded.artifact_sha256,artifact_signature=excluded.artifact_signature,
+           set_by=excluded.set_by,set_at=excluded.set_at`,
+        [NODE_PIN_ALL, parsed.data.version, parsed.data.artifact_url ?? null, parsed.data.artifact_sha256 ?? null, parsed.data.artifact_signature ?? null, actor, set_at],
+      );
+      s.nodeAudit(NODE_PIN_ALL, 'pin_set', actor, { from_version: before?.version ?? null, ...parsed.data });
+      return { ...parsed.data, set_by: actor, set_at };
+    });
+  }
+
+  /** gh-279: the pin plus per-node convergence. state derives from the
+   *  attested daemon_version vs the pin; pin_status is the node's own report. */
+  getPinnedBuild(): any {
+    const row = (this.nodeQuery('SELECT * FROM node_build_pin WHERE id=?', [NODE_PIN_ALL]))[0];
+    const pin: PinnedBuild | null = row ? {
+      version: row.version,
+      ...(row.artifact_url ? { artifact_url: row.artifact_url } : {}),
+      ...(row.artifact_sha256 ? { artifact_sha256: row.artifact_sha256 } : {}),
+      ...(row.artifact_signature ? { artifact_signature: row.artifact_signature } : {}),
+      set_by: row.set_by, set_at: row.set_at,
+    } : null;
+    const nodes = this.listNodes().map((n: any) => {
+      let pin_status: any;
+      const raw = (this.nodeQuery('SELECT capabilities_json FROM nodes WHERE id=?', [n.id]))[0];
+      try { pin_status = JSON.parse(raw?.capabilities_json ?? '{}').pin_status; } catch { pin_status = undefined; }
+      const state = !pin ? 'unpinned'
+        : !n.daemon_version || n.daemon_version === 'unknown' ? 'unknown'
+        : n.daemon_version === pin.version ? 'pinned' : 'off-pin';
+      return { node_id: n.id, name: n.name, daemon_version: n.daemon_version, build_time: n.build_time, state, ...(pin_status ? { pin_status } : {}) };
+    });
+    return { pin, nodes };
+  }
+
+  /** The pin as carried to a node on heartbeat (null = no pin set). */
+  private pinnedBuildForNode(): PinnedBuild | null {
+    const row = (this.nodeQuery('SELECT version,artifact_url,artifact_sha256,artifact_signature FROM node_build_pin WHERE id=?', [NODE_PIN_ALL]))[0];
+    if (!row) return null;
+    return {
+      version: row.version,
+      ...(row.artifact_url ? { artifact_url: row.artifact_url } : {}),
+      ...(row.artifact_sha256 ? { artifact_sha256: row.artifact_sha256 } : {}),
+      ...(row.artifact_signature ? { artifact_signature: row.artifact_signature } : {}),
+    };
   }
 
   /** gh-657: mint a single-node enrollment token. The secret is returned
@@ -1660,7 +1718,9 @@ export class SqliteStore implements IStore {
       );
     this.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
     const [row] = this.nodeQuery("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
-    return { node_id: principal.node_id, server_time: now, ...projectNode(row) };
+    // gh-279: carry the desired-build pin so the daemon can converge without
+    // an operator pushing an update job per node.
+    return { node_id: principal.node_id, server_time: now, ...projectNode(row), pinned_build: this.pinnedBuildForNode() };
   }
 
   putNodeCapabilities(token: string, sessionId: string, version: number, inventory: unknown) {
@@ -1673,6 +1733,15 @@ export class SqliteStore implements IStore {
     if (inventoryJson.includes("uw_node_")) return nodeError("invalid inventory", 400);
     const prior = (this.nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [principal.node_id]))[0];
     this.auditQuotaTransitions(principal.node_id, prior?.capabilities_json, parsed.data.harnesses);
+    // gh-279: pin convergence transitions are fleet evidence — audit them once
+    // per (target, phase) change instead of on every capabilities refresh.
+    const nextPin = (parsed.data as any).pin_status;
+    if (nextPin) {
+      let priorPin: any;
+      try { priorPin = JSON.parse(prior?.capabilities_json ?? '{}').pin_status; } catch { priorPin = undefined; }
+      if (priorPin?.target !== nextPin.target || priorPin?.phase !== nextPin.phase)
+        this.nodeAudit(principal.node_id, nextPin.phase === 'failed' ? 'pin_failed' : nextPin.phase === 'applied' ? 'pin_applied' : 'pin_verifying', principal.node_id, nextPin);
+    }
     this.nodeQuery(
       "UPDATE nodes SET last_seen_at=?, capabilities_json=?, capabilities_version=?, capabilities_observed_at=? WHERE id=?",
       [now, inventoryJson, version, now, principal.node_id],

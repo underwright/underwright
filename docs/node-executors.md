@@ -372,8 +372,43 @@ dist. The next heartbeat/capabilities tick attests the new `daemon_version` +
 `update_submitted` (resolved target) and `update_applied` / `update_failed`
 (updater-reported versions and build stamp).
 
-**Pro boundary.** Fleet-wide rollout, targeting, canarying, and rollback
-policy live in `underwright-pro`, which injects `applyUpdate` through the
-public `underwright/node` entrypoint (`runNode`, `UpdatePlan`, `NodeResult`,
-`ExecutorConfig`). OSS keeps single-node manual update working exactly as
-before.
+### Pinned build (desired state, gh-279)
+
+Instead of pushing an update job per node, an admin can pin one desired build
+for the fleet and let every opted-in node converge on its own:
+
+- `set_pinned_build {version, artifact_url?, artifact_sha256?,
+  artifact_signature?}` (admin-only) stores the pin (`node_build_pin`,
+  scope `all_nodes_v1`) and audits `pin_set` with the previous version.
+- Every heartbeat response carries `pinned_build`. A daemon with an injected
+  updater whose node policy sets `allow_remote_update` and whose
+  `daemon_version` differs from the pin applies it in the background: it
+  publishes `pin_status {target, phase, reason?, at}` in its capabilities
+  (`verifying` → `applied` / `failed`), and the control plane audits
+  `pin_applied` / `pin_failed` on each transition.
+- The applier must verify the fetched artifact before swapping —
+  `verifyPinnedArtifact(bytes, plan, signingKey)` from `underwright/node`
+  fails closed on checksum mismatch, signature mismatch, or a signature the
+  node has no key to check. A failed verification leaves the node on its
+  current dist, still serving work; only a clean apply ends the daemon for
+  the supervised restart.
+- Convergence is loop-safe across that restart: the daemon persists
+  `pin-state.json` next to its credential, keyed by a fingerprint of the pin
+  contents, so the restarted process does not re-apply the pin it just
+  installed, failed pins retry at most every 5 minutes, and re-pinning (even
+  the same version with a fixed checksum/URL) retries immediately.
+- `get_pinned_build` (admin-only) returns the pin plus per-node convergence:
+  `pinned` / `off-pin` / `unknown` from the attested `daemon_version`, with
+  each node's published `pin_status`.
+
+Validator: `node scripts/validate-pinned-build.mjs` exercises the positive
+loop (verified pin converges, one restart, no re-apply) and the negative
+loop (checksum mismatch fails closed and the node keeps serving).
+
+**Pro boundary.** The updater itself, fleet-wide rollout orchestration,
+targeting, canarying, and rollback policy live in `underwright-pro`, which
+injects `applyUpdate` through the public `underwright/node` entrypoint
+(`runNode`, `UpdatePlan`, `NodeResult`, `ExecutorConfig`). OSS ships the pin
+storage, the heartbeat consume seam, and the verification contract; an OSS
+daemon without an injected updater simply never converges and never breaks.
+Single-node manual update keeps working exactly as before.

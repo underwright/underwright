@@ -49,6 +49,9 @@ describe("PgStore nodeHeartbeat pool pressure", () => {
     expect(q).toContain("INSERT INTO events");
     expect(q).toContain("RETURNING n.*");
     expect(q).toContain("FROM node_tokens");
+    // gh-279: the desired-build pin rides the same statement, no extra round trip.
+    expect(q).toContain("FROM node_build_pin");
+    expect(r.pinned_build).toBeNull();
   });
 
   it("consolidates the nodes writes into one UPDATE with guarded CASE sets", async () => {

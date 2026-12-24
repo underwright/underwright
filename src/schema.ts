@@ -347,6 +347,13 @@ CREATE TABLE IF NOT EXISTS node_auth_failures (
   last_seen_at TEXT NOT NULL,
   next_retry_at TEXT NOT NULL
 );
+-- gh-279: desired-build pin. One row per scope ('all_nodes_v1' today); nodes
+-- consume it on heartbeat, verify the artifact, and converge. Absent row = no pin.
+CREATE TABLE IF NOT EXISTS node_build_pin (
+  id TEXT PRIMARY KEY, version TEXT NOT NULL,
+  artifact_url TEXT, artifact_sha256 TEXT, artifact_signature TEXT,
+  set_by TEXT NOT NULL, set_at TEXT NOT NULL
+);
 /** gh-487: last-observed subscription-seat state per (provider, account, seat,
  *  node), fed by Metewright ship batches; transitions emit seat.* outbox events.
  *  observation_keys dedups shipped batches by metewright idempotency key.
