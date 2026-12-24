@@ -3,19 +3,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { AgentBackend, AgentJobSpec } from "./istore.js";
 import { getHarnessBackend, getHarnessMatrix, type Policy } from "./policy.js";
 import { governedSpawnOk } from "./probe-cache.js";
+import { OMNIGENT_HARNESS_SUPPORT } from "./harness-registry.js";
 
 export type JobCall = (name: string, args: Record<string, unknown>) => Promise<any>;
 
-/** Built-in omnigent coverage table: which harnesses `omni run` can drive
- *  today. The policy harness_matrix.coverage overrides these defaults;
+/** Built-in omnigent coverage table, derived from the harness registry.
+ *  The policy harness_matrix.coverage overrides these defaults;
  *  harnesses not marked true (or absent) launch raw. */
-export const OMNIGENT_HARNESS_SUPPORT: Record<string, boolean> = {
-  codex: true,
-  "claude-sdk": true,
-  cmdc: false, // pending the new omnigent support landing
-  "perplexity-agent": false, // no omnigent driver; always the raw `perplexity` CLI
-  copilot: false, // no omnigent driver; always the raw `copilot` CLI
-};
+export { OMNIGENT_HARNESS_SUPPORT };
 
 /** True when the `omni` CLI resolves on PATH. gh-300: runs through the probe
  *  governor — cached per PATH with a TTL, failure backoff, load-shed and a
