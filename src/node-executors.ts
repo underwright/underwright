@@ -4,7 +4,7 @@
  * Nothing here falls back to legacy shell-command execution. The control-plane
  * link is the injected NodeTransport, so the HTTP client can land independently.
  */
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -108,8 +108,39 @@ export interface ConfigurePlan { config: ExecutorConfigDoc; hash: string }
 
 /** gh-279: a validated update request. `version` is the exact release to
  *  install, or null — pull the latest. What "latest" resolves to and how the
- *  dist is swapped is the injected updater's business, never OSS. */
-export interface UpdatePlan { version: string | null }
+ *  dist is swapped is the injected updater's business, never OSS. For a
+ *  pinned build the plan also carries the artifact coordinates; the applier
+ *  must pass the fetched bytes through verifyPinnedArtifact before swapping. */
+export interface UpdatePlan {
+  version: string | null;
+  artifact_url?: string;
+  artifact_sha256?: string;
+  artifact_signature?: string;
+}
+
+/** gh-279: verify a fetched pinned artifact before swap. Fail-closed: any
+ *  mismatch — or a signature the node has no key to check — is a refusal, and
+ *  the node keeps running its current dist and keeps serving work. */
+export function verifyPinnedArtifact(
+  bytes: Buffer,
+  expected: { artifact_sha256?: string; artifact_signature?: string },
+  signingKey?: string,
+): { ok: true } | { ok: false; reason: string } {
+  if (expected.artifact_sha256) {
+    const got = createHash('sha256').update(bytes).digest('hex');
+    if (got !== expected.artifact_sha256) return { ok: false, reason: `checksum mismatch: expected ${expected.artifact_sha256}, got ${got}` };
+  }
+  if (expected.artifact_signature) {
+    if (!signingKey) return { ok: false, reason: 'signature present but no pin signing key configured on this node' };
+    const got = `hmac-sha256:${createHmac('sha256', signingKey).update(bytes).digest('hex')}`;
+    const a = Buffer.from(got);
+    const b = Buffer.from(expected.artifact_signature);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return { ok: false, reason: 'signature mismatch' };
+  }
+  if (!expected.artifact_sha256 && !expected.artifact_signature)
+    return { ok: false, reason: 'pin carries neither checksum nor signature' };
+  return { ok: true };
+}
 
 /** Zod failure carrying the issue list into the failed receipt. */
 export class ConfigValidationError extends Error {
@@ -134,7 +165,8 @@ export function planUpdateNode(task: NodeTask): UpdatePlan {
   if (task.type !== 'update') throw new PolicyError('not an update task');
   const parsed = schemas['update'].safeParse(task.params);
   if (!parsed.success) throw new ConfigValidationError(parsed.error.issues.map(i => ({ path: i.path.join('.'), message: i.message })));
-  return { version: parsed.data.version ?? null };
+  const { artifact_url, artifact_sha256, artifact_signature } = parsed.data;
+  return { version: parsed.data.version ?? null, ...(artifact_url ? { artifact_url } : {}), ...(artifact_sha256 ? { artifact_sha256 } : {}), ...(artifact_signature ? { artifact_signature } : {}) };
 }
 
 export class PolicyError extends Error {}
@@ -165,8 +197,15 @@ const schemas = {
   'run-script': z.object({ workspace_id: id, script: id, args: argv, cwd: subdir }).strict(),
   'configure-node': z.object({ config: z.lazy(() => executorConfigSchema) }).strict(),
   // gh-279: an exact release (semver, optional prerelease) or a dist-tag
-  // ("latest", "next", …). Absent = latest. Never a URL, path, or arg.
-  'update': z.object({ version: z.string().regex(/^(?:\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?|[a-z][a-z0-9-]{0,31})$/).max(64).optional() }).strict(),
+  // ("latest", "next", …). Absent = latest. The version is never a URL, path,
+  // or arg; a pinned build may additionally name the artifact coordinates the
+  // applier fetches and verifies (verifyPinnedArtifact) before swapping.
+  'update': z.object({
+    version: z.string().regex(/^(?:\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?|[a-z][a-z0-9-]{0,31})$/).max(64).optional(),
+    artifact_url: z.string().url().max(2048).optional(),
+    artifact_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    artifact_signature: z.string().regex(/^hmac-sha256:[a-f0-9]{64}$/).optional(),
+  }).strict(),
 } as const;
 
 const BASE_ENV = ['PATH', 'HOME', 'LANG', 'TZ', 'TMPDIR'];

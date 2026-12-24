@@ -156,6 +156,7 @@ async function matrix(token) {
         ['approve_node_enrollment', { enrollment_id: 'fake', code: 'fake', policy: { allowed_task_types: [], workspace_ids: [] } }],
         ['reject_node_enrollment', { enrollment_id: 'fake' }], ['revoke_node', { node_id: 'fake' }],
         ['set_node_policy', { node_id: 'fake', policy: { allowed_task_types: [], workspace_ids: [] } }],
+        ['set_pinned_build', { version: '9.9.9-contract' }], ['get_pinned_build', {}],
         ['submit_node_task', { target_node_id: 'fake', node_spec: { version: 1, kind: 'run-script', payload: {} } }],
       ]) assert.match((await call(name, args)).error, /Configure UNDERWRIGHT_TOKEN/);
     } else {
@@ -182,6 +183,11 @@ async function matrix(token) {
       const updatedPolicy = await call('set_node_policy', { node_id: queueApproved.node_id,
         policy: { allowed_task_types: ['run-script'], workspace_ids: ['ws'], allow_remote_config: true } });
       assert.equal(updatedPolicy.policy.allow_remote_config, true);
+      const pin = await call('set_pinned_build', { version: '9.9.9-contract', artifact_sha256: createHash('sha256').update('x').digest('hex') });
+      assert.equal(pin.version, '9.9.9-contract');
+      const pinned = await call('get_pinned_build');
+      assert.equal(pinned.pin.version, '9.9.9-contract');
+      assert(pinned.nodes.some(row => row.node_id === queueApproved.node_id));
       const queueSession = await (await nodePost('/nodes/v1/session', { version: 1 }, queueIssued.token)).json();
       const nodeTask = await call('submit_node_task', { target_node_id: queueApproved.node_id,
         node_spec: { version: 1, kind: 'run-script', workspace_id: 'ws', payload: { argv: ['true'] } } });

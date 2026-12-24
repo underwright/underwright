@@ -125,6 +125,9 @@ export interface IStore {
   revokeNodeEnrollToken(id: string, actor: string): Awaitable<any>;
   revokeNode(id: string, actor: string): Awaitable<any>;
   setNodePolicy(id: string, policy: NodePolicy, actor: string): Awaitable<any>;
+  /** gh-279: fleet desired-build pin ('all_nodes_v1' scope). */
+  setPinnedBuild(input: { version: string; actor: string; artifact_url?: string; artifact_sha256?: string; artifact_signature?: string }): Awaitable<any>;
+  getPinnedBuild(): Awaitable<{ pin: any; nodes: any[] }>;
   authenticateNode(token: string, sessionId?: string, context?: NodeAuthContext): Awaitable<NodePrincipal | NodeError>;
   startNodeSession(token: string, context?: NodeAuthContext): Awaitable<any>;
   rotateNodeCredential(token: string, context?: NodeAuthContext): Awaitable<any>;

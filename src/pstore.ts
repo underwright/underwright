@@ -1,5 +1,5 @@
 import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
-import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
@@ -502,6 +502,54 @@ export class PgStore implements IStore {
       return { node_id: id, policy: parsed.data };
     });
   }
+
+  /** gh-279: set (or replace) the fleet desired-build pin. Nodes consume it
+   *  on heartbeat; the pin_set audit row is the evidence of who pinned what. */
+  async setPinnedBuild(input: { version: string; actor: string; artifact_url?: string; artifact_sha256?: string; artifact_signature?: string }): Promise<any> {
+    if (!input?.actor) return nodeError('actor required', 400);
+    const { actor, ...pin } = input;
+    const parsed = pinnedBuildSchema.safeParse(pin);
+    if (!parsed.success) return nodeError('invalid pinned build', 400);
+    const set_at = new Date().toISOString();
+    return this.nodeTransaction(async (s: any) => {
+      const before = (await s.nodeQuery('SELECT version FROM node_build_pin WHERE id=?', [NODE_PIN_ALL]))[0];
+      await s.nodeQuery(
+        `INSERT INTO node_build_pin(id,version,artifact_url,artifact_sha256,artifact_signature,set_by,set_at)
+         VALUES(?,?,?,?,?,?,?)
+         ON CONFLICT(id) DO UPDATE SET version=excluded.version,artifact_url=excluded.artifact_url,
+           artifact_sha256=excluded.artifact_sha256,artifact_signature=excluded.artifact_signature,
+           set_by=excluded.set_by,set_at=excluded.set_at`,
+        [NODE_PIN_ALL, parsed.data.version, parsed.data.artifact_url ?? null, parsed.data.artifact_sha256 ?? null, parsed.data.artifact_signature ?? null, actor, set_at],
+      );
+      await s.nodeAudit(NODE_PIN_ALL, 'pin_set', actor, { from_version: before?.version ?? null, ...parsed.data });
+      return { ...parsed.data, set_by: actor, set_at };
+    });
+  }
+
+  /** gh-279: the pin plus per-node convergence. state derives from the
+   *  attested daemon_version vs the pin; pin_status is the node's own report. */
+  async getPinnedBuild(): Promise<any> {
+    const row = (await this.nodeQuery('SELECT * FROM node_build_pin WHERE id=?', [NODE_PIN_ALL]))[0];
+    const pin: PinnedBuild | null = row ? {
+      version: row.version,
+      ...(row.artifact_url ? { artifact_url: row.artifact_url } : {}),
+      ...(row.artifact_sha256 ? { artifact_sha256: row.artifact_sha256 } : {}),
+      ...(row.artifact_signature ? { artifact_signature: row.artifact_signature } : {}),
+      set_by: row.set_by, set_at: row.set_at,
+    } : null;
+    const nodes = [];
+    for (const n of await this.listNodes()) {
+      let pin_status: any;
+      const raw = (await this.nodeQuery('SELECT capabilities_json FROM nodes WHERE id=?', [n.id]))[0];
+      try { pin_status = (typeof raw?.capabilities_json === 'string' ? JSON.parse(raw.capabilities_json) : raw?.capabilities_json ?? {}).pin_status; } catch { pin_status = undefined; }
+      const state = !pin ? 'unpinned'
+        : !n.daemon_version || n.daemon_version === 'unknown' ? 'unknown'
+        : n.daemon_version === pin.version ? 'pinned' : 'off-pin';
+      nodes.push({ node_id: n.id, name: n.name, daemon_version: n.daemon_version, build_time: n.build_time, state, ...(pin_status ? { pin_status } : {}) });
+    }
+    return { pin, nodes };
+  }
+
 
   /** gh-657: mint a single-node enrollment token. The secret is returned
    *  once and only its hash is stored; the policy is what approval grants. */
@@ -1666,18 +1714,33 @@ export class PgStore implements IStore {
        ), ev AS (
          INSERT INTO events (entity_type, entity_id, action, actor, data)
          SELECT 'node', upd.id, 'heartbeat', upd.id, ? FROM upd
+       ), pin AS (
+         SELECT version AS pin_version, artifact_url AS pin_artifact_url,
+           artifact_sha256 AS pin_artifact_sha256, artifact_signature AS pin_artifact_signature
+         FROM node_build_pin WHERE id=?
        )
-       SELECT * FROM upd`,
+       SELECT upd.*, pin.pin_version, pin.pin_artifact_url, pin.pin_artifact_sha256, pin.pin_artifact_signature
+       FROM upd LEFT JOIN pin ON true`,
       [nodeHash(token), now,
        now, sessionId, nodeExpiry(NODE_SESSION_SECONDS), claimed !== undefined, claimed === undefined ? null : JSON.stringify(claimed.slice(0, 32)), capVersion !== null, capVersion ?? 0, now,
        sessionId, now,
-       JSON.stringify({ phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null })],
+       JSON.stringify({ phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null }),
+       NODE_PIN_ALL],
     );
     if (!row) {
       const denial = await this.authenticateNode(token, sessionId);
       return "error" in denial ? denial : nodeError();
     }
-    return { node_id: row.id, server_time: now, ...projectNode(row) };
+    // gh-279: carry the desired-build pin (folded into the gh-611 one-statement
+    // heartbeat above) so the daemon can converge without an operator pushing
+    // an update job per node.
+    const pinned_build: PinnedBuild | null = row.pin_version ? {
+      version: row.pin_version,
+      ...(row.pin_artifact_url ? { artifact_url: row.pin_artifact_url } : {}),
+      ...(row.pin_artifact_sha256 ? { artifact_sha256: row.pin_artifact_sha256 } : {}),
+      ...(row.pin_artifact_signature ? { artifact_signature: row.pin_artifact_signature } : {}),
+    } : null;
+    return { node_id: row.id, server_time: now, ...projectNode(row), pinned_build };
   }
 
   async putNodeCapabilities(token: string, sessionId: string, version: number, inventory: unknown) {
@@ -1693,6 +1756,15 @@ export class PgStore implements IStore {
     try {
       for (const h of JSON.parse(prior?.capabilities_json || "{}").harnesses ?? []) if (h?.id) priorHarnesses[h.id] = h.quota ?? {};
     } catch { /* first attestation */ }
+    // gh-279: pin convergence transitions are fleet evidence — audit them once
+    // per (target, phase) change instead of on every capabilities refresh.
+    const nextPin = (parsed.data as any).pin_status;
+    if (nextPin) {
+      let priorPin: any;
+      try { priorPin = (typeof prior?.capabilities_json === 'string' ? JSON.parse(prior.capabilities_json) : prior?.capabilities_json ?? {}).pin_status; } catch { priorPin = undefined; }
+      if (priorPin?.target !== nextPin.target || priorPin?.phase !== nextPin.phase)
+        await this.nodeAudit(principal.node_id, nextPin.phase === 'failed' ? 'pin_failed' : nextPin.phase === 'applied' ? 'pin_applied' : 'pin_verifying', principal.node_id, nextPin);
+    }
     for (const h of parsed.data.harnesses ?? []) {
       if (!h?.id) continue;
       const before = priorHarnesses[h.id]?.state ?? "unattested";

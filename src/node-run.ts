@@ -16,6 +16,7 @@ export type NodeProbe = () => Promise<unknown> | unknown;
 /** gh-279: the node-daemon seam underwright-pro builds on — re-exported so
  *  the injected updater is typed entirely from the public "./node" surface. */
 export type { ConfigurePlan, ExecutorConfig, NodeResult, UpdatePlan } from './node-executors.js';
+export { verifyPinnedArtifact } from './node-executors.js';
 
 /** gh-651: the lockfile records holder liveness ({pid, started_at,
  *  last_ok_at}) so a second `node run` can tell "another daemon is healthy"
@@ -219,10 +220,14 @@ export async function runNode(opts: {
   /** PATH used to validate/attest pushed configs (tests). */
   pathEnv?: string;
   /** gh-279: injected self-updater — the underwright-pro seam (OSS ships no
-   *  updater). When set the daemon attests the "update" feature and applies
-   *  update jobs. A result carrying metadata.update_applied === true ends the
+   *  updater). When set the daemon attests the "update" feature, applies
+   *  update jobs, and converges to the control plane's pinned build when one
+   *  is set. A result carrying metadata.update_applied === true ends the
    *  daemon: the receipt is uploaded first, then runNode resolves "restart"
-   *  so the caller can exit for a supervised restart onto the new dist. */
+   *  so the caller can exit for a supervised restart onto the new dist. For a
+   *  pinned build the plan carries artifact coordinates; the applier must
+   *  verify fetched bytes with verifyPinnedArtifact (its signing key is the
+   *  applier's own closure config, never part of the plan) before swapping. */
   applyUpdate?: (plan: UpdatePlan) => Promise<NodeResult>;
   renewMs?: number;
   probe?: NodeProbe;
@@ -250,6 +255,27 @@ export async function runNode(opts: {
   // gh-151: the live config is mutable — a configure-node push swaps it in
   // place; every loop reads `config` rather than opts.config.
   let config = opts.config;
+  // gh-279: persisted pin-convergence state. Survives the supervised restart
+  // after a successful apply (the new process must not re-apply the same pin
+  // before its first attestation proves convergence) and rate-limits retries
+  // of a pin whose artifact keeps failing verification. Keyed by a fingerprint
+  // of the pin contents, so an operator re-pinning (fixed checksum/URL) retries.
+  const pinStatePath = join(dir, "pin-state.json");
+  type PinState = { fingerprint: string; target: string; phase: "verifying" | "applied" | "failed"; reason?: string; at: string; attempted_at: number };
+  let pinState: PinState | undefined;
+  try {
+    const raw = JSON.parse(readFileSync(pinStatePath, "utf8"));
+    if (raw && typeof raw.fingerprint === "string" && typeof raw.target === "string") pinState = raw;
+  } catch { pinState = undefined; }
+  const recordPinState = (state: PinState) => {
+    pinState = state;
+    try { writeFileSync(pinStatePath, JSON.stringify(state) + "\n"); }
+    catch (error) { console.error("[underwright-node] pin state persist failed:", error); }
+  };
+  const pinFingerprint = (pin: { version: string; artifact_url?: string; artifact_sha256?: string; artifact_signature?: string }) =>
+    [pin.version, pin.artifact_url ?? "", pin.artifact_sha256 ?? "", pin.artifact_signature ?? ""].join("|");
+  const pinStatusForInventory = (): { target: string; phase: PinState["phase"]; reason?: string; at: string } | undefined =>
+    pinState ? { target: pinState.target, phase: pinState.phase, ...(pinState.reason ? { reason: pinState.reason } : {}), at: pinState.at } : undefined;
   const probe = opts.probe ?? (() => ({ ...defaultInventoryProbe(), ...(config?.inventory as object | undefined) }));
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const capabilitiesMs = opts.capabilitiesMs ?? 60_000;
@@ -374,6 +400,9 @@ export async function runNode(opts: {
               const phase = activeJobs.size ? "running" : "idle";
               const result = await plane("/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "heartbeat", status: result.status }); sessionAbort.abort(); return; }
+              // gh-279: the heartbeat carries the desired-build pin; converge
+              // in the background so a slow fetch never stalls liveness.
+              if ((result as any).pinned_build) void consumePin((result as any).pinned_build);
             } catch (error) { if (sessionAbort.signal.aborted) return; await backoff(error, sessionAbort.signal); }
             await sleep(heartbeatMs, sessionAbort.signal).catch(() => undefined);
           }
@@ -392,7 +421,8 @@ export async function runNode(opts: {
             probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
           }
           const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : []), ...(opts.applyUpdate ? [NODE_FEATURE_UPDATE] : [])];
-          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features };
+          const pin_status = pinStatusForInventory();
+          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features, ...(pin_status ? { pin_status } : {}) };
           capabilities_version += 1;
           let result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
           // gh-288 compat: servers predating the harness `smoke` field
@@ -402,6 +432,12 @@ export async function runNode(opts: {
           if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
             capabilities_version += 1;
             const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
+            result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+          }
+          // gh-279 compat: servers predating pin_status reject it the same way.
+          if (result.status === 400 && "pin_status" in inventory) {
+            capabilities_version += 1;
+            const { pin_status: _pin, ...legacy } = inventory as any;
             result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
           }
           if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "capabilities", status: result.status }); sessionAbort.abort(); }
@@ -416,6 +452,50 @@ export async function runNode(opts: {
           const run = attesting.then(attestOnce, attestOnce);
           attesting = run.catch(() => undefined);
           return run;
+        };
+        // gh-279: converge to the control plane's pinned build. Single-flight,
+        // gated on the same policy opt-in as update jobs. Success publishes
+        // "applied" then ends the session for a supervised restart (the
+        // pin-state file stops the new process re-applying); failure publishes
+        // "failed" and the daemon keeps serving its current dist.
+        const PIN_RETRY_MS = 5 * 60_000;
+        let pinApplying = false;
+        const consumePin = async (pin: any) => {
+          if (pinApplying || !opts.applyUpdate || !pin || typeof pin.version !== "string") return;
+          if ((session.policy as any)?.allow_remote_update !== true) return;
+          if (pin.version === BUILD_INFO.version) return;
+          const fingerprint = pinFingerprint(pin);
+          if (pinState?.fingerprint === fingerprint) {
+            if (pinState.phase === "applied") return;
+            if (pinState.phase === "failed" && Date.now() - pinState.attempted_at < PIN_RETRY_MS) return;
+          }
+          pinApplying = true;
+          try {
+            recordPinState({ fingerprint, target: pin.version, phase: "verifying", at: new Date().toISOString(), attempted_at: Date.now() });
+            await attest().catch(() => undefined);
+            const plan: UpdatePlan = {
+              version: pin.version,
+              ...(pin.artifact_url ? { artifact_url: pin.artifact_url } : {}),
+              ...(pin.artifact_sha256 ? { artifact_sha256: pin.artifact_sha256 } : {}),
+              ...(pin.artifact_signature ? { artifact_signature: pin.artifact_signature } : {}),
+            };
+            const outcome = await opts.applyUpdate(plan).catch((error: unknown) => ({
+              status: "failed" as const,
+              result: `applier threw: ${error instanceof Error ? error.message : String(error)}`,
+              metadata: { update_applied: false },
+            }));
+            if (outcome.status === "done" && outcome.metadata?.update_applied === true) {
+              recordPinState({ fingerprint, target: pin.version, phase: "applied", at: new Date().toISOString(), attempted_at: Date.now() });
+              tel.event("pin.applied", { target: pin.version });
+              await attest().catch(() => undefined);
+              restartAfterUpdate = true;
+              sessionAbort.abort();
+            } else {
+              recordPinState({ fingerprint, target: pin.version, phase: "failed", reason: String(outcome.result ?? "update failed").slice(0, 512), at: new Date().toISOString(), attempted_at: Date.now() });
+              tel.event("pin.failed", { target: pin.version, reason: String(outcome.result ?? "").slice(0, 200) });
+              await attest().catch(() => undefined);
+            }
+          } finally { pinApplying = false; }
         };
         // gh-151: persist + hot-reload a pushed config, then re-attest now so
         // the control plane routes to the new capabilities without a restart.

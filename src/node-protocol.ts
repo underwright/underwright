@@ -45,6 +45,28 @@ export const NODE_FEATURE_CONFIGURE = 'configure-node';
  *  apply update jobs (gh-279). The updater is never OSS code — an OSS daemon
  *  attests no token and update jobs cannot route to it. */
 export const NODE_FEATURE_UPDATE = 'update';
+/** gh-279: the one fleet-wide desired-build pin scope. Per-node/group scopes
+ *  can be added as more rows later; the heartbeat carries only this pin. */
+export const NODE_PIN_ALL = 'all_nodes_v1';
+/** Release identifier for pins and update targets: exact semver (optional
+ *  prerelease) or a dist-tag. Never a URL, path, or argument fragment. */
+export const nodeVersionTarget = z.string().regex(/^(?:\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?|[a-z][a-z0-9-]{0,31})$/).max(64);
+export const pinnedBuildSchema = z.object({
+  version: nodeVersionTarget,
+  artifact_url: z.string().url().max(2048).optional(),
+  artifact_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  /** `hmac-sha256:<64hex>` over the artifact bytes under the fleet pin key. */
+  artifact_signature: z.string().regex(/^hmac-sha256:[a-f0-9]{64}$/).optional(),
+}).strict();
+export type PinnedBuild = z.infer<typeof pinnedBuildSchema> & { set_by?: string; set_at?: string };
+/** Node-reported convergence state for the current pin, attested in inventory. */
+export const pinStatusSchema = z.object({
+  target: z.string().max(64),
+  phase: z.enum(['verifying', 'applied', 'failed']),
+  reason: z.string().max(512).optional(),
+  at: z.string().max(64),
+}).strict();
+export type PinStatus = z.infer<typeof pinStatusSchema>;
 export const NODE_POLL_MAX_WAIT = 25;
 /** gh-333: node session TTL. Sliding — every authenticated heartbeat extends it,
  *  so a live daemon's session never hard-expires mid-job (which 401'd every
@@ -230,6 +252,8 @@ export const nodeInventorySchema = z.object({
   /** Optional feature tokens the daemon supports — lets the server ship newer
    *  spec fields only to daemons that can parse them (e.g. "launch-model-flag"). */
   features: z.array(z.string().max(64)).max(32).default([]),
+  /** gh-279: convergence state for the desired-build pin, when one is set. */
+  pin_status: pinStatusSchema.optional(),
 }).strict();
 export const nodeCapabilitiesSchema = z.object({
   session_id: z.string().min(1).max(64),
