@@ -324,21 +324,33 @@ it("emits session.reauth with a source on every session-reset path (gh-333)", as
   const { dir } = fixture();
   // Stub plane: session establishes, every loop endpoint denies with 401 —
   // heartbeat, capabilities, and poll each hit their reset path.
-  const plane = createServer((req, res) => {
-    let body = ""; req.on("data", c => body += c);
-    req.on("end", () => {
-      if (req.url === "/nodes/v1/session") {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ session_id: "s1", policy: {} }));
-        return;
-      }
-      res.writeHead(401, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "session dead" }));
+  // The first 401 aborts the session and cancels the other in-flight calls,
+  // so a real socket answers only whichever request wins the race (heartbeat
+  // on this host). Hold the three loop replies and resolve them together.
+  const pending: Array<(value: unknown) => void> = [];
+  const response = (status: number, body: unknown) => ({
+    status,
+    headers: { get: () => null },
+    text: async () => JSON.stringify(body),
+  });
+  vi.stubGlobal("fetch", (url: string, init?: { signal?: AbortSignal }) => {
+    const path = new URL(url).pathname;
+    if (path === "/nodes/v1/session") return Promise.resolve(response(200, { session_id: "s1", policy: {} }));
+    if (path !== "/nodes/v1/heartbeat" && path !== "/nodes/v1/capabilities" && path !== "/nodes/v1/poll")
+      return Promise.resolve(response(401, { error: "session dead" }));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+      if (init?.signal?.aborted) return onAbort();
+      init?.signal?.addEventListener("abort", onAbort, { once: true });
+      pending.push(value => { init?.signal?.removeEventListener("abort", onAbort); resolve(value); });
+      if (pending.length < 3) return;
+      const wave = pending.splice(0, pending.length);
+      const denied = response(401, { error: "session dead" });
+      for (const resolveOne of wave) resolveOne(denied);
     });
   });
-  await new Promise<void>(r => plane.listen(0, "127.0.0.1", r));
-  cleanup.push(() => new Promise<void>(r => { plane.close(() => r()); plane.closeAllConnections(); }));
-  const url = `http://127.0.0.1:${(plane.address() as any).port}`;
+  cleanup.push(() => vi.unstubAllGlobals());
+  const url = "http://127.0.0.1:9";
   saveNodeCredential({ version: 1, url, node_id: "node-x", token: `uw_node_${"0".repeat(64)}`, expires_at: new Date(Date.now() + 86400000).toISOString(), insecure_transport: true }, dir);
   const shutdown = new AbortController();
   const running = runNode({

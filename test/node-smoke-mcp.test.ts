@@ -10,14 +10,16 @@ const done = (result = "ok"): NodeResult => ({ status: "done", result });
 
 /** A harness that behaves like a real one: reads .mcp.json from the job dir,
  *  calls the declared MCP server, writes the marker it gets back. */
-function realHarnessRun(): (plan: Plan) => Promise<NodeResult> {
+function realHarnessRun(): (plan: Plan & { env?: Record<string, string> }) => Promise<NodeResult> {
   return async (plan) => {
     const cfg = JSON.parse(readFileSync(join(plan.cwd, ".mcp.json"), "utf8"));
     const server = cfg.mcpServers.underwright;
+    // Harnesses expand ${VAR} in configured headers from their launch env.
+    const expand = (v: string) => v.replace(/\$\{(\w+)\}/g, (_, k) => plan.env?.[k] ?? "");
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      ...(server.headers ?? {}),
+      ...Object.fromEntries(Object.entries(server.headers ?? {}).map(([k, v]) => [k, expand(String(v))])),
     };
     const post = (body: object) =>
       fetch(server.url, { method: "POST", headers, body: JSON.stringify(body) }).then((r) => r.text());
@@ -35,7 +37,7 @@ function realHarnessRun(): (plan: Plan) => Promise<NodeResult> {
 const mcpSkippingRun = (): ((plan: Plan) => Promise<NodeResult>) => async () => done("UW-MCP-faked");
 
 describe("smokeHarnessMcp", () => {
-  const h = { executable: "/bin/true", args: [] };
+  const h = { id: "test", executable: "/bin/true", args: [] };
 
   it("passes when the harness calls the scoped MCP and writes the marker", async () => {
     const r = await smokeHarnessMcp(h, { run: realHarnessRun() });
@@ -72,6 +74,39 @@ describe("smokeHarnessMcp", () => {
     expect(res.status).toBe(401);
     expect(stub.authFailures).toBe(1);
     await stub.close();
+  });
+});
+
+/** Harness-aware smoke (gh-723): a harness whose MCP config lives only at a
+ *  harness-specific path (here OpenCode: OPENCODE_CONFIG) must get that file.
+ *  The runner reads the MCP server from the env-pointed config, so it can only
+ *  reach the stub if the smoke wrote the production file AND passed its env. */
+const envPointedHarnessRun = (envVar: string) => async (plan: Plan & { env?: Record<string, string> }) => {
+  const path = plan.env?.[envVar];
+  if (!path) return done("no MCP config env");          // production env not passed
+  const cfg = JSON.parse(readFileSync(path, "utf8"));
+  const server = cfg.mcp.underwright;
+  const token = String(server.headers.Authorization).replace(/^Bearer \{env:UNDERWRIGHT_TOKEN\}$/, plan.env?.UNDERWRIGHT_TOKEN ?? "");
+  const post = (body: object) => fetch(server.url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${token}` }, body: JSON.stringify(body) }).then((r) => r.text());
+  await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "smoke-test", version: "0" } } });
+  const reply = await post({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "smoke_marker", arguments: {} } });
+  const marker = JSON.parse(reply.match(/data: (.*)/)?.[1] ?? "{}").result?.content?.[0]?.text;
+  if (marker) writeFileSync(join(plan.cwd, SMOKE_MCP_FILE), marker);
+  return done(marker ?? "no marker");
+};
+
+describe("smokeHarnessMcp harness-aware config (gh-723)", () => {
+  it("positive: opencode reaches the MCP via its harness-specific config path", async () => {
+    const r = await smokeHarnessMcp({ id: "opencode", executable: "/bin/true", args: [] }, { run: envPointedHarnessRun("OPENCODE_CONFIG") });
+    expect(r.ok).toBe(true);
+  });
+
+  it("negative: a harness that ignores the production env is still rejected", async () => {
+    const r = await smokeHarnessMcp({ id: "opencode", executable: "/bin/true", args: [] }, {
+      run: async (plan) => { const { env: _e, ...rest } = plan as Plan & { env?: unknown }; return envPointedHarnessRun("OPENCODE_CONFIG")(rest as never); },
+    });
+    expect(r.ok).toBe(false);
+    expect(r.detail).toContain("worker MCP was never contacted");
   });
 });
 

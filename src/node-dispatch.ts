@@ -36,11 +36,20 @@ export interface DependencyEdge { task_id: string; blocker_id: string }
 export const DISPATCH_CANDIDATE_POOL = 200;
 /** How many ranked candidates the matcher walks per poll. */
 export const DISPATCH_CANDIDATE_WINDOW = 25;
+/** gh-717: portable SQL predicate (outer table unaliased `tasks`) true when
+ *  every blocker of the task is satisfied — `done`, or `in_review` when the
+ *  task is a review (gh-179). Applied in the candidate-pool query so
+ *  dep-blocked tasks can't occupy the ranked window and starve runnable work;
+ *  the matcher loop keeps its own check for the fetch→match race. */
+export const DISPATCH_DEPS_SATISFIED_SQL =
+  `NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id
+     WHERE d.task_id=tasks.id AND b.status<>'done' AND NOT (tasks.type='review' AND b.status='in_review'))`;
 
 /** gh-175: rank eligible tasks by dependency fan-out, priority, age and
  *  review boost (weights from policy `dispatch.scoring`). Stable: equal
- *  scores keep priority ASC, updated_at ASC (FIFO) order. Blocked-task
- *  exclusion stays in the matcher loop — ranking never admits a task. */
+ *  scores keep priority ASC, updated_at ASC (FIFO) order. Dep-blocked tasks
+ *  are excluded before ranking (DISPATCH_DEPS_SATISFIED_SQL, gh-717) and
+ *  re-checked in the matcher loop — ranking never admits a task. */
 export function rankDispatchCandidates<T extends DispatchTask>(
   tasks: T[],
   edges: DependencyEdge[],

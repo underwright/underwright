@@ -1,6 +1,7 @@
+
 import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
-import { checkConfigurePush } from "./node-executors.js";
+import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
@@ -9,7 +10,7 @@ import { resolveStoreSelection } from "./store-select.js";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, DISPATCH_DEPS_SATISFIED_SQL, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -666,7 +667,7 @@ export class SqliteStore implements IStore {
       let before: any = {};
       try { before = typeof node.policy_json === 'string' ? JSON.parse(node.policy_json) : node.policy_json ?? {}; } catch { before = {}; }
       s.nodeQuery('UPDATE nodes SET policy_json=? WHERE id=?', [JSON.stringify(parsed.data), id]);
-      s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types });
+      s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allow_remote_update: { from: before.allow_remote_update === true, to: parsed.data.allow_remote_update }, allowed_task_types: parsed.data.allowed_task_types });
       return { node_id: id, policy: parsed.data };
     });
   }
@@ -797,6 +798,12 @@ export class SqliteStore implements IStore {
         if ("error" in checked) { s.nodeAudit(args.target_node_id ?? "node", "config_push_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
         configPush = checked;
       }
+      let updatePush: { target: string } | undefined;
+      if (spec.kind === "update") {
+        const checked = checkUpdatePush(spec, args.target_node_id, args.agent_id);
+        if ("error" in checked) { s.nodeAudit(args.target_node_id ?? "node", "update_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
+        updatePush = checked;
+      }
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
       const node = (s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
       if (!node) return nodeError("node unavailable", 404);
@@ -856,6 +863,9 @@ export class SqliteStore implements IStore {
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
+      // gh-279: every update request is audit-logged with its resolved target
+      // (exact version or 'latest'); finish records what the daemon applied.
+      if (updatePush) s.nodeAudit(targetId, "update_submitted", args.agent_id ?? "admin", { job_id: id, target: updatePush.target });
       return { id, status: "queued", target_node_id: targetId };
     });
   }
@@ -1189,12 +1199,18 @@ export class SqliteStore implements IStore {
       ? Number((s.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const pool = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,cluster FROM tasks
-       WHERE estimate<>'' AND ac_ids<>'[]' AND (
+    const eligibleSql = `estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
-           : ""})
+           : ""})`;
+    // gh-717: dep-blocked tasks are excluded in SQL; count them so the match
+    // metadata still explains starvation (skipped.blocked_deps).
+    const depBlocked = Number(((s.nodeQuery(
+      `SELECT COUNT(*) c FROM tasks WHERE ${eligibleSql} AND NOT ${DISPATCH_DEPS_SATISFIED_SQL}`, [...myAgents],
+    )) as any[])[0]?.c ?? 0);
+    const pool = s.nodeQuery(
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,cluster FROM tasks
+       WHERE ${eligibleSql} AND ${DISPATCH_DEPS_SATISFIED_SQL}
        ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
       [...myAgents],
     ) as DispatchTask[];
@@ -1205,6 +1221,7 @@ export class SqliteStore implements IStore {
     const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now)).slice(0, DISPATCH_CANDIDATE_WINDOW);
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
+    if (depBlocked > 0) meta.skipped.blocked_deps = depBlocked;
     const policy = JSON.parse(node.policy_json || "{}");
     // Provider-level exhaustion observed from job results folds into the
     // node's attested caps — quotaAllows then blocks it on every node, and
@@ -1468,6 +1485,13 @@ export class SqliteStore implements IStore {
         s.nodeAudit(principal.node_id, status === "done" ? "config_push_applied" : "config_push_failed", principal.node_id, {
           job_id: jobId, config_hash: m.config_hash ?? null, pushed_hash: m.pushed_hash ?? null,
           previous_hash: m.previous_hash ?? null, backup_path: m.backup_path ?? null,
+        });
+      }
+      if (finishedSpec?.kind === "update") {
+        const m = (metaObj ?? {}) as Record<string, unknown>;
+        s.nodeAudit(principal.node_id, status === "done" ? "update_applied" : "update_failed", principal.node_id, {
+          job_id: jobId, update_applied: m.update_applied === true, target_version: m.target_version ?? null,
+          previous_version: m.previous_version ?? null, target_build_time: m.target_build_time ?? null,
         });
       }
       // A dispatch-formed job that reports done on a still-open task could not
@@ -2356,7 +2380,8 @@ export class SqliteStore implements IStore {
       if (!claim) return { error: `task ${taskId} is not claimed` };
       if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
       this.db.prepare("DELETE FROM claims WHERE task_id = ?").run(taskId);
-      this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=?").run(taskId);
+      // Release the lease without undoing an explicit blocked/review transition.
+      this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='claimed'").run(taskId);
       this.log("task", taskId, "released", agentId);
       const dispatched = scoped ? undefined : this.dispatchNext(agentId, taskId, "release");
       return { released: taskId, ...(dispatched ? { dispatched } : {}) };

@@ -87,6 +87,23 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(await store.claimTask(c.id, "a")).not.toHaveProperty("error");
     });
 
+    it("gh-196: a review task whose subject is in_review is claimable (dispatch/claim dep parity)", async () => {
+      // Regression for the live stall: dispatch admitted review tasks whose
+      // subject reached in_review (gh-179), while claimTask still counted the
+      // subject as unfinished — dispatchable but unclaimable.
+      const subject = await store.createTask({ title: "subject" });
+      await store.reportEvidence({ task_id: subject.id, agent_id: "impl", kind: "test_run", output: "ok" });
+      await store.setTaskStatus(subject.id, "in_review", "impl");
+      const review = await store.createTask({ title: "review", type: "review", blocked_by: [subject.id] });
+      expect((await store.getTask(review.id)).unfinished_blockers).toEqual([]);
+      const claim = await store.claimTask(review.id, "reviewer") as any;
+      expect(claim.error).toBeUndefined();
+      expect(claim.agent_id).toBe("reviewer");
+      // non-review dependents still wait for 'done'
+      const follower = await store.createTask({ title: "follower", blocked_by: [subject.id] });
+      expect((await store.claimTask(follower.id, "w") as any).error).toContain(subject.id);
+    });
+
     it("reports blocker progress and publishes one unblocked event on the final completion", async () => {
       const a = await store.createTask({ title: "a" });
       const b = await store.createTask({ title: "b" });
