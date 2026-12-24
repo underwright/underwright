@@ -86,6 +86,23 @@ board database.
   state goes in the store, not on the request.
 - Task-type completion rules live in `underwright.policy.json`.
 
+## Releasing
+
+Release to npm using `scripts/release.sh`:
+
+```bash
+scripts/release.sh 0.2.0
+```
+
+The script will:
+1. Run `npm run build` to compile TypeScript
+2. Run `npm test` to verify tests pass
+3. Bump `package.json` version
+4. Create and push a git tag `v0.2.0`
+
+The tag push triggers `.github/workflows/release.yml`, which runs the full
+test suite and publishes to npm with provenance attestation using `NPM_TOKEN`.
+
 ## Pull requests
 
 - One issue (or one board task) per branch when the work is tracked.
