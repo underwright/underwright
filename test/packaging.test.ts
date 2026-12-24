@@ -50,13 +50,21 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
     }).trim();
     expect(cliVersion).toMatch(new RegExp(`^${pkg.version.replaceAll(".", "\\.")} \\(built .+\\)$`));
 
-    const packJson = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    const [packInfo] = packInfos(packJson);
-    const packedPaths = (packInfo.files as { path: string }[]).map((f) => f.path);
-    expect(packedPaths).toContain("package.json");
+    // npm pack occasionally returns an empty file list when raced by a
+    // concurrent npm process — retry and keep the raw output for the
+    // assertion message so a persistent failure is diagnosable (gh-678).
+    let packedPaths: string[] = [];
+    let lastPackOutput = "";
+    for (let attempt = 0; attempt < 3 && packedPaths.length === 0; attempt++) {
+      if (attempt > 0) execFileSync("sleep", ["2"]);
+      lastPackOutput = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+        cwd: root,
+        encoding: "utf8",
+      });
+      const [packInfo] = packInfos(lastPackOutput);
+      packedPaths = (packInfo?.files ?? []).map((f) => f.path);
+    }
+    expect(packedPaths, `npm pack --dry-run returned no files; last output: ${lastPackOutput.slice(0, 500)}`).toContain("package.json");
     expect(packedPaths).toContain("README.md");
     expect(packedPaths).toContain("LICENSE");
     expect(packedPaths).toContain("dist/cli.js");
