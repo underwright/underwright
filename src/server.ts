@@ -388,6 +388,7 @@ Rules of engagement:
     default_option: z.string().optional().describe("option id applied automatically on expiry"),
     gate: z.string().optional().describe("gate kind; use 'decision_gate' to block lifecycle transitions until decided"),
     supersedes: z.string().optional().describe("prior decision id this replaces (history stays append-only)"),
+    decider: z.string().optional().describe("expected decider identity; when set, record_decision refuses any other decider"),
     created_by: z.string().min(1),
   }, async (a) => text(await store.askDecision(a)));
 
@@ -401,7 +402,7 @@ Rules of engagement:
     chosen: z.string().optional().describe("alias for chosen_option"),
     decider: z.string().min(1),
     source: z.string().optional().describe("required when recorded_by is agent, e.g. 'chat, 2026-12-24'"),
-    recorded_by: z.enum(["human", "agent"]).optional(),
+    recorded_by: z.enum(["human", "agent"]),
     actor: z.string().optional(),
   }, async (a) => {
     const chosen_option = a.chosen_option ?? a.chosen;
@@ -410,10 +411,10 @@ Rules of engagement:
     if (res && !res.error && deps?.githubSync?.mirrorDecision) {
       try {
         const mirror = await deps.githubSync.mirrorDecision(store, res);
-        if (mirror?.url) {
-          // best-effort: persist mirror url on the decision record via audit-visible path
-          // (store already recorded decision; mirror metadata is returned)
-          res.github_comment_url = mirror.url;
+        if (mirror?.mirrored) {
+          // mirrorDecisionToGithub persists the durable row through markDecisionMirrored;
+          // reflect the same metadata in this MCP response.
+          if (mirror.url) res.github_comment_url = mirror.url;
           res.github_target = mirror.target;
           res.mirrored = true;
         } else {

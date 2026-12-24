@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS decisions (
   status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','decided','expired')),
   chosen_option   TEXT,
   decider         TEXT,
+  expected_decider TEXT,
   decided_at      TEXT,
   recorded_by     TEXT NOT NULL DEFAULT 'human',
   recorded_source TEXT NOT NULL DEFAULT '',

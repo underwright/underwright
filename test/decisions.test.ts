@@ -92,11 +92,11 @@ describe("decisions (ADR-0017)", () => {
       created_by: "agent-a",
     } as any);
 
-    const badOption = await store.recordDecision({ decision_id: expired.id, chosen_option: "nope", decider: "alan" } as any);
+    const badOption = await store.recordDecision({ decision_id: expired.id, chosen_option: "nope", decider: "alan", recorded_by: "human" } as any);
     expect(badOption.error).toMatch(/unknown option/i);
     expect((await store.getDecision(expired.id) as any).status).toBe("pending");
 
-    const badExpired = await store.recordDecision({ decision_id: expired.id, chosen_option: "y", decider: "alan" } as any);
+    const badExpired = await store.recordDecision({ decision_id: expired.id, chosen_option: "y", decider: "alan", recorded_by: "human" } as any);
     expect(badExpired.error).toMatch(/expired/i);
     expect(badExpired.error).toMatch(/default/i);
     expect((await store.getDecision(expired.id) as any).status).toBe("pending");
@@ -119,7 +119,7 @@ describe("decisions (ADR-0017)", () => {
 
     // record decision, then transition succeeds
     const pending = (await store.listPendingDecisions("gh-20"))[0] as any;
-    const rec = await store.recordDecision({ decision_id: pending.id, chosen_option: "yes", decider: "alan" } as any);
+    const rec = await store.recordDecision({ decision_id: pending.id, chosen_option: "yes", decider: "alan", recorded_by: "human" } as any);
     expect(rec.error).toBeUndefined();
     const ok = await store.setTaskStatus("gh-20", "blocked", "agent-a") as any;
     expect(ok.error).toBeUndefined();
@@ -183,4 +183,99 @@ describe("decisions (ADR-0017)", () => {
     expect(firstAfter.status).toBe("decided");
     expect(firstAfter.chosen_option).toBe("A");
   });
+
+  it("requires explicit provenance and enforces an expected decider", async () => {
+    const store = fixture();
+    mkTask(store, "gh-40", "provenance");
+    const asked = await store.askDecision({
+      task_id: "gh-40",
+      question: "Who may decide?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      decider: "alan",
+      created_by: "agent-a",
+    } as any);
+    expect(asked.expected_decider).toBe("alan");
+
+    const missing = await store.recordDecision({ decision_id: asked.id, chosen_option: "yes", decider: "alan" } as any);
+    expect(missing.error).toMatch(/recorded_by is required/i);
+
+    const wrong = await store.recordDecision({ decision_id: asked.id, chosen_option: "yes", decider: "agent-a", recorded_by: "agent", source: "test" } as any);
+    expect(wrong.error).toMatch(/assigned to decider alan/i);
+
+    const agentNoSource = await store.recordDecision({ decision_id: asked.id, chosen_option: "yes", decider: "alan", recorded_by: "agent" } as any);
+    expect(agentNoSource.error).toMatch(/source is required/i);
+
+    const right = await store.recordDecision({ decision_id: asked.id, chosen_option: "yes", decider: "alan", recorded_by: "human" } as any);
+    expect(right.error).toBeUndefined();
+    expect(right.status).toBe("decided");
+
+    const second = await store.recordDecision({ decision_id: asked.id, chosen_option: "yes", decider: "alan", recorded_by: "human" } as any);
+    expect(second.error).toMatch(/already decided/i);
+  });
+
+  it("expired no-default gates stay blocked and require supersession to revise", async () => {
+    const store = fixture();
+    mkTask(store, "gh-50", "expired-no-default");
+    const original = await store.askDecision({
+      task_id: "gh-50",
+      question: "Expired without default?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      expires_at: "2000-01-01T00:00:00.000Z",
+      gate: "decision_gate",
+      created_by: "agent-a",
+    } as any);
+
+    const blocked = await store.setTaskStatus("gh-50", "blocked", "agent-a") as any;
+    expect(blocked.error).toMatch(/expired without default/i);
+    expect((await store.getDecision(original.id) as any).status).toBe("expired");
+
+    const blockedAgain = await store.setTaskStatus("gh-50", "blocked", "agent-a") as any;
+    expect(blockedAgain.error).toMatch(/expired without default/i);
+
+    const revised = await store.askDecision({
+      task_id: "gh-50",
+      question: "Expired without default — revised?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      supersedes: original.id,
+      gate: "decision_gate",
+      created_by: "agent-a",
+    } as any);
+    const rec = await store.recordDecision({ decision_id: revised.id, chosen_option: "yes", decider: "alan", recorded_by: "human" } as any);
+    expect(rec.error).toBeUndefined();
+    const transitioned = await store.setTaskStatus("gh-50", "blocked", "agent-a") as any;
+    expect(transitioned.error).toBeUndefined();
+    expect(transitioned.status).toBe("blocked");
+  });
+
+  it("backfills deterministic historical records idempotently and rejects invalid seeds", async () => {
+    const store = fixture();
+    mkTask(store, "gh-60", "backfill");
+    const seed = {
+      id: "dec-backfill-test",
+      task_id: "gh-60",
+      question: "Historical direction?",
+      options: [{ id: "a", label: "A" }, { id: "b", label: "B" }],
+      chosen_option: "a",
+      decider: "Alan Dennis",
+      decided_at: "2026-12-23T18:18:28.000Z",
+      recorded_source: "chat, 2026-12-23; corroborating link https://github.com/underwright/underwright/issues/60",
+      github_target: "underwright/underwright#60",
+      created_by: "validator",
+    };
+    const first = await store.backfillDecision(seed as any);
+    expect(first.error).toBeUndefined();
+    expect(first.seeded).toBe(seed.id);
+    expect(first.decision.recorded_by).toBe("agent");
+    expect(first.decision.recorded_by_agent).toBe(true);
+    expect(first.decision.decided_at).toBe(seed.decided_at);
+    expect(first.decision.github_target).toBe(seed.github_target);
+
+    const again = await store.backfillDecision(seed as any);
+    expect(again.skipped).toBe(true);
+    expect((await store.listDecisions("gh-60"))).toHaveLength(1);
+
+    const bad = await store.backfillDecision({ ...seed, id: "dec-backfill-bad", chosen_option: "missing" } as any);
+    expect(bad.error).toMatch(/unknown option/i);
+  });
+
 });

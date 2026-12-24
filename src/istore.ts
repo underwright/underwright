@@ -131,6 +131,7 @@ export interface AskDecisionArgs {
   default_option?: string; // option id
   gate?: string; // e.g. "decision_gate"
   supersedes?: string; // prior decision id
+  decider?: string; // expected/named decider; enforced when present
   created_by: string;
 }
 
@@ -139,8 +140,22 @@ export interface RecordDecisionArgs {
   chosen_option: string;
   decider: string;
   source?: string; // e.g. "chat, 2026-12-24"
-  recorded_by?: DecisionRecordedBy;
+  recorded_by: DecisionRecordedBy;
   actor?: string; // audit actor; defaults to decider
+}
+
+export interface BackfillDecisionArgs {
+  id: string;
+  task_id: string;
+  question: string;
+  options: DecisionOption[];
+  chosen_option: string;
+  decider: string;
+  decided_at: string;
+  recorded_source: string;
+  github_comment_url?: string | null;
+  github_target?: string | null;
+  created_by: string;
 }
 
 export interface DecisionRow {
@@ -151,6 +166,7 @@ export interface DecisionRow {
   status: DecisionStatus;
   chosen_option: string | null;
   decider: string | null;
+  expected_decider: string | null;
   decided_at: string | null;
   recorded_by: DecisionRecordedBy;
   recorded_source: string;
@@ -300,5 +316,7 @@ export interface IStore {
   listDecisions(taskId?: string): Awaitable<DecisionRow[]>;
   listPendingDecisions(taskId?: string): Awaitable<DecisionRow[]>;
   recordDecision(a: RecordDecisionArgs): Awaitable<any>;
+  backfillDecision(a: BackfillDecisionArgs): Awaitable<any>;
+  markDecisionMirrored(decisionId: string, url: string | null, target: string | null): Awaitable<any>;
   close(): Awaitable<void>;
 }

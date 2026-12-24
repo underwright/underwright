@@ -1,0 +1,203 @@
+#!/usr/bin/env node
+/**
+ * PostgreSQL validator for ADR-0017 decision records.
+ *
+ * Requirements: run `npm run build` first. Either set
+ * UNDERWRIGHT_TEST_DATABASE_URL to a scratch Postgres database, or have the
+ * optional `embedded-postgres` package available in node_modules (the script
+ * then starts a disposable local cluster). It never uses DATABASE_URL, so a
+ * production board cannot be selected accidentally.
+ *
+ * Positive coverage: records decisions, applies expiry defaults, supersedes an
+ * expired no-default gate, and backfills through PgStore. Negative coverage:
+ * provenance/decider rejection, duplicate/concurrent decision rejection, and
+ * persistent expired-no-default blocking. Prints PASS/FAIL and exits non-zero
+ * on any failure.
+ */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const root = process.cwd();
+const { PgStore } = await import(pathToFileURL(join(root, 'dist/pstore.js')).href);
+
+let failed = 0;
+function pass(name, cond, detail = '') {
+  const ok = !!cond;
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`);
+  if (!ok) failed++;
+  return ok;
+}
+
+async function freePort() {
+  const srv = createServer();
+  await new Promise((resolve, reject) => {
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', resolve);
+  });
+  const port = srv.address().port;
+  await new Promise(resolve => srv.close(resolve));
+  return port;
+}
+
+let pg = null;
+let pgDir = null;
+let url = process.env.UNDERWRIGHT_TEST_DATABASE_URL?.trim() || '';
+if (!url) {
+  try {
+    const { default: EmbeddedPostgres } = await import('embedded-postgres');
+    pgDir = mkdtempSync(join(tmpdir(), 'uw-decisions-pg-'));
+    const port = await freePort();
+    pg = new EmbeddedPostgres({
+      databaseDir: pgDir,
+      user: 'postgres',
+      password: 'password',
+      port,
+      persistent: false,
+      autoRehydrateSymlinks: true,
+      onLog: () => {},
+      onError: () => {},
+    });
+    await pg.initialise();
+    await pg.start();
+    url = `postgres://postgres:password@127.0.0.1:${port}/postgres`;
+    console.log(`embedded postgres started on 127.0.0.1:${port}`);
+  } catch (error) {
+    console.error(`FAIL postgres fixture unavailable — install embedded-postgres or set UNDERWRIGHT_TEST_DATABASE_URL (${error instanceof Error ? error.message : String(error)})`);
+    process.exit(1);
+  }
+}
+
+let a;
+let b;
+try {
+  a = await PgStore.connect(url);
+  b = await PgStore.connect(url);
+  const suffix = `${Date.now().toString(36)}-${Math.floor(Math.random() * 1e6).toString(36)}`;
+  const taskId = `pg-dec-${suffix}`;
+  const created = await a.createTask({ id: taskId, title: taskId, description: 'scratch pg decision validation', ac_ids: [], created_by: 'pg-validator' });
+  pass('PgStore scratch task created', created?.id === taskId && !created?.error, created?.error ?? taskId);
+
+  // Positive + negative provenance / named-decider behavior in Postgres.
+  const named = await a.askDecision({
+    task_id: taskId,
+    question: 'PG named decider?',
+    options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }],
+    decider: 'alan',
+    created_by: 'pg-validator',
+  });
+  pass('PgStore stores expected decider', named?.expected_decider === 'alan', `expected=${named?.expected_decider}`);
+  const missing = await a.recordDecision({ decision_id: named.id, chosen_option: 'yes', decider: 'alan' });
+  pass('PgStore refuses missing recorded_by', !!missing?.error && /recorded_by is required/i.test(missing.error), missing?.error ?? 'no error');
+  const wrong = await a.recordDecision({ decision_id: named.id, chosen_option: 'yes', decider: 'wrong actor', recorded_by: 'human' });
+  pass('PgStore refuses wrong named decider', !!wrong?.error && /assigned to decider alan/i.test(wrong.error), wrong?.error ?? 'no error');
+  const right = await a.recordDecision({ decision_id: named.id, chosen_option: 'yes', decider: 'alan', recorded_by: 'human' });
+  pass('PgStore records correct decider', right?.status === 'decided' && right?.chosen_option === 'yes', right?.error ?? `status=${right?.status}`);
+
+  // Race regression: two independent connections choose different options.
+  // Exactly one may win; the loser must receive already-decided and no second
+  // decision audit row may be written.
+  for (let trial = 0; trial < 10; trial++) {
+    const race = await a.askDecision({
+      task_id: taskId,
+      question: `PG race ${trial}?`,
+      options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }],
+      created_by: 'pg-validator',
+    });
+    const [rx, ry] = await Promise.all([
+      a.recordDecision({ decision_id: race.id, chosen_option: 'x', decider: 'alan', recorded_by: 'human' }),
+      b.recordDecision({ decision_id: race.id, chosen_option: 'y', decider: 'alan', recorded_by: 'human' }),
+    ]);
+    const rows = [rx, ry];
+    const winners = rows.filter(r => !r?.error);
+    const losers = rows.filter(r => /already decided/i.test(r?.error ?? ''));
+    const final = await a.getDecision(race.id);
+    const audit = await a.auditLog(500);
+    const decidedEvents = audit.filter(e => e.entity_type === 'decision' && e.entity_id === race.id && e.action === 'decided');
+    pass(`PgStore concurrent record race ${trial} has exactly one winner`, winners.length === 1 && losers.length === 1 && decidedEvents.length === 1 && final?.chosen_option === winners[0]?.chosen_option, `winners=${winners.length} losers=${losers.length} events=${decidedEvents.length} final=${final?.chosen_option}`);
+    if (winners.length !== 1 || losers.length !== 1 || decidedEvents.length !== 1) break;
+  }
+
+  // Expiry gates in Postgres: default resolves, no-default remains blocked, and
+  // supersession is the explicit revision path.
+  const gateTask = `pg-dec-gate-${suffix}`;
+  await a.createTask({ id: gateTask, title: gateTask, description: 'scratch pg gate validation', ac_ids: [], created_by: 'pg-validator' });
+  const withDefault = await a.askDecision({
+    task_id: gateTask,
+    question: 'PG expired default?',
+    options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }],
+    default_option: 'x',
+    expires_at: '2000-01-01T00:00:00.000Z',
+    gate: 'decision_gate',
+    created_by: 'pg-validator',
+  });
+  const transitioned = await a.setTaskStatus(gateTask, 'blocked', 'pg-validator');
+  const defaultRow = await a.getDecision(withDefault.id);
+  pass('PgStore expired default auto-applies and unblocks', !transitioned?.error && defaultRow?.status === 'decided' && defaultRow?.chosen_option === 'x', transitioned?.error ?? `chosen=${defaultRow?.chosen_option}`);
+
+  const noDefaultTask = `pg-dec-no-default-${suffix}`;
+  await a.createTask({ id: noDefaultTask, title: noDefaultTask, description: 'scratch pg gate validation', ac_ids: [], created_by: 'pg-validator' });
+  const noDefault = await a.askDecision({
+    task_id: noDefaultTask,
+    question: 'PG expired no default?',
+    options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }],
+    expires_at: '2000-01-01T00:00:00.000Z',
+    gate: 'decision_gate',
+    created_by: 'pg-validator',
+  });
+  const first = await a.setTaskStatus(noDefaultTask, 'blocked', 'pg-validator');
+  const second = await a.setTaskStatus(noDefaultTask, 'blocked', 'pg-validator');
+  pass('PgStore expired no-default blocks first and second attempts', /expired without default/i.test(first?.error ?? '') && /expired without default/i.test(second?.error ?? ''), `first=${first?.error ?? first?.status} second=${second?.error ?? second?.status}`);
+  const revised = await a.askDecision({
+    task_id: noDefaultTask,
+    question: 'PG expired no default revised?',
+    options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }],
+    supersedes: noDefault.id,
+    gate: 'decision_gate',
+    created_by: 'pg-validator',
+  });
+  const revisedRecord = await a.recordDecision({ decision_id: revised.id, chosen_option: 'x', decider: 'alan', recorded_by: 'human' });
+  const revisedTransition = await a.setTaskStatus(noDefaultTask, 'blocked', 'pg-validator');
+  pass('PgStore supersession releases expired gate', !revisedRecord?.error && !revisedTransition?.error && revisedTransition?.status === 'blocked', revisedTransition?.error ?? revisedRecord?.error ?? 'ok');
+
+  const backfill = await a.backfillDecision({
+    id: `dec-pg-validator-${suffix}`,
+    task_id: taskId,
+    question: 'PG historical?',
+    options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    chosen_option: 'a',
+    decider: 'Alan Dennis',
+    decided_at: '2026-12-23T18:18:28.000Z',
+    recorded_source: 'chat, 2026-12-23; pg validator',
+    github_target: 'underwright/underwright#748',
+    created_by: 'pg-validator',
+  });
+  const backfillAgain = await a.backfillDecision({
+    id: `dec-pg-validator-${suffix}`,
+    task_id: taskId,
+    question: 'PG historical?',
+    options: [{ id: 'a', label: 'A' }, { id: 'b', label: 'B' }],
+    chosen_option: 'a',
+    decider: 'Alan Dennis',
+    decided_at: '2026-12-23T18:18:28.000Z',
+    recorded_source: 'chat, 2026-12-23; pg validator',
+    github_target: 'underwright/underwright#748',
+    created_by: 'pg-validator',
+  });
+  pass('PgStore backfill is deterministic and idempotent', backfill?.decision?.decided_at && backfillAgain?.skipped === true, `decided_at=${backfill?.decision?.decided_at}`);
+} catch (error) {
+  pass('postgres validator completed without exception', false, error instanceof Error ? error.message : String(error));
+} finally {
+  try { if (a) await a.close(); } catch {}
+  try { if (b) await b.close(); } catch {}
+  try { if (pg) await pg.stop(); } catch {}
+  if (pgDir) rmSync(pgDir, { recursive: true, force: true });
+}
+
+if (failed) {
+  console.error(`\n${failed} case(s) failed`);
+  process.exit(1);
+}
+console.log('\nAll PostgreSQL decision cases passed');

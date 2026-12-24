@@ -252,6 +252,37 @@ async function reconcileDoneIssue(args: {
   return wrote || !actionRecorded ? "labeled" : "skipped";
 }
 
+/** ADR-0017 follow-through: expiry-applied defaults are decided inside the
+ *  store gate, outside the MCP record_decision path. Sweep them during the
+ *  normal GitHub sync so the external issue/PR receives the same signed mirror
+ *  comment as an interactively recorded decision. Best-effort: failures are
+ *  audited here and retried on the next sync. */
+async function mirrorExpiredDecisionDefaults(store: IStore, runner: GhRunner, actor: string) {
+  let decisions: any[] = [];
+  try {
+    decisions = await store.listDecisions();
+  } catch {
+    return;
+  }
+  for (const decision of decisions) {
+    if (!decision || decision.status !== "decided") continue;
+    if (decision.decider !== "system:expiry" || decision.recorded_source !== "expired:default_applied") continue;
+    if (decision.github_comment_url || decision.github_target) continue;
+    try {
+      const result = await mirrorDecisionToGithub(store, decision, runner);
+      if (!result.mirrored) {
+        await store.log("decision", String(decision.id), "mirror_expired_failed", actor, { error: result.error ?? "mirror not written" });
+      }
+    } catch (error) {
+      try {
+        await store.log("decision", String(decision.id), "mirror_expired_failed", actor, {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } catch { /* never fail issue sync on a mirror sweep */ }
+    }
+  }
+}
+
 /** Import open issues as tasks; close tasks whose issues were closed;
  *  close issues whose tasks are done. Labels map onto task fields
  *  (sp→estimate, P→priority, cluster:→cluster, type labels→type) via the
@@ -410,6 +441,8 @@ export async function syncIssues(
     try { await store.log("sync", repo, "sync_partial", actor, { errors: out.errors }); } catch { /* never mask the result */ }
   }
 
+  await mirrorExpiredDecisionDefaults(store, runner, actor);
+
   // gh-626: reconcile non-gh-* rows (groom/review/mirror tasks) whose spec_ref
   // points at a closed issue. The gh-N keying above can't see them, so they
   // sat blocked forever after their issue's work landed elsewhere.
@@ -531,6 +564,7 @@ export async function mirrorDecisionToGithub(store: IStore, decision: any, runne
     const out = await runner(`issue comment ${ref.number} --repo ${ref.repo} --body-file -`, body);
     const url = String(out ?? "").trim().split(/\s+/).find((s: string) => s.startsWith("https://")) || undefined;
     await store.log("decision", String(decision.id ?? decision.decision_id), "mirrored_github", actor, { target, url: url ?? null });
+    await store.markDecisionMirrored(String(decision.id ?? decision.decision_id), url ?? null, target);
     return { mirrored: true, url, target };
   } catch (e: any) {
     return { mirrored: false, target, error: e?.message ?? String(e) };

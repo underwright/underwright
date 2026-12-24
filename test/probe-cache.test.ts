@@ -42,7 +42,7 @@ describe("governedWhich", () => {
     const pathEnv = freshPathEnv();
     fakeBin(pathEnv, "myexe");
     let t = 1_000_000;
-    const gate = { now: () => t };
+    const gate = { now: () => t, loadavg: () => [0], freemem: () => 1e9, totalmem: () => 1e10 };
     governedWhich("myexe", pathEnv, gate);
     t += PROBE_TTL_MS + 1;
     governedWhich("myexe", pathEnv, gate);

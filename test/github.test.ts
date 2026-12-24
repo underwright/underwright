@@ -995,3 +995,46 @@ describe("gh-682: per-item error isolation in sync loops", () => {
     }
   });
 });
+
+describe("ADR-0017 decision mirror sweep", () => {
+  it("mirrors expiry-applied defaults during issue sync exactly once", async () => {
+    store.createTask({
+      id: "gh-900",
+      title: "decision mirror target",
+      spec_ref: "https://github.com/org/repo/issues/900",
+    });
+    const asked = store.askDecision({
+      task_id: "gh-900",
+      question: "Expired default mirror?",
+      options: [{ id: "x", label: "X" }, { id: "y", label: "Y" }],
+      default_option: "x",
+      expires_at: "2000-01-01T00:00:00.000Z",
+      gate: "decision_gate",
+      created_by: "test-agent",
+    } as any);
+    const transitioned = store.setTaskStatus("gh-900", "blocked", "test-agent") as any;
+    expect(transitioned.error).toBeUndefined();
+    expect((store.getDecision(asked.id) as any).decider).toBe("system:expiry");
+
+    const comments: Array<{ cmd: string; input?: string }> = [];
+    const runner = (cmd: string, input?: string) => {
+      if (cmd.startsWith("issue list")) return [];
+      if (cmd.startsWith("issue comment")) {
+        comments.push({ cmd, input });
+        return "https://github.com/org/repo/issues/900#issuecomment-1\n";
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+
+    await syncIssues(store, "org/repo", "github-sync", { runner });
+    expect(comments).toHaveLength(1);
+    expect(comments[0].input).toContain(asked.id);
+    expect(comments[0].input).toContain("system:expiry");
+    const mirrored = store.getDecision(asked.id) as any;
+    expect(mirrored.github_comment_url).toBe("https://github.com/org/repo/issues/900#issuecomment-1");
+    expect(mirrored.github_target).toBe("org/repo#900");
+
+    await syncIssues(store, "org/repo", "github-sync", { runner });
+    expect(comments).toHaveLength(1);
+  });
+});
