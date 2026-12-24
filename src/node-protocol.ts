@@ -26,6 +26,9 @@ export const nodeEnrollmentSchema = z.object({
   device_secret_hash: z.string().regex(/^[a-f0-9]{64}$/),
   platform: z.string().max(32), arch: z.string().max(32),
   insecure_transport: z.boolean().default(false),
+  /** gh-657: admin-minted enrollment token. Optional so open (code-compare)
+   *  enrollment keeps working; never persisted — only its hash is matched. */
+  enroll_token: z.string().regex(/^uw_enroll_[a-f0-9]{64}$/).optional(),
 }).strict();
 export type NodeEnrollmentInput = z.input<typeof nodeEnrollmentSchema>;
 export type NodeError = { error: string; status_code: number; retry_after?: number };
@@ -92,6 +95,45 @@ export const nodeFinishSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'result_metadata too large', path: ['result_metadata'] });
   }
 });
+/** gh-657: enrollment-token mint input. Policy defaults to the minimum a
+ *  launch-agent worker needs; the admin can tighten it at mint time. */
+export const ENROLL_TOKEN_PREFIX = 'uw_enroll_';
+export const ENROLL_TOKEN_TTL_SECONDS = 7 * 86400;
+/** A token-opened enrollment waits this long for admin approval (open
+ *  code-compare enrollments keep their 10-minute window). */
+export const ENROLL_TOKEN_APPROVAL_SECONDS = 86400;
+export const enrollTokenMintSchema = z.object({
+  label: z.string().trim().min(1).max(128),
+  policy: nodePolicySchema.default({ allowed_task_types: ['launch-agent'], workspace_ids: [], repository_ids: [], allow_remote_config: false, allow_remote_update: false }),
+  ttl_seconds: z.number().int().min(300).max(30 * 86400).default(ENROLL_TOKEN_TTL_SECONDS),
+}).strict();
+export type EnrollTokenMintInput = z.input<typeof enrollTokenMintSchema>;
+export type EnrollTokenState = 'unused' | 'expired' | 'revoked' | 'pending' | 'approved' | 'polling' | 'enrolled' | 'node-revoked';
+/** Collapse a node_enroll_tokens row (joined with its enrollment + node) into
+ *  the single state the "Add a worker" pane renders. Never returns hashes. */
+export function projectEnrollToken(row: any, now = Date.now()) {
+  let policy: unknown = {};
+  try { policy = typeof row.policy_json === 'string' ? JSON.parse(row.policy_json) : row.policy_json ?? {}; } catch { policy = {}; }
+  let device: any = {};
+  try { device = row.metadata_json ? (typeof row.metadata_json === 'string' ? JSON.parse(row.metadata_json) : row.metadata_json) : {}; } catch { device = {}; }
+  let state: EnrollTokenState;
+  if (row.node_state === 'revoked') state = 'node-revoked';
+  else if (row.revoked_at) state = 'revoked';
+  else if (row.node_id && row.node_state) state = row.last_poll_at ? 'polling' : row.enrollment_status === 'redeemed' ? 'enrolled' : 'approved';
+  else if (row.enrollment_status === 'pending' && Date.parse(row.enrollment_expires_at) > now) state = 'pending';
+  else if (!row.enrollment_id && Date.parse(row.expires_at) > now) state = 'unused';
+  else state = 'expired';
+  return {
+    id: row.id, label: row.label, state, policy, created_by: row.created_by, created_at: row.created_at,
+    expires_at: row.expires_at, used_at: row.used_at ?? null, revoked_at: row.revoked_at ?? null,
+    enrollment_id: row.enrollment_id ?? null, node_id: row.node_id ?? null, last_poll_at: row.last_poll_at ?? null,
+    device: row.enrollment_id ? { name: device.name ?? null, platform: device.platform ?? null, arch: device.arch ?? null } : null,
+  };
+}
+export const ENROLL_TOKEN_LIST_SQL = `SELECT t.id,t.label,t.policy_json,t.created_by,t.created_at,t.expires_at,t.used_at,t.revoked_at,t.enrollment_id,
+  e.status AS enrollment_status, e.expires_at AS enrollment_expires_at, e.metadata_json, e.node_id, n.state AS node_state, n.last_poll_at
+  FROM node_enroll_tokens t LEFT JOIN node_enrollments e ON e.id=t.enrollment_id LEFT JOIN nodes n ON n.id=e.node_id
+  ORDER BY t.created_at DESC LIMIT 100`;
 export const nodeHash = (value: string) => createHash('sha256').update(value).digest('hex');
 export const nodeSecret = () => randomBytes(32).toString('hex');
 export const nodeExpiry = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();

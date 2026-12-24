@@ -1,6 +1,5 @@
-
 import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
-import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
@@ -554,12 +553,34 @@ export class SqliteStore implements IStore {
       const now = new Date().toISOString();
       s.nodeQuery('DELETE FROM node_enrollments WHERE expires_at < ?', [new Date(Date.now() - 86400000).toISOString()]);
       s.nodeQuery('DELETE FROM node_tokens WHERE expires_at < ?', [new Date(Date.now() - 86400000).toISOString()]);
-      const count = s.nodeQuery('SELECT COUNT(*) AS n FROM node_enrollments WHERE expires_at > ?', [now]);
-      if (!s.nodeRate('enrollment-create', 30) || Number(count[0].n) >= 100) return nodeError('enrollment limit reached', 429);
+      const { device_secret_hash, enroll_token, ...metadata } = parsed.data;
       const id = 'enroll-' + randomUUID();
       const code = nodeSecret().slice(0, 16).toUpperCase();
+      if (enroll_token) {
+        // gh-657: a minted token proves admin intent, so it gets its own rate
+        // bucket (open-enrollment spam cannot starve it) and a longer approval
+        // window. Single node: once approved/redeemed the token is spent; a
+        // still-pending enrollment is replaced so a restarted container that
+        // lost its device secret can re-enroll without a new token.
+        if (!s.nodeRate('enrollment-token', 60)) return nodeError('enrollment limit reached', 429);
+        const t = (s.nodeQuery('SELECT * FROM node_enroll_tokens WHERE secret_hash=?', [nodeHash(enroll_token)]))[0];
+        const prior = t?.enrollment_id ? (s.nodeQuery('SELECT status FROM node_enrollments WHERE id=?', [t.enrollment_id]))[0] : undefined;
+        if (!t || t.revoked_at || t.expires_at <= now || (prior && prior.status !== 'pending')) {
+          s.nodeAudit(t?.id ?? 'enroll-token', 'enroll_token_refused');
+          return nodeError('enrollment token refused', 401);
+        }
+        if (t.enrollment_id) s.nodeQuery("UPDATE node_enrollments SET status='rejected' WHERE id=? AND status='pending'", [t.enrollment_id]);
+        const approvalBy = nodeExpiry(ENROLL_TOKEN_APPROVAL_SECONDS);
+        const expires = approvalBy < t.expires_at ? approvalBy : t.expires_at;
+        s.nodeQuery(`INSERT INTO node_enrollments(id,code_hash,device_secret_hash,metadata_json,status,expires_at)
+          VALUES (?,?,?,?,'pending',?)`, [id, nodeHash(code), device_secret_hash, JSON.stringify({ ...metadata, enroll_token_id: t.id }), expires]);
+        s.nodeQuery('UPDATE node_enroll_tokens SET enrollment_id=?, used_at=? WHERE id=?', [id, now, t.id]);
+        s.nodeAudit(id, 'enrollment_created', 'node-protocol', { enroll_token_id: t.id });
+        return { id, code, expires_at: expires, retry_after: 3, label: t.label };
+      }
+      const count = s.nodeQuery('SELECT COUNT(*) AS n FROM node_enrollments WHERE expires_at > ?', [now]);
+      if (!s.nodeRate('enrollment-create', 30) || Number(count[0].n) >= 100) return nodeError('enrollment limit reached', 429);
       const expires = nodeExpiry(600);
-      const { device_secret_hash, ...metadata } = parsed.data;
       s.nodeQuery(`INSERT INTO node_enrollments(id,code_hash,device_secret_hash,metadata_json,status,expires_at)
         VALUES (?,?,?,?,'pending',?)`, [id, nodeHash(code), device_secret_hash, JSON.stringify(metadata), expires]);
       s.nodeAudit(id, 'enrollment_created');
@@ -578,14 +599,17 @@ export class SqliteStore implements IStore {
     return this.nodeTransaction(s => {
       if (!s.nodeRate('enrollment-approve', 60)) return nodeError('approval limit reached', 429);
       const e = (s.nodeQuery('SELECT * FROM node_enrollments WHERE id=?', [id]))[0];
-      if (!e || e.status !== 'pending' || e.expires_at <= new Date().toISOString() || nodeHash(code) !== e.code_hash) {
+      // gh-657: a live minted token stands in for the device code — the admin
+      // approves the labeled token they issued, not a code read off a screen.
+      const t = e ? (s.nodeQuery('SELECT id,label FROM node_enroll_tokens WHERE enrollment_id=? AND revoked_at IS NULL', [id]))[0] : undefined;
+      if (!e || e.status !== 'pending' || e.expires_at <= new Date().toISOString() || (!t && nodeHash(code) !== e.code_hash)) {
         s.nodeAudit('enrollment', 'approval_denied', actor);
         return nodeError('enrollment unavailable', 409);
       }
       const node_id = 'node-' + randomUUID();
       const now = new Date().toISOString();
       s.nodeQuery(`INSERT INTO nodes(id,name,state,policy_json,created_at) VALUES (?,?,'approved',?,?)`,
-        [node_id, JSON.parse(e.metadata_json).name, JSON.stringify(parsed.data), now]);
+        [node_id, t?.label ?? JSON.parse(e.metadata_json).name, JSON.stringify(parsed.data), now]);
       s.nodeQuery(`UPDATE node_enrollments SET status='approved',approved_by=?,approved_at=?,node_id=? WHERE id=?`, [actor, now, node_id, id]);
       s.nodeAudit(node_id, 'enrollment_approved', actor);
       return { node_id, status: 'approved' };
@@ -669,6 +693,55 @@ export class SqliteStore implements IStore {
       s.nodeQuery('UPDATE nodes SET policy_json=? WHERE id=?', [JSON.stringify(parsed.data), id]);
       s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allow_remote_update: { from: before.allow_remote_update === true, to: parsed.data.allow_remote_update }, allowed_task_types: parsed.data.allowed_task_types });
       return { node_id: id, policy: parsed.data };
+    });
+  }
+
+  /** gh-657: mint a single-node enrollment token. The secret is returned
+   *  once and only its hash is stored; the policy is what approval grants. */
+  mintNodeEnrollToken(input: EnrollTokenMintInput, actor: string): any {
+    const parsed = enrollTokenMintSchema.safeParse(input);
+    if (!parsed.success) return nodeError('invalid enrollment token request', 400);
+    return this.nodeTransaction(s => {
+      if (!s.nodeRate('enroll-token-mint', 30)) return nodeError('mint limit reached', 429);
+      const live = s.nodeQuery('SELECT COUNT(*) AS n FROM node_enroll_tokens WHERE revoked_at IS NULL AND enrollment_id IS NULL AND expires_at > ?', [new Date().toISOString()]);
+      if (Number(live[0].n) >= 100) return nodeError('too many unused enrollment tokens; revoke some first', 429);
+      const id = 'et-' + randomUUID();
+      const token = ENROLL_TOKEN_PREFIX + nodeSecret();
+      const created_at = new Date().toISOString();
+      const expires_at = nodeExpiry(parsed.data.ttl_seconds);
+      s.nodeQuery(`INSERT INTO node_enroll_tokens(id,label,secret_hash,policy_json,created_by,created_at,expires_at)
+        VALUES (?,?,?,?,?,?,?)`, [id, parsed.data.label, nodeHash(token), JSON.stringify(parsed.data.policy), actor, created_at, expires_at]);
+      s.nodeAudit(id, 'enroll_token_minted', actor, { label: parsed.data.label, allowed_task_types: parsed.data.policy.allowed_task_types });
+      return { id, token, label: parsed.data.label, policy: parsed.data.policy, expires_at };
+    });
+  }
+
+  listNodeEnrollTokens(): any[] {
+    const now = Date.now();
+    return (this.nodeQuery(ENROLL_TOKEN_LIST_SQL)).map((row: any) => projectEnrollToken(row, now));
+  }
+
+  /** gh-657: per-node revocation. Spends the token, rejects a pending
+   *  enrollment it opened, and revokes the node (all credentials + session)
+   *  if it was already approved — one transaction, one audit trail. */
+  revokeNodeEnrollToken(id: string, actor: string): any {
+    return this.nodeTransaction(s => {
+      const t = (s.nodeQuery('SELECT * FROM node_enroll_tokens WHERE id=?', [id]))[0];
+      if (!t) return nodeError('enrollment token unavailable', 404);
+      const now = new Date().toISOString();
+      if (!t.revoked_at) s.nodeQuery('UPDATE node_enroll_tokens SET revoked_at=? WHERE id=?', [now, id]);
+      let node_id: string | null = null;
+      if (t.enrollment_id) {
+        s.nodeQuery("UPDATE node_enrollments SET status='rejected' WHERE id=? AND status='pending'", [t.enrollment_id]);
+        node_id = (s.nodeQuery('SELECT node_id FROM node_enrollments WHERE id=?', [t.enrollment_id]))[0]?.node_id ?? null;
+        if (node_id) {
+          s.nodeQuery("UPDATE nodes SET state='revoked',session_epoch=NULL,session_expires_at=NULL WHERE id=?", [node_id]);
+          s.nodeQuery('UPDATE node_tokens SET revoked_at=? WHERE node_id=? AND revoked_at IS NULL', [now, node_id]);
+          s.nodeAudit(node_id, 'revoked', actor, { enroll_token_id: id });
+        }
+      }
+      s.nodeAudit(id, 'enroll_token_revoked', actor, { node_id });
+      return { id, state: 'revoked', node_id };
     });
   }
 

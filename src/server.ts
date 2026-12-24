@@ -18,7 +18,7 @@ import { startHelperHarvest } from "./helper-harvest.js";
 import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
-import { handleDashboardRequest, dashboardAuth, sessionCookie, renderLoginForm, SESSION_COOKIE } from "./dashboard.js";
+import { handleDashboardRequest, dashboardAuth, sessionCookie, renderLoginForm, SESSION_COOKIE, type FleetContext } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry, telemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
@@ -58,7 +58,7 @@ export type { Policy } from "./policy.js";
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
-  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout)(\/|$)/.test(p);
+  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout|fleet)(\/|$)/.test(p);
 };
 
 /** gh-656: read a urlencoded /login body, capped small — null when oversized. */
@@ -105,6 +105,13 @@ Rules of engagement:
   }, async a => admin(() => store.approveNodeEnrollment(a.enrollment_id, a.code, a.policy, "admin")));
   server.tool("reject_node_enrollment", "Reject a pending enrollment.", { enrollment_id: z.string().max(64) },
     async a => admin(() => store.rejectNodeEnrollment(a.enrollment_id, "admin")));
+  server.tool("mint_node_enroll_token", "Mint a single-node enrollment token (administrator only). The token is returned once; give it to the worker as `underwright node enroll <url> <token>` or UW_ENROLL. Approval grants `policy`.", {
+    label: z.string().min(1).max(128), policy: nodePolicySchema.optional(), ttl_seconds: z.number().int().min(300).max(30 * 86400).optional(),
+  }, async a => admin(() => store.mintNodeEnrollToken(a, "admin")));
+  server.tool("list_node_enroll_tokens", "List enrollment tokens with their worker state (unused/pending/approved/polling/revoked). Secrets are never listed.", {},
+    async () => admin(() => store.listNodeEnrollTokens()));
+  server.tool("revoke_node_enroll_token", "Revoke an enrollment token and, if its node was approved, the node itself.", { token_id: z.string().max(64) },
+    async a => admin(() => store.revokeNodeEnrollToken(a.token_id, "admin")));
   server.tool("revoke_node", "Revoke every credential and session for one node.", { node_id: z.string().max(64) },
     async a => admin(() => store.revokeNode(a.node_id, "admin")));
   server.tool("github_sync", "Import GitHub issues as gh-* tasks and close stale ones — same as `underwright github sync`, but through the board so fenced/HA stores can be synced over HTTP.", {
@@ -454,6 +461,19 @@ export async function handleEventsHttp(store: IStore, req: IncomingMessage, res:
 /** Shared control plane over HTTP — agents on any machine connect to /mcp.
  *  Bearer auth required when UNDERWRIGHT_TOKEN is set. /health stays open.
  *  POST /github/webhook stays open and authenticates with the HMAC secret. */
+/** gh-657: what the fleet pane needs from the request — never a secret. */
+function fleetContext(req: IncomingMessage, token: string | undefined): FleetContext {
+  const proto = String(req.headers["x-forwarded-proto"] ?? ((req.socket as { encrypted?: boolean }).encrypted ? "https" : "http")).split(",")[0].trim();
+  const host = String(req.headers["x-forwarded-host"] ?? req.headers.host ?? "localhost").split(",")[0].trim();
+  let origin = process.env.UNDERWRIGHT_PUBLIC_URL?.replace(/\/+$/, "");
+  if (!origin) { try { origin = new URL(`${proto === "https" ? "https" : "http"}://${host}`).origin; } catch { origin = undefined; } }
+  return {
+    origin, adminConfigured: Boolean(token),
+    image: process.env.UNDERWRIGHT_WORKER_IMAGE || undefined,
+    githubConnected: Boolean(process.env.UNDERWRIGHT_GITHUB_WEBHOOK_SECRET || process.env.GITHUB_WEBHOOK_SECRET || process.env.GITHUB_APP_ID || process.env.GH_TOKEN || process.env.GITHUB_TOKEN),
+  };
+}
+
 export async function serveHttp(dbPath: string, host: string, port: number, token?: string, deps: ServeDeps = {}) {
   // gh-283: refuse to start on an explicitly configured but missing policy —
   // DEFAULT_POLICY disables dispatch and the outage looks like idle polls.
@@ -531,7 +551,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
     let supplied: string | null;
     try { supplied = new URL(req.url ?? "/", "http://underwright.local").searchParams.get("token"); }
     catch { res.writeHead(400).end(); return; }
-    if (/^Bearer uw_(node|worker)_/.test(req.headers.authorization ?? "") || /^uw_(node|worker)_/.test(supplied ?? "")) {
+    if (/^Bearer uw_(node|worker|enroll)_/.test(req.headers.authorization ?? "") || /^uw_(node|worker|enroll)_/.test(supplied ?? "")) {
       res.writeHead(401).end('{"error":"scoped credential cannot access admin surface"}'); return;
     }
     if (isGithubWebhookRequest(req.url)) {
@@ -621,6 +641,14 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
         res.writeHead(401, { "www-authenticate": "Bearer" }).end('{"error":"unauthorized"}');
         return;
       }
+      const isFleet = url.pathname === "/fleet" || url.pathname.startsWith("/fleet/");
+      if (isFleet && auth.via === "query" && token) {
+        // gh-657: the fleet pane never renders the admin token into links;
+        // trade ?token= for the derived session cookie and drop it from the URL.
+        const secure = req.headers["x-forwarded-proto"] === "https" || Boolean((req.socket as { encrypted?: boolean }).encrypted);
+        res.writeHead(303, { location: "/fleet", "cache-control": "no-store", "set-cookie": sessionCookie(token, secure) }).end();
+        return;
+      }
       let body = new URLSearchParams();
       if (req.method === "POST") {
         const chunks: Buffer[] = [];
@@ -631,7 +659,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       }
       let result;
       try {
-        result = await handleDashboardRequest(store, req.method ?? "GET", url, body, token ? url.searchParams.get("token") ?? undefined : undefined);
+        result = await handleDashboardRequest(store, req.method ?? "GET", url, body, token && !isFleet ? url.searchParams.get("token") ?? undefined : undefined, undefined, isFleet ? fleetContext(req, token) : {});
       } catch (error) {
         console.error("[underwright] dashboard request failed:", error);
         res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "dashboard error" }));

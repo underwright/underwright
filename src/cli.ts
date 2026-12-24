@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
-import { enrollNode, nodeStatus } from "./node-client.js";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { enrollInsecureAllowed, enrollNode, nodeStateDirectory, nodeStatus, parseEnrollString } from "./node-client.js";
 import { BUILD_INFO } from "./build-info.js";
 import { attestHarnesses, attestWithSmoke, DEFAULT_NODE_CONFIG_PATH, initConfig, validateConfig, which } from "./node-config.js";
 import type { ExecutorConfig } from "./node-executors.js";
@@ -120,14 +120,42 @@ switch (cmd) {
   case "node": {
     try {
       const nodeDir = flag("dir") ?? process.env.UNDERWRIGHT_NODE_DIR;
+      // Positional args after the subcommand, skipping `--flag value` pairs.
+      const VALUE_FLAGS = new Set(["--url", "--name", "--dir", "--token", "--config"]);
+      const positional = args.slice(1).filter((a, i, rest) => !a.startsWith("--") && !VALUE_FLAGS.has(rest[i - 1] ?? ""));
       if (args[0] === "enroll") {
-        await enrollNode(flag("url") ?? "", flag("name") ?? hostname(), args.includes("--allow-insecure"), nodeDir);
+        // gh-657: `node enroll <url> <uw_enroll_token>` (fleet pane) or the
+        // legacy open `--url ORIGIN` code-compare flow.
+        const url = positional[0] ?? flag("url") ?? "";
+        const enrollToken = positional[1] ?? flag("token");
+        const insecure = enrollToken ? enrollInsecureAllowed(url, args.includes("--allow-insecure")) : args.includes("--allow-insecure");
+        await enrollNode(url, flag("name") ?? hostname(), insecure, nodeDir, console.log, enrollToken);
       } else if (args[0] === "status") console.log(JSON.stringify(nodeStatus(nodeDir), null, 2));
-      else if (args[0] === "run") {
+      else if (args[0] === "run" || args[0] === "up") {
         const shutdown = new AbortController();
         process.once("SIGINT", () => shutdown.abort());
         process.once("SIGTERM", () => shutdown.abort());
-        const configPath = flag('config');
+        let configPath = flag('config');
+        if (args[0] === "up") {
+          // gh-657: container/systemd entrypoint. Enroll from UW_ENROLL on the
+          // first boot (then wait for approval), reuse the saved credential on
+          // every boot after, and fall back to a minimal workspace config.
+          const dir = nodeDir ?? nodeStateDirectory();
+          if (!existsSync(join(dir, "credential.json"))) {
+            const raw = process.env.UW_ENROLL ?? positional.join(" ");
+            if (!raw) throw new Error("node up: no credential in " + dir + " and UW_ENROLL is unset — copy the enrollment string from the board's Fleet pane");
+            const { url, token } = parseEnrollString(raw);
+            const insecure = enrollInsecureAllowed(url, args.includes("--allow-insecure") || process.env.UW_ALLOW_INSECURE === "1");
+            await enrollNode(url, flag("name") ?? process.env.UW_NODE_NAME ?? hostname(), insecure, dir, console.log, token);
+          }
+          configPath ??= process.env.UW_NODE_CONFIG ?? (existsSync(DEFAULT_NODE_CONFIG_PATH) ? DEFAULT_NODE_CONFIG_PATH : join(dir, "node-executors.json"));
+          if (!existsSync(configPath)) {
+            const workspace = join(dir, "workspace");
+            mkdirSync(workspace, { recursive: true });
+            writeFileSync(configPath, JSON.stringify({ workspaces: { default: workspace } }, null, 2) + "\n", { mode: 0o600 });
+            console.error(`[underwright-node] wrote minimal config ${configPath} (workspace ${workspace}); edit it or push one with configure-node`);
+          }
+        }
         if (!configPath) throw new Error('node run requires --config FILE with locally approved resources');
         const config = JSON.parse(readFileSync(configPath, 'utf8'));
         const report = validateConfig(config);
@@ -256,7 +284,7 @@ switch (cmd) {
           save(config);
           console.log(`${id} auth_status = ${status}${quota ? ` quota = ${quota}` : ""}${resetsAt ? ` resets_at = ${resetsAt}` : ""}`);
         } else throw new Error("usage: underwright node config validate|init|set|add|remove|attest [--smoke [--harness ID]... [--timeout SECS]]|set-auth [--config FILE]");
-      } else throw new Error("usage: underwright node enroll --url ORIGIN --name NAME [--allow-insecure] [--dir STATE_DIR] | node status [--dir] | node run --config FILE [--dir] | node config <cmd>");
+      } else throw new Error("usage: underwright node enroll URL ENROLL_TOKEN [--name NAME] | node enroll --url ORIGIN --name NAME [--allow-insecure] [--dir STATE_DIR] | node up [UW_ENROLL] [--config FILE] | node status [--dir] | node run --config FILE [--dir] | node config <cmd>");
     } catch (error) { console.error(error instanceof Error ? error.message : "node command failed"); process.exitCode = 1; }
     break;
   }
@@ -552,6 +580,8 @@ Usage:
   underwright serve --http H:P   MCP over HTTP at host:port (/mcp, POST /github/webhook, GET /board) — shared across machines.
   underwright run                Execute queued jobs locally (including agent jobs).
   underwright node enroll        Enroll this machine with a scoped credential; --url ORIGIN --name NAME [--dir STATE_DIR].
+                                 Or: node enroll URL uw_enroll_TOKEN (token minted in the board's Fleet pane).
+  underwright node up            Enroll from UW_ENROLL on first boot, then run (worker container/systemd entrypoint).
   underwright node status        Show local credential identity/expiry without secrets. --dir selects the state dir.
   underwright node run           Outbound daemon: session, poll, heartbeat and capability inventory. --dir selects the state dir.
                                    (UNDERWRIGHT_NODE_DIR also selects the state dir — one daemon per board per host.)

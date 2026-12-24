@@ -43,12 +43,30 @@ export async function nodeRequest(url: string, path: string, body: unknown, toke
   if (!res.ok || result.error) throw new Error(`node request denied (${res.status}); check approval/expiry; revoke and reenroll after a lost exchange`);
   return result;
 }
-export async function enrollNode(url: string, name: string, insecure = false, dir?: string, display: (s: string) => void = console.log) {
+/** gh-657: parse an enrollment string — `<origin>#<uw_enroll_token>` (what
+ *  the fleet pane renders into UW_ENROLL) or `<origin> <token>`. The token
+ *  rides in the fragment so it never lands in a request line or proxy log. */
+export function parseEnrollString(value: string): { url: string; token: string } {
+  const v = value.trim();
+  const m = v.match(/^(\S+?)(?:#|\s+)(uw_enroll_[a-f0-9]{64})$/);
+  if (!m) throw new Error('UW_ENROLL must be "<control-plane origin>#<uw_enroll_ token>" (copy it from the board\'s Add a worker pane)');
+  return { url: m[1], token: m[2] };
+}
+
+/** Plain http is allowed without --allow-insecure only for loopback planes. */
+export function enrollInsecureAllowed(url: string, explicit: boolean) {
+  if (explicit) return true;
+  try { const u = new URL(url); return u.protocol === 'https:' || /^(localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(u.hostname); } catch { return false; }
+}
+
+export async function enrollNode(url: string, name: string, insecure = false, dir?: string, display: (s: string) => void = console.log, enrollToken?: string) {
   url = nodeOrigin(url, insecure);
   // Never print/persist the device proof; losing an exchange requires revoke + reenroll.
   const secret = nodeSecret();
-  const e = await nodeRequest(url, '/nodes/v1/enrollments', { version: 1, name, platform: platform(), arch: arch(), device_secret_hash: nodeHash(secret), insecure_transport: insecure });
-  display(`Enrollment ${e.id}\nCompare code ${e.code} on the administrator board, then approve_node_enrollment. Expires ${e.expires_at}.`);
+  const e = await nodeRequest(url, '/nodes/v1/enrollments', { version: 1, name, platform: platform(), arch: arch(), device_secret_hash: nodeHash(secret), insecure_transport: insecure, ...(enrollToken ? { enroll_token: enrollToken } : {}) });
+  display(enrollToken
+    ? `Enrollment ${e.id} for ${e.label ?? name} is pending — approve it in the board's Fleet pane. Waiting until ${e.expires_at}.`
+    : `Enrollment ${e.id}\nCompare code ${e.code} on the administrator board, then approve_node_enrollment. Expires ${e.expires_at}.`);
   while (Date.now() < Date.parse(e.expires_at)) {
     const result = await nodeRequest(url, `/nodes/v1/enrollments/${e.id}/exchange`, { device_secret: secret });
     if (result.token) {
