@@ -15,6 +15,7 @@ import { tierOf } from "./dispatcher.js";
 import { deriveIssueFields } from "./issue-derive.js";
 import { closeEligibility, MERGED_FIX_COMMENT_MARKER, type CloseGateVerdict } from "./close-gate.js";
 import { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS } from "./review-gate.js";
+import { ghJsonWithOptionalHead, resolvePrHeadSha } from "./gh-compat.js";
 
 export { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS };
 
@@ -502,9 +503,14 @@ export async function syncPRs(
   const runner = options.runner ?? defaultGhRunner;
   const policy = options.policy ?? loadPolicy();
   const amPolicy = getAutoMergePolicy(repo, policy);
-  const prs = (await runner(
-    `pr list --repo ${repo} --state all --limit 1000 --json number,title,body,url,state,labels,headRefName,headRefOid,baseRefName,mergedAt`
-  )) as PullRequest[];
+  // gh-727: old `gh` rejects headRefOid — retry the list without it and
+  // resolve the head lazily, only for open PRs whose gate needs it.
+  const listed = await ghJsonWithOptionalHead(
+    runner,
+    `pr list --repo ${repo} --state all --limit 1000`,
+    ["number", "title", "body", "url", "state", "labels", "headRefName", "headRefOid", "baseRefName", "mergedAt"]
+  );
+  const prs = listed.result as PullRequest[];
 
   const out = {
     imported: 0,
@@ -518,6 +524,22 @@ export async function syncPRs(
     awaiting_acceptance: [] as { taskId: string; pr: number }[],
     skipped: 0,
     errors: [] as { item: string; error: string }[],
+    head_sha_fallback: [] as { pr: number; sha: string | null; source: string | null }[],
+  };
+  /** gh-727: true when the PR's exact head is known (fetched lazily on old
+   *  `gh`). False means fail closed: audit, record an error, skip the gate. */
+  const ensureHead = async (pr: PullRequest, taskId: string): Promise<boolean> => {
+    if (pr.headRefOid || listed.headRefOidSupported) return true;
+    const res = await resolvePrHeadSha(runner, repo, pr.number);
+    out.head_sha_fallback.push({ pr: pr.number, sha: res.sha, source: res.source });
+    if (res.sha) {
+      pr.headRefOid = res.sha;
+      return true;
+    }
+    const error = `head sha unresolved for PR #${pr.number} (gh lacks headRefOid; ${res.errors.join("; ")}) — review/merge gate skipped`;
+    out.errors.push({ item: `pr-${pr.number}`, error });
+    await store.log("task", taskId, "pr_head_unresolved", actor, { repo, pr: pr.number, errors: res.errors });
+    return false;
   };
   // gh-545: open PRs grouped by the task they map to — >1 is a duplicate.
   const openByTask = new Map<string, PullRequest[]>();
@@ -578,6 +600,8 @@ export async function syncPRs(
       } else if (prIsMerged(pr) && markerTask.status !== "done") {
         await store.setTaskStatus(marker, "done", actor);
         out.closed_tasks.push(marker);
+      } else if (pr.state === "OPEN" && !(await ensureHead(pr, marker))) {
+        // gh-727: no trustworthy head — fail closed (audited in ensureHead).
       } else if (pr.state === "OPEN" && amPolicy.enabled) {
         await requestReviewIfNeeded(store, marker, pr, actor, out);
         const mRes = await autoMergePR(store, repo, marker, {
@@ -632,6 +656,8 @@ export async function syncPRs(
     } else if (prIsMerged(pr) && task.status !== "done") {
       await store.setTaskStatus(id, "done", actor);
       out.closed_tasks.push(id);
+    } else if (pr.state === "OPEN" && !(await ensureHead(pr, id))) {
+      out.skipped++;
     } else if (pr.state === "OPEN" && amPolicy.enabled) {
       await requestReviewIfNeeded(store, id, pr, actor, out);
       const mRes = await autoMergePR(store, repo, id, {
@@ -1057,7 +1083,8 @@ export async function autoMergePR(
     runner?: GhRunner;
     policy?: Policy;
     prNumber?: number | string;
-    /** PR head commit; fetched via `gh pr view --json headRefOid` when omitted. */
+    /** PR head commit; resolved via `resolvePrHeadSha` (headRefOid, then the
+     *  REST API, then commits — gh-727) when omitted. */
     headSha?: string | null;
     mergeable?: string;
     mergeStateStatus?: string;
@@ -1096,17 +1123,22 @@ export async function autoMergePR(
   }
 
   let headSha = options.headSha ?? null;
+  let headErrors: string[] = [];
   if (!headSha) {
-    try {
-      const view = await runner(`pr view ${prNumber} --repo ${repo} --json headRefOid`);
-      headSha = typeof view?.headRefOid === "string" ? view.headRefOid : null;
-    } catch {
-      headSha = null;
-    }
+    const resolved = await resolvePrHeadSha(runner, repo, prNumber);
+    headSha = resolved.sha;
+    headErrors = resolved.errors;
   }
 
   const verdict = await evaluateReviewGate(store, task, headSha, actor);
   const authorAgent = verdict.author;
+  if (!verdict.ok && !headSha && verdict.reason === "stale_review") {
+    // gh-727: an unknown head can never satisfy the exact-head gate, and a
+    // review requested against "unknown" proves nothing — fail closed, audited.
+    const error = `head sha unresolved for PR #${prNumber}: ${headErrors.join("; ")}`;
+    await store.log("task", taskId, "automerge_head_unresolved", actor, { repo, pr: prNumber, errors: headErrors });
+    return { merged: false, reason: "head_sha_unresolved", pr: prNumber, taskId, gate, head_sha: null, error };
+  }
   if (!verdict.ok) {
     if (REVIEW_RESPAWN_REASONS.has(verdict.reason ?? "")) {
       await ensureFreshReview(store, taskId, {

@@ -2,6 +2,8 @@
 // from board state alone. The runner is injectable so the decision logic is
 // testable offline; production callers pass the same `gh` runner used by sync.
 
+import { ghJsonWithOptionalHead } from "./gh-compat.js";
+
 export type CloseGateRunner = (cmd: string, input?: string) => any;
 
 export type CloseGateReason =
@@ -163,18 +165,21 @@ async function collectCandidates(
   const errors: string[] = [];
   let evidenceCommentPresent = false;
 
-  const collectList = async (cmd: string, source: string) => {
+  // gh-727: old `gh` rejects headRefOid; the gate never needs it (delivery is
+  // proven by mergeCommit + compare), so retry without it rather than error.
+  const fields = CLOSE_GATE_PR_FIELDS.split(",");
+  const collectList = async (prefix: string, source: string) => {
     try {
-      const prs = (await runner(cmd)) as CloseGatePr[];
+      const prs = (await ghJsonWithOptionalHead(runner, prefix, fields)).result as CloseGatePr[];
       for (const pr of Array.isArray(prs) ? prs : []) addCandidate(candidates, pr, issueNumber, source);
     } catch (error) {
       errors.push(`${source}: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
 
-  await collectList(`pr list --repo ${repo} --state all --limit 1000 --json ${CLOSE_GATE_PR_FIELDS}`, "pr-list");
+  await collectList(`pr list --repo ${repo} --state all --limit 1000`, "pr-list");
   await collectList(
-    `pr list --repo ${repo} --state all --limit 200 --search "${issueNumber} in:title,body" --json ${CLOSE_GATE_PR_FIELDS}`,
+    `pr list --repo ${repo} --state all --limit 200 --search "${issueNumber} in:title,body"`,
     "pr-search"
   );
 
@@ -207,7 +212,7 @@ async function collectCandidates(
     // the PR list/search normally carry every field needed.
     if (prior?.state && prior.mergeCommit !== undefined) continue;
     try {
-      const detail = (await runner(`pr view ${num} --repo ${repo} --json ${CLOSE_GATE_PR_FIELDS}`)) as CloseGatePr;
+      const detail = (await ghJsonWithOptionalHead(runner, `pr view ${num} --repo ${repo}`, fields)).result as CloseGatePr;
       const source = prior?.sources.find((s) => s.startsWith("timeline")) ?? "timeline";
       addCandidate(candidates, detail, issueNumber, `${source}-detail`, prior?.strong === true);
     } catch (error) {
