@@ -31,6 +31,35 @@ CREATE TABLE IF NOT EXISTS task_ledger (
 CREATE INDEX IF NOT EXISTS task_ledger_task ON task_ledger(task_id, created_at);
 `;
 
+/** ADR-0017: human decisions persisted as structured board records.
+ *  Portable DDL (SQLite + Postgres): no engine-specific defaults; store
+ *  methods set timestamps explicitly. */
+export const DECISIONS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS decisions (
+  id              TEXT PRIMARY KEY,
+  task_id         TEXT NOT NULL REFERENCES tasks(id),
+  question        TEXT NOT NULL,
+  options         TEXT NOT NULL DEFAULT '[]',
+  status          TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','decided','expired')),
+  chosen_option   TEXT,
+  decider         TEXT,
+  decided_at      TEXT,
+  recorded_by     TEXT NOT NULL DEFAULT 'human',
+  recorded_source TEXT NOT NULL DEFAULT '',
+  expires_at      TEXT,
+  default_option  TEXT,
+  supersedes      TEXT REFERENCES decisions(id),
+  gate            TEXT NOT NULL DEFAULT '',
+  github_comment_url TEXT,
+  github_target   TEXT,
+  created_by      TEXT NOT NULL,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS decisions_task ON decisions(task_id, status, created_at);
+CREATE INDEX IF NOT EXISTS decisions_status ON decisions(status, created_at);
+`;
+
 export const TASK_DEPENDENCIES_SCHEMA = `
 CREATE TABLE IF NOT EXISTS task_dependencies (
   task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -172,6 +201,8 @@ CREATE TABLE IF NOT EXISTS locks (
 );
 
 ${LEDGER_SCHEMA}
+
+${DECISIONS_SCHEMA}
 
 CREATE TABLE IF NOT EXISTS messages (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,

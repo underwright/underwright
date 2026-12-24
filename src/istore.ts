@@ -112,6 +112,59 @@ export interface FleetActivity {
   last_at: string | null;
 }
 
+export interface DecisionOption {
+  id: string;
+  label: string;
+  recommended?: boolean;
+  details?: string;
+}
+
+export type DecisionStatus = "pending" | "decided" | "expired";
+export type DecisionRecordedBy = "human" | "agent";
+
+export interface AskDecisionArgs {
+  task_id: string;
+  question: string;
+  options: DecisionOption[];
+  recommended?: string; // option id
+  expires_at?: string;
+  default_option?: string; // option id
+  gate?: string; // e.g. "decision_gate"
+  supersedes?: string; // prior decision id
+  created_by: string;
+}
+
+export interface RecordDecisionArgs {
+  decision_id: string;
+  chosen_option: string;
+  decider: string;
+  source?: string; // e.g. "chat, 2026-12-24"
+  recorded_by?: DecisionRecordedBy;
+  actor?: string; // audit actor; defaults to decider
+}
+
+export interface DecisionRow {
+  id: string;
+  task_id: string;
+  question: string;
+  options: DecisionOption[];
+  status: DecisionStatus;
+  chosen_option: string | null;
+  decider: string | null;
+  decided_at: string | null;
+  recorded_by: DecisionRecordedBy;
+  recorded_source: string;
+  expires_at: string | null;
+  default_option: string | null;
+  supersedes: string | null;
+  gate: string;
+  github_comment_url: string | null;
+  github_target: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface IStore {
   createNodeEnrollment(a: NodeEnrollmentInput): Awaitable<NodeEnrollment | NodeError>;
   listNodeEnrollments(): Awaitable<any[]>;
@@ -240,5 +293,12 @@ export interface IStore {
   finishScheduleSlot(name: string, slot: string, status: "done" | "failed", detail: unknown, actor: string): Awaitable<void>;
   /** Most recent receipt for a schedule name, or null. */
   lastScheduleFiring(name: string): Awaitable<{ name: string; slot: string; fired_at: string; status: string; detail: string | null } | null>;
+
+  // ADR-0017: human decisions
+  askDecision(a: AskDecisionArgs): Awaitable<any>;
+  getDecision(id: string): Awaitable<DecisionRow | null>;
+  listDecisions(taskId?: string): Awaitable<DecisionRow[]>;
+  listPendingDecisions(taskId?: string): Awaitable<DecisionRow[]>;
+  recordDecision(a: RecordDecisionArgs): Awaitable<any>;
   close(): Awaitable<void>;
 }

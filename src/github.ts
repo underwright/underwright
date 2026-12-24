@@ -494,6 +494,48 @@ function branchTaskRefs(headRefName: string | undefined, repo: string, primary: 
 /** Import and map PRs to tasks; link PRs with marker or branch references;
  *  report pr-link as delivery evidence only once that linked PR is merged;
  *  evaluate auto-merge when repo is opted in via policy. */
+
+function parseGithubIssueRef(specRef?: string | null): { repo: string; number: number; kind: "issue" | "pr" } | null {
+  if (!specRef) return null;
+  const m = specRef.match(/github\.com\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)/i);
+  if (!m) return null;
+  return { repo: m[1], number: Number(m[3]), kind: m[2].toLowerCase() === "pull" ? "pr" : "issue" };
+}
+
+/** ADR-0017: mirror a decided record to the linked GitHub issue/PR as a signed comment. */
+export async function mirrorDecisionToGithub(store: IStore, decision: any, runner: GhRunner = defaultGhRunner): Promise<{ mirrored: boolean; url?: string; target?: string; error?: string }> {
+  const task = await store.getTask(decision.task_id);
+  if (!task) return { mirrored: false, error: `task ${decision.task_id} not found` };
+  const ref = parseGithubIssueRef(task.spec_ref);
+  if (!ref) return { mirrored: false, error: "no linked GitHub issue/PR in task.spec_ref" };
+  const jobId = process.env.UNDERWRIGHT_JOB_ID ?? "unknown";
+  const actor = String(decision.decider ?? decision.created_by ?? "underwright");
+  const chosenLabel = decision.mirror?.chosen_label ?? decision.chosen_option;
+  const lines: Array<string | null> = [
+    "## Human decision (ADR-0017)",
+    "",
+    `- decision_id: \`${decision.id ?? decision.decision_id}\``,
+    `- task: \`${decision.task_id}\``,
+    `- question: ${decision.question}`,
+    `- chosen: \`${decision.chosen_option}\` — ${chosenLabel}`,
+    `- decider: ${decision.decider}`,
+    `- recorded_by: ${decision.recorded_by}${decision.recorded_by === "agent" && decision.recorded_source ? ` (source: ${decision.recorded_source})` : ""}`,
+    decision.supersedes ? `- supersedes: \`${decision.supersedes}\`` : null,
+    decision.gate ? `- gate: \`${decision.gate}\`` : null,
+    "",
+    `— ${actor} (job ${jobId})`,
+  ];
+  const body = lines.filter((x): x is string => x !== null).join("\n");
+  const target = `${ref.repo}#${ref.number}`;
+  try {
+    const out = await runner(`issue comment ${ref.number} --repo ${ref.repo} --body-file -`, body);
+    const url = String(out ?? "").trim().split(/\s+/).find((s: string) => s.startsWith("https://")) || undefined;
+    await store.log("decision", String(decision.id ?? decision.decision_id), "mirrored_github", actor, { target, url: url ?? null });
+    return { mirrored: true, url, target };
+  } catch (e: any) {
+    return { mirrored: false, target, error: e?.message ?? String(e) };
+  }
+}
 export async function syncPRs(
   store: IStore,
   repo: string,
