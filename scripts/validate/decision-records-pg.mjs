@@ -14,6 +14,7 @@
  * persistent expired-no-default blocking. Prints PASS/FAIL and exits non-zero
  * on any failure.
  */
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -205,6 +206,29 @@ try {
     created_by: 'pg-validator',
   });
   pass('PgStore backfill is deterministic and idempotent', backfill?.decision?.decided_at && backfillAgain?.skipped === true, `decided_at=${backfill?.decision?.decided_at}`);
+
+  // Migration script end-to-end through the normal openStore Postgres path.
+  // The fixed historical task ids are seeded first; reruns may already have
+  // them on a reusable scratch database, so the first run is judged by exit
+  // success and the second by all four fixed ids skipping idempotently.
+  for (const fixture of [
+    ['gh-279', 'https://github.com/underwright/underwright/issues/279'],
+    ['gh-208', 'https://github.com/underwright/underwright/issues/208'],
+    ['gh-open-lakehouse-azure-2', 'https://github.com/alandennis1024/open-lakehouse-azure/issues/2'],
+  ]) {
+    if (!await a.getTask(fixture[0])) {
+      await a.createTask({ id: fixture[0], title: fixture[0], description: 'pg backfill fixture', spec_ref: fixture[1], ac_ids: [], created_by: 'pg-validator' });
+    }
+  }
+  const scriptEnv = { ...process.env, DATABASE_URL: url, UNDERWRIGHT_STORE: 'postgres' };
+  const firstScript = spawnSync(process.execPath, ['scripts/backfill-decisions-2026-12-23.mjs'], { cwd: root, env: scriptEnv, encoding: 'utf8' });
+  pass('backfill migration script exits successfully through Postgres openStore', firstScript.status === 0, (firstScript.stdout + firstScript.stderr).trim().split('\n').slice(-2).join(' | '));
+  const secondScript = spawnSync(process.execPath, ['scripts/backfill-decisions-2026-12-23.mjs'], { cwd: root, env: scriptEnv, encoding: 'utf8' });
+  pass('backfill migration script is idempotent through Postgres openStore', secondScript.status === 0 && (secondScript.stdout.match(/^SKIP /gm) ?? []).length === 4, secondScript.stdout.trim().split('\n').slice(0, 4).join(' | '));
+  const pgPro = await a.getDecision('dec-backfill-20261223-gh279-pro');
+  const pgMerge = await a.getDecision('dec-backfill-20261223-merge-order');
+  const pgOlh = await a.getDecision('dec-backfill-20261223-olh-fleet-grant');
+  pass('Postgres backfilled rows preserve timestamps, provenance, and OLH linkage', pgPro?.decided_at === '2026-12-23T18:18:28.000Z' && pgPro?.recorded_by === 'agent' && pgMerge?.github_target === 'underwright/underwright#740' && pgOlh?.task_id === 'gh-open-lakehouse-azure-2', `olh=${pgOlh?.task_id}`);
 } catch (error) {
   pass('postgres validator completed without exception', false, error instanceof Error ? error.message : String(error));
 } finally {
