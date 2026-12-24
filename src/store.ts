@@ -3525,16 +3525,18 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       }
       if (this.isDecisionExpired(row, now)) {
         if (row.default_option) {
-          this.db.prepare(
+          const applied = this.db.prepare(
             "UPDATE decisions SET status='decided', chosen_option=?, decider='system:expiry', decided_at=?, recorded_by='agent', recorded_source=?, updated_at=? WHERE id=? AND status='pending'"
           ).run(row.default_option, now, 'expired:default_applied', now, row.id);
-          this.log('decision', row.id, 'expired_default_applied', actor, {
-            task_id: taskId, chosen_option: row.default_option, transition, expires_at: row.expires_at,
-          });
+          if (applied.changes) {
+            this.log('decision', row.id, 'expired_default_applied', actor, {
+              task_id: taskId, chosen_option: row.default_option, transition, expires_at: row.expires_at,
+            });
+          }
           continue;
         }
-        this.db.prepare("UPDATE decisions SET status='expired', updated_at=? WHERE id=? AND status='pending'").run(now, row.id);
-        this.log('decision', row.id, 'expired', actor, { task_id: taskId, transition, expires_at: row.expires_at });
+        const expiredUpdate = this.db.prepare("UPDATE decisions SET status='expired', updated_at=? WHERE id=? AND status='pending'").run(now, row.id);
+        if (expiredUpdate.changes) this.log('decision', row.id, 'expired', actor, { task_id: taskId, transition, expires_at: row.expires_at });
         return `decision gate blocks ${transition}: ${row.id} expired without default (${row.question}); supersede it to revise the decision`;
       }
       return `decision gate blocks ${transition}: pending decision ${row.id} (${row.question})`;
@@ -3569,17 +3571,27 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     }
     const supersedes = a.supersedes != null ? String(a.supersedes) : null;
     let gate = String(a.gate ?? '');
+    let expectedDecider = a.decider != null && String(a.decider).trim() ? String(a.decider).trim() : null;
     if (supersedes) {
-      const prior = this.db.prepare('SELECT id, task_id, gate FROM decisions WHERE id=?').get(supersedes) as any;
+      const prior = this.db.prepare('SELECT id, task_id, gate, expected_decider FROM decisions WHERE id=?').get(supersedes) as any;
       if (!prior) return { error: `supersedes decision not found: ${supersedes}` };
       if (prior.task_id !== a.task_id) return { error: `superseded decision ${supersedes} belongs to task ${prior.task_id}, not ${a.task_id}` };
+      const priorExpected = prior.expected_decider != null && String(prior.expected_decider).trim() ? String(prior.expected_decider).trim() : null;
+      if (priorExpected) {
+        if (expectedDecider && expectedDecider !== priorExpected) return { error: `superseding decision must retain expected decider ${priorExpected}` };
+        expectedDecider = priorExpected;
+      }
       const priorGate = String(prior.gate ?? '');
       if (priorGate) {
         if (gate && gate !== priorGate) return { error: `superseding decision must retain gate ${priorGate}` };
         gate = priorGate;
+        // A superseding question may revise the human decision, but it may not
+        // convert that live gate into an automatic answer. Defaults are therefore
+        // refused on gated successors outright; expiry, when present, must be real.
+        if (defaultOption) return { error: 'superseding gated decision cannot carry a default option' };
+        if (expiresAt && Date.parse(expiresAt) <= Date.now()) return { error: 'superseding gated decision must expire in the future' };
       }
     }
-    const expectedDecider = a.decider != null && String(a.decider).trim() ? String(a.decider).trim() : null;
     const now = new Date().toISOString();
     const id = `dec-${randomUUID().slice(0, 12)}`;
     this.db.prepare(

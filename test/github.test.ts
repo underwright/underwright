@@ -1078,4 +1078,28 @@ describe("ADR-0017 decision mirror sweep", () => {
     expect(comments[0].input).toContain("— github-sync (job");
     expect((store.getDecision(asked.id) as any).github_target).toBe("org/repo#901");
   });
+
+  it("skips unlinkable decided rows without accreting mirror failures", async () => {
+    store.createTask({ id: "gh-902", title: "no github mirror target" });
+    const asked = store.askDecision({
+      task_id: "gh-902",
+      question: "No mirror target?",
+      options: [{ id: "x", label: "X" }, { id: "y", label: "Y" }],
+      created_by: "test-agent",
+    } as any);
+    const recorded = store.recordDecision({ decision_id: asked.id, chosen_option: "x", decider: "alan", recorded_by: "human" } as any);
+    expect(recorded.error).toBeUndefined();
+    const comments: Array<{ cmd: string; input?: string }> = [];
+    const runner = (cmd: string, input?: string) => {
+      if (cmd.startsWith("issue list")) return [];
+      if (cmd.startsWith("issue comment")) comments.push({ cmd, input });
+      return "";
+    };
+
+    await syncIssues(store, "org/repo", "github-sync", { runner });
+    await syncIssues(store, "org/repo", "github-sync", { runner });
+    expect(comments).toHaveLength(0);
+    const audit = store.auditLog(500) as any[];
+    expect(audit.filter(e => e.entity_type === "decision" && e.entity_id === asked.id && e.action === "mirror_failed")).toHaveLength(0);
+  });
 });

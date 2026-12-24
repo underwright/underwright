@@ -3694,12 +3694,12 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       }
       if (this.isDecisionExpired(row, now)) {
         if (row.default_option) {
-          await this.sql`UPDATE decisions SET status='decided', chosen_option=${row.default_option}, decider=${'system:expiry'}, decided_at=${now}, recorded_by=${'agent'}, recorded_source=${'expired:default_applied'}, updated_at=${now} WHERE id=${row.id} AND status='pending'`;
-          await this.log('decision', row.id, 'expired_default_applied', actor, { task_id: taskId, chosen_option: row.default_option, transition, expires_at: row.expires_at });
+          const applied = await this.sql<any[]>`UPDATE decisions SET status='decided', chosen_option=${row.default_option}, decider=${'system:expiry'}, decided_at=${now}, recorded_by=${'agent'}, recorded_source=${'expired:default_applied'}, updated_at=${now} WHERE id=${row.id} AND status='pending' RETURNING id`;
+          if (applied.length) await this.log('decision', row.id, 'expired_default_applied', actor, { task_id: taskId, chosen_option: row.default_option, transition, expires_at: row.expires_at });
           continue;
         }
-        await this.sql`UPDATE decisions SET status='expired', updated_at=${now} WHERE id=${row.id} AND status='pending'`;
-        await this.log('decision', row.id, 'expired', actor, { task_id: taskId, transition, expires_at: row.expires_at });
+        const expiredUpdate = await this.sql<any[]>`UPDATE decisions SET status='expired', updated_at=${now} WHERE id=${row.id} AND status='pending' RETURNING id`;
+        if (expiredUpdate.length) await this.log('decision', row.id, 'expired', actor, { task_id: taskId, transition, expires_at: row.expires_at });
         return `decision gate blocks ${transition}: ${row.id} expired without default (${row.question}); supersede it to revise the decision`;
       }
       return `decision gate blocks ${transition}: pending decision ${row.id} (${row.question})`;
@@ -3726,17 +3726,27 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       if (expiresAt) { const t = Date.parse(expiresAt); if (Number.isNaN(t)) return { error: `invalid expires_at: ${expiresAt}` }; }
       const supersedes = a.supersedes != null ? String(a.supersedes) : null;
       let gate = String(a.gate ?? '');
+      let expectedDecider = a.decider != null && String(a.decider).trim() ? String(a.decider).trim() : null;
       if (supersedes) {
-        const [prior] = await sql<any[]>`SELECT id, task_id, gate FROM decisions WHERE id=${supersedes}`;
+        const [prior] = await sql<any[]>`SELECT id, task_id, gate, expected_decider FROM decisions WHERE id=${supersedes}`;
         if (!prior) return { error: `supersedes decision not found: ${supersedes}` };
         if (prior.task_id !== a.task_id) return { error: `superseded decision ${supersedes} belongs to task ${prior.task_id}, not ${a.task_id}` };
+        const priorExpected = prior.expected_decider != null && String(prior.expected_decider).trim() ? String(prior.expected_decider).trim() : null;
+        if (priorExpected) {
+          if (expectedDecider && expectedDecider !== priorExpected) return { error: `superseding decision must retain expected decider ${priorExpected}` };
+          expectedDecider = priorExpected;
+        }
         const priorGate = String(prior.gate ?? '');
         if (priorGate) {
           if (gate && gate !== priorGate) return { error: `superseding decision must retain gate ${priorGate}` };
           gate = priorGate;
+          // A superseding question may revise the human decision, but it may not
+          // convert that live gate into an automatic answer. Defaults are therefore
+          // refused on gated successors outright; expiry, when present, must be real.
+          if (defaultOption) return { error: 'superseding gated decision cannot carry a default option' };
+          if (expiresAt && Date.parse(expiresAt) <= Date.now()) return { error: 'superseding gated decision must expire in the future' };
         }
       }
-      const expectedDecider = a.decider != null && String(a.decider).trim() ? String(a.decider).trim() : null;
       const now = new Date().toISOString();
       const id = `dec-${randomUUID().slice(0, 12)}`;
       await sql`INSERT INTO decisions (id, task_id, question, options, status, chosen_option, decider, expected_decider, decided_at, recorded_by, recorded_source, expires_at, default_option, supersedes, gate, github_comment_url, github_target, created_by, created_at, updated_at)

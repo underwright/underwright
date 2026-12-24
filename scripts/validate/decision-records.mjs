@@ -148,6 +148,27 @@ try {
   const inherited = store.askDecision({ task_id: 'gh-v5', question: 'Inherited gate?', options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }], supersedes: scopedOriginal.id, created_by: 'validator' });
   pass('superseding decision inherits prior gate', inherited?.gate === 'decision_gate', `gate=${inherited?.gate}`);
 
+  // B5 negatives: supersession cannot strip the named decider or turn a live
+  // human gate into an automatic answer.
+  const protectedOriginal = store.askDecision({
+    task_id: 'gh-v6',
+    question: 'Protected live gate?',
+    options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }],
+    gate: 'decision_gate',
+    decider: 'alan',
+    created_by: 'validator',
+  });
+  const wrongExpected = store.askDecision({ task_id: 'gh-v6', question: 'Wrong expected?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], supersedes: protectedOriginal.id, decider: 'someone-else', created_by: 'validator' });
+  pass('supersession refuses changed expected decider', !!wrongExpected?.error && /must retain expected decider alan/i.test(wrongExpected.error), wrongExpected?.error ?? 'no error');
+  const defaultSuccessor = store.askDecision({ task_id: 'gh-v6', question: 'Default successor?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], supersedes: protectedOriginal.id, default_option: 'yes', created_by: 'validator' });
+  pass('gated supersession refuses default option', !!defaultSuccessor?.error && /cannot carry a default option/i.test(defaultSuccessor.error), defaultSuccessor?.error ?? 'no error');
+  const pastSuccessor = store.askDecision({ task_id: 'gh-v6', question: 'Past successor?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], supersedes: protectedOriginal.id, expires_at: '2000-01-01T00:00:00.000Z', created_by: 'validator' });
+  pass('gated supersession refuses already-expired successor', !!pastSuccessor?.error && /must expire in the future/i.test(pastSuccessor.error), pastSuccessor?.error ?? 'no error');
+  const compliantSuccessor = store.askDecision({ task_id: 'gh-v6', question: 'Compliant successor?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], supersedes: protectedOriginal.id, expires_at: new Date(Date.now() + 60000).toISOString(), created_by: 'validator' });
+  pass('superseding decision inherits expected decider', compliantSuccessor?.expected_decider === 'alan', `expected=${compliantSuccessor?.expected_decider}`);
+  const successorAgentRecord = store.recordDecision({ decision_id: compliantSuccessor.id, chosen_option: 'yes', decider: 'agent', recorded_by: 'agent', source: 'validator' });
+  pass('inherited expected decider remains enforced', !!successorAgentRecord?.error && /assigned to decider alan/i.test(successorAgentRecord.error), successorAgentRecord?.error ?? 'no error');
+
   // Backfill primitive: positive, idempotent positive, and invalid-input negative.
   const seed = {
     id: 'dec-validator-backfill',

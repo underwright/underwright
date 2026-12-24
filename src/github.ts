@@ -267,6 +267,9 @@ async function mirrorUnmirroredDecisions(store: IStore, runner: GhRunner, actor:
   for (const decision of decisions) {
     if (!decision || decision.status !== "decided") continue;
     if (decision.github_comment_url || decision.github_target) continue;
+    let task: any = null;
+    try { task = await store.getTask(decision.task_id); } catch { task = null; }
+    if (!parseGithubIssueRef(task?.spec_ref)) continue;
     try {
       const result = await mirrorDecisionToGithub(store, decision, runner, actor);
       if (!result.mirrored) {

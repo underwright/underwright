@@ -247,6 +247,66 @@ describe("decisions (ADR-0017)", () => {
     expect(transitioned.status).toBe("blocked");
   });
 
+  it("supersession cannot weaken named-decider or expiry-default protections", async () => {
+    const store = fixture();
+    mkTask(store, "gh-80", "protected-supersession");
+    const original = await store.askDecision({
+      task_id: "gh-80",
+      question: "Protected direction?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      gate: "decision_gate",
+      decider: "alan",
+      created_by: "agent-a",
+    } as any);
+    expect(original.error).toBeUndefined();
+
+    const wrongDecider = await store.askDecision({
+      task_id: "gh-80",
+      question: "Replacement with a different decider?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      supersedes: original.id,
+      decider: "agent-a",
+      created_by: "agent-a",
+    } as any);
+    expect(wrongDecider.error).toMatch(/must retain expected decider alan/i);
+
+    const withDefault = await store.askDecision({
+      task_id: "gh-80",
+      question: "Auto-answering replacement?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      supersedes: original.id,
+      default_option: "yes",
+      created_by: "agent-a",
+    } as any);
+    expect(withDefault.error).toMatch(/cannot carry a default option/i);
+
+    const alreadyExpired = await store.askDecision({
+      task_id: "gh-80",
+      question: "Already-expired replacement?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      supersedes: original.id,
+      expires_at: "2000-01-01T00:00:00.000Z",
+      created_by: "agent-a",
+    } as any);
+    expect(alreadyExpired.error).toMatch(/must expire in the future/i);
+
+    const successor = await store.askDecision({
+      task_id: "gh-80",
+      question: "Compliant replacement?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      supersedes: original.id,
+      expires_at: new Date(Date.now() + 60_000).toISOString(),
+      created_by: "agent-a",
+    } as any);
+    expect(successor.error).toBeUndefined();
+    expect(successor.expected_decider).toBe("alan");
+
+    const agentRecord = await store.recordDecision({ decision_id: successor.id, chosen_option: "yes", decider: "agent-a", recorded_by: "agent", source: "test" } as any);
+    expect(agentRecord.error).toMatch(/assigned to decider alan/i);
+    const humanRecord = await store.recordDecision({ decision_id: successor.id, chosen_option: "yes", decider: "alan", recorded_by: "human" } as any);
+    expect(humanRecord.error).toBeUndefined();
+  });
+
   it("backfills deterministic historical records idempotently and rejects invalid seeds", async () => {
     const store = fixture();
     mkTask(store, "gh-60", "backfill");

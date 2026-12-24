@@ -176,6 +176,50 @@ try {
     created_by: 'pg-validator',
   });
   pass('PgStore superseding decision inherits prior gate', inherited?.gate === 'decision_gate', `gate=${inherited?.gate}`);
+
+  const protectedTask = `pg-dec-protected-${suffix}`;
+  await a.createTask({ id: protectedTask, title: protectedTask, description: 'scratch pg protected supersession validation', ac_ids: [], created_by: 'pg-validator' });
+  const protectedOriginal = await a.askDecision({
+    task_id: protectedTask,
+    question: 'PG protected live gate?',
+    options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }],
+    gate: 'decision_gate',
+    decider: 'alan',
+    created_by: 'pg-validator',
+  });
+  const wrongExpected = await a.askDecision({ task_id: protectedTask, question: 'PG wrong expected?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], supersedes: protectedOriginal.id, decider: 'someone-else', created_by: 'pg-validator' });
+  pass('PgStore supersession refuses changed expected decider', !!wrongExpected?.error && /must retain expected decider alan/i.test(wrongExpected.error), wrongExpected?.error ?? 'no error');
+  const defaultSuccessor = await a.askDecision({ task_id: protectedTask, question: 'PG default successor?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], supersedes: protectedOriginal.id, default_option: 'yes', created_by: 'pg-validator' });
+  pass('PgStore gated supersession refuses default option', !!defaultSuccessor?.error && /cannot carry a default option/i.test(defaultSuccessor.error), defaultSuccessor?.error ?? 'no error');
+  const pastSuccessor = await a.askDecision({ task_id: protectedTask, question: 'PG past successor?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], supersedes: protectedOriginal.id, expires_at: '2000-01-01T00:00:00.000Z', created_by: 'pg-validator' });
+  pass('PgStore gated supersession refuses already-expired successor', !!pastSuccessor?.error && /must expire in the future/i.test(pastSuccessor.error), pastSuccessor?.error ?? 'no error');
+  const compliantSuccessor = await a.askDecision({ task_id: protectedTask, question: 'PG compliant successor?', options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }], supersedes: protectedOriginal.id, expires_at: new Date(Date.now() + 60000).toISOString(), created_by: 'pg-validator' });
+  pass('PgStore superseding decision inherits expected decider', compliantSuccessor?.expected_decider === 'alan', `expected=${compliantSuccessor?.expected_decider}`);
+  const successorAgentRecord = await a.recordDecision({ decision_id: compliantSuccessor.id, chosen_option: 'yes', decider: 'agent', recorded_by: 'agent', source: 'pg-validator' });
+  pass('PgStore inherited expected decider remains enforced', !!successorAgentRecord?.error && /assigned to decider alan/i.test(successorAgentRecord.error), successorAgentRecord?.error ?? 'no error');
+
+  for (let trial = 0; trial < 5; trial++) {
+    const expiryRaceTask = `pg-dec-expiry-race-${suffix}-${trial}`;
+    await a.createTask({ id: expiryRaceTask, title: expiryRaceTask, description: 'scratch pg expiry race validation', ac_ids: [], created_by: 'pg-validator' });
+    const expiryRace = await a.askDecision({
+      task_id: expiryRaceTask,
+      question: `PG expiry race ${trial}?`,
+      options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }],
+      default_option: 'x',
+      expires_at: '2000-01-01T00:00:00.000Z',
+      gate: 'decision_gate',
+      created_by: 'pg-validator',
+    });
+    await Promise.all([
+      a.setTaskStatus(expiryRaceTask, 'blocked', 'pg-validator'),
+      b.recordDecision({ decision_id: expiryRace.id, chosen_option: 'x', decider: 'alan', recorded_by: 'human' }),
+    ]);
+    const finalExpiry = await a.getDecision(expiryRace.id);
+    const expiryAudit = await a.auditLog(1000);
+    const autoAppliedEvents = expiryAudit.filter(e => e.entity_type === 'decision' && e.entity_id === expiryRace.id && e.action === 'expired_default_applied');
+    pass(`PgStore expiry/record race ${trial} has at most one auto-apply audit`, finalExpiry?.status === 'decided' && autoAppliedEvents.length <= 1, `events=${autoAppliedEvents.length} chosen=${finalExpiry?.chosen_option}`);
+  }
+
   const revised = inherited;
   const revisedRecord = await a.recordDecision({ decision_id: revised.id, chosen_option: 'x', decider: 'alan', recorded_by: 'human' });
   const revisedTransition = await a.setTaskStatus(noDefaultTask, 'blocked', 'pg-validator');
