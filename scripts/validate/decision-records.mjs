@@ -37,6 +37,8 @@ try {
   mkTask('gh-v2', 2);
   mkTask('gh-v3', 3);
   mkTask('gh-v4', 4);
+  mkTask('gh-v5', 5);
+  mkTask('gh-v6', 6);
   mkTask('gh-279', 279);
   mkTask('gh-208', 208);
   store.createTask({ id: 'gh-open-lakehouse-azure-2', title: 'olh bootstrap', description: '', spec_ref: 'https://github.com/alandennis1024/open-lakehouse-azure/issues/2', ac_ids: ['ac1'], created_by: 'validator' });
@@ -135,6 +137,15 @@ try {
   const revisedRecorded = store.recordDecision({ decision_id: revised.id, chosen_option: 'x', decider: 'alan', recorded_by: 'human' });
   const revisedTransition = store.setTaskStatus('gh-v4', 'blocked', 'validator');
   pass('superseding decision unblocks expired gate', !revisedRecorded?.error && !revisedTransition?.error && revisedTransition?.status === 'blocked', revisedTransition?.error ?? revisedRecorded?.error ?? 'ok');
+
+  // Supersession cannot escape the gated task or silently drop the gate.
+  const scopedOriginal = store.askDecision({ task_id: 'gh-v5', question: 'Scoped gate?', options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }], gate: 'decision_gate', created_by: 'validator' });
+  const crossTask = store.askDecision({ task_id: 'gh-v6', question: 'Cross task?', options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }], supersedes: scopedOriginal.id, created_by: 'validator' });
+  pass('cross-task supersession refused', !!crossTask?.error && /belongs to task gh-v5/i.test(crossTask.error), crossTask?.error ?? 'no error');
+  const wrongGate = store.askDecision({ task_id: 'gh-v5', question: 'Wrong gate?', options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }], supersedes: scopedOriginal.id, gate: 'other_gate', created_by: 'validator' });
+  pass('gate-weakening supersession refused', !!wrongGate?.error && /must retain gate decision_gate/i.test(wrongGate.error), wrongGate?.error ?? 'no error');
+  const inherited = store.askDecision({ task_id: 'gh-v5', question: 'Inherited gate?', options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }], supersedes: scopedOriginal.id, created_by: 'validator' });
+  pass('superseding decision inherits prior gate', inherited?.gate === 'decision_gate', `gate=${inherited?.gate}`);
 
   // Backfill primitive: positive, idempotent positive, and invalid-input negative.
   const seed = {

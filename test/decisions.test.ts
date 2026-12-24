@@ -278,4 +278,53 @@ describe("decisions (ADR-0017)", () => {
     expect(bad.error).toMatch(/unknown option/i);
   });
 
+  it("keeps supersession on the same task and preserves the decision gate", async () => {
+    const store = fixture();
+    mkTask(store, "gh-70", "supersession-scope");
+    mkTask(store, "gh-71", "other-task");
+    const original = await store.askDecision({
+      task_id: "gh-70",
+      question: "Gated direction?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      gate: "decision_gate",
+      created_by: "agent-a",
+    } as any);
+
+    const crossTask = await store.askDecision({
+      task_id: "gh-71",
+      question: "Cross-task replacement?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      supersedes: original.id,
+      created_by: "agent-a",
+    } as any);
+    expect(crossTask.error).toMatch(/belongs to task gh-70/i);
+
+    const wrongGate = await store.askDecision({
+      task_id: "gh-70",
+      question: "Gate-weakening replacement?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      supersedes: original.id,
+      gate: "other_gate",
+      created_by: "agent-a",
+    } as any);
+    expect(wrongGate.error).toMatch(/must retain gate decision_gate/i);
+
+    const successor = await store.askDecision({
+      task_id: "gh-70",
+      question: "Replacement?",
+      options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+      supersedes: original.id,
+      created_by: "agent-a",
+    } as any);
+    expect(successor.error).toBeUndefined();
+    expect(successor.gate).toBe("decision_gate");
+
+    const blocked = await store.setTaskStatus("gh-70", "blocked", "agent-a") as any;
+    expect(blocked.error).toMatch(new RegExp(`pending decision ${successor.id}`));
+    const rec = await store.recordDecision({ decision_id: successor.id, chosen_option: "yes", decider: "alan", recorded_by: "human" } as any);
+    expect(rec.error).toBeUndefined();
+    const transitioned = await store.setTaskStatus("gh-70", "blocked", "agent-a") as any;
+    expect(transitioned.error).toBeUndefined();
+  });
+
 });

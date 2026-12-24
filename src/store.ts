@@ -3552,12 +3552,18 @@ export class SqliteStore implements IStore {
       if (Number.isNaN(t)) return { error: `invalid expires_at: ${expiresAt}` };
     }
     const supersedes = a.supersedes != null ? String(a.supersedes) : null;
+    let gate = String(a.gate ?? '');
     if (supersedes) {
-      const prior = this.db.prepare('SELECT id FROM decisions WHERE id=?').get(supersedes) as any;
+      const prior = this.db.prepare('SELECT id, task_id, gate FROM decisions WHERE id=?').get(supersedes) as any;
       if (!prior) return { error: `supersedes decision not found: ${supersedes}` };
+      if (prior.task_id !== a.task_id) return { error: `superseded decision ${supersedes} belongs to task ${prior.task_id}, not ${a.task_id}` };
+      const priorGate = String(prior.gate ?? '');
+      if (priorGate) {
+        if (gate && gate !== priorGate) return { error: `superseding decision must retain gate ${priorGate}` };
+        gate = priorGate;
+      }
     }
     const expectedDecider = a.decider != null && String(a.decider).trim() ? String(a.decider).trim() : null;
-    const gate = String(a.gate ?? '');
     const now = new Date().toISOString();
     const id = `dec-${randomUUID().slice(0, 12)}`;
     this.db.prepare(

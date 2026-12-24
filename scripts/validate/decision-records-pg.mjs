@@ -150,14 +150,32 @@ try {
   const first = await a.setTaskStatus(noDefaultTask, 'blocked', 'pg-validator');
   const second = await a.setTaskStatus(noDefaultTask, 'blocked', 'pg-validator');
   pass('PgStore expired no-default blocks first and second attempts', /expired without default/i.test(first?.error ?? '') && /expired without default/i.test(second?.error ?? ''), `first=${first?.error ?? first?.status} second=${second?.error ?? second?.status}`);
-  const revised = await a.askDecision({
-    task_id: noDefaultTask,
-    question: 'PG expired no default revised?',
+  const crossTask = await a.askDecision({
+    task_id: taskId,
+    question: 'PG cross-task replacement?',
     options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }],
     supersedes: noDefault.id,
-    gate: 'decision_gate',
     created_by: 'pg-validator',
   });
+  pass('PgStore refuses cross-task supersession', !!crossTask?.error && new RegExp(`belongs to task ${noDefaultTask}`, 'i').test(crossTask.error), crossTask?.error ?? 'no error');
+  const wrongGate = await a.askDecision({
+    task_id: noDefaultTask,
+    question: 'PG gate-weakening replacement?',
+    options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }],
+    supersedes: noDefault.id,
+    gate: 'other_gate',
+    created_by: 'pg-validator',
+  });
+  pass('PgStore refuses gate-weakening supersession', !!wrongGate?.error && /must retain gate decision_gate/i.test(wrongGate.error), wrongGate?.error ?? 'no error');
+  const inherited = await a.askDecision({
+    task_id: noDefaultTask,
+    question: 'PG inherited gate replacement?',
+    options: [{ id: 'x', label: 'X' }, { id: 'y', label: 'Y' }],
+    supersedes: noDefault.id,
+    created_by: 'pg-validator',
+  });
+  pass('PgStore superseding decision inherits prior gate', inherited?.gate === 'decision_gate', `gate=${inherited?.gate}`);
+  const revised = inherited;
   const revisedRecord = await a.recordDecision({ decision_id: revised.id, chosen_option: 'x', decider: 'alan', recorded_by: 'human' });
   const revisedTransition = await a.setTaskStatus(noDefaultTask, 'blocked', 'pg-validator');
   pass('PgStore supersession releases expired gate', !revisedRecord?.error && !revisedTransition?.error && revisedTransition?.status === 'blocked', revisedTransition?.error ?? revisedRecord?.error ?? 'ok');

@@ -3709,12 +3709,18 @@ export class PgStore implements IStore {
       const expiresAt = a.expires_at != null ? String(a.expires_at) : null;
       if (expiresAt) { const t = Date.parse(expiresAt); if (Number.isNaN(t)) return { error: `invalid expires_at: ${expiresAt}` }; }
       const supersedes = a.supersedes != null ? String(a.supersedes) : null;
+      let gate = String(a.gate ?? '');
       if (supersedes) {
-        const [prior] = await sql<any[]>`SELECT id FROM decisions WHERE id=${supersedes}`;
+        const [prior] = await sql<any[]>`SELECT id, task_id, gate FROM decisions WHERE id=${supersedes}`;
         if (!prior) return { error: `supersedes decision not found: ${supersedes}` };
+        if (prior.task_id !== a.task_id) return { error: `superseded decision ${supersedes} belongs to task ${prior.task_id}, not ${a.task_id}` };
+        const priorGate = String(prior.gate ?? '');
+        if (priorGate) {
+          if (gate && gate !== priorGate) return { error: `superseding decision must retain gate ${priorGate}` };
+          gate = priorGate;
+        }
       }
       const expectedDecider = a.decider != null && String(a.decider).trim() ? String(a.decider).trim() : null;
-      const gate = String(a.gate ?? '');
       const now = new Date().toISOString();
       const id = `dec-${randomUUID().slice(0, 12)}`;
       await sql`INSERT INTO decisions (id, task_id, question, options, status, chosen_option, decider, expected_decider, decided_at, recorded_by, recorded_source, expires_at, default_option, supersedes, gate, github_comment_url, github_target, created_by, created_at, updated_at)
