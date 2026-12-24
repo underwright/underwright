@@ -1,12 +1,21 @@
 # underwright
 
-**Control plane for agentic software development.** Agents that underwrite their work.
+**The programmatic SDLC enabler for coding agents.** Agents that underwrite their work.
 
 Underwright is an [MCP](https://modelcontextprotocol.io) server — a control
-plane that makes *any* coding agents (Claude Code, Copilot, Codex, Devin, or
-your own) follow a real SDLC: shared tasks instead of scattered prompts,
-claims instead of collisions, evidence instead of "looks done to me." It is
-not another coding agent; it's the coordination layer above them.
+plane that makes the software development lifecycle programmatic. Policies,
+readiness and acceptance criteria, evidence requirements, authorization rules,
+and state transitions become executable decisions rather than conventions
+buried in prompts or process documents.
+
+It coordinates *any* coding agents (Claude Code, Copilot, Codex, Devin, Muse,
+or your own) and is evolving toward the same gates for human-, script-, and
+agent-produced changes across software, data, ML, generative-AI, and agentic
+workloads. Intake, decomposition, claims, work, review, validation, and
+completion become API calls with durable state: shared tasks instead of
+scattered prompts, claims instead of collisions, evidence instead of "looks
+done to me." It is not another coding agent; it is the lifecycle authority
+above the tools that perform the work.
 
 [Docs](https://underwright.github.io/underwright/) ·
 [npm](https://www.npmjs.com/package/underwright) ·
@@ -31,6 +40,25 @@ control plane:
 - **Async jobs** — `submit_job` queues tests/builds/deploys; agents de-register
   and do other work instead of burning inference on polling
 - **Audit log** — every mutation is an event. The compliance trail is free.
+
+## Where Underwright fits
+
+Programmatic SDLC (PSDLC) is often confused with using AI to write software.
+They answer different questions:
+
+| Approach | Primary question | Relationship to Underwright |
+|---|---|---|
+| AI-assisted SDLC / AI-DLC | How does AI help people perform development work? | Complementary. PSDLC governs the resulting work regardless of who or what produced it. |
+| AI lifecycle (AI LC) | How is an AI system itself developed, deployed, and monitored? | Underwright can encode readiness, evaluation, promotion, and operational controls for AI artifacts. |
+| Coding agents and harnesses | How is work executed? | They are replaceable executors. Underwright coordinates them and gates their output; it is not an agent runtime. |
+| Software factories | How is repeatable delivery automated end to end? | A factory may implement PSDLC, but automation alone does not prove an authorized transition occurred. |
+| CI/CD, policy-as-code, and workflow engines | How are checks and pipelines run? | Reused as evaluators and enforcement points. If they already enforce the required contract, Underwright may not be needed. |
+| Metewright | Which agent seats and harnesses have quota available? | A separate capacity service. Capacity never implies work is ready or accepted. |
+| **Underwright** | **May this work advance, under what evidence and authority?** | **The lifecycle registry and gate authority above executors and their tools.** |
+
+That distinction also separates **Ready** from **Dispatchable**: a task can
+satisfy its Definition of Ready while waiting for capacity, and an available
+agent must never make unready work dispatchable.
 
 ## Quick start
 
@@ -113,9 +141,21 @@ idempotent issue sync at startup and every interval, with no manual command:
 "github_sync": {
   "enabled": true,
   "interval_minutes": 15,
-  "repos": ["owner/name"]
+  "repos": ["owner/name"],
+  "issue_close": {
+    "covasant/Aura": { "mode": "label_only", "label": "pending-deploy", "base": "develop" }
+  }
 }
 ```
+
+Issue closing is delivery-gated, not task-state-gated. The default
+`on_merged_fix` mode closes only when a fixing PR is merged and its merge
+commit is reachable from the base branch (the repository default branch when
+`base` is omitted). `label_only` never closes; on that same proof it adds the
+configured label and posts one idempotent signed evidence comment. `never`
+performs no close, label, or comment write. Open, missing, closed-unmerged,
+wrong-base, or unreachable PRs produce audit-logged `close_refused` reasons
+instead.
 
 Each run writes `sync_completed` or `sync_failed` to the audit log (and emits a
 `github_sync` telemetry event), so a repo that stops syncing is visible.
@@ -253,12 +293,27 @@ checklist for the triager to complete before the task is claimable.
   agent — and every human reviewer — can inspect it.
 - **Local-first.** One SQLite file per workspace; no service required.
   A hosted, multi-repo control plane is the roadmap, not the prerequisite.
+- **Fixed kernel, declarative profiles.** Canonical lifecycle semantics,
+  authority, evidence validity, and auditability stay in tested code.
+  Workload- and platform-specific gates are composed from versioned checks
+  behind interfaces; configuration selects controls, it does not redefine
+  what acceptance means.
+- **Ready is not Dispatchable.** Lifecycle readiness and agent capacity are
+  separate decisions with separate evidence.
 
-## Status
+## Status and trajectory
 
-Early development. Roadmap: git-platform adapters (GitHub/GitLab/ADO),
-Spec Kit–compatible spec pipeline, code indexing for the helper index,
-hosted multi-repo coordination.
+Early development. Today's shipped core is the work registry, claims/leases,
+artifacts, AC-linked evidence, dispatch, GitHub synchronization, delivery
+gates, and audit trail described above.
+
+The current trajectory is to make those gates independently verifiable and
+extensible without surrendering their semantics: an interface-based gate-check
+registry for programmatic DoR/DoD, bounded subprocesses inside canonical
+milestones, artifact-bound evidence with change invalidation, workload
+evidence profiles, lifecycle conformance fixtures, cost captured at every
+stage, and a declarative harness registry. Features described here as
+trajectory are roadmap, not shipped claims.
 
 ## Validation
 
@@ -317,7 +372,7 @@ Agent jobs pass a prompt directly to a harness CLI without shell expansion:
   "agent": {
     "executable": "codex",
     "args": ["exec", "{{prompt}}"],
-    "prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, every tool is reachable via `underwright call TOOL '{"arg":"v"}'` — UNDERWRIGHT_MCP_URL + UNDERWRIGHT_TOKEN are in env; e.g. `underwright call send_message '{"to":"human","from":"{{agent_id}}","body":"..."}'`). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. When blocked on another unfinished task, record the edge too — `underwright call update_task '{"task_id":"{{task_id}}","actor":"{{agent_id}}","blocked_by":["<task-id, #issue, or issue/PR url>"]}'` — so it reopens when the blocker finishes instead of being re-dispatched to rediscover the same blocker. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
+    "prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, every tool is reachable via `underwright call TOOL '{"arg":"v"}'` — UNDERWRIGHT_MCP_URL + UNDERWRIGHT_TOKEN are in env; e.g. `underwright call send_message '{"to":"human","from":"{{agent_id}}","body":"..."}'`). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Every GitHub write you make — PR body, issue comment, review — must end with the trailer `— {{agent_id}} (job {{job_id}})` so work is traceable back to the agent that produced it. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. When blocked on another unfinished task, record the edge too — `underwright call update_task '{"task_id":"{{task_id}}","actor":"{{agent_id}}","blocked_by":["<task-id, #issue, or issue/PR url>"]}'` — so it reopens when the blocker finishes instead of being re-dispatched to rediscover the same blocker. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
   }
 }
 ```

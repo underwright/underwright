@@ -1,4 +1,5 @@
 import { BUILD_INFO } from "./build-info.js";
+import { resolveStoreSelection } from "./store-select.js";
 import { assertPolicyConfigured, policyStatus } from "./policy.js";
 import { createWorkerServer } from './node-worker.js';
 import { handleNodeHttp } from "./node-http.js";
@@ -21,6 +22,8 @@ import { handleDashboardRequest, dashboardAuth, sessionCookie, renderLoginForm, 
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
 import { initTelemetry, telemetry } from "./telemetry.js";
 import { startLoopWatch } from "./loopwatch.js";
+import { guardedListener } from "./http-guard.js";
+import { installPgRejectionGuard, withPgOperation } from "./pg-ops.js";
 import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -110,10 +113,10 @@ Rules of engagement:
   server.tool("github_sync_prs", "Sync linked PR state into task evidence — `underwright github sync-prs` over HTTP.", {
     repo: z.string().max(128),
   }, async a => admin(() => deps.githubSync?.prs ? deps.githubSync.prs(store, a.repo) : { error: "github adapter not wired by this entrypoint" }));
-  server.tool("set_node_policy", "Replace an approved node's policy (administrator only). Set allow_remote_config:true to let submit_node_task push configure-node configs to it.", {
+  server.tool("set_node_policy", "Replace an approved node's policy (administrator only). Set allow_remote_config:true to let submit_node_task push configure-node configs to it; allow_remote_update:true for update jobs.", {
     node_id: z.string().max(64), policy: nodePolicySchema,
   }, async a => admin(() => store.setNodePolicy(a.node_id, a.policy, "admin")));
-  server.tool("submit_node_task", "Queue a node-targeted job. Omit target_node_id to route to the best eligible approved node. Legacy next_job consumers never receive these leases.", {
+  server.tool("submit_node_task", "Queue a node-targeted job. Omit target_node_id to route to the best eligible approved node. configure-node and update kinds are admin-only and always need an explicit target_node_id. Legacy next_job consumers never receive these leases.", {
     target_node_id: z.string().min(1).max(64).optional(),
     node_spec: nodeSpecSchema,
     task_id: z.string().max(64).optional(),
@@ -172,6 +175,7 @@ Rules of engagement:
     type: z.enum(["feature", "bug", "deploy", "architecture", "docs", "tdd", "triage", "review"]).optional(),
     severity: z.enum(["low", "normal", "high", "critical"]).optional(),
     estimate: z.enum(["S", "M", "L"]).optional(),
+    priority: z.number().int().min(0).max(4).optional(),
     cluster: z.string().optional().describe("batching key for shared-branch clustering (gh-85); \"\" clears it"),
   }, async (a) => {
     const { task_id, actor, ...patch } = a;
@@ -477,8 +481,11 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   // gh-558: harvest helper candidates from completed jobs, no human prompt.
   const stopHarvest = startHelperHarvest(store);
   const stopAll = async () => { await stopHarvest(); await stopSchedule(); await stopSync(); await stopStarvation(); await stopOutbox(); await stopSweeper(); };
+  // gh-737: a transient PG rejection that escapes every handler is logged
+  // and survived instead of exiting the leader.
+  installPgRejectionGuard();
   let nodeRequests = 0;
-  const http = createHttpServer(async (req, res) => {
+  const http = createHttpServer(guardedListener(async (req, res) => {
     const reqStart = Date.now();
     res.on("finish", () => {
       const ms = Date.now() - reqStart;
@@ -490,7 +497,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
     if (req.url?.startsWith("/nodes/")) {
       if (nodeRequests >= 32) { res.writeHead(429, { "retry-after": "3" }).end(); return; }
       nodeRequests++;
-      try { await handleNodeHttp(store, req, res, Boolean(token)); }
+      try { await withPgOperation("node", () => handleNodeHttp(store, req, res, Boolean(token))); }
       finally { nodeRequests--; }
       return;
     }
@@ -500,7 +507,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       // serving worker traffic hands back not-leader + leader_url instead of
       // an unhandled 500 so clients can follow the live plane.
       let auth: any;
-      try { auth = workerToken ? await store.workerTool(workerToken, 'board', {}) : { error: 'unauthorized' }; }
+      try { auth = workerToken ? await withPgOperation("worker-write", () => store.workerTool(workerToken, 'board', {})) : { error: 'unauthorized' }; }
       catch (error) {
         const emsg = error instanceof Error ? error.message : String(error);
         if (/\bfenced\b|not the leader|not an HA member/i.test(emsg)) {
@@ -567,7 +574,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       return;
     }
     if (req.url === "/health") {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO, policy: policyStatus() }));
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ...BUILD_INFO, policy: policyStatus(), store: storeStatus() }));
       return;
     }
     // Interactive dashboard: reads and form-posted mutations share the
@@ -642,7 +649,7 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       return;
     }
     res.writeHead(404).end();
-  });
+  }));
   http.requestTimeout = 40000;
   http.headersTimeout = 10000;
   http.maxConnections = 128;
@@ -666,4 +673,11 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
   const boundPort = typeof bound === "object" && bound ? bound.port : port;
   console.error(`[underwright] MCP over HTTP at http://${host}:${boundPort}/mcp (stateless${token ? ", bearer-auth" : ", NO AUTH — set UNDERWRIGHT_TOKEN for shared use"}); GitHub webhook POST /github/webhook`);
   return http;
+}
+
+/** /health store self-report (gh-274): backend, whether it was declared via
+ *  UNDERWRIGHT_STORE, and a credential-free location. */
+function storeStatus() {
+  const sel = resolveStoreSelection(process.env, process.env.UNDERWRIGHT_DB ?? "underwright.db");
+  return sel.ok ? { backend: sel.backend, declared: sel.declared, location: sel.location } : { error: sel.error };
 }

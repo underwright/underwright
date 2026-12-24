@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Underwright — OSS Infographic</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --line: #30363d;
+    --txt: #e6edf3; --dim: #8b949e; --cyan: #58a6ff; --green: #3fb950;
+    --purple: #bc8cff; --orange: #d29922; --red: #f85149; --teal: #39c5cf;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    width: 1200px; background: var(--bg); color: var(--txt);
+    font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+    padding: 48px 56px;
+  }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  /* ── header ── */
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 40px; }
+  .brand { display: flex; align-items: center; gap: 20px; }
+  .logo {
+    width: 72px; height: 72px; border-radius: 16px; display: grid; place-items: center;
+    background: linear-gradient(135deg, var(--cyan), var(--purple));
+    font-size: 38px; font-weight: 800; color: #0d1117; font-family: ui-monospace, monospace;
+  }
+  h1 { font-size: 44px; letter-spacing: 2px; font-family: ui-monospace, monospace; font-weight: 800; }
+  .tag { color: var(--dim); font-size: 17px; margin-top: 4px; }
+  .badges { display: flex; gap: 10px; }
+  .badge {
+    border: 1px solid var(--line); border-radius: 999px; padding: 7px 16px;
+    font-size: 13px; color: var(--dim); background: var(--panel); font-family: ui-monospace, monospace;
+  }
+  .badge b { color: var(--green); font-weight: 700; }
+  /* ── section ── */
+  section { margin-bottom: 40px; }
+  h2 {
+    font-size: 13px; letter-spacing: 3px; text-transform: uppercase; color: var(--cyan);
+    font-family: ui-monospace, monospace; margin-bottom: 18px; display: flex; align-items: center; gap: 12px;
+  }
+  h2::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+  /* ── pipeline ── */
+  .pipe { display: flex; align-items: stretch; gap: 0; }
+  .stage {
+    flex: 1; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 10px; text-align: center; position: relative;
+  }
+  .stage .n { font-family: ui-monospace, monospace; font-size: 11px; color: var(--dim); }
+  .stage .t { font-size: 14px; font-weight: 700; margin: 6px 0 4px; }
+  .stage .d { font-size: 11px; color: var(--dim); line-height: 1.35; }
+  .arr { align-self: center; padding: 0 7px; color: var(--cyan); font-size: 20px; font-family: ui-monospace, monospace; }
+  .loopback { text-align: center; margin-top: 10px; font-size: 12px; color: var(--dim); font-family: ui-monospace, monospace; }
+  .loopback b { color: var(--green); }
+  /* ── arch grid ── */
+  .arch { display: grid; grid-template-columns: 1.15fr 1fr 1fr; gap: 14px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px;
+  }
+  .card h3 { font-size: 15px; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
+  .card h3 .dot { width: 9px; height: 9px; border-radius: 50%; }
+  .card p, .card li { font-size: 12.5px; color: var(--dim); line-height: 1.55; }
+  .card ul { list-style: none; }
+  .card li { padding: 3px 0 3px 16px; position: relative; }
+  .card li::before { content: "▸"; position: absolute; left: 0; color: var(--cyan); }
+  .card b { color: var(--txt); }
+  .kv { font-family: ui-monospace, monospace; font-size: 11.5px; }
+  /* ── guardrails ── */
+  .rails { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
+  .rail {
+    background: var(--panel2); border: 1px solid var(--line); border-top: 3px solid var(--green);
+    border-radius: 10px; padding: 15px 14px;
+  }
+  .rail:nth-child(2) { border-top-color: var(--cyan); }
+  .rail:nth-child(3) { border-top-color: var(--purple); }
+  .rail:nth-child(4) { border-top-color: var(--orange); }
+  .rail .t { font-size: 13.5px; font-weight: 700; margin-bottom: 6px; }
+  .rail .d { font-size: 11.5px; color: var(--dim); line-height: 1.45; }
+  /* ── numbers ── */
+  .nums { display: grid; grid-template-columns: repeat(6, 1fr); gap: 14px; }
+  .num { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px 12px; text-align: center; }
+  .num .v { font-size: 30px; font-weight: 800; font-family: ui-monospace, monospace; }
+  .num .l { font-size: 11px; color: var(--dim); margin-top: 5px; line-height: 1.35; }
+  .c { color: var(--cyan); } .g { color: var(--green); } .p { color: var(--purple); } .o { color: var(--orange); } .t2 { color: var(--teal); } .r { color: var(--red); }
+  /* ── footer ── */
+  footer {
+    border-top: 1px solid var(--line); padding-top: 20px; display: flex;
+    justify-content: space-between; align-items: center; font-size: 13px; color: var(--dim);
+  }
+  .stars { font-family: ui-monospace, monospace; }
+  .stars b { color: var(--orange); }
+  .flow-note { font-size: 11px; color: var(--dim); margin-top: 14px; font-family: ui-monospace, monospace; }
+  .flow-note b { color: var(--teal); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <div class="logo">uw</div>
+    <div>
+      <h1>UNDERWRIGHT</h1>
+      <div class="tag">The control plane that runs fleets of coding agents — and ships itself.</div>
+    </div>
+  </div>
+  <div class="badges">
+    <div class="badge"><b>◉</b> open source</div>
+    <div class="badge mono">MIT</div>
+    <div class="badge mono">TS · Node · MCP</div>
+  </div>
+</header>
+
+<!-- ══ THE LOOP ══ -->
+<section>
+  <h2>The work loop</h2>
+  <div class="pipe">
+    <div class="stage"><div class="n">01</div><div class="t">Issue</div><div class="d">GitHub issue = system of truth. <b>github_sync</b> imports it.</div></div>
+    <div class="arr">→</div>
+    <div class="stage"><div class="n">02</div><div class="t">Board task</div><div class="d">gh-* task on the board. Deps, spec_ref, ac_ids attached.</div></div>
+    <div class="arr">→</div>
+    <div class="stage"><div class="n">03</div><div class="t">Groom</div><div class="d">DoR pass: rubric, acceptance criteria, dep edges.</div></div>
+    <div class="arr">→</div>
+    <div class="stage"><div class="n">04</div><div class="t">Dispatch</div><div class="d">Policy engine assigns under caps — per-agent, per-lane, model tier.</div></div>
+    <div class="arr">→</div>
+    <div class="stage"><div class="n">05</div><div class="t">Execute</div><div class="d">Node daemon runs the agent in a git worktree off <b>origin/&lt;base&gt;</b>.</div></div>
+    <div class="arr">→</div>
+    <div class="stage"><div class="n">06</div><div class="t">Review</div><div class="d">Independent rubric review, tier ≥ implementer, bound to head SHA.</div></div>
+    <div class="arr">→</div>
+    <div class="stage"><div class="n">07</div><div class="t">Automerge</div><div class="d">Green CI + qualified review → the gate merges. No human needed.</div></div>
+  </div>
+  <div class="loopback">&#8617; <b>evidence-gated</b>: no task completes without report_evidence citing every acceptance criterion</div>
+</section>
+
+<!-- ══ THE PLANE ══ -->
+<section>
+  <h2>The plane</h2>
+  <div class="arch">
+    <div class="card">
+      <h3><span class="dot" style="background:var(--cyan)"></span>Control plane <span class="mono kv" style="color:var(--dim)">— HA leader + fenced standbys</span></h3>
+      <ul>
+        <li><b>MCP over HTTP/SSE</b> — stateless surface; every mutation flows through Store methods that write the audit log</li>
+        <li><b>Writes go to the leader</b> — standbys serve reads, refuse writes (<span class="mono">fenced</span>)</li>
+        <li><b>Store:</b> Lakebase Postgres primary, SQLite per-node; per-query error logging, slow-query telemetry</li>
+        <li><b>Sync:</b> hourly github_sync of issues + PRs; per-item isolation so one failure can't abort the pass</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3><span class="dot" style="background:var(--purple)"></span>Policy file <span class="mono kv" style="color:var(--dim)">— the constitution</span></h3>
+      <ul>
+        <li><b>dispatcher</b>: caps, lanes, idle reassignment</li>
+        <li><b>automerge</b>: per-repo gate — CI + review required</li>
+        <li><b>model_routing</b>: S/docs → light · arch/core → heavy</li>
+        <li><b>review</b>: rubric auto-spawn, tier floors</li>
+        <li><b>watch</b>: dep-satisfied reopen rules, escalation</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h3><span class="dot" style="background:var(--green)"></span>Fleet nodes <span class="mono kv" style="color:var(--dim)">— any harness, any host</span></h3>
+      <ul>
+        <li><b>Daemon per machine</b>: claims jobs, runs agent CLIs in worktrees, streams results</li>
+        <li><b>Workspaces</b>: repo → clone map, <b>base_branch</b> override</li>
+        <li><b>Drain-aware self-update</b>: finish in-flight, pull, restart</li>
+        <li><b>Harnesses</b>: claude · codex · grok · agy · cmdc · devin · opencode</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ══ GUARDRAILS ══ -->
+<section>
+  <h2>Why you can trust autonomous merges</h2>
+  <div class="rails">
+    <div class="rail"><div class="t">Evidence-gated done</div><div class="d">complete_task refuses without report_evidence citing every ac_id. Real output, not claims.</div></div>
+    <div class="rail"><div class="t">Independent review</div><div class="d">Reviewer must be a different agent whose tier ≥ implementer's. Self-reviews never pass.</div></div>
+    <div class="rail"><div class="t">Head-SHA binding</div><div class="d">Review evidence names the commit it judged. Push a new head → review respawns automatically.</div></div>
+    <div class="rail"><div class="t">Audit everything</div><div class="d">Claims, leases, merges, verdicts — all in the audit log with actor + timestamp.</div></div>
+  </div>
+</section>
+
+<!-- ══ NUMBERS ══ -->
+<section>
+  <h2>By the numbers — dogfooding, live</h2>
+  <div class="nums">
+    <div class="num"><div class="v c">1,797</div><div class="l">board tasks synced from real issues</div></div>
+    <div class="num"><div class="v g">1,493</div><div class="l">agent jobs executed — last 7 days</div></div>
+    <div class="num"><div class="v p">7</div><div class="l">agent harnesses interoperating</div></div>
+    <div class="num"><div class="v t2">4</div><div class="l">fleet nodes · 3 boards (underwright · aura · kraftina)</div></div>
+    <div class="num"><div class="v o">892</div><div class="l">tests in the gate — every merge</div></div>
+    <div class="num"><div class="v r">0</div><div class="l">merges without green CI + qualified review</div></div>
+  </div>
+  <div class="flow-note">Today: issue #679 filed → groomed → dispatched → implemented by devin@alandennis → reviewed by cline@alandesktop → <b>auto-merged #680 in 60 min, zero human touchpoints.</b></div>
+</section>
+
+<footer>
+  <div class="mono">github.com/<b style="color:var(--cyan)">underwright/underwright</b> — agents coordinating agents, in the open.</div>
+  <div class="stars">★ star it · <b>run your own fleet</b> · PRs welcome</div>
+</footer>
+
+</body>
+</html>

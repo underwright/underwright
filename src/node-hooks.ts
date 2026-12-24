@@ -10,9 +10,10 @@
  */
 import { spawn } from 'node:child_process';
 import { z } from 'zod';
-// NODE_TASK_TYPES minus configure-node (node-executors imports this module,
-// so importing back would form a cycle; a test pins the two together).
-// configure-node is applied in-process by the daemon and never runs hooks.
+// NODE_TASK_TYPES minus the daemon-applied kinds (node-executors imports this
+// module, so importing back would form a cycle; a test pins the two together).
+// configure-node and update are applied in-process by the daemon and never
+// run hooks.
 export const HOOK_TASK_TYPES = ['launch-agent', 'provision', 'install-harness', 'run-script'] as const;
 type NodeTaskType = (typeof HOOK_TASK_TYPES)[number];
 

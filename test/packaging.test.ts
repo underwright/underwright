@@ -7,6 +7,14 @@ import { describe, expect, it } from "vitest";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
+// npm ≤10 `pack --json` emits an array of pack results; npm ≥11 emits an
+// object keyed by package name. Accept both so the suite runs on either.
+function packInfos(json: string): Array<{ files?: { path: string }[]; filename?: string }> {
+  const parsed = JSON.parse(json);
+  if (Array.isArray(parsed)) return parsed;
+  return Object.values(parsed);
+}
+
 describe("npm packaging, release CI, and install docs (gh-25)", () => {
   it("packaging: verifies package.json metadata, bin entrypoints, prepack/version flow, and npm pack contents", () => {
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
@@ -42,10 +50,9 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
     }).trim();
     expect(cliVersion).toMatch(new RegExp(`^${pkg.version.replaceAll(".", "\\.")} \\(built .+\\)$`));
 
-    // npm pack --json shape varies by npm version (array [{...}] vs object
-    // keyed by package name) and occasionally returns an empty file list when
-    // raced by a concurrent npm process — retry and keep the raw output for
-    // the assertion message so a third failure is diagnosable.
+    // npm pack occasionally returns an empty file list when raced by a
+    // concurrent npm process — retry and keep the raw output for the
+    // assertion message so a persistent failure is diagnosable (gh-678).
     let packedPaths: string[] = [];
     let lastPackOutput = "";
     for (let attempt = 0; attempt < 3 && packedPaths.length === 0; attempt++) {
@@ -54,9 +61,8 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
         cwd: root,
         encoding: "utf8",
       });
-      const parsed = JSON.parse(lastPackOutput);
-      const packInfo = Array.isArray(parsed) ? parsed[0] : Object.values(parsed)[0];
-      packedPaths = ((packInfo as { files?: { path: string }[] })?.files ?? []).map((f) => f.path);
+      const [packInfo] = packInfos(lastPackOutput);
+      packedPaths = (packInfo?.files ?? []).map((f) => f.path);
     }
     expect(packedPaths, `npm pack --dry-run returned no files; last output: ${lastPackOutput.slice(0, 500)}`).toContain("package.json");
     expect(packedPaths).toContain("README.md");
@@ -101,8 +107,7 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
 it("runs the reviewed installer resource from an extracted npm package", () => {
   const dir = mkdtempSync(join(tmpdir(), 'uw-installed-'));
   try {
-    const packRaw = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir], { cwd: root, encoding: 'utf8' }));
-    const packed = Array.isArray(packRaw) ? packRaw[0] : Object.values(packRaw)[0] as { filename: string };
+    const [packed] = packInfos(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', dir], { cwd: root, encoding: 'utf8' }));
     execFileSync('tar', ['-xzf', join(dir, packed.filename), '-C', dir]);
     symlinkSync(join(root, 'node_modules'), join(dir, 'package', 'node_modules'), 'dir');
     const script = join(dir, 'package', 'scripts', 'install-agents.sh');

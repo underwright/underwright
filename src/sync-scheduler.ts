@@ -1,6 +1,7 @@
 import type { IStore } from "./istore.js";
 import { getGithubSyncPolicy, loadPolicy, type Policy } from "./policy.js";
 import { telemetry } from "./telemetry.js";
+import { withPgOperation } from "./pg-ops.js";
 
 export const GITHUB_SYNC_ACTOR = "github-sync";
 
@@ -65,7 +66,7 @@ export function startGithubSyncScheduler(
         for (const repo of repos) {
           const started = Date.now();
           try {
-            const result = await syncIssues(store, repo, GITHUB_SYNC_ACTOR);
+            const result = await withPgOperation("syncIssues", () => syncIssues(store, repo, GITHUB_SYNC_ACTOR));
             const duration_ms = Date.now() - started;
             const imported = typeof result?.imported === "number" ? result.imported : 0;
             await record(repo, "sync_completed", { repo, imported, duration_ms, result });

@@ -269,10 +269,12 @@ describe("gh-288 smoke attestation", () => {
     // gh-453: harnesses passing the file-write smoke advance to an MCP smoke
     // whose .mcp.json points at a stub server — act like a real harness and
     // make the call, writing the returned marker.
-    const runMcp = async (plan: { executable: string; args: string[]; cwd: string }) => {
+    const runMcp = async (plan: { executable: string; args: string[]; cwd: string; env?: Record<string, string> }) => {
       const cfg = JSON.parse(readFileSync(join(plan.cwd, ".mcp.json"), "utf8"));
       const server = cfg.mcpServers.underwright;
-      const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", ...(server.headers ?? {}) };
+      // Harnesses expand ${VAR} in configured headers from their launch env.
+      const expand = (v: string) => v.replace(/\$\{(\w+)\}/g, (_, k) => plan.env?.[k] ?? "");
+      const headers = { "content-type": "application/json", accept: "application/json, text/event-stream", ...Object.fromEntries(Object.entries(server.headers ?? {}).map(([k, v]) => [k, expand(String(v))])) };
       const post = (body: object) => fetch(server.url, { method: "POST", headers, body: JSON.stringify(body) }).then((r) => r.text());
       const reply = await post({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "smoke_marker", arguments: {} } });
       const marker = JSON.parse(reply.match(/data: (.*)/)?.[1] ?? "{}").result?.content?.[0]?.text;

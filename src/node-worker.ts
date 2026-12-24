@@ -2,6 +2,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import type { IStore } from './istore.js';
+import { withPgOperation } from './pg-ops.js';
 import { DOR_PATCH_FIELDS, SELF_PATCH_FIELDS, type WorkerScope } from './worker-scope.js';
 
 export function createWorkerServer(store: IStore, token: string, workerScope: WorkerScope = 'task') {
@@ -9,7 +10,7 @@ export function createWorkerServer(store: IStore, token: string, workerScope: Wo
   const scope = { task_id: z.string().optional(), agent_id: z.string().optional() };
   const register = (name: string, schema: Record<string, z.ZodType>) => {
     server.tool(name, schema, async args => {
-      const result = await store.workerTool(token, name, args);
+      const result = await withPgOperation('worker-write', () => store.workerTool(token, name, args));
       return { content: [{ type: 'text' as const, text: JSON.stringify(result) }], ...(result?.error ? { isError: true } : {}) };
     });
   };

@@ -1,13 +1,11 @@
 /** Private atomic receipts prevent replay after lost HTTP responses or daemon restart. */
 import { closeSync, existsSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { secureDirectory } from './node-client.js';
+import { liveAttempts, processStart, secureDirectory } from './node-client.js';
 import { nodeHash, nodeSecret } from './node-protocol.js';
 import type { NodeResult } from './node-executors.js';
+export { processStart };
 export interface AttemptRecord { job_id: string; attempt_id: string; phase: 'started' | 'finished' | 'uncertain'; outcome?: NodeResult; pid?: number; process_start?: string }
-export function processStart(pid: number): string | undefined {
-  try { return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1].split(' ')[19]; } catch { return undefined; }
-}
 export class AttemptJournal {
   constructor(private dir: string) { secureDirectory(dir); }
   private path(job: string, attempt: string) { return join(this.dir, nodeHash(job + ':' + attempt) + '.json'); }
@@ -22,6 +20,13 @@ export class AttemptJournal {
     try { writeFileSync(fd, JSON.stringify(record)); fsyncSync(fd); } finally { closeSync(fd); }
     renameSync(temp, path);
     const directory = openSync(this.dir, 'r'); try { fsyncSync(directory); } finally { closeSync(directory); }
+  }
+  /** Attempts still believed live: phase 'started' whose recorded child pid
+   *  is verifiably the same process, or which never recorded a pid (spawn
+   *  still pending, or an executor with no child process). Read-only — used
+   *  by `node status` and the self-update drain check (gh-333). */
+  liveAttempts(): AttemptRecord[] {
+    return liveAttempts(this.dir) as AttemptRecord[];
   }
   reconcile() {
     for (const name of readdirSync(this.dir).filter(n => /^[a-f0-9]{64}\.json$/.test(n))) {

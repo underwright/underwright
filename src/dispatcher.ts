@@ -1,12 +1,16 @@
 // Agent dispatcher: pure decisions shared by both stores.
 // Stores claim, message, and audit. This module picks who and when.
 
+import { HARNESS_TIERS } from "./harness-registry.js";
+
+export { HARNESS_TIERS };
+
 export const DISPATCHER_AGENT = "dispatcher";
 export const NEXT_TASK_PREFIX = "your next task: ";
 
 /** Fleet launch prompt. Placeholders: task_id, agent_id, host, job_id. */
 export const LAUNCH_PROMPT =
-  "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, every tool is reachable via `underwright call TOOL '{\"arg\":\"v\"}'` — UNDERWRIGHT_MCP_URL + UNDERWRIGHT_TOKEN are in env; e.g. `underwright call send_message '{\"to\":\"human\",\"from\":\"{{agent_id}}\",\"body\":\"...\"}'`). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. When blocked on another unfinished task, record the edge too — `underwright call update_task '{\"task_id\":\"{{task_id}}\",\"actor\":\"{{agent_id}}\",\"blocked_by\":[\"<task-id, #issue, or issue/PR url>\"]}'` — so it reopens when the blocker finishes instead of being re-dispatched to rediscover the same blocker. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}.";
+  "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, every tool is reachable via `underwright call TOOL '{\"arg\":\"v\"}'` — UNDERWRIGHT_MCP_URL + UNDERWRIGHT_TOKEN are in env; e.g. `underwright call send_message '{\"to\":\"human\",\"from\":\"{{agent_id}}\",\"body\":\"...\"}'`). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Every GitHub write you make — PR body, issue comment, review — must end with the trailer `— {{agent_id}} (job {{job_id}})` so work is traceable back to the agent that produced it. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. When blocked on another unfinished task, record the edge too — `underwright call update_task '{\"task_id\":\"{{task_id}}\",\"actor\":\"{{agent_id}}\",\"blocked_by\":[\"<task-id, #issue, or issue/PR url>\"]}'` — so it reopens when the blocker finishes instead of being re-dispatched to rediscover the same blocker. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}.";
 
 const SYSTEM_ACTORS = new Set([
   DISPATCHER_AGENT,
@@ -54,24 +58,7 @@ export function chooseReassignAgent(args: {
   return eligible[0]?.id ?? null;
 }
 
-/**
- * Harness cost tiers from docs/multi-harness.md.
- * Review routing prefers a higher tier than the implementer.
- * 0 free, 1 low, 2 high. Unknown harnesses sit in the middle.
- */
-export const HARNESS_TIERS: Readonly<Record<string, number>> = {
-  devin: 0,
-  cmdc: 0,
-  opencode: 0,
-  codex: 1,
-  grok: 1,
-  "perplexity-agent": 1,
-  claude: 2,
-  agy: 2,
-  kimi: 2,
-  copilot: 2, // premium-request quota — aligned with PR #213's retiering
-};
-
+/** 0 free, 1 low, 2 high. Unknown harnesses sit in the middle (`HARNESS_TIERS`). */
 const HIGH_TIER = 2;
 
 const NOT_IMPLEMENTERS = new Set(["human", "github-sync", "sync", "underwright"]);

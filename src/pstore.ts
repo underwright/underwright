@@ -1,20 +1,23 @@
+
+import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
-import { checkConfigurePush } from "./node-executors.js";
+import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG } from "./schema.js";
-import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
+import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import postgres from "postgres";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, DISPATCH_DEPS_SATISFIED_SQL, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
+import { currentPgOperation, lockTablesSql, pgOperationLabel, retryTransient } from "./pg-ops.js";
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
 import { groomExitGate } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
@@ -45,6 +48,109 @@ function jsonbArray(v: unknown): string[] {
 let pgTokenCache: { v: string; at: number } | null = null;
 let pgTokenMint: Promise<string> | null = null;
 const execFileAsync = promisify(execFile);
+
+/** gh-682: every PG call is timed and logged at the client choke point.
+ *  A PostgresError anywhere in the store used to surface only as a request
+ *  500 — no line carried the failing SQL. Wrap the postgres.Sql handle so
+ *  tagged-template, unsafe, begin and transaction calls all report:
+ *  errors → `pg query failed: <code> <msg> — <sql>` + pg.query_error
+ *  telemetry; slow → the same `slow query` line the SQLite timedRead emits.
+ *  Errors always propagate to the caller unchanged; logging never throws.
+ *  Result thenables are proxied so .execute()/.values()/.stream() keep
+ *  working — only then/catch/finally are wrapped. */
+const PG_SLOW_QUERY_MS = Number(process.env.UNDERWRIGHT_SLOW_QUERY_MS ?? 500);
+const describeSql = (tpl: unknown, values: unknown[]): string => {
+  try {
+    if (typeof tpl === 'string') return tpl.slice(0, 500);
+    if (tpl && Array.isArray(tpl) && 'raw' in tpl) {
+      const s = tpl as TemplateStringsArray;
+      let out = '';
+      for (let i = 0; i < s.length; i++) out += s[i] + (i < values.length ? `$${i + 1}` : '');
+      return out.slice(0, 500);
+    }
+  } catch { /* fall through */ }
+  return '<sql>';
+};
+const reportQuery = (sqlText: () => string, ms: number, err?: unknown, op?: string) => {
+  try {
+    const e = err as any;
+    if (e) {
+      // gh-737: name the owning operation (syncIssues/renameTask, sweep/…)
+      // and stamp it on the error so a late handler can still report it.
+      const label = op ?? 'unknown';
+      if (e && typeof e === 'object' && !e.uwOp) e.uwOp = label;
+      console.error(`[underwright] pg query failed in ${ms}ms: ${e?.code ?? ''} ${e?.message ?? e} [op=${label}] — ${sqlText()}`);
+      telemetry().event('pg.query_error', { code: e?.code ?? 'unknown', ms, op: label });
+    } else if (ms >= PG_SLOW_QUERY_MS) {
+      console.error(`[underwright] slow query: ${ms}ms — ${sqlText()}`);
+      telemetry().metric('pg.slow_query_ms', ms);
+    }
+  } catch { /* logging must never break the query path */ }
+};
+const wrapThenable = <T>(q: T, sqlText: () => string, op = currentPgOperation()): T => {
+  if (!q || typeof (q as any).then !== 'function') return q;
+  const started = Date.now();
+  let reported = false;
+  const done = (err?: unknown) => { if (!reported) { reported = true; reportQuery(sqlText, Date.now() - started, err, op); } };
+  return new Proxy(q as any, {
+    get(t, prop, recv) {
+      const v = Reflect.get(t, prop, recv);
+      if (typeof v !== 'function') return v;
+      if (prop === 'then') {
+        return (onF?: any, onR?: any) => t.then(
+          (x: any) => { done(); return onF ? onF(x) : x; },
+          (e: any) => { done(e); return onR ? onR(e) : Promise.reject(e); });
+      }
+      if (prop === 'catch') {
+        return (onR?: any) => t.catch((e: any) => { done(e); return onR ? onR(e) : Promise.reject(e); });
+      }
+      if (prop === 'finally') {
+        return (onF?: any) => t.finally(() => { done(); return onF?.(); });
+      }
+      return (...args: any[]) => {
+        const r = v.apply(t, args);
+        return r && typeof r.then === 'function' ? wrapThenable(r, sqlText, op) : r;
+      };
+    },
+  }) as T;
+};
+export function pgInstrumented(sql: postgres.Sql): postgres.Sql {
+  return new Proxy(sql, {
+    apply(t, thisArg, args) {
+      return wrapThenable(Reflect.apply(t, thisArg, args), () => describeSql(args[0], args.slice(1)));
+    },
+    get(t, prop, recv) {
+      const v = Reflect.get(t, prop, recv);
+      if (typeof v !== 'function') return v;
+      if (prop === 'begin' || prop === 'transaction') {
+        // gh-737: label the transaction with its caller and re-run it on
+        // 40P01/40001 — the server already rolled the failed attempt back.
+        return (...args: any[]) => {
+          const op = pgOperationLabel();
+          return wrapThenable(retryTransient(() => v.apply(t, args), op), () => `${String(prop).toUpperCase()} [${op}]`, op);
+        };
+      }
+      if (prop === 'unsafe') {
+        return (str: string, params?: unknown[], opts?: unknown) =>
+          wrapThenable(v.call(t, str, params, opts), () => String(str).slice(0, 500));
+      }
+      // end/reserve/listen/options plumbing passes through uninstrumented.
+      if (prop === 'end' || prop === 'reserve' || prop === 'close' || prop === 'flush') return v.bind(t);
+      // Everything else (sql.json, sql.types, query-building helpers): call
+      // through; wrap a returned query-builder function or thenable.
+      return (...args: any[]) => {
+        const r = v.apply(t, args);
+        if (typeof r === 'function') {
+          return new Proxy(r as any, {
+            apply(tt, ta, aa) { return wrapThenable(Reflect.apply(tt, ta, aa), () => describeSql(aa[0], aa.slice(1))); },
+            get(tt, p2, r2) { return Reflect.get(tt, p2, r2); },
+          });
+        }
+        return r && typeof r.then === 'function' ? wrapThenable(r, () => `sql.${String(prop)}`) : r;
+      };
+    },
+  }) as postgres.Sql;
+}
 function pgPasswordProvider(): (() => Promise<string>) | undefined {
   const cmd = process.env.UW_PG_TOKEN_CMD;
   if (!cmd) return undefined;
@@ -212,7 +318,7 @@ export class PgStore implements IStore {
   private async nodeTransaction(work: (s: PgStore) => Promise<any>): Promise<any> {
     return this.sql.begin(async sql => {
       // Serialize enrollment quotas and auth transitions across control-plane replicas.
-      await sql.unsafe('LOCK TABLE node_enrollments, nodes, node_tokens, node_workers, node_rate_limits, task_dependencies IN SHARE ROW EXCLUSIVE MODE');
+      await sql.unsafe(lockTablesSql(['node_enrollments', 'nodes', 'node_tokens', 'node_workers', 'node_rate_limits', 'task_dependencies']));
       return work(new PgStore(sql as unknown as postgres.Sql));
     });
   }
@@ -368,7 +474,7 @@ export class PgStore implements IStore {
       let before: any = {};
       try { before = typeof node.policy_json === 'string' ? JSON.parse(node.policy_json) : node.policy_json ?? {}; } catch { before = {}; }
       await s.nodeQuery('UPDATE nodes SET policy_json=? WHERE id=?', [JSON.stringify(parsed.data), id]);
-      await s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types });
+      await s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allow_remote_update: { from: before.allow_remote_update === true, to: parsed.data.allow_remote_update }, allowed_task_types: parsed.data.allowed_task_types });
       return { node_id: id, policy: parsed.data };
     });
   }
@@ -490,7 +596,7 @@ export class PgStore implements IStore {
     const spec = parsed.data;
     return this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
-      await sql.unsafe('LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE');
+      await sql.unsafe(lockTablesSql(['jobs']));
       const targetId = args.target_node_id ?? selectNode(
         (await s.nodeQuery("SELECT id,policy_json,capabilities_json,capabilities_observed_at,last_seen_at FROM nodes WHERE state='approved'"))
           .map((n: any) => ({ ...n, policy_json: typeof n.policy_json === "string" ? n.policy_json : JSON.stringify(n.policy_json), capabilities_json: typeof n.capabilities_json === "string" ? n.capabilities_json : JSON.stringify(n.capabilities_json ?? {}) })) as NodeCandidate[],
@@ -501,6 +607,12 @@ export class PgStore implements IStore {
         const checked = checkConfigurePush(spec, args.target_node_id, args.agent_id);
         if ("error" in checked) { await s.nodeAudit(args.target_node_id ?? "node", "config_push_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
         configPush = checked;
+      }
+      let updatePush: { target: string } | undefined;
+      if (spec.kind === "update") {
+        const checked = checkUpdatePush(spec, args.target_node_id, args.agent_id);
+        if ("error" in checked) { await s.nodeAudit(args.target_node_id ?? "node", "update_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
+        updatePush = checked;
       }
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
       const node = (await s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
@@ -565,6 +677,9 @@ export class PgStore implements IStore {
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) await s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
+      // gh-279: every update request is audit-logged with its resolved target
+      // (exact version or 'latest'); finish records what the daemon applied.
+      if (updatePush) await s.nodeAudit(targetId, "update_submitted", args.agent_id ?? "admin", { job_id: id, target: updatePush.target });
       return { id, status: "queued", target_node_id: targetId };
     });
   }
@@ -704,7 +819,7 @@ export class PgStore implements IStore {
   async sweepExpiredNodeJobs() {
     return this.sql.begin(async sql => {
       const s = new PgStore(sql as unknown as postgres.Sql);
-      await sql.unsafe('LOCK TABLE jobs IN SHARE ROW EXCLUSIVE MODE');
+      await sql.unsafe(lockTablesSql(['jobs']));
       const expired = await s.nodeQuery(
         "SELECT * FROM jobs WHERE type='node' AND status='running' AND lease_expires<=now()", []) as any[];
       // Opt-in requeue for retryable kinds; outcome_unknown stays deliberate by default.
@@ -1026,12 +1141,18 @@ export class PgStore implements IStore {
       ? Number(((await this.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'")) as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const pool = (await this.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
-       WHERE estimate<>'' AND ac_ids<>'[]' AND (
+    const eligibleSql = `estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
-           : ""})
+           : ""})`;
+    // gh-717: dep-blocked tasks are excluded in SQL; count them so the match
+    // metadata still explains starvation (skipped.blocked_deps).
+    const depBlocked = Number(((await this.nodeQuery(
+      `SELECT COUNT(*) c FROM tasks WHERE ${eligibleSql} AND NOT ${DISPATCH_DEPS_SATISFIED_SQL}`, [...myAgents],
+    )) as any[])[0]?.c ?? 0);
+    const pool = (await this.nodeQuery(
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,cluster FROM tasks
+       WHERE ${eligibleSql} AND ${DISPATCH_DEPS_SATISFIED_SQL}
        ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
       [...myAgents],
     )) as DispatchTask[];
@@ -1042,6 +1163,7 @@ export class PgStore implements IStore {
     const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring).slice(0, DISPATCH_CANDIDATE_WINDOW);
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
+    if (depBlocked > 0) meta.skipped.blocked_deps = depBlocked;
     const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json || "{}") : node.policy_json;
     let capsJson = await this.capacityCapabilities(
       typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {}),
@@ -1058,6 +1180,8 @@ export class PgStore implements IStore {
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    // gh-669: live jobs per lane, read once per poll (one job forms per poll).
+    const laneInflight = Object.keys(dispatch.lanes).length ? inflightMap((await this.nodeQuery(LANE_INFLIGHT_SQL, [])) as any[]) : new Map<string, number>();
     for (const task of candidates) {
       meta.considered++;
       const claim = ((await this.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now])) as any[])[0];
@@ -1069,6 +1193,9 @@ export class PgStore implements IStore {
       const depSatisfied = task.type === "review" ? "('done','in_review')" : "('done')";
       if ((await this.nodeQuery(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [task.id]))[0]) { skip("blocked_deps"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE task_id=? AND status IN ('queued','running') LIMIT 1", [task.id]))[0]) { skip("live_job"); continue; }
+      // gh-669: lane cap — a cluster at dispatch.lanes.<c>.max_inflight live
+      // jobs holds its siblings back; other clusters and unclustered work pass.
+      if (laneAtCap(task.cluster, dispatch.lanes, laneInflight)) { skip("lane_cap"); continue; }
       if ((await this.nodeQuery("SELECT 1 FROM jobs WHERE type='node' AND task_id=? AND dedupe_key=? AND status IN ('failed','done') AND finished_at > now() - interval '5 minutes' LIMIT 1", [task.id, `dispatch:${task.id}`]))[0]) { skip("recent_failure"); continue; }
       // gh-490: parked until a constrained seat's reset passes — a timed
       // deferral, not a drop. Expired rows clear and the task dispatches.
@@ -1355,6 +1482,13 @@ export class PgStore implements IStore {
           previous_hash: m.previous_hash ?? null, backup_path: m.backup_path ?? null,
         });
       }
+      if (finishedSpec?.kind === "update") {
+        const m = (metaObj ?? {}) as Record<string, unknown>;
+        await s.nodeAudit(principal.node_id, status === "done" ? "update_applied" : "update_failed", principal.node_id, {
+          job_id: jobId, update_applied: m.update_applied === true, target_version: m.target_version ?? null,
+          previous_version: m.previous_version ?? null, target_build_time: m.target_build_time ?? null,
+        });
+      }
       // A dispatch-formed job that reports done on a still-open task could not
       // close it (worker jobs hold no control-plane credential). Leaving the
       // task 'open' re-dispatches it after every cooldown — deterministic quota
@@ -1510,14 +1644,14 @@ export class PgStore implements IStore {
     const pw = pgPasswordProvider();
     // Notices (IF NOT EXISTS DDL fires one per object per connection) must not
     // reach stdout: CLI commands print JSON there and consumers parse it.
-    const sql = postgres(url, {
+    const sql = pgInstrumented(postgres(url, {
       // gh-611: 5 conns was the burst bottleneck — 32-way node gate + MCP calls
       // queued seconds per acquisition. 16 covers the gate with headroom; the
       // pooler host terminates client conns cheaply. Override via UW_PG_POOL_MAX.
       max: Math.max(1, Math.min(64, Number(process.env.UW_PG_POOL_MAX) || 16)),
       onnotice: (n) => console.error("pg notice:", n.message ?? n),
       ...(pw ? { password: pw } : {}),
-    });
+    }));
     await sql.unsafe(DDL);
     await sql.unsafe(NODES_SCHEMA);
     await sql.unsafe(PG_JOBS_MIGRATION);
@@ -1608,18 +1742,46 @@ export class PgStore implements IStore {
     return r ? { ...r, cursor: Number(r.cursor) } as OutboxDeliveryState : null;
   }
 
-  async saveOutboxDelivery(st: OutboxDeliveryState): Promise<void> {
-    await this.sql`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
-      VALUES (${st.subscriber},${st.cursor},${st.attempts},${st.next_attempt_at},${st.last_status},${st.last_error},${st.delivered},${st.dead_lettered},${new Date().toISOString()})
+  /** gh-352: see SqliteStore.saveOutboxDelivery — conditional on the lease
+   *  and a non-decreasing cursor; returns whether the row was written. */
+  async saveOutboxDelivery(st: OutboxDeliveryState, lease?: OutboxLease): Promise<boolean> {
+    const at = new Date().toISOString();
+    if (lease) {
+      const rows = await this.sql`UPDATE outbox_deliveries SET cursor=${st.cursor}, attempts=${st.attempts}, next_attempt_at=${st.next_attempt_at},
+        last_status=${st.last_status}, last_error=${st.last_error}, delivered=${st.delivered}, dead_lettered=${st.dead_lettered},
+        updated_at=${at}, lease_until=${lease.until}
+        WHERE subscriber=${st.subscriber} AND lease_owner=${lease.owner} AND lease_until > ${lease.now} AND cursor <= ${st.cursor}
+        RETURNING subscriber`;
+      return rows.length > 0;
+    }
+    const rows = await this.sql`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
+      VALUES (${st.subscriber},${st.cursor},${st.attempts},${st.next_attempt_at},${st.last_status},${st.last_error},${st.delivered},${st.dead_lettered},${at})
       ON CONFLICT(subscriber) DO UPDATE SET cursor=EXCLUDED.cursor, attempts=EXCLUDED.attempts, next_attempt_at=EXCLUDED.next_attempt_at,
       last_status=EXCLUDED.last_status, last_error=EXCLUDED.last_error, delivered=EXCLUDED.delivered,
-      dead_lettered=EXCLUDED.dead_lettered, updated_at=EXCLUDED.updated_at`;
+      dead_lettered=EXCLUDED.dead_lettered, updated_at=EXCLUDED.updated_at
+      WHERE outbox_deliveries.cursor <= EXCLUDED.cursor
+        AND (outbox_deliveries.lease_owner IS NULL OR outbox_deliveries.lease_until <= EXCLUDED.updated_at)
+      RETURNING subscriber`;
+    return rows.length > 0;
+  }
+
+  async acquireOutboxLease(init: OutboxDeliveryState, lease: OutboxLease): Promise<OutboxDeliveryState | null> {
+    const [r] = await this.sql<any[]>`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at, lease_owner, lease_until)
+      VALUES (${init.subscriber},${init.cursor},${init.attempts},${init.next_attempt_at},${init.last_status},${init.last_error},${init.delivered},${init.dead_lettered},${new Date().toISOString()},${lease.owner},${lease.until})
+      ON CONFLICT(subscriber) DO UPDATE SET lease_owner=EXCLUDED.lease_owner, lease_until=EXCLUDED.lease_until
+      WHERE outbox_deliveries.lease_owner IS NULL OR outbox_deliveries.lease_owner = EXCLUDED.lease_owner OR outbox_deliveries.lease_until <= ${lease.now}
+      RETURNING *`;
+    return r ? { ...r, cursor: Number(r.cursor) } as OutboxDeliveryState : null;
+  }
+
+  async releaseOutboxLease(subscriber: string, owner: string): Promise<void> {
+    await this.sql`UPDATE outbox_deliveries SET lease_owner=NULL, lease_until=NULL WHERE subscriber=${subscriber} AND lease_owner=${owner}`;
   }
 
   private async dependencyTransaction(work: (store: PgStore) => Promise<any>): Promise<any> {
     return this.sql.begin(async sql => {
       // Serialize graph edits with claim/completion checks across server instances.
-      await sql`LOCK TABLE task_dependencies IN SHARE ROW EXCLUSIVE MODE`;
+      await sql.unsafe(lockTablesSql(['task_dependencies']));
       return work(new PgStore(sql as unknown as postgres.Sql));
     });
   }
@@ -1939,6 +2101,11 @@ export class PgStore implements IStore {
   async renameTask(oldId: string, newId: string, actor: string): Promise<any> {
     if (oldId === newId) return { error: 'same task id' };
     return this.atomic(async s => {
+      // gh-737: this rewrites task_dependencies AND node_workers. Taking them
+      // row-by-row (deps first) inverted nodeTransaction's order and
+      // deadlocked github_sync against node worker writes; lock both up
+      // front in the canonical order instead.
+      await s.sql.unsafe(lockTablesSql(['node_workers', 'task_dependencies']));
       if (!(await s.nodeQuery('SELECT id FROM tasks WHERE id=?', [oldId]))[0]) return { error: `task ${oldId} not found` };
       if ((await s.nodeQuery('SELECT id FROM tasks WHERE id=?', [newId]))[0]) return { error: `task ${newId} already exists` };
       await s.nodeQuery(`INSERT INTO tasks (id,title,description,spec_ref,ac_ids,type,severity,estimate,cluster,review_of,review_kind,status,priority,ownership,created_by,created_at,updated_at)
@@ -2075,7 +2242,8 @@ export class PgStore implements IStore {
     if (!claim) return { error: `task ${taskId} is not claimed` };
     if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
     await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
-    await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${taskId}`;
+    // Release the lease without undoing an explicit blocked/review transition.
+    await this.sql`UPDATE tasks SET status='open', updated_at=now() WHERE id=${taskId} AND status='claimed'`;
     await this.log("task", taskId, "released", agentId);
     const dispatched = scoped ? undefined : await this.dispatchNext(agentId, taskId, "release");
     return { released: taskId, ...(dispatched ? { dispatched } : {}) };
@@ -2300,10 +2468,9 @@ export class PgStore implements IStore {
   }
 
   private async taskRouteMeta(id: string) {
-    const [row] = await this.sql<{ type: string; review_of: string | null; review_kind: string | null }[]>`
-      SELECT type, review_of, review_kind FROM tasks WHERE id=${id}`;
-    if (!row) return null;
-    return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null };
+    const [row] = await this.sql<{ type: string; review_of: string | null; review_kind: string | null; spec_ref: string | null }[]>`
+      SELECT type, review_of, review_kind, spec_ref FROM tasks WHERE id=${id}`;
+    return row ?? null;
   }
 
   private async implementerOf(subjectId: string): Promise<string | null> {
@@ -2388,6 +2555,7 @@ export class PgStore implements IStore {
     const rows = await this.sql<{ id: string }[]>`
       SELECT t.id FROM tasks t
       WHERE t.status = 'open' AND t.id <> ${excludeTaskId}
+        AND (t.spec_ref IS NULL OR substr(t.spec_ref, 1, 10) <> 'uw-mirror:')
         AND NOT EXISTS (
           SELECT 1 FROM task_dependencies d
           JOIN tasks b ON b.id = d.blocker_id
@@ -2902,6 +3070,7 @@ export class PgStore implements IStore {
         continue;
       }
       const meta = await this.taskRouteMeta(row.taskId);
+      if (meta?.spec_ref?.startsWith("uw-mirror:")) { await mark("mirror_task"); continue; }
       const next = meta?.type === "review"
         ? chooseReviewer({
           implementer: meta.review_of ? await this.implementerOf(meta.review_of) : null,
@@ -3071,14 +3240,25 @@ export class PgStore implements IStore {
     if (a.type === "node") return { error: "use submit_node_task for node jobs" };
     if (a.type === "agent" ? !a.agent?.executable || !a.agent.prompt : !a.command)
       return { error: "command required, or executable and prompt for agent jobs" };
-    const id = `job-${randomUUID().slice(0, 8)}`;
-    await this.atomic(async tx => {
+    return this.atomic(async tx => {
+      if (a.type === "agent" && a.task_id) {
+        const [row] = await tx.sql<{ spec_ref: string | null }[]>`
+          SELECT spec_ref FROM tasks WHERE id=${a.task_id} FOR SHARE`;
+        if (row?.spec_ref?.startsWith("uw-mirror:")) {
+          await tx.log("task", a.task_id, "mirror_route_skip", DISPATCHER_AGENT, {
+            reason: "uw-mirror tasks are never materialized as agent jobs; work happens on the source board",
+            spec_ref: row.spec_ref, submitter: a.agent_id,
+          });
+          return { error: `task ${a.task_id} is a mirror (${row.spec_ref}); agent jobs are refused — work happens on the source board` };
+        }
+      }
+      const id = `job-${randomUUID().slice(0, 8)}`;
       await tx.sql`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
         VALUES (${id},${a.task_id ?? null},${a.agent_id},${a.type},${a.command ?? ""},${a.host ?? null},
         ${a.target_agent_id ?? null},${a.agent ? JSON.stringify(a.agent) : null})`;
       await tx.log("job", id, "submitted", a.agent_id, a);
+      return { id, status: "queued" };
     });
-    return { id, status: "queued" };
   }
 
   async nextJob(agentId: string, host?: string, ttlSeconds = 60) {
@@ -3131,7 +3311,7 @@ export class PgStore implements IStore {
 
   async board() {
     const tasks = await this.sql`
-      SELECT t.id, t.title, t.status, t.priority, c.agent_id AS claimed_by, c.lease_expires,
+      SELECT t.id, t.title, t.status, t.priority, t.cluster, c.agent_id AS claimed_by, c.lease_expires,
              (SELECT COUNT(*)::int FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts,
              CASE WHEN t.status='in_review' AND ${this.sql.unsafe(undeliveredSql("pg"))} THEN 1 ELSE 0 END AS undelivered
       FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at`;
@@ -3152,8 +3332,12 @@ export class PgStore implements IStore {
        LEFT JOIN seat_return_estimates e
          ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node
        ORDER BY s.provider, s.account_key, s.seat, s.node`, []);
+    // gh-669: per-lane epic progress line.
+    const laneLive = ((await this.nodeQuery(LANE_INFLIGHT_TASKS_SQL, [])) as Array<{ task_id: string }>).map(r => r.task_id);
+    const lanes = laneRollup(tasks as any[], laneLive, getDispatchPolicy().lanes);
     return {
       tasks: (tasks as any[]).map(t => ({ ...t, ...dependencyInfo.get(t.id) })),
+      lanes,
       job_counts,
       helpers_registered: n,
       nodes,

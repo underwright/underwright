@@ -2,8 +2,12 @@
 
 One board, many harnesses. Underwright's store is a single SQLite file
 opened by one server process. Claude Code, Cursor, Cline, OpenCode, Codex,
-Kimi Code, Grok, Command Code (`cmdc`), Perplexity (`perplexity-agent`), and agy all talk to that process.
+Kimi Code, Grok, Command Code (`cmdc`), Perplexity (`perplexity-agent`), agy,
+Muse Code, and Genie Code CLI all talk to that process.
 They do not each open the database.
+
+Adding a harness is one registry entry plus the checklist in
+[Adding a harness](adding-a-harness.md). Do not edit the launch maps by hand.
 
 The shared server for this workspace is already running:
 
@@ -387,7 +391,7 @@ dispatched, is the same: work the board until idle — claim, implement,
 report evidence, complete, read inbox, repeat until no next task arrives.
 
 ```json
-"prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, every tool is reachable via `underwright call TOOL '{"arg":"v"}'` — UNDERWRIGHT_MCP_URL + UNDERWRIGHT_TOKEN are in env; e.g. `underwright call send_message '{"to":"human","from":"{{agent_id}}","body":"..."}'`). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. When blocked on another unfinished task, record the edge too — `underwright call update_task '{"task_id":"{{task_id}}","actor":"{{agent_id}}","blocked_by":["<task-id, #issue, or issue/PR url>"]}'` — so it reopens when the blocker finishes instead of being re-dispatched to rediscover the same blocker. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
+"prompt": "You are {{agent_id}} on {{host}}. Task {{task_id}} is checked out for you on branch uw/{{task_id}} in an isolated git worktree — work there, commit early and often to that branch. An `underwright` MCP server is preconfigured in this workspace with tools scoped to this task (if your client did not load it, every tool is reachable via `underwright call TOOL '{"arg":"v"}'` — UNDERWRIGHT_MCP_URL + UNDERWRIGHT_TOKEN are in env; e.g. `underwright call send_message '{"to":"human","from":"{{agent_id}}","body":"..."}'`). Flow: get_task for the spec and ac_ids, claim_task {{task_id}}, implement the acceptance criteria, run the repo's build/tests, record_progress at transitions, report_evidence citing commits and test output for every ac_id, then complete_task. If the git remote is reachable, push the branch and open a PR (gh pr create) referencing {{task_id}} and include the URL in your evidence. Every GitHub write you make — PR body, issue comment, review — must end with the trailer `— {{agent_id}} (job {{job_id}})` so work is traceable back to the agent that produced it. Before escalating, search_context for helpers and check artifacts and handoffs on the task. If the underwright tools are unavailable or the task is still blocked, post_artifact kind=blocked with what you tried, send_message to the human, and exit — do not idle and do not touch other tasks. When blocked on another unfinished task, record the edge too — `underwright call update_task '{"task_id":"{{task_id}}","actor":"{{agent_id}}","blocked_by":["<task-id, #issue, or issue/PR url>"]}'` — so it reopens when the blocker finishes instead of being re-dispatched to rediscover the same blocker. The job is not complete until complete_task returns success or a blocked artifact exists — finishing the code and stopping without either leaves the task blocked for human attention. End your output with one line: UW-RESULT branch=<branch> head=<sha> pr=<url|none> tests=<summary>. Job: {{job_id}}."
 ```
 
 ```bash
@@ -540,7 +544,7 @@ should prefer the cheapest harness that satisfies task complexity (#54).
 | Tier | Harnesses | Notes |
 |---|---|---|
 | free | devin (swe-2), cmdc (command-code), opencode (free models) | devin@swe-2 has no marginal cost; cmdc/opencode have usable free tiers |
-| low | codex, grok | subscription/quota-bound |
+| low | codex, grok, cline, muse, genie | subscription or pay-as-you-go, quota-bound |
 | high | claude, agy (Gemini), kimi, copilot | reserve for design/epics/review |
 
 Free tier does not mean unreviewed: free/low-tier implementations still

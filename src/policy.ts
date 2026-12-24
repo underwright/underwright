@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseCoverage, checkCoverage, type CoverageRequirement, type CoverageSummary } from "./coverage.js";
 import { parseSchedule, ScheduleConfigError } from "./schedule-policy.js";
+import { lanePolicyFrom, type LanePolicy } from "./lanes.js";
 
 // Definition-of-Done policy: per task-type requirements evaluated at completion.
 // Enforcement is progressive: "observe" and "warn" annotate results; "block" refuses.
@@ -268,6 +269,11 @@ export interface DispatchRule {
    *  as constrained; horizon_minutes = how far out a reset still defers;
    *  urgent_below_priority = tasks with priority below this never defer. */
   reset_deferral?: { threshold?: number; horizon_minutes?: number; urgent_below_priority?: number };
+  /** gh-669 epic lanes: per-cluster inflight cap. `{ "<cluster>": {
+   *  "max_inflight": n } }` — tasks carrying that cluster dispatch only while
+   *  fewer than n siblings hold a live job (skip_lane_cap otherwise). Absent
+   *  lanes are unlimited; max_inflight 1 = strict serialization. */
+  lanes?: Record<string, { max_inflight?: number }>;
 }
 
 /** gh-175: weights for ranking eligible tasks at dispatch. Higher score
@@ -302,12 +308,35 @@ export function dispatchScoring(raw: unknown): DispatchScoring {
   return out;
 }
 
+export type IssueCloseMode = "on_merged_fix" | "label_only" | "never";
+
+/** Per-repo issue-close policy under `github_sync.issue_close`, keyed
+ *  "owner/name" with "*" fallback. `on_merged_fix` closes only after a fixing
+ *  PR is merged and reachable from the base; `label_only` performs the
+ *  label/comment handoff but never closes; `never` performs no write. */
+export interface IssueCloseRule {
+  mode?: IssueCloseMode;
+  /** label applied in label_only mode (default pending-deploy). */
+  label?: string;
+  /** base branch the merge commit must be reachable from; empty means the
+   *  repository default branch. */
+  base?: string;
+}
+
+export interface IssueClosePolicy {
+  mode: IssueCloseMode;
+  label: string;
+  base: string;
+}
+
 export interface GithubSyncRule {
   enabled?: boolean;
   interval_minutes?: number;
   repos?: string[];
   /** gh-321: repo that owns bare `gh-N` task ids; other repos get gh-<slug>-N. */
   primary_repo?: string;
+  /** gh-725: per-repo issue-close behavior, keyed "owner/name" plus "*" fallback. */
+  issue_close?: Record<string, IssueCloseRule>;
 }
 
 export interface GithubSyncPolicy {
@@ -315,6 +344,7 @@ export interface GithubSyncPolicy {
   interval_minutes: number;
   repos: string[];
   primary_repo: string | null;
+  issue_close: Record<string, IssueClosePolicy>;
 }
 
 /** gh-526: Partyline queue → board bridge. See partyline-bridge.ts. */
@@ -551,10 +581,22 @@ export function getDispatcherPolicy(policy: Policy = loadPolicy()): DispatcherPo
   };
 }
 
+function issueClosePolicyFrom(entry: IssueCloseRule | undefined): IssueClosePolicy {
+  const raw = entry && typeof entry === "object" ? entry : {};
+  const mode = raw.mode === "on_merged_fix" || raw.mode === "label_only" || raw.mode === "never"
+    ? raw.mode
+    : raw.mode === undefined
+      ? "on_merged_fix"
+      : "never";
+  const label = typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : "pending-deploy";
+  const base = typeof raw.base === "string" ? raw.base.trim() : "";
+  return { mode, label, base };
+}
+
 export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPolicy {
   const raw = policy.github_sync;
   if (!raw || typeof raw !== "object") {
-    return { enabled: false, interval_minutes: 60, repos: [], primary_repo: null };
+    return { enabled: false, interval_minutes: 60, repos: [], primary_repo: null, issue_close: {} };
   }
   const repos = Array.isArray(raw.repos)
     ? [...new Set(raw.repos
@@ -565,12 +607,43 @@ export function getGithubSyncPolicy(policy: Policy = loadPolicy()): GithubSyncPo
   const minutes = Number(raw.interval_minutes);
   const primary = typeof raw.primary_repo === "string" && /^[\w.-]+\/[\w.-]+$/.test(raw.primary_repo.trim())
     ? raw.primary_repo.trim() : null;
+  const issueClose: Record<string, IssueClosePolicy> = {};
+  if (raw.issue_close && typeof raw.issue_close === "object") {
+    for (const [key, entry] of Object.entries(raw.issue_close)) {
+      if (key !== "*" && !/^[\w.-]+\/[\w.-]+$/.test(key)) continue;
+      issueClose[key === "*" ? "*" : key.toLowerCase()] = issueClosePolicyFrom(entry);
+    }
+  }
   return {
     enabled: raw.enabled === true && repos.length > 0,
     interval_minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : 60,
     repos,
     primary_repo: primary,
+    issue_close: issueClose,
   };
+}
+
+export const DEFAULT_ISSUE_CLOSE_POLICY: IssueClosePolicy = {
+  mode: "on_merged_fix",
+  label: "pending-deploy",
+  base: "",
+};
+
+/** Resolve issue-close behavior for a repo. Exact repo entries win over "*";
+ *  malformed explicit modes fail closed to never rather than inventing a write. */
+export function getIssueClosePolicy(repo: string | null, policy: Policy = loadPolicy()): IssueClosePolicy {
+  const table = policy.github_sync?.issue_close;
+  let entry: IssueCloseRule | undefined;
+  if (table && typeof table === "object") {
+    const wanted = repo?.toLowerCase();
+    const entries = Object.entries(table);
+    entry = (wanted ? entries.find(([key]) => key !== "*" && key.toLowerCase() === wanted)?.[1] : undefined)
+      ?? entries.find(([key]) => key === "*")?.[1]
+      ?? {};
+  } else {
+    entry = {};
+  }
+  return issueClosePolicyFrom(entry);
 }
 
 /** Parse the policy harness_matrix into agents + coverage. Agent preferences
@@ -1056,9 +1129,9 @@ function resetDeferralFrom(raw: DispatchRule["reset_deferral"]): { threshold: nu
   };
 }
 
-export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number> } {
+export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<DispatchRule, "scoring" | "timeouts" | "lanes">> & { workspaces: Record<string, string>; scoring: DispatchScoring; timeouts: Record<string, number>; lanes: LanePolicy } {
   const d = policy.dispatch;
-  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED } };
+  if (!d || typeof d !== "object") return { enabled: false, default_workspace: "", workspaces: {}, harness_order: [], free_fallback: [], scoring: dispatchScoring(undefined), review_first: false, review_wip_limit: 0, timeouts: {}, reset_deferral: { ...RESET_DEFERRAL_DISABLED }, lanes: {} };
   const reviewFirst = d.review_first !== false;
   const scoring = dispatchScoring(d.scoring);
   if (!reviewFirst && d.scoring?.review_boost === undefined) scoring.review_boost = 0;
@@ -1073,6 +1146,7 @@ export function getDispatchPolicy(policy: Policy = loadPolicy()): Required<Omit<
     review_wip_limit: typeof d.review_wip_limit === "number" && d.review_wip_limit > 0 ? Math.floor(d.review_wip_limit) : 0,
     timeouts: d.timeouts && typeof d.timeouts === "object" ? d.timeouts as Record<string, number> : {},
     reset_deferral: resetDeferralFrom(d.reset_deferral),
+    lanes: lanePolicyFrom(d.lanes),
   };
 }
 

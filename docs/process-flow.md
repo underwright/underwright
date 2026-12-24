@@ -197,6 +197,21 @@ configs together; otherwise pull-through dispatch skips otherwise ready work
 as `no_workspace`. Use empty-poll `match.skipped` metadata as the operational
 validation signal.
 
+**Epic lanes (gh-669, phase A).** A task's `cluster` (synced from
+`cluster:<name>` labels) is its lane. `dispatch.lanes` caps live jobs per
+lane: `{ "lanes": { "auth-epic": { "max_inflight": 1 } } }` lets only one
+`auth-epic` task hold a queued/running job at a time — siblings wait as
+`lane_cap` in `match.skipped` (`skip_lane_cap` in dispatch telemetry) — while other lanes and unclustered work
+dispatch normally. Absent lanes are unlimited; `max_inflight: 1` is strict
+serialization. Claims alone don't count toward the cap (the job is the unit
+of concurrency). Lanes compose with dependency edges rather than replace
+them: order within a lane still comes from `blocked_by` chains plus gh-175
+scoring, where `direct_dependents`/`transitive_dependents` boosts already
+put blockers first. `board` returns a `lanes` rollup per cluster
+(`total/done/open/claimed/in_review/blocked/in_flight/max_inflight`) as the
+epic progress line. Validate with `node scripts/validate-lanes.mjs` after
+`npm run build`.
+
 ### 5. Work — claim, context, build ✅
 
 The agent claims (lease, not flag — renews, expires, gets reclaimed),
@@ -224,9 +239,10 @@ Auto-spawn as a pipeline stage: gh-90.
 
 ### 8. PR — agent raises the pull request ✅
 
-The worker opens a PR on its feature branch (`gh pr create`), links it via
-`pr-link` evidence, and the PR ⇄ review gate wires status back to the
-task (gh-2). Clustering (one PR for N related tasks, one CI run) is gh-85.
+The worker opens a PR on its feature branch (`gh pr create`) and links that
+relation to the task. `pr-link` is treated as delivery evidence only after
+the linked PR is actually merged; the PR ⇄ review gate wires status back to
+the task (gh-2). Clustering (one PR for N related tasks, one CI run) is gh-85.
 
 ### 9. PR evaluation — CI + rubrics 🟡
 
@@ -250,9 +266,14 @@ condition when gh-89 lands.
 
 ### 11. Close & retro ✅
 
-`github sync`/`github status` close the linked issue on done (with
-evidence-gate comment), post status comments + digests
-(`policy.github_status`: `status_comments`, `digest_hours`, `repo`).
+`github sync` closes a linked issue only after GitHub delivery proof: a
+fixing PR must be merged and its merge commit reachable from the configured
+base branch, or the repository default branch when no base is configured.
+`github_sync.issue_close` selects `on_merged_fix` (default close),
+`label_only` (label + one evidence comment, never close), or `never`; Aura is
+intended to run as `label_only` with `pending-deploy` on `develop` until
+deployed validation closes the issue. `github status` posts status comments +
+digests (`policy.github_status`: `status_comments`, `digest_hours`, `repo`).
 `sdlc.retro`/`sdlc.grooming` run the ceremonies (`policy.sdlc`).
 
 ## Alongside loops (not pipeline stages)
@@ -287,11 +308,23 @@ evidence-gate comment), post status comments + digests
 | Budget | `watch` | inflight cap, daily job cap, USD cap, codex seats, unblock rules |
 | Merge | `automerge` | per-repo opt-in |
 | Intake labels | `github_labels` | per-repo label→field map (sp→estimate, P→priority, cluster:→cluster, type labels); `*` fallback, defaults cover the Aura conventions |
+| Issue close | `github_sync.issue_close` | per-repo `on_merged_fix` / `label_only` / `never`, label and base branch; `*` fallback |
 | Status mirror | `github_status` | issue comments, digest cadence |
 | Ceremonies | `sdlc` | retro days, grooming interval/staleness |
 | Rubrics 📐 | `rubrics` (gh-89) | per-type quality criteria at PR stage |
 | Groom | `lifecycle.groom`, `lifecycle.pipelines.<type>.groom`, `schedule[]` action `groom` | staleness windows, per-type stage, cadence |
 | Nodes | node policy per device | op kinds, workspace_ids, repository_ids |
+
+Default label tables (`DEFAULT_GITHUB_LABEL_RULE` in `src/policy.ts`):
+estimate `sp-1`/`sp-2`→S, `sp-3`/`sp-5`→M, `sp-8`/`sp-13`→L; priority
+`p0`–`p4`→0–4; type `bug`/`feature`/`docs`/`tech-debt`/`security`; cluster
+prefix `cluster:`. `derive_from_body` (default on) reads the issue body at
+first import: an `## Acceptance Criteria` section (or `## AC`/`## Acceptance`/
+bold `**Acceptance Criteria:**`) with bullets becomes `ac_ids`, and a
+`**Estimate**: <S|M|L>` line becomes the estimate. Labels re-apply on every
+re-sync — they are the durable write path; hand-set board fields without a
+backing label drift back.
+
 
 ## Anti-patterns this flow assumes
 

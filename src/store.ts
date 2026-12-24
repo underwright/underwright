@@ -1,13 +1,16 @@
+
+import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
 import { nodeEnrollmentSchema, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
-import { checkConfigurePush } from "./node-executors.js";
+import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
-import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState } from "./outbox.js";
+import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import Database from "better-sqlite3";
+import { resolveStoreSelection } from "./store-select.js";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, DISPATCH_DEPS_SATISFIED_SQL, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
@@ -65,6 +68,10 @@ export class SqliteStore implements IStore {
       if (statement.reader) return statement.all(...params);
       statement.run(...params);
       return [];
+    } catch (error) {
+      // gh-682: a sqlite error used to propagate with no line naming the query
+      console.error(`[underwright] sqlite query failed: ${error instanceof Error ? error.message : error} — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
+      throw error;
     } finally {
       const ms = Date.now() - t0;
       if (ms > slowMs) console.error(`[underwright] slow query: ${ms}ms — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
@@ -79,6 +86,9 @@ export class SqliteStore implements IStore {
     const t0 = Date.now();
     try {
       return kind === 'all' ? this.db.prepare(query).all(...params) : this.db.prepare(query).get(...params);
+    } catch (error) {
+      console.error(`[underwright] sqlite query failed: ${error instanceof Error ? error.message : error} — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
+      throw error;
     } finally {
       const ms = Date.now() - t0;
       if (ms > slowMs) console.error(`[underwright] slow query: ${ms}ms — ${query.replace(/\s+/g, ' ').slice(0, 160)}`);
@@ -657,7 +667,7 @@ export class SqliteStore implements IStore {
       let before: any = {};
       try { before = typeof node.policy_json === 'string' ? JSON.parse(node.policy_json) : node.policy_json ?? {}; } catch { before = {}; }
       s.nodeQuery('UPDATE nodes SET policy_json=? WHERE id=?', [JSON.stringify(parsed.data), id]);
-      s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allowed_task_types: parsed.data.allowed_task_types });
+      s.nodeAudit(id, 'policy_updated', actor, { allow_remote_config: { from: before.allow_remote_config === true, to: parsed.data.allow_remote_config }, allow_remote_update: { from: before.allow_remote_update === true, to: parsed.data.allow_remote_update }, allowed_task_types: parsed.data.allowed_task_types });
       return { node_id: id, policy: parsed.data };
     });
   }
@@ -788,6 +798,12 @@ export class SqliteStore implements IStore {
         if ("error" in checked) { s.nodeAudit(args.target_node_id ?? "node", "config_push_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
         configPush = checked;
       }
+      let updatePush: { target: string } | undefined;
+      if (spec.kind === "update") {
+        const checked = checkUpdatePush(spec, args.target_node_id, args.agent_id);
+        if ("error" in checked) { s.nodeAudit(args.target_node_id ?? "node", "update_denied", args.agent_id ?? "admin", { reason: checked.error }); return checked; }
+        updatePush = checked;
+      }
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
       const node = (s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
       if (!node) return nodeError("node unavailable", 404);
@@ -847,6 +863,9 @@ export class SqliteStore implements IStore {
       // gh-151: every config push is audit-logged on the node with the pushed
       // content hash (the version ref); finish records what was applied.
       if (configPush) s.nodeAudit(targetId, "config_push_submitted", args.agent_id ?? "admin", { job_id: id, pushed_hash: configPush.config_hash, sections: configPush.sections });
+      // gh-279: every update request is audit-logged with its resolved target
+      // (exact version or 'latest'); finish records what the daemon applied.
+      if (updatePush) s.nodeAudit(targetId, "update_submitted", args.agent_id ?? "admin", { job_id: id, target: updatePush.target });
       return { id, status: "queued", target_node_id: targetId };
     });
   }
@@ -1180,12 +1199,18 @@ export class SqliteStore implements IStore {
       ? Number((s.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const pool = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at FROM tasks
-       WHERE estimate<>'' AND ac_ids<>'[]' AND (
+    const eligibleSql = `estimate<>'' AND ac_ids<>'[]' AND (
          status='open'${myAgents.size
            ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
-           : ""})
+           : ""})`;
+    // gh-717: dep-blocked tasks are excluded in SQL; count them so the match
+    // metadata still explains starvation (skipped.blocked_deps).
+    const depBlocked = Number(((s.nodeQuery(
+      `SELECT COUNT(*) c FROM tasks WHERE ${eligibleSql} AND NOT ${DISPATCH_DEPS_SATISFIED_SQL}`, [...myAgents],
+    )) as any[])[0]?.c ?? 0);
+    const pool = s.nodeQuery(
+      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,cluster FROM tasks
+       WHERE ${eligibleSql} AND ${DISPATCH_DEPS_SATISFIED_SQL}
        ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
       [...myAgents],
     ) as DispatchTask[];
@@ -1196,6 +1221,7 @@ export class SqliteStore implements IStore {
     const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring, Date.parse(now)).slice(0, DISPATCH_CANDIDATE_WINDOW);
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
+    if (depBlocked > 0) meta.skipped.blocked_deps = depBlocked;
     const policy = JSON.parse(node.policy_json || "{}");
     // Provider-level exhaustion observed from job results folds into the
     // node's attested caps — quotaAllows then blocks it on every node, and
@@ -1221,6 +1247,8 @@ export class SqliteStore implements IStore {
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    // gh-669: live jobs per lane, read once per poll (one job forms per poll).
+    const laneInflight = Object.keys(dispatch.lanes).length ? inflightMap(s.nodeQuery(LANE_INFLIGHT_SQL, []) as any[]) : new Map<string, number>();
     for (const task of candidates) {
       meta.considered++;
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
@@ -1232,6 +1260,9 @@ export class SqliteStore implements IStore {
       const depSatisfied = task.type === "review" ? "('done','in_review')" : "('done')";
       if ((s.nodeQuery(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocker_id WHERE d.task_id=? AND b.status NOT IN ${depSatisfied} LIMIT 1`, [task.id]))[0]) { skip("blocked_deps"); continue; }
       if ((s.nodeQuery("SELECT 1 FROM jobs WHERE task_id=? AND status IN ('queued','running') LIMIT 1", [task.id]))[0]) { skip("live_job"); continue; }
+      // gh-669: lane cap — a cluster at dispatch.lanes.<c>.max_inflight live
+      // jobs holds its siblings back; other clusters and unclustered work pass.
+      if (laneAtCap(task.cluster, dispatch.lanes, laneInflight)) { skip("lane_cap"); continue; }
       // Cooldown: any dispatch-formed job that finished in the last 5 min
       // parks the task. Failure is the obvious case; a 'done' job on a task
       // still open means the agent couldn't complete it via the board —
@@ -1454,6 +1485,13 @@ export class SqliteStore implements IStore {
         s.nodeAudit(principal.node_id, status === "done" ? "config_push_applied" : "config_push_failed", principal.node_id, {
           job_id: jobId, config_hash: m.config_hash ?? null, pushed_hash: m.pushed_hash ?? null,
           previous_hash: m.previous_hash ?? null, backup_path: m.backup_path ?? null,
+        });
+      }
+      if (finishedSpec?.kind === "update") {
+        const m = (metaObj ?? {}) as Record<string, unknown>;
+        s.nodeAudit(principal.node_id, status === "done" ? "update_applied" : "update_failed", principal.node_id, {
+          job_id: jobId, update_applied: m.update_applied === true, target_version: m.target_version ?? null,
+          previous_version: m.previous_version ?? null, target_build_time: m.target_build_time ?? null,
         });
       }
       // A dispatch-formed job that reports done on a still-open task could not
@@ -1752,6 +1790,16 @@ export class SqliteStore implements IStore {
         if (!cols.has(name)) this.db.exec(`ALTER TABLE helpers ADD COLUMN ${name} ${ddl};`);
       this.db.exec("PRAGMA user_version = 14;");
     }
+    if (v < 15) {
+      // v15 (gh-352): per-subscriber webhook delivery lease. Existing rows get
+      // NULL lease columns, i.e. unleased and free for the next pass.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('outbox_deliveries')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("lease_owner")) this.db.exec("ALTER TABLE outbox_deliveries ADD COLUMN lease_owner TEXT;");
+      if (!cols.has("lease_until")) this.db.exec("ALTER TABLE outbox_deliveries ADD COLUMN lease_until TEXT;");
+      this.db.exec("PRAGMA user_version = 15;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -1796,12 +1844,42 @@ export class SqliteStore implements IStore {
     return r ? { ...r, cursor: Number(r.cursor) } : null;
   }
 
-  saveOutboxDelivery(st: OutboxDeliveryState): void {
-    this.db.prepare(`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at)
+  /** gh-352: unleased saves are conditional too — never regress the cursor,
+   *  never overwrite a row another replica holds a live lease on. With a
+   *  lease, the write lands only while `lease.owner` still holds it; it also
+   *  renews the lease to `lease.until`. Returns whether the row was written. */
+  saveOutboxDelivery(st: OutboxDeliveryState, lease?: OutboxLease): boolean {
+    const vals = [st.cursor, st.attempts, st.next_attempt_at, st.last_status, st.last_error, st.delivered, st.dead_lettered, new Date().toISOString()];
+    if (lease) {
+      return this.db.prepare(`UPDATE outbox_deliveries SET cursor=?, attempts=?, next_attempt_at=?, last_status=?, last_error=?,
+        delivered=?, dead_lettered=?, updated_at=?, lease_until=?
+        WHERE subscriber=? AND lease_owner=? AND lease_until > ? AND cursor <= ?`)
+        .run(...vals, lease.until, st.subscriber, lease.owner, lease.now, st.cursor).changes > 0;
+    }
+    return this.db.prepare(`INSERT INTO outbox_deliveries (cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at, subscriber)
       VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(subscriber) DO UPDATE SET cursor=excluded.cursor, attempts=excluded.attempts,
       next_attempt_at=excluded.next_attempt_at, last_status=excluded.last_status, last_error=excluded.last_error,
-      delivered=excluded.delivered, dead_lettered=excluded.dead_lettered, updated_at=excluded.updated_at`)
-      .run(st.subscriber, st.cursor, st.attempts, st.next_attempt_at, st.last_status, st.last_error, st.delivered, st.dead_lettered, new Date().toISOString());
+      delivered=excluded.delivered, dead_lettered=excluded.dead_lettered, updated_at=excluded.updated_at
+      WHERE outbox_deliveries.cursor <= excluded.cursor
+        AND (outbox_deliveries.lease_owner IS NULL OR outbox_deliveries.lease_until <= excluded.updated_at)`)
+      .run(...vals, st.subscriber).changes > 0;
+  }
+
+  /** gh-352: take (or re-take) the subscriber's delivery lease, creating the
+   *  row from `init` when absent. Succeeds when the row is unleased, already
+   *  ours, or its lease expired at `lease.now`; returns the current state, or
+   *  null when another owner holds a live lease. */
+  acquireOutboxLease(init: OutboxDeliveryState, lease: OutboxLease): OutboxDeliveryState | null {
+    const won = this.db.prepare(`INSERT INTO outbox_deliveries (subscriber, cursor, attempts, next_attempt_at, last_status, last_error, delivered, dead_lettered, updated_at, lease_owner, lease_until)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(subscriber) DO UPDATE SET lease_owner=excluded.lease_owner, lease_until=excluded.lease_until
+      WHERE outbox_deliveries.lease_owner IS NULL OR outbox_deliveries.lease_owner = excluded.lease_owner OR outbox_deliveries.lease_until <= ?`)
+      .run(init.subscriber, init.cursor, init.attempts, init.next_attempt_at, init.last_status, init.last_error, init.delivered, init.dead_lettered,
+        new Date().toISOString(), lease.owner, lease.until, lease.now).changes > 0;
+    return won ? this.getOutboxDelivery(init.subscriber) : null;
+  }
+
+  releaseOutboxLease(subscriber: string, owner: string): void {
+    this.db.prepare("UPDATE outbox_deliveries SET lease_owner=NULL, lease_until=NULL WHERE subscriber=? AND lease_owner=?").run(subscriber, owner);
   }
 
   private index(entityType: string, entityId: string, title: string, content: string) {
@@ -2302,7 +2380,8 @@ export class SqliteStore implements IStore {
       if (!claim) return { error: `task ${taskId} is not claimed` };
       if (claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
       this.db.prepare("DELETE FROM claims WHERE task_id = ?").run(taskId);
-      this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=?").run(taskId);
+      // Release the lease without undoing an explicit blocked/review transition.
+      this.db.prepare("UPDATE tasks SET status='open', updated_at=datetime('now') WHERE id=? AND status='claimed'").run(taskId);
       this.log("task", taskId, "released", agentId);
       const dispatched = scoped ? undefined : this.dispatchNext(agentId, taskId, "release");
       return { released: taskId, ...(dispatched ? { dispatched } : {}) };
@@ -2531,10 +2610,9 @@ export class SqliteStore implements IStore {
   }
 
   private taskRouteMeta(id: string) {
-    const row = this.db.prepare("SELECT type, review_of, review_kind FROM tasks WHERE id=?").get(id) as
-      { type: string; review_of: string | null; review_kind: string | null } | undefined;
-    if (!row) return null;
-    return { type: row.type, review_of: row.review_of ?? null, review_kind: row.review_kind ?? null };
+    const row = this.db.prepare("SELECT type, review_of, review_kind, spec_ref FROM tasks WHERE id=?").get(id) as
+      { type: string; review_of: string | null; review_kind: string | null; spec_ref: string | null } | undefined;
+    return row ?? null;
   }
 
   private implementerOf(subjectId: string): string | null {
@@ -2620,6 +2698,7 @@ export class SqliteStore implements IStore {
     const rows = this.db.prepare(`
       SELECT t.id FROM tasks t
       WHERE t.status = 'open' AND t.id <> ?
+        AND (t.spec_ref IS NULL OR substr(t.spec_ref, 1, 10) <> 'uw-mirror:')
         AND NOT EXISTS (
           SELECT 1 FROM task_dependencies d
           JOIN tasks b ON b.id = d.blocker_id
@@ -2728,6 +2807,7 @@ export class SqliteStore implements IStore {
         continue;
       }
       const meta = this.taskRouteMeta(row.taskId);
+      if (meta?.spec_ref?.startsWith("uw-mirror:")) { mark("mirror_task"); continue; }
       const next = meta?.type === "review"
         ? chooseReviewer({
           implementer: meta.review_of ? this.implementerOf(meta.review_of) : null,
@@ -2996,14 +3076,26 @@ export class SqliteStore implements IStore {
     if (args.type === "node") return { error: "use submit_node_task for node jobs" };
     if (args.type === "agent" ? !args.agent?.executable || !args.agent.prompt : !args.command)
       return { error: "command required, or executable and prompt for agent jobs" };
-    const id = `job-${randomUUID().slice(0, 8)}`;
-    this.db.transaction(() => {
+    return this.db.transaction(() => {
+      // Check at job creation so external producers such as uw-watch use the same gate.
+      if (args.type === "agent" && args.task_id) {
+        const row = this.db.prepare("SELECT spec_ref FROM tasks WHERE id=?").get(args.task_id) as
+          { spec_ref: string | null } | undefined;
+        if (row?.spec_ref?.startsWith("uw-mirror:")) {
+          this.log("task", args.task_id, "mirror_route_skip", DISPATCHER_AGENT, {
+            reason: "uw-mirror tasks are never materialized as agent jobs; work happens on the source board",
+            spec_ref: row.spec_ref, submitter: args.agent_id,
+          });
+          return { error: `task ${args.task_id} is a mirror (${row.spec_ref}); agent jobs are refused — work happens on the source board` };
+        }
+      }
+      const id = `job-${randomUUID().slice(0, 8)}`;
       this.db.prepare(`INSERT INTO jobs (id,task_id,agent_id,type,command,host,target_agent_id,agent_spec)
         VALUES (?,?,?,?,?,?,?,?)`).run(id, args.task_id ?? null, args.agent_id, args.type,
           args.command ?? "", args.host ?? null, args.target_agent_id ?? null, args.agent ? JSON.stringify(args.agent) : null);
       this.log("job", id, "submitted", args.agent_id, args);
+      return { id, status: "queued" };
     }).immediate();
-    return { id, status: "queued" };
   }
 
   nextJob(agentId: string, host?: string, ttlSeconds = 60) {
@@ -3054,7 +3146,7 @@ export class SqliteStore implements IStore {
   board() {
     const tasks = this.db
       .prepare(
-        `SELECT t.id, t.title, t.status, t.type, t.priority, c.agent_id AS claimed_by, c.lease_expires,
+        `SELECT t.id, t.title, t.status, t.type, t.priority, t.cluster, c.agent_id AS claimed_by, c.lease_expires,
                 (SELECT COUNT(*) FROM artifacts a WHERE a.task_id = t.id AND a.kind = 'blocked') AS blocked_artifacts,
                 CASE WHEN t.status='in_review' AND ${undeliveredSql("sqlite")} THEN 1 ELSE 0 END AS undelivered
          FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at`
@@ -3080,8 +3172,12 @@ export class SqliteStore implements IStore {
          ON e.provider=s.provider AND e.account_key=s.account_key AND e.seat=s.seat AND e.node=s.node
        ORDER BY s.provider, s.account_key, s.seat, s.node`, []);
     const dependenciesBatch = this.dependenciesBatch(tasks as any[]);
+    // gh-669: per-lane epic progress line.
+    const laneLive = (this.nodeQuery(LANE_INFLIGHT_TASKS_SQL, []) as Array<{ task_id: string }>).map(r => r.task_id);
+    const lanes = laneRollup(tasks as any[], laneLive, getDispatchPolicy().lanes);
     return {
       tasks: (tasks as any[]).map(t => ({ ...t, ...dependenciesBatch.get(t.id) })),
+      lanes,
       job_counts: jobs,
       helpers_registered: helpers,
       nodes,
@@ -3177,10 +3273,13 @@ export class SqliteStore implements IStore {
   }
 }
 
-/** Open the configured backend. DATABASE_URL → Postgres/Lakebase;
- *  otherwise a local SQLite file. Backend selection is pure config. */
+/** Open the configured backend. UNDERWRIGHT_STORE declares it explicitly
+ *  (gh-274); unset falls back to DATABASE_URL → Postgres/Lakebase, else a
+ *  local SQLite file. A contradictory declaration refuses to start rather
+ *  than silently opening the other store (the gh-272 split-brain). */
 export async function openStore(dbPath: string): Promise<IStore> {
-  const url = process.env.DATABASE_URL;
-  if (url) return PgStore.connect(url);
+  const sel = resolveStoreSelection(process.env, dbPath);
+  if (!sel.ok) throw new Error(`store selection: ${sel.error}`);
+  if (sel.backend === "postgres") return PgStore.connect(process.env.DATABASE_URL!.trim());
   return new SqliteStore(dbPath);
 }
