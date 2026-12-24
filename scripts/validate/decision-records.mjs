@@ -61,7 +61,7 @@ try {
   const gated = store.setTaskStatus('gh-v1', 'blocked', 'validator');
   pass('gated transition refused pre-decision', !!gated?.error && /decision gate blocks/i.test(gated.error), gated?.error ?? 'no error');
 
-  const recorded = store.recordDecision({ decision_id: asked.id, chosen_option: 'b', decider: 'alan', recorded_by: 'human' });
+  const recorded = store.recordDecision({ decision_id: asked.id, chosen_option: 'b', decider: 'alan', recorded_by: 'human', actor: 'decision-validator' });
   pass('record_decision resolves', recorded?.status === 'decided' && recorded?.chosen_option === 'b', `status=${recorded?.status}`);
   pass('record_decision returns mirror payload with decision id', recorded?.mirror?.decision_id === asked.id && recorded?.mirror?.chosen_option === 'b');
   pass('audit written (asked+decided)', (() => {
@@ -78,7 +78,8 @@ try {
     return 'https://github.com/underwright/underwright/issues/1#issuecomment-validator\n';
   });
   const mirroredRow = store.getDecision(asked.id);
-  pass('mirrorDecisionToGithub posts signed mirror comment', mirrorResult?.mirrored === true && mirrorCalls.length === 1 && mirrorCalls[0].input.includes(asked.id) && /—/.test(mirrorCalls[0].input), `target=${mirrorResult?.target}`);
+  pass('mirrorDecisionToGithub posts signed mirror comment', mirrorResult?.mirrored === true && mirrorCalls.length === 1 && mirrorCalls[0].input.includes(asked.id) && mirrorCalls[0].input.includes('— decision-validator (job'), `target=${mirrorResult?.target}`);
+  pass('mirror signature identifies writer not decider', !mirrorCalls[0].input.includes('— alan (job'), 'signature does not impersonate alan');
   pass('mirror link persisted on decision row', mirroredRow?.github_comment_url === 'https://github.com/underwright/underwright/issues/1#issuecomment-validator' && mirroredRow?.github_target === 'underwright/underwright#1', `url=${mirroredRow?.github_comment_url}`);
 
   const duplicate = store.recordDecision({ decision_id: asked.id, chosen_option: 'b', decider: 'alan', recorded_by: 'human' });

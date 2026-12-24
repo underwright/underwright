@@ -253,11 +253,11 @@ async function reconcileDoneIssue(args: {
 }
 
 /** ADR-0017 follow-through: expiry-applied defaults are decided inside the
- *  store gate, outside the MCP record_decision path. Sweep them during the
- *  normal GitHub sync so the external issue/PR receives the same signed mirror
- *  comment as an interactively recorded decision. Best-effort: failures are
- *  audited here and retried on the next sync. */
-async function mirrorExpiredDecisionDefaults(store: IStore, runner: GhRunner, actor: string) {
+ *  store gate, outside the MCP record_decision path, and an interactive mirror
+ *  write can fail transiently. Sweep every decided row that has no recorded
+ *  mirror target during normal GitHub sync. Best-effort: failures are audited
+ *  here and retried on the next sync. */
+async function mirrorUnmirroredDecisions(store: IStore, runner: GhRunner, actor: string) {
   let decisions: any[] = [];
   try {
     decisions = await store.listDecisions();
@@ -266,16 +266,15 @@ async function mirrorExpiredDecisionDefaults(store: IStore, runner: GhRunner, ac
   }
   for (const decision of decisions) {
     if (!decision || decision.status !== "decided") continue;
-    if (decision.decider !== "system:expiry" || decision.recorded_source !== "expired:default_applied") continue;
     if (decision.github_comment_url || decision.github_target) continue;
     try {
-      const result = await mirrorDecisionToGithub(store, decision, runner);
+      const result = await mirrorDecisionToGithub(store, decision, runner, actor);
       if (!result.mirrored) {
-        await store.log("decision", String(decision.id), "mirror_expired_failed", actor, { error: result.error ?? "mirror not written" });
+        await store.log("decision", String(decision.id), "mirror_failed", actor, { error: result.error ?? "mirror not written" });
       }
     } catch (error) {
       try {
-        await store.log("decision", String(decision.id), "mirror_expired_failed", actor, {
+        await store.log("decision", String(decision.id), "mirror_failed", actor, {
           error: error instanceof Error ? error.message : String(error),
         });
       } catch { /* never fail issue sync on a mirror sweep */ }
@@ -441,7 +440,7 @@ export async function syncIssues(
     try { await store.log("sync", repo, "sync_partial", actor, { errors: out.errors }); } catch { /* never mask the result */ }
   }
 
-  await mirrorExpiredDecisionDefaults(store, runner, actor);
+  await mirrorUnmirroredDecisions(store, runner, actor);
 
   // gh-626: reconcile non-gh-* rows (groom/review/mirror tasks) whose spec_ref
   // points at a closed issue. The gh-N keying above can't see them, so they
@@ -536,13 +535,16 @@ function parseGithubIssueRef(specRef?: string | null): { repo: string; number: n
 }
 
 /** ADR-0017: mirror a decided record to the linked GitHub issue/PR as a signed comment. */
-export async function mirrorDecisionToGithub(store: IStore, decision: any, runner: GhRunner = defaultGhRunner): Promise<{ mirrored: boolean; url?: string; target?: string; error?: string }> {
+export async function mirrorDecisionToGithub(store: IStore, decision: any, runner: GhRunner = defaultGhRunner, syncActor?: string): Promise<{ mirrored: boolean; url?: string; target?: string; error?: string }> {
   const task = await store.getTask(decision.task_id);
   if (!task) return { mirrored: false, error: `task ${decision.task_id} not found` };
   const ref = parseGithubIssueRef(task.spec_ref);
   if (!ref) return { mirrored: false, error: "no linked GitHub issue/PR in task.spec_ref" };
   const jobId = process.env.UNDERWRIGHT_JOB_ID ?? "unknown";
-  const actor = String(decision.decider ?? decision.created_by ?? "underwright");
+  // The decider is decision content, not the GitHub writer. Sign with the
+  // recording agent when the MCP caller supplied one, otherwise with the sync
+  // actor or the control-plane identity — never impersonate the human decider.
+  const actor = String(decision.mirror?.recording_actor ?? syncActor ?? "underwright");
   const chosenLabel = decision.mirror?.chosen_label ?? decision.chosen_option;
   const lines: Array<string | null> = [
     "## Human decision (ADR-0017)",

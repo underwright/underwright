@@ -1030,11 +1030,52 @@ describe("ADR-0017 decision mirror sweep", () => {
     expect(comments).toHaveLength(1);
     expect(comments[0].input).toContain(asked.id);
     expect(comments[0].input).toContain("system:expiry");
+    expect(comments[0].input).toContain("— github-sync (job");
+    expect(comments[0].input).not.toContain("— system:expiry (job");
     const mirrored = store.getDecision(asked.id) as any;
     expect(mirrored.github_comment_url).toBe("https://github.com/org/repo/issues/900#issuecomment-1");
     expect(mirrored.github_target).toBe("org/repo#900");
 
     await syncIssues(store, "org/repo", "github-sync", { runner });
     expect(comments).toHaveLength(1);
+  });
+
+  it("sweeps interactively decided rows that have no persisted mirror", async () => {
+    store.createTask({
+      id: "gh-901",
+      title: "interactive decision mirror target",
+      spec_ref: "https://github.com/org/repo/issues/901",
+    });
+    const asked = store.askDecision({
+      task_id: "gh-901",
+      question: "Interactive mirror?",
+      options: [{ id: "x", label: "X" }, { id: "y", label: "Y" }],
+      created_by: "test-agent",
+    } as any);
+    const recorded = store.recordDecision({
+      decision_id: asked.id,
+      chosen_option: "x",
+      decider: "alan",
+      recorded_by: "human",
+      actor: "recording-agent",
+    } as any);
+    expect(recorded.error).toBeUndefined();
+
+    const comments: Array<{ cmd: string; input?: string }> = [];
+    const runner = (cmd: string, input?: string) => {
+      if (cmd.startsWith("issue list")) return [];
+      if (cmd.startsWith("issue comment")) {
+        comments.push({ cmd, input });
+        return "https://github.com/org/repo/issues/901#issuecomment-2\n";
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+
+    await syncIssues(store, "org/repo", "github-sync", { runner });
+    expect(comments).toHaveLength(1);
+    expect(comments[0].input).toContain(asked.id);
+    expect(comments[0].input).toContain("- decider: alan");
+    expect(comments[0].input).toContain("— github-sync (job");
+    expect((store.getDecision(asked.id) as any).github_target).toBe("org/repo#901");
   });
 });

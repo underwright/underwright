@@ -466,6 +466,34 @@ it("done job on a task with evidence still parks it in_review for review", async
   expect(row.status).toBe("in_review");
 });
 
+it("done job cannot bypass a pending decision gate into in_review", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const t = await store.createTask(task());
+  const asked = await store.askDecision({
+    task_id: t.id,
+    question: "May delivered work enter review?",
+    options: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }],
+    gate: "decision_gate",
+    created_by: "agent-a",
+  });
+  expect(asked.error).toBeUndefined();
+
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  store.reportEvidence({ task_id: t.id, agent_id: j1.agent_id, kind: "test_run", output: "ok", ac_ids: ["x"] });
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "done", "delivered");
+
+  expect((store.getTask(t.id) as any).status).toBe("blocked");
+  const notes = store.listArtifacts(t.id) as any[];
+  expect(notes.some(a => a.title === "decision-gate" && a.content.includes(asked.id))).toBe(true);
+
+  const recorded = await store.recordDecision({ decision_id: asked.id, chosen_option: "yes", decider: "alan", recorded_by: "human" });
+  expect(recorded.error).toBeUndefined();
+  const moved = store.setTaskStatus(t.id, "in_review", "agent-a");
+  expect(moved).toEqual({ id: t.id, status: "in_review" });
+});
+
 it("failed job keeps the task open and re-dispatchable after cooldown", async () => {
   const { store } = fixture();
   const node = await enrolled(store);

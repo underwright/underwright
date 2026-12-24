@@ -1630,7 +1630,20 @@ export class PgStore implements IStore {
         const reminded = undelivered && !escalated
           ? (await s.nodeQuery("SELECT 1 FROM artifacts WHERE task_id=? AND kind='note' AND title='draft-evidence' LIMIT 1", [job.task_id])).length > 0
           : false;
-        const next = !undelivered ? "in_review" : escalated || reminded ? "blocked" : null;
+        let next = !undelivered ? "in_review" : escalated || reminded ? "blocked" : null;
+        let decisionGateError: string | null = null;
+        if (next === "in_review") {
+          decisionGateError = await s.decisionGateBlockAtomic(job.task_id, principal.node_id, "job_finish:in_review");
+          if (decisionGateError) {
+            // Park rather than advance: a blocked artifact would make the work
+            // undelivered under gh-286, so this is a note plus blocked status.
+            next = "blocked";
+            await s.postArtifactAtomic({ task_id: job.task_id, agent_id: principal.node_id, kind: "note", title: "decision-gate",
+              content: `${decisionGateError}
+
+Job ${jobId} finished with delivery evidence, but the in_review transition is gated. Record or supersede the pending decision, then reopen the task and move the delivered work through review.` });
+          }
+        }
         if (undelivered && !escalated && !reminded) {
           await s.postArtifactAtomic({ task_id: job.task_id, agent_id: job.agent_id ?? principal.node_id, kind: "note", title: "draft-evidence",
             content: `Job ${jobId} (${job.agent_id ?? "dispatch"}) finished done without report_evidence/complete_task — task left open for one re-dispatch. Worker output:\n\n${bounded.slice(0, 4000)}` });
@@ -1652,16 +1665,18 @@ export class PgStore implements IStore {
         );
         if (moved.length && next != null) {
           await s.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
-          await s.log("task", job.task_id, next, principal.node_id, undelivered
-            ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
-            : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
+          await s.log("task", job.task_id, next, principal.node_id, decisionGateError
+            ? { reason: decisionGateError, job_id: jobId }
+            : undelivered
+              ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
+              : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
           if (undelivered) {
             telemetry().event("dispatch.blocked_no_evidence", {
               task_id: job.task_id, job_id: jobId, agent_id: job.agent_id ?? null,
               node_id: principal.node_id, escalated,
             });
           }
-          if (!undelivered) {
+          if (!undelivered && !decisionGateError) {
             await s.unblockDependents(job.task_id, principal.node_id, "open");
             taskForReview = job.task_id;
           }
@@ -3651,7 +3666,7 @@ export class PgStore implements IStore {
     return { options: norm };
   }
 
-  private decisionMirrorPayload(row: any, options: any[], chosen: string, decider: string, decidedAt: string, recordedBy: string, recordedSource: string) {
+  private decisionMirrorPayload(row: any, options: any[], chosen: string, decider: string, decidedAt: string, recordedBy: string, recordedSource: string, recordingActor: string | null) {
     return {
       decision_id: row.id,
       task_id: row.task_id,
@@ -3662,6 +3677,7 @@ export class PgStore implements IStore {
       decided_at: decidedAt,
       recorded_by: recordedBy,
       recorded_source: recordedSource,
+      recording_actor: recordingActor,
     };
   }
 
@@ -3784,6 +3800,7 @@ export class PgStore implements IStore {
       const recordedSource = String(a.source ?? a.recorded_source ?? '');
       if (recordedBy === 'agent' && !recordedSource) return { error: 'source is required when recorded_by is agent' };
       const actor = String(a.actor ?? decider);
+      const recordingActor = a.actor != null && String(a.actor).trim() ? String(a.actor).trim() : null;
       const updatedRows = await sql<any[]>`UPDATE decisions SET status='decided', chosen_option=${chosen}, decider=${decider}, decided_at=${now}, recorded_by=${recordedBy}, recorded_source=${recordedSource}, updated_at=${now} WHERE id=${row.id} AND status IN ('pending','expired') RETURNING *`;
       if (!updatedRows.length) {
         const [current] = await sql<any[]>`SELECT * FROM decisions WHERE id=${row.id}`;
@@ -3793,7 +3810,7 @@ export class PgStore implements IStore {
       const d = this.rowToDecision(updatedRows[0]);
       return {
         ...d,
-        mirror: this.decisionMirrorPayload(row, options, chosen, decider, now, recordedBy, recordedSource),
+        mirror: this.decisionMirrorPayload(row, options, chosen, decider, now, recordedBy, recordedSource, recordingActor),
       };
     }).catch((e: Error) => ({ error: e.message }));
   }

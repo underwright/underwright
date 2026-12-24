@@ -1647,7 +1647,20 @@ export class SqliteStore implements IStore {
         const reminded = undelivered && !escalated
           ? (s.nodeQuery("SELECT 1 FROM artifacts WHERE task_id=? AND kind='note' AND title='draft-evidence' LIMIT 1", [job.task_id])).length > 0
           : false;
-        const next = !undelivered ? "in_review" : escalated || reminded ? "blocked" : null;
+        let next = !undelivered ? "in_review" : escalated || reminded ? "blocked" : null;
+        let decisionGateError: string | null = null;
+        if (next === "in_review") {
+          decisionGateError = s.decisionGateBlockAtomic(job.task_id, principal.node_id, "job_finish:in_review");
+          if (decisionGateError) {
+            // Park rather than advance: a blocked artifact would make the work
+            // undelivered under gh-286, so this is a note plus blocked status.
+            next = "blocked";
+            s.postArtifactAtomic({ task_id: job.task_id, agent_id: principal.node_id, kind: "note", title: "decision-gate",
+              content: `${decisionGateError}
+
+Job ${jobId} finished with delivery evidence, but the in_review transition is gated. Record or supersede the pending decision, then reopen the task and move the delivered work through review.` });
+          }
+        }
         if (undelivered && !escalated && !reminded) {
           s.postArtifactAtomic({ task_id: job.task_id, agent_id: job.agent_id ?? principal.node_id, kind: "note", title: "draft-evidence",
             content: `Job ${jobId} (${job.agent_id ?? "dispatch"}) finished done without report_evidence/complete_task — task left open for one re-dispatch. Worker output:\n\n${bounded.slice(0, 4000)}` });
@@ -1669,10 +1682,12 @@ export class SqliteStore implements IStore {
         );
         if (moved.length && next != null) {
           s.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
-          s.log("task", job.task_id, next, principal.node_id, undelivered
-            ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
-            : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
-          if (!undelivered) {
+          s.log("task", job.task_id, next, principal.node_id, decisionGateError
+            ? { reason: decisionGateError, job_id: jobId }
+            : undelivered
+              ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
+              : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
+          if (!undelivered && !decisionGateError) {
             s.unblockDependents(job.task_id, principal.node_id, "open");
             taskForReview = job.task_id;
           }
@@ -3477,7 +3492,7 @@ export class SqliteStore implements IStore {
     return { options: norm };
   }
 
-  private decisionMirrorPayload(row: any, options: any[], chosen: string, decider: string, decidedAt: string, recordedBy: string, recordedSource: string) {
+  private decisionMirrorPayload(row: any, options: any[], chosen: string, decider: string, decidedAt: string, recordedBy: string, recordedSource: string, recordingActor: string | null) {
     return {
       decision_id: row.id,
       task_id: row.task_id,
@@ -3488,6 +3503,7 @@ export class SqliteStore implements IStore {
       decided_at: decidedAt,
       recorded_by: recordedBy,
       recorded_source: recordedSource,
+      recording_actor: recordingActor,
     };
   }
 
@@ -3644,6 +3660,7 @@ export class SqliteStore implements IStore {
       return { error: 'source is required when recorded_by is agent' };
     }
     const actor = String(a.actor ?? decider);
+    const recordingActor = a.actor != null && String(a.actor).trim() ? String(a.actor).trim() : null;
     const decidedAt = now;
     const update = this.db.prepare(
       `UPDATE decisions SET status='decided', chosen_option=?, decider=?, decided_at=?, recorded_by=?, recorded_source=?, updated_at=?
@@ -3666,7 +3683,7 @@ export class SqliteStore implements IStore {
     const updated = this.getDecision(row.id) as any;
     return {
       ...updated,
-      mirror: this.decisionMirrorPayload(row, options, chosen, decider, decidedAt, recordedBy, recordedSource),
+      mirror: this.decisionMirrorPayload(row, options, chosen, decider, decidedAt, recordedBy, recordedSource, recordingActor),
     };
   }
 
