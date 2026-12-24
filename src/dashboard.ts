@@ -3,6 +3,7 @@
 // Responsive: on phones/tablets tables collapse into labelled cards (MOBILE_CSS).
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { getGithubSyncPolicy, loadPolicy } from "./policy.js";
+import { answerGate, classifyDecision, decisionsPolicy, fetchPeerQueue, supersededIds, type AuthVia, type BoardQueue } from "./decisions-queue.js";
 
 const escapeHtml = (value: unknown): string =>
   String(value ?? "").replace(/[&<>"']/g, (ch) => (
@@ -573,14 +574,25 @@ ${err}<form method="post" action="/login" autocomplete="off">
 </main>`, { head: `<meta name="robots" content="noindex"><style>.login{max-width:420px}.login form{display:flex;flex-direction:column;gap:8px;margin-top:12px}.login input{padding:8px;background:#151922;color:#d6dae2;border:1px solid #232a36;font:inherit}.login button{padding:8px;font:inherit;cursor:pointer}.login-error{color:#f87171}.sub{color:#9aa4b2}</style>` });
 }
 
-export interface DashboardResult { html?: string; redirect?: string; error?: string; status?: number }
+export interface DashboardResult { html?: string; json?: unknown; redirect?: string; error?: string; status?: number }
+
+/** gh-749: what the decision routes need from the HTTP layer. `via` is the
+ *  auth gate's verdict; `answer` is the shared record+mirror path. */
+export interface DecisionsContext {
+  via?: AuthVia;
+  answer?: (store: any, args: any) => Promise<any>;
+  fetchImpl?: typeof fetch;
+  env?: Record<string, string | undefined>;
+}
 
 const validAgent = (s: string | undefined): s is string => Boolean(s) && s!.length <= MAX_AGENT_ID;
 const safeDecode = (s: string): string | undefined => { try { return decodeURIComponent(s); } catch { return undefined; } };
 
 /** Interactive dashboard router. Returns {html} or {redirect}; errors as {error,status}. */
-export async function handleDashboardRequest(store: any, method: string, url: URL, body: URLSearchParams, token?: string, principal?: string, fleet: FleetContext = {}): Promise<DashboardResult> {
+export async function handleDashboardRequest(store: any, method: string, url: URL, body: URLSearchParams, token?: string, principal?: string, fleet: FleetContext = {}, decisions: DecisionsContext = {}): Promise<DashboardResult> {
   const path = url.pathname;
+  const decided = await handleDecisionRoute(store, method, path, body, token, principal, decisions);
+  if (decided) return decided;
   // gh-657: the fleet pane never echoes ?token= into links/forms — it is
   // cookie/bearer/forwarded-identity only (the server trades a query token
   // for the derived session cookie before routing here).
@@ -641,7 +653,7 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
       repos,
     })
       .replace("<main>", `<main>
-<nav><a href="/chat${tok(token)}">chat</a> · <a href="/fleet${tok(token)}">fleet</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
+<nav><a href="/decisions${tok(token)}">decisions</a> · <a href="/chat${tok(token)}">chat</a> · <a href="/fleet${tok(token)}">fleet</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
       .replace("</main>", `
 <h2>Create task</h2>
 <form class="stack" method="post" action="/tasks${tok(token)}">
@@ -693,6 +705,123 @@ ${MOBILE_CSS}</style>`);
     return { html: renderInboxPage(agent, messages, { token }) };
   }
   return { error: "not found", status: 404 };
+}
+
+
+// ---------- gh-749: decisions queue (ADR-0017 UI) ----------
+// The queue is a client of the core tools: answers go through the same
+// record+mirror path as `record_decision`, never a direct write. Refused
+// answers are audit-logged (`decision/answer_refused`) and leave the record unchanged.
+
+const ageOf = (iso?: string | null): string => {
+  if (!iso) return "";
+  const ms = Date.now() - Date.parse(iso);
+  if (!Number.isFinite(ms) || ms < 0) return "";
+  const m = Math.floor(ms / 60000);
+  return m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`;
+};
+
+const DECISION_LABEL: Record<string, string> = {
+  pending: "waiting on you",
+  answered: "answered",
+  "expired-default": "expired → default applied",
+  expired: "expired, no default",
+  superseded: "superseded",
+};
+
+async function handleDecisionRoute(store: any, method: string, path: string, body: URLSearchParams, token: string | undefined, principal: string | undefined, ctx: DecisionsContext): Promise<DashboardResult | undefined> {
+  const answerPath = path.match(/^\/decisions\/([^/]+)\/answer$/);
+  if (answerPath && method === "POST") {
+    const id = safeDecode(answerPath[1]) ?? "";
+    const policy = decisionsPolicy(loadPolicy());
+    const gate = answerGate(ctx.via, principal, policy.deciders, DEFAULT_OPERATOR);
+    if (!gate.ok) {
+      await store.log("decision", id, "answer_refused", gate.decider ?? "anonymous", { reason: gate.reason, via: ctx.via ?? null, path });
+      return { error: "not authorized to answer decisions", status: 403 };
+    }
+    const chosen = (body.get("chosen_option") ?? "").trim();
+    if (!chosen) return { error: "chosen_option required", status: 400 };
+    if (!ctx.answer) return { error: "decision answering is not wired", status: 501 };
+    const res = await ctx.answer(store, { decision_id: id, chosen_option: chosen, decider: gate.decider, recorded_by: "human", actor: gate.decider });
+    if (res?.error) return { error: res.error, status: 409 };
+    return { redirect: `/decisions${tok(token)}#${encodeURIComponent(id)}` };
+  }
+  if (method !== "GET" || (path !== "/decisions" && path !== "/decisions/history" && path !== "/decisions.json")) return undefined;
+  const policy = decisionsPolicy(loadPolicy());
+  const env = ctx.env ?? process.env;
+  const all: any[] = await store.listDecisions();
+  const superseded = supersededIds(all);
+  const classify = (d: any) => ({ ...d, classification: classifyDecision(d, superseded) });
+  const local: BoardQueue = {
+    board: policy.board,
+    pending: (await store.listPendingDecisions()).map(classify),
+    history: all.filter(d => d.status !== "pending").map(classify),
+  };
+  if (path === "/decisions.json") return { json: { board: local.board, pending: local.pending, history: local.history } };
+  const peers = await Promise.all(policy.peers.map(p => fetchPeerQueue(p, env, ctx.fetchImpl)));
+  const canAnswer = answerGate(ctx.via, principal, policy.deciders, DEFAULT_OPERATOR).ok;
+  const boards = [local, ...peers];
+  return { html: path === "/decisions/history" ? renderDecisionHistory(boards, { token }) : renderDecisionQueue(boards, { token, canAnswer }) };
+}
+
+const boardStrip = (boards: BoardQueue[]): string => boards.map(b =>
+  b.error ? `<p class="muted">board <strong>${escapeHtml(b.board)}</strong> unreachable: ${escapeHtml(b.error)}</p>` : ""
+).join("");
+
+function decisionCard(d: any, board: BoardQueue, opts: { token?: string; canAnswer: boolean; local: boolean }): string {
+  const options = Array.isArray(d.options) ? d.options : [];
+  const expiry = d.expires_at ? `expires ${escapeHtml(d.expires_at)}${d.default_option ? ` → default <code>${escapeHtml(d.default_option)}</code>` : ""}` : "no expiry";
+  const items = options.map((o: any) => {
+    const rec = o.recommended === true ? ` <span class="rec">recommended</span>` : "";
+    const detail = o.details ? ` <span class="muted">${escapeHtml(o.details)}</span>` : "";
+    const button = opts.local && opts.canAnswer
+      ? `<form class="inline" method="post" action="/decisions/${encodeURIComponent(d.id)}/answer${tok(opts.token)}"><input type="hidden" name="chosen_option" value="${escapeHtml(o.id)}"><button>${escapeHtml(o.label)}</button></form>`
+      : "";
+    return `<li><code>${escapeHtml(o.id)}</code> ${escapeHtml(o.label)}${rec}${detail} ${button}</li>`;
+  }).join("");
+  const link = opts.local
+    ? `<a href="/task/${encodeURIComponent(d.task_id)}${tok(opts.token)}"><code>${escapeHtml(d.task_id)}</code></a>`
+    : `<code>${escapeHtml(d.task_id)}</code>`;
+  return `<section class="decision" id="${escapeHtml(d.id)}">
+<h3>${escapeHtml(d.question)}</h3>
+<p class="muted">board <strong>${escapeHtml(board.board)}</strong> · ${link} · <code>${escapeHtml(d.id)}</code> · waiting ${escapeHtml(ageOf(d.created_at))} · ${expiry}${d.gate ? ` · gate <code>${escapeHtml(d.gate)}</code>` : ""}${d.supersedes ? ` · supersedes <code>${escapeHtml(d.supersedes)}</code>` : ""}</p>
+<ul>${items}</ul>
+${opts.local ? "" : `<p class="muted">answer on that board: <a href="${escapeHtml(board.url ?? "")}/decisions">${escapeHtml(board.url ?? "")}</a></p>`}
+</section>`;
+}
+
+const DECISION_CSS = `.decision{border:1px solid #2a3342;border-radius:6px;padding:10px 14px;margin:10px 0}.decision h3{margin:0 0 4px}.decision ul{margin:6px 0;padding-left:18px}.decision form.inline button{padding:3px 10px;margin-left:6px}.rec{color:#7dd3fc;font-size:12px}.muted{color:#9aa4b2}.hist-answered{border-color:#2d6a4f}.hist-expired-default{border-color:#9a6700}.hist-expired{border-color:#6b7280}.hist-superseded{border-color:#6b7280;opacity:.8}.kind{font-size:12px;padding:1px 6px;border-radius:4px;background:#1f2937}`;
+
+export function renderDecisionQueue(boards: BoardQueue[], opts: { token?: string; canAnswer: boolean }): string {
+  const pending = boards.flatMap(b => b.pending.map(d => decisionCard(d, b, { token: opts.token, canAnswer: opts.canAnswer, local: !b.url })));
+  const body = pending.length
+    ? pending.join("\n")
+    : `<p class="empty">Nothing is waiting on a human.</p>`;
+  return shell("Decisions — Underwright", `<main>
+<nav><a href="/board${tok(opts.token)}">board</a> · <strong>decisions</strong> · <a href="/decisions/history${tok(opts.token)}">history</a></nav>
+<h1>Decisions waiting on you</h1>
+${boardStrip(boards)}
+${opts.canAnswer ? "" : `<p class="muted">Sign in with the dashboard token to answer.</p>`}
+${body}
+</main>`, { head: `<style>${DECISION_CSS}${MOBILE_CSS}</style>` });
+}
+
+export function renderDecisionHistory(boards: BoardQueue[], opts: { token?: string }): string {
+  const rows = boards.flatMap(b => b.history.map(d => {
+    const kind: string = (d as any).classification ?? "answered";
+    const who = d.recorded_by === "agent" ? `recorded by agent (${escapeHtml(d.recorded_source ?? "")})` : `decided by ${escapeHtml(d.decider ?? "unknown")}`;
+    const chosen = d.chosen_option ? `<code>${escapeHtml(d.chosen_option)}</code>` : "—";
+    return `<section class="decision hist-${kind}" id="${escapeHtml(d.id)}">
+<h3>${escapeHtml(d.question)} <span class="kind">${escapeHtml(DECISION_LABEL[kind] ?? kind)}</span></h3>
+<p class="muted">board <strong>${escapeHtml(b.board)}</strong> · <code>${escapeHtml(d.task_id)}</code> · <code>${escapeHtml(d.id)}</code> · choice ${chosen} · ${who} · ${escapeHtml(d.decided_at ?? "")}${d.supersedes ? ` · supersedes <code>${escapeHtml(d.supersedes)}</code>` : ""}</p>
+</section>`;
+  }));
+  return shell("Decision history — Underwright", `<main>
+<nav><a href="/board${tok(opts.token)}">board</a> · <a href="/decisions${tok(opts.token)}">decisions</a> · <strong>history</strong></nav>
+<h1>Decision history</h1>
+${boardStrip(boards)}
+${rows.length ? rows.join("\n") : `<p class="empty">No decisions recorded yet.</p>`}
+</main>`, { head: `<style>${DECISION_CSS}${MOBILE_CSS}</style>` });
 }
 
 // ---------- gh-657: fleet onboarding ("Add a worker") ----------

@@ -60,7 +60,7 @@ export type { Policy } from "./policy.js";
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
-  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout|fleet)(\/|$)/.test(p);
+  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout|fleet|decisions)(\/|\.json$|$)/.test(p);
 };
 
 /** gh-656: read a urlencoded /login body, capped small — null when oversized. */
@@ -81,6 +81,31 @@ export { openStore };
 const text = (data: unknown) => ({
   content: [{ type: "text" as const, text: typeof data === "string" ? data : JSON.stringify(data, null, 2) }],
 });
+
+/** gh-749: the one record+mirror path. The `record_decision` MCP tool and the
+ *  dashboard answer form both call this, so GitHub mirroring fires either way. */
+export async function recordDecisionWithMirror(store: IStore, a: any, githubSync?: ServeDeps["githubSync"]): Promise<any> {
+  const res: any = await store.recordDecision(a);
+  if (res && !res.error && githubSync?.mirrorDecision) {
+    try {
+      const mirror = await githubSync.mirrorDecision(store, res);
+      if (mirror?.mirrored) {
+        // mirrorDecisionToGithub persists the durable row through markDecisionMirrored;
+        // reflect the same metadata in this response.
+        if (mirror.url) res.github_comment_url = mirror.url;
+        res.github_target = mirror.target;
+        res.mirrored = true;
+      } else {
+        res.mirrored = false;
+        if (mirror?.error) res.mirror_error = mirror.error;
+      }
+    } catch (e: any) {
+      res.mirrored = false;
+      res.mirror_error = e?.message ?? String(e);
+    }
+  }
+  return res;
+}
 
 export function createServer(store: IStore, adminConfigured = Boolean(process.env.UNDERWRIGHT_TOKEN), deps: ServeDeps = {}) {
   const server = new McpServer(
@@ -407,26 +432,7 @@ Rules of engagement:
   }, async (a) => {
     const chosen_option = a.chosen_option ?? a.chosen;
     if (!chosen_option) return text({ error: "chosen_option (or chosen) is required" });
-    const res: any = await store.recordDecision({ ...a, chosen_option });
-    if (res && !res.error && deps?.githubSync?.mirrorDecision) {
-      try {
-        const mirror = await deps.githubSync.mirrorDecision(store, res);
-        if (mirror?.mirrored) {
-          // mirrorDecisionToGithub persists the durable row through markDecisionMirrored;
-          // reflect the same metadata in this MCP response.
-          if (mirror.url) res.github_comment_url = mirror.url;
-          res.github_target = mirror.target;
-          res.mirrored = true;
-        } else {
-          res.mirrored = false;
-          if (mirror?.error) res.mirror_error = mirror.error;
-        }
-      } catch (e: any) {
-        res.mirrored = false;
-        res.mirror_error = e?.message ?? String(e);
-      }
-    }
-    return text(res);
+    return text(await recordDecisionWithMirror(store, { ...a, chosen_option }, deps?.githubSync));
   });
 
   server.tool("submit_job", "Submit long-running work (test/build/deploy/review) to the job queue and continue other work. Don't poll in-context — check job_status later or let the runner callback.", {
@@ -703,6 +709,11 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
         return;
       }
       if (!auth.ok) {
+        // gh-749: an unauthenticated attempt to answer a decision is refused and audited; the record is untouched.
+        const refused = url.pathname.match(/^\/decisions\/([^/]+)\/answer$/);
+        if (refused && req.method === "POST") {
+          try { await store.log("decision", decodeURIComponent(refused[1]), "answer_refused", "anonymous", { reason: "unauthenticated", path: url.pathname }); } catch { /* audit best-effort on the gate */ }
+        }
         res.writeHead(401, { "www-authenticate": "Bearer" }).end('{"error":"unauthorized"}');
         return;
       }
@@ -724,7 +735,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       }
       let result;
       try {
-        result = await handleDashboardRequest(store, req.method ?? "GET", url, body, token && !isFleet ? url.searchParams.get("token") ?? undefined : undefined, undefined, isFleet ? fleetContext(req, token) : {});
+        result = await handleDashboardRequest(store, req.method ?? "GET", url, body, token && !isFleet ? url.searchParams.get("token") ?? undefined : undefined, undefined, isFleet ? fleetContext(req, token) : {}, {
+          via: auth.via,
+          answer: (s, a) => recordDecisionWithMirror(s, a, deps.githubSync),
+        });
       } catch (error) {
         console.error("[underwright] dashboard request failed:", error);
         res.writeHead(500, { "content-type": "application/json" }).end(JSON.stringify({ error: "dashboard error" }));
@@ -732,6 +746,10 @@ export async function serveHttp(dbPath: string, host: string, port: number, toke
       }
       if (result.redirect) {
         res.writeHead(303, { location: result.redirect }).end();
+        return;
+      }
+      if (result.json !== undefined) {
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" }).end(JSON.stringify(result.json));
         return;
       }
       if (result.error) {

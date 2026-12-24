@@ -21,6 +21,7 @@ export const OUTBOX_EVENT_TYPES = [
   "evidence.reported", "artifact.posted", "wait.resolved",
   "seat.exhausted", "seat.constrained", "seat.expired", "seat.disabled", "seat.recovered",
   "seat.returning", "seat.returned",
+  "decision.pending", "decision.decided",
 ] as const;
 export type OutboxEventType = typeof OUTBOX_EVENT_TYPES[number];
 
@@ -112,6 +113,12 @@ export function outboxEventType(entityType: string, action: string): OutboxEvent
     case "artifact": return action === "posted" || action === "blocked" ? "artifact.posted" : null;
     case "wait": return action === "resolved" ? "wait.resolved" : null;
     case "seat": return SEAT_ACTIONS[action] ?? null;
+    // gh-749 (ADR-0017/0013): a new pending decision notifies humans; the
+    // payload carries a deep link to its queue entry.
+    case "decision":
+      if (action === "asked") return "decision.pending";
+      if (action === "decided") return "decision.decided";
+      return null;
     default: return null;
   }
 }
@@ -125,6 +132,7 @@ export function outboxRecordFor(
   const d = (data && typeof data === "object" && !Array.isArray(data) ? data : {}) as Record<string, unknown>;
   const taskId = entityType === "task" ? entityId : typeof d.task_id === "string" ? d.task_id : null;
   const payload: Record<string, unknown> = { action, ...d };
+  if (entityType === "decision") payload.link = `/decisions#${entityId}`;
   return {
     event_id: randomUUID(),
     event_type: type,
