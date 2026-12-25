@@ -9,7 +9,7 @@
 import { normalizeTimestamp } from "./digest.js";
 import { isSystemActor } from "./dispatcher.js";
 import { telemetry } from "./telemetry.js";
-import type { TaskUsage } from "./usage.js";
+import type { VelocityData } from "./istore.js";
 
 const DAY_MS = 86_400_000;
 const WEEK_MS = 7 * DAY_MS;
@@ -26,16 +26,6 @@ export type VelocityLane = "agent" | "sync";
 const AUTOMATION_ACTOR = /^(github-.+|uw-watch|uw-groom|system|watch|scheduler|sweeper|automerge-bot|partyline-bridge|metewright-ship)$/i;
 export const velocityLane = (actor?: string | null): VelocityLane =>
   !actor || isSystemActor(actor) || AUTOMATION_ACTOR.test(actor) ? "sync" : "agent";
-
-export interface VelocityTaskRow { id: string; estimate: string | null; created_at: string | Date }
-export interface VelocityClosureRow { id: string; actor: string; created_at: string | Date }
-export interface VelocityData {
-  tasks: VelocityTaskRow[];
-  /** Task completions since the requested instant, oldest first. */
-  closures: VelocityClosureRow[];
-  /** Summed job usage per task closed in the window. */
-  usage: Record<string, TaskUsage>;
-}
 
 export interface LaneTotals { done: number; points: number }
 export interface VelocityWeek { week: string; partial: boolean; agent: LaneTotals; sync: LaneTotals; by_actor: Record<string, number> }

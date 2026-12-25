@@ -1,7 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
-import type { VelocityData } from "./velocity.js";
+import type { TaskUsage } from "./usage.js";
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
 import type { OutboxDeliveryState, OutboxLease, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
@@ -180,6 +180,17 @@ export interface DecisionRow {
   created_by: string;
   created_at: string;
   updated_at: string;
+}
+
+/** gh-624: rows behind the velocity digest (src/velocity.ts). */
+export interface VelocityTaskRow { id: string; estimate: string | null; created_at: string | Date }
+export interface VelocityClosureRow { id: string; actor: string; created_at: string | Date }
+export interface VelocityData {
+  tasks: VelocityTaskRow[];
+  /** Task completions since the requested instant, oldest first. */
+  closures: VelocityClosureRow[];
+  /** Summed job usage per task closed in the window. */
+  usage: Record<string, TaskUsage>;
 }
 
 export interface IStore {
