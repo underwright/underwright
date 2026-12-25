@@ -262,6 +262,36 @@ async function matrix(token) {
     await call('release_resources', { resources, agent_id: agent });
     assert.deepEqual(await call('check_locks', { resources }), []);
 
+    // ADR-0017 decision records: ask/list/record are part of the advertised MCP
+    // contract, including provenance and named-decider rejection paths.
+    const decisionTask = await call('create_task', { title: 'Decision contract task', ac_ids: ['decision-ac'], created_by: agent });
+    const askedDecision = await call('ask_decision', {
+      task_id: decisionTask.id,
+      question: 'Contract decision?',
+      options: [{ id: 'yes', label: 'Yes' }, { id: 'no', label: 'No' }],
+      recommended: 'yes',
+      decider: 'contract-human',
+      gate: 'decision_gate',
+      created_by: agent,
+    });
+    assert.equal(askedDecision.status, 'pending');
+    assert.equal(askedDecision.expected_decider, 'contract-human');
+    assert((await call('list_pending_decisions', { task_id: decisionTask.id })).some(d => d.id === askedDecision.id));
+    const wrongDecider = await call('record_decision', { decision_id: askedDecision.id, chosen_option: 'yes', decider: other,
+      recorded_by: 'agent', source: 'contract negative' }, second);
+    assert.match(wrongDecider.error, /assigned to decider contract-human/);
+    const missingProvenance = await first.callTool({ name: 'record_decision', arguments: {
+      decision_id: askedDecision.id, chosen_option: 'yes', decider: 'contract-human' } });
+    assert.equal(missingProvenance.isError, true);
+    const recordedDecision = await call('record_decision', { decision_id: askedDecision.id, chosen_option: 'yes', decider: 'contract-human',
+      recorded_by: 'human', actor: agent });
+    assert.equal(recordedDecision.status, 'decided');
+    assert.equal(recordedDecision.mirror.chosen_option, 'yes');
+    assert.equal((await call('list_pending_decisions', { task_id: decisionTask.id })).length, 0);
+    const duplicateDecision = await call('record_decision', { decision_id: askedDecision.id, chosen_option: 'yes', decider: 'contract-human',
+      recorded_by: 'human' });
+    assert.match(duplicateDecision.error, /already decided/);
+
     assert.match((await call('post_artifact', { task_id, agent_id: agent, kind: 'design',
       title: 'matrixartifact', content: 'HTTP contract design matrixartifact' })).id, /^art-/);
     assert((await call('search_context', { query: 'matrixartifact', kinds: ['artifact'] })).some(h => h.entity_type === 'artifact'));

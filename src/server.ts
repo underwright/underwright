@@ -35,6 +35,8 @@ export interface ServeDeps {
   githubSync?: {
     issues?: SyncIssues;
     prs?: (store: IStore, repo: string) => Promise<unknown>;
+    /** ADR-0017: post a signed decision mirror comment to the linked GitHub issue/PR. */
+    mirrorDecision?: (store: IStore, decision: any) => Promise<{ mirrored: boolean; url?: string; target?: string; error?: string }>;
   };
   /** gh-64: named hooks for policy `schedule` actions (e.g. a `groom` override). */
   scheduleHooks?: Record<string, ScheduleHook>;
@@ -371,6 +373,61 @@ Rules of engagement:
   server.tool("complete_task", "Mark a task done. Refuses unless every declared acceptance criterion has cited evidence.", {
     task_id: z.string(), agent_id: z.string(),
   }, async ({ task_id, agent_id }) => text(await store.completeTask(task_id, agent_id)));
+
+  server.tool("ask_decision", "Create a pending human-decision record on a task (ADR-0017). Options are structured; mark one recommended and optionally set an expiry/default so gates never proceed silently.", {
+    task_id: z.string(),
+    question: z.string().min(1),
+    options: z.array(z.object({
+      id: z.string().min(1),
+      label: z.string().min(1),
+      recommended: z.boolean().optional(),
+      details: z.string().optional(),
+    })).min(2),
+    recommended: z.string().optional().describe("option id the agent recommends"),
+    expires_at: z.string().optional().describe("ISO timestamp; on expiry the default applies (never silent proceed)"),
+    default_option: z.string().optional().describe("option id applied automatically on expiry"),
+    gate: z.string().optional().describe("gate kind; use 'decision_gate' to block lifecycle transitions until decided"),
+    supersedes: z.string().optional().describe("prior decision id this replaces (history stays append-only)"),
+    decider: z.string().optional().describe("expected decider identity; when set, record_decision refuses any other decider"),
+    created_by: z.string().min(1),
+  }, async (a) => text(await store.askDecision(a)));
+
+  server.tool("list_pending_decisions", "List pending human decisions, optionally scoped to a task. Answers 'what is waiting on a human?'.", {
+    task_id: z.string().optional(),
+  }, async ({ task_id }) => text(await store.listPendingDecisions(task_id)));
+
+  server.tool("record_decision", "Record the chosen option for a decision. Refuses unknown options and refuses expired non-default choices. Writes audit; mirrors to the linked GitHub issue/PR when configured.", {
+    decision_id: z.string(),
+    chosen_option: z.string().optional(),
+    chosen: z.string().optional().describe("alias for chosen_option"),
+    decider: z.string().min(1),
+    source: z.string().optional().describe("required when recorded_by is agent, e.g. 'chat, 2026-12-24'"),
+    recorded_by: z.enum(["human", "agent"]),
+    actor: z.string().optional(),
+  }, async (a) => {
+    const chosen_option = a.chosen_option ?? a.chosen;
+    if (!chosen_option) return text({ error: "chosen_option (or chosen) is required" });
+    const res: any = await store.recordDecision({ ...a, chosen_option });
+    if (res && !res.error && deps?.githubSync?.mirrorDecision) {
+      try {
+        const mirror = await deps.githubSync.mirrorDecision(store, res);
+        if (mirror?.mirrored) {
+          // mirrorDecisionToGithub persists the durable row through markDecisionMirrored;
+          // reflect the same metadata in this MCP response.
+          if (mirror.url) res.github_comment_url = mirror.url;
+          res.github_target = mirror.target;
+          res.mirrored = true;
+        } else {
+          res.mirrored = false;
+          if (mirror?.error) res.mirror_error = mirror.error;
+        }
+      } catch (e: any) {
+        res.mirrored = false;
+        res.mirror_error = e?.message ?? String(e);
+      }
+    }
+    return text(res);
+  });
 
   server.tool("submit_job", "Submit long-running work (test/build/deploy/review) to the job queue and continue other work. Don't poll in-context — check job_status later or let the runner callback.", {
     agent_id: z.string(),

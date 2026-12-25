@@ -27,6 +27,7 @@ import {
   linkPR,
   postEvidenceComment,
   listOpenIssues,
+  mirrorDecisionToGithub,
 } from "./github.js";
 import { intakeDigest } from "./intake.js";
 import { execFileSync } from "node:child_process";
@@ -110,9 +111,9 @@ switch (cmd) {
     const httpIdx = args.indexOf("--http");
     if (httpIdx !== -1) {
       const [host, port] = (args[httpIdx + 1] ?? "127.0.0.1:8741").split(":");
-      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs }, scheduleHooks });
+      await serveHttp(dbPath, host, Number(port), process.env.UNDERWRIGHT_TOKEN, { githubSync: { issues: syncIssues, prs: syncPRs, mirrorDecision: (store, decision) => mirrorDecisionToGithub(store as any, decision) }, scheduleHooks });
     } else {
-      await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs }, scheduleHooks });
+      await serve(dbPath, { githubSync: { issues: syncIssues, prs: syncPRs, mirrorDecision: (store, decision) => mirrorDecisionToGithub(store as any, decision) }, scheduleHooks });
     }
     break;
   }

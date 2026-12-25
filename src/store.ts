@@ -1647,7 +1647,20 @@ export class SqliteStore implements IStore {
         const reminded = undelivered && !escalated
           ? (s.nodeQuery("SELECT 1 FROM artifacts WHERE task_id=? AND kind='note' AND title='draft-evidence' LIMIT 1", [job.task_id])).length > 0
           : false;
-        const next = !undelivered ? "in_review" : escalated || reminded ? "blocked" : null;
+        let next = !undelivered ? "in_review" : escalated || reminded ? "blocked" : null;
+        let decisionGateError: string | null = null;
+        if (next === "in_review") {
+          decisionGateError = s.decisionGateBlockAtomic(job.task_id, principal.node_id, "job_finish:in_review");
+          if (decisionGateError) {
+            // Park rather than advance: a blocked artifact would make the work
+            // undelivered under gh-286, so this is a note plus blocked status.
+            next = "blocked";
+            s.postArtifactAtomic({ task_id: job.task_id, agent_id: principal.node_id, kind: "note", title: "decision-gate",
+              content: `${decisionGateError}
+
+Job ${jobId} finished with delivery evidence, but the in_review transition is gated. Record or supersede the pending decision, then reopen the task and move the delivered work through review.` });
+          }
+        }
         if (undelivered && !escalated && !reminded) {
           s.postArtifactAtomic({ task_id: job.task_id, agent_id: job.agent_id ?? principal.node_id, kind: "note", title: "draft-evidence",
             content: `Job ${jobId} (${job.agent_id ?? "dispatch"}) finished done without report_evidence/complete_task — task left open for one re-dispatch. Worker output:\n\n${bounded.slice(0, 4000)}` });
@@ -1669,10 +1682,12 @@ export class SqliteStore implements IStore {
         );
         if (moved.length && next != null) {
           s.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
-          s.log("task", job.task_id, next, principal.node_id, undelivered
-            ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
-            : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
-          if (!undelivered) {
+          s.log("task", job.task_id, next, principal.node_id, decisionGateError
+            ? { reason: decisionGateError, job_id: jobId }
+            : undelivered
+              ? { reason: "dispatch job done without completion evidence — blocked for attention", job_id: jobId }
+              : { reason: "dispatch job done; task not closed — queued for review", job_id: jobId });
+          if (!undelivered && !decisionGateError) {
             s.unblockDependents(job.task_id, principal.node_id, "open");
             taskForReview = job.task_id;
           }
@@ -1941,6 +1956,15 @@ export class SqliteStore implements IStore {
       if (!cols.has("lease_owner")) this.db.exec("ALTER TABLE outbox_deliveries ADD COLUMN lease_owner TEXT;");
       if (!cols.has("lease_until")) this.db.exec("ALTER TABLE outbox_deliveries ADD COLUMN lease_until TEXT;");
       this.db.exec("PRAGMA user_version = 15;");
+    }
+    if (v < 16) {
+      // v16 (gh-748): decisions may name the expected decider; when present,
+      // recordDecision refuses answers under any other identity.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('decisions')").all().map((r: any) => r.name)
+      );
+      if (!cols.has("expected_decider")) this.db.exec("ALTER TABLE decisions ADD COLUMN expected_decider TEXT;");
+      this.db.exec("PRAGMA user_version = 16;");
     }
   }
 
@@ -2231,6 +2255,8 @@ export class SqliteStore implements IStore {
     if (!t) return { error: `task ${id} not found` };
     const raw = this.db.prepare("SELECT status FROM tasks WHERE id=?").get(id) as any;
     if (raw.status === status) return { id, status };
+    const gateErr = this.decisionGateBlockAtomic(id, actor, `status:${status}`);
+    if (gateErr) return { error: gateErr };
     if (status === "in_review" && (this.db.prepare(`SELECT ${undeliveredSql("sqlite")} AS u FROM tasks t WHERE t.id=?`).get(id) as any).u) {
       return { error: UNDELIVERED_IN_REVIEW_ERROR(id) };
     }
@@ -2680,6 +2706,8 @@ export class SqliteStore implements IStore {
     if (task.status === "done") return { completed: taskId };
     const claim = this.db.prepare("SELECT agent_id FROM claims WHERE task_id=?").get(taskId) as any;
     if (claim && claim.agent_id !== agentId) return { error: `task ${taskId} is claimed by ${claim.agent_id}` };
+    const decisionGateErr = this.decisionGateBlockAtomic(taskId, agentId, "complete_task");
+    if (decisionGateErr) return { error: decisionGateErr };
 
     const rows = this.getEvidence(taskId) as any[];
     const proven = new Set(rows.flatMap((r) => JSON.parse(r.ac_ids)));
@@ -3408,6 +3436,315 @@ export class SqliteStore implements IStore {
       last_action: last?.action ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // --- ADR-0017: decisions ---
+
+  private rowToDecision(row: any): any {
+    if (!row) return null;
+    let options: any[] = [];
+    try { options = JSON.parse(row.options ?? '[]'); } catch { options = []; }
+    return {
+      id: row.id,
+      task_id: row.task_id,
+      question: row.question,
+      options,
+      status: row.status,
+      chosen_option: row.chosen_option ?? null,
+      decider: row.decider ?? null,
+      expected_decider: row.expected_decider ?? null,
+      decided_at: row.decided_at ?? null,
+      recorded_by: row.recorded_by ?? 'human',
+      recorded_by_agent: (row.recorded_by ?? 'human') === 'agent',
+      recorded_source: row.recorded_source ?? '',
+      expires_at: row.expires_at ?? null,
+      default_option: row.default_option ?? null,
+      supersedes: row.supersedes ?? null,
+      gate: row.gate ?? '',
+      github_comment_url: row.github_comment_url ?? null,
+      github_target: row.github_target ?? null,
+      created_by: row.created_by,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  private isDecisionExpired(row: any, nowIso: string): boolean {
+    if (!row?.expires_at) return false;
+    const exp = Date.parse(row.expires_at);
+    if (Number.isNaN(exp)) return false;
+    return exp <= Date.parse(nowIso);
+  }
+
+  private normalizeDecisionOptions(input: any): { options?: any[]; error?: string } {
+    const options = Array.isArray(input) ? input : [];
+    if (options.length < 2) return { error: 'options must contain at least 2 entries' };
+    const seen = new Set<string>();
+    const norm: any[] = [];
+    for (const opt of options) {
+      const id = String(opt?.id ?? '').trim();
+      const label = String(opt?.label ?? '').trim();
+      if (!id || !label) return { error: 'each option requires id and label' };
+      if (seen.has(id)) return { error: `duplicate option id: ${id}` };
+      seen.add(id);
+      norm.push({ id, label, ...(opt?.recommended ? { recommended: true } : {}), ...(opt?.details ? { details: String(opt.details) } : {}) });
+    }
+    return { options: norm };
+  }
+
+  private decisionMirrorPayload(row: any, options: any[], chosen: string, decider: string, decidedAt: string, recordedBy: string, recordedSource: string, recordingActor: string | null) {
+    return {
+      decision_id: row.id,
+      task_id: row.task_id,
+      question: row.question,
+      chosen_option: chosen,
+      chosen_label: options.find((o: any) => String(o.id) === chosen)?.label ?? chosen,
+      decider,
+      decided_at: decidedAt,
+      recorded_by: recordedBy,
+      recorded_source: recordedSource,
+      recording_actor: recordingActor,
+    };
+  }
+
+  /** Evaluate decision gates for a task. Expired gated decisions with a
+   *  default are auto-resolved to the default (never silent proceed). Expired
+   *  gated decisions without a default, or pending unexpired gated decisions,
+   *  block the transition until decided or superseded. */
+  private decisionGateBlockAtomic(taskId: string, actor: string, transition: string): string | null {
+    const now = new Date().toISOString();
+    const rows = this.db.prepare(
+      `SELECT d.* FROM decisions d
+       WHERE d.task_id=? AND d.status IN ('pending','expired') AND d.gate='decision_gate'
+         AND NOT EXISTS (SELECT 1 FROM decisions newer WHERE newer.supersedes=d.id)
+       ORDER BY d.created_at, d.id`
+    ).all(taskId) as any[];
+    for (const row of rows) {
+      if (row.status === 'expired') {
+        return `decision gate blocks ${transition}: ${row.id} expired without default (${row.question}); supersede it to revise the decision`;
+      }
+      if (this.isDecisionExpired(row, now)) {
+        if (row.default_option) {
+          const applied = this.db.prepare(
+            "UPDATE decisions SET status='decided', chosen_option=?, decider='system:expiry', decided_at=?, recorded_by='agent', recorded_source=?, updated_at=? WHERE id=? AND status='pending'"
+          ).run(row.default_option, now, 'expired:default_applied', now, row.id);
+          if (applied.changes) {
+            this.log('decision', row.id, 'expired_default_applied', actor, {
+              task_id: taskId, chosen_option: row.default_option, transition, expires_at: row.expires_at,
+            });
+          }
+          continue;
+        }
+        const expiredUpdate = this.db.prepare("UPDATE decisions SET status='expired', updated_at=? WHERE id=? AND status='pending'").run(now, row.id);
+        if (expiredUpdate.changes) this.log('decision', row.id, 'expired', actor, { task_id: taskId, transition, expires_at: row.expires_at });
+        return `decision gate blocks ${transition}: ${row.id} expired without default (${row.question}); supersede it to revise the decision`;
+      }
+      return `decision gate blocks ${transition}: pending decision ${row.id} (${row.question})`;
+    }
+    return null;
+  }
+
+  askDecision(a: any) {
+    return this.db.transaction(() => this.askDecisionAtomic(a)).immediate();
+  }
+
+  private askDecisionAtomic(a: any) {
+    const task = this.db.prepare('SELECT id FROM tasks WHERE id=?').get(a.task_id) as any;
+    if (!task) return { error: `task ${a.task_id} not found` };
+    const question = String(a.question ?? '').trim();
+    if (!question) return { error: 'question is required' };
+    const normalized = this.normalizeDecisionOptions(a.options);
+    if (normalized.error) return { error: normalized.error };
+    const norm = normalized.options!;
+    const seen = new Set(norm.map((o: any) => o.id));
+    const recommended = a.recommended != null ? String(a.recommended) : undefined;
+    if (recommended && !seen.has(recommended)) return { error: `recommended option not found: ${recommended}` };
+    if (recommended) {
+      for (const o of norm) { if (o.id === recommended) o.recommended = true; }
+    }
+    const defaultOption = a.default_option != null ? String(a.default_option) : null;
+    if (defaultOption && !seen.has(defaultOption)) return { error: `default_option not found: ${defaultOption}` };
+    const expiresAt = a.expires_at != null ? String(a.expires_at) : null;
+    if (expiresAt) {
+      const t = Date.parse(expiresAt);
+      if (Number.isNaN(t)) return { error: `invalid expires_at: ${expiresAt}` };
+    }
+    const supersedes = a.supersedes != null ? String(a.supersedes) : null;
+    let gate = String(a.gate ?? '');
+    let expectedDecider = a.decider != null && String(a.decider).trim() ? String(a.decider).trim() : null;
+    if (supersedes) {
+      const prior = this.db.prepare('SELECT id, task_id, gate, expected_decider FROM decisions WHERE id=?').get(supersedes) as any;
+      if (!prior) return { error: `supersedes decision not found: ${supersedes}` };
+      if (prior.task_id !== a.task_id) return { error: `superseded decision ${supersedes} belongs to task ${prior.task_id}, not ${a.task_id}` };
+      const priorExpected = prior.expected_decider != null && String(prior.expected_decider).trim() ? String(prior.expected_decider).trim() : null;
+      if (priorExpected) {
+        if (expectedDecider && expectedDecider !== priorExpected) return { error: `superseding decision must retain expected decider ${priorExpected}` };
+        expectedDecider = priorExpected;
+      }
+      const priorGate = String(prior.gate ?? '');
+      if (priorGate) {
+        if (gate && gate !== priorGate) return { error: `superseding decision must retain gate ${priorGate}` };
+        gate = priorGate;
+        // A superseding question may revise the human decision, but it may not
+        // convert that live gate into an automatic answer. Defaults are therefore
+        // refused on gated successors outright; expiry, when present, must be real.
+        if (defaultOption) return { error: 'superseding gated decision cannot carry a default option' };
+        if (expiresAt && Date.parse(expiresAt) <= Date.now()) return { error: 'superseding gated decision must expire in the future' };
+      }
+    }
+    const now = new Date().toISOString();
+    const id = `dec-${randomUUID().slice(0, 12)}`;
+    this.db.prepare(
+      `INSERT INTO decisions (id, task_id, question, options, status, chosen_option, decider, expected_decider, decided_at, recorded_by, recorded_source, expires_at, default_option, supersedes, gate, github_comment_url, github_target, created_by, created_at, updated_at)
+       VALUES (@id,@task_id,@question,@options,'pending',NULL,NULL,@expected_decider,NULL,'human','',@expires_at,@default_option,@supersedes,@gate,NULL,NULL,@created_by,@created_at,@updated_at)`
+    ).run({
+      id, task_id: a.task_id, question, options: JSON.stringify(norm), expected_decider: expectedDecider,
+      expires_at: expiresAt, default_option: defaultOption, supersedes,
+      gate, created_by: String(a.created_by ?? 'unknown'),
+      created_at: now, updated_at: now,
+    });
+    this.log('decision', id, 'asked', String(a.created_by ?? 'unknown'), {
+      task_id: a.task_id, question, option_ids: norm.map((o: any) => o.id), recommended: recommended ?? null,
+      default_option: defaultOption, expires_at: expiresAt, supersedes, gate, expected_decider: expectedDecider,
+    });
+    return this.getDecision(id);
+  }
+
+  getDecision(id: string) {
+    const row = this.db.prepare('SELECT * FROM decisions WHERE id=?').get(id) as any;
+    return this.rowToDecision(row);
+  }
+
+  listDecisions(taskId?: string) {
+    const rows = (taskId
+      ? this.db.prepare('SELECT * FROM decisions WHERE task_id=? ORDER BY created_at, id').all(taskId)
+      : this.db.prepare('SELECT * FROM decisions ORDER BY created_at, id').all()) as any[];
+    return rows.map((r: any) => this.rowToDecision(r));
+  }
+
+  listPendingDecisions(taskId?: string) {
+    const now = new Date().toISOString();
+    const rows = (taskId
+      ? this.db.prepare("SELECT * FROM decisions WHERE task_id=? AND status='pending' ORDER BY created_at, id").all(taskId)
+      : this.db.prepare("SELECT * FROM decisions WHERE status='pending' ORDER BY created_at, id").all()) as any[];
+    return rows.map((r: any) => {
+      const d = this.rowToDecision(r);
+      if (d && this.isDecisionExpired(r, now)) d.status = 'expired';
+      return d;
+    });
+  }
+
+  recordDecision(a: any) {
+    return this.db.transaction(() => this.recordDecisionAtomic(a)).immediate();
+  }
+
+  private recordDecisionAtomic(a: any) {
+    const row = this.db.prepare('SELECT * FROM decisions WHERE id=?').get(String(a.decision_id ?? '')) as any;
+    if (!row) return { error: `decision ${a.decision_id} not found` };
+    if (row.status === 'decided') {
+      return { error: `decision ${row.id} is already decided`, decision: this.rowToDecision(row) };
+    }
+    const options: any[] = (() => { try { return JSON.parse(row.options ?? '[]'); } catch { return []; } })();
+    const known = new Set(options.map((o: any) => String(o.id)));
+    const chosen = String(a.chosen_option ?? '').trim();
+    if (!chosen) return { error: 'chosen_option is required' };
+    if (!known.has(chosen)) {
+      return { error: `unknown option: ${chosen}`, known_options: Array.from(known) };
+    }
+    const now = new Date().toISOString();
+    const expired = this.isDecisionExpired(row, now);
+    if (row.status === 'expired' || expired) {
+      if (!row.default_option || chosen !== row.default_option) {
+        return { error: `decision ${row.id} is expired; only default option ${row.default_option ?? '(none)'} may be recorded`, expired: true, default_option: row.default_option ?? null };
+      }
+    }
+    const decider = String(a.decider ?? '').trim();
+    if (!decider) return { error: 'decider is required' };
+    if (row.expected_decider && decider !== row.expected_decider) {
+      return { error: `decision ${row.id} is assigned to decider ${row.expected_decider}; got ${decider}`, expected_decider: row.expected_decider };
+    }
+    if (a.recorded_by !== 'human' && a.recorded_by !== 'agent') {
+      return { error: "recorded_by is required and must be 'human' or 'agent'" };
+    }
+    const recordedBy = a.recorded_by;
+    const recordedSource = String(a.source ?? a.recorded_source ?? '');
+    if (recordedBy === 'agent' && !recordedSource) {
+      return { error: 'source is required when recorded_by is agent' };
+    }
+    const actor = String(a.actor ?? decider);
+    const recordingActor = a.actor != null && String(a.actor).trim() ? String(a.actor).trim() : null;
+    const decidedAt = now;
+    const update = this.db.prepare(
+      `UPDATE decisions SET status='decided', chosen_option=?, decider=?, decided_at=?, recorded_by=?, recorded_source=?, updated_at=?
+       WHERE id=? AND status IN ('pending','expired')`
+    ).run(chosen, decider, decidedAt, recordedBy, recordedSource, now, row.id);
+    if (update.changes === 0) {
+      return { error: `decision ${row.id} is already decided`, decision: this.getDecision(row.id) };
+    }
+    this.log('decision', row.id, 'decided', actor, {
+      task_id: row.task_id,
+      chosen_option: chosen,
+      decider,
+      recorded_by: recordedBy,
+      recorded_source: recordedSource,
+      expired,
+      applied_default: expired && chosen === row.default_option,
+      supersedes: row.supersedes ?? null,
+      gate: row.gate ?? '',
+    });
+    const updated = this.getDecision(row.id) as any;
+    return {
+      ...updated,
+      mirror: this.decisionMirrorPayload(row, options, chosen, decider, decidedAt, recordedBy, recordedSource, recordingActor),
+    };
+  }
+
+  backfillDecision(a: any) {
+    return this.db.transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM decisions WHERE id=?').get(String(a.id ?? '')) as any;
+      if (existing) return { skipped: true, reason: 'exists', decision: this.rowToDecision(existing) };
+      const task = this.db.prepare('SELECT id FROM tasks WHERE id=?').get(a.task_id) as any;
+      if (!task) return { error: `task ${a.task_id} not found` };
+      const question = String(a.question ?? '').trim();
+      if (!question) return { error: 'question is required' };
+      const normalized = this.normalizeDecisionOptions(a.options);
+      if (normalized.error) return { error: normalized.error };
+      const norm = normalized.options!;
+      const chosen = String(a.chosen_option ?? '').trim();
+      if (!norm.some((o: any) => o.id === chosen)) return { error: `unknown option: ${chosen}` };
+      const decider = String(a.decider ?? '').trim();
+      if (!decider) return { error: 'decider is required' };
+      const decidedAt = String(a.decided_at ?? '');
+      if (Number.isNaN(Date.parse(decidedAt))) return { error: `invalid decided_at: ${decidedAt}` };
+      const source = String(a.recorded_source ?? a.source ?? '').trim();
+      if (!source) return { error: 'recorded_source is required for agent backfill' };
+      const id = String(a.id ?? '').trim();
+      if (!id) return { error: 'id is required' };
+      const now = new Date().toISOString();
+      this.db.prepare(
+        `INSERT INTO decisions (id, task_id, question, options, status, chosen_option, decider, expected_decider, decided_at, recorded_by, recorded_source, expires_at, default_option, supersedes, gate, github_comment_url, github_target, created_by, created_at, updated_at)
+         VALUES (@id,@task_id,@question,@options,'decided',@chosen_option,@decider,NULL,@decided_at,'agent',@recorded_source,NULL,NULL,NULL,'',@github_comment_url,@github_target,@created_by,@created_at,@updated_at)`
+      ).run({
+        id, task_id: a.task_id, question, options: JSON.stringify(norm), chosen_option: chosen, decider,
+        decided_at: decidedAt, recorded_source: source,
+        github_comment_url: a.github_comment_url ?? null, github_target: a.github_target ?? null,
+        created_by: String(a.created_by ?? 'backfill'), created_at: now, updated_at: now,
+      });
+      this.log('decision', id, 'backfilled', String(a.created_by ?? 'backfill'), {
+        task_id: a.task_id, chosen_option: chosen, decider, recorded_by: 'agent', recorded_source: source,
+        github_comment_url: a.github_comment_url ?? null, github_target: a.github_target ?? null,
+      });
+      return { seeded: id, decision: this.getDecision(id) };
+    }).immediate();
+  }
+
+  markDecisionMirrored(decisionId: string, url: string | null, target: string | null) {
+    const now = new Date().toISOString();
+    const update = this.db.prepare('UPDATE decisions SET github_comment_url=?, github_target=?, updated_at=? WHERE id=?')
+      .run(url, target, now, decisionId);
+    if (update.changes === 0) return { error: `decision ${decisionId} not found` };
+    this.log('decision', decisionId, 'mirror_recorded', 'github-sync', { url, target });
+    return this.getDecision(decisionId);
   }
 
   close() {

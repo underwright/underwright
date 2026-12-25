@@ -252,6 +252,39 @@ async function reconcileDoneIssue(args: {
   return wrote || !actionRecorded ? "labeled" : "skipped";
 }
 
+/** ADR-0017 follow-through: expiry-applied defaults are decided inside the
+ *  store gate, outside the MCP record_decision path, and an interactive mirror
+ *  write can fail transiently. Sweep every decided row that has no recorded
+ *  mirror target during normal GitHub sync. Best-effort: failures are audited
+ *  here and retried on the next sync. */
+async function mirrorUnmirroredDecisions(store: IStore, runner: GhRunner, actor: string) {
+  let decisions: any[] = [];
+  try {
+    decisions = await store.listDecisions();
+  } catch {
+    return;
+  }
+  for (const decision of decisions) {
+    if (!decision || decision.status !== "decided") continue;
+    if (decision.github_comment_url || decision.github_target) continue;
+    let task: any = null;
+    try { task = await store.getTask(decision.task_id); } catch { task = null; }
+    if (!parseGithubIssueRef(task?.spec_ref)) continue;
+    try {
+      const result = await mirrorDecisionToGithub(store, decision, runner, actor);
+      if (!result.mirrored) {
+        await store.log("decision", String(decision.id), "mirror_failed", actor, { error: result.error ?? "mirror not written" });
+      }
+    } catch (error) {
+      try {
+        await store.log("decision", String(decision.id), "mirror_failed", actor, {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } catch { /* never fail issue sync on a mirror sweep */ }
+    }
+  }
+}
+
 /** Import open issues as tasks; close tasks whose issues were closed;
  *  close issues whose tasks are done. Labels map onto task fields
  *  (sp→estimate, P→priority, cluster:→cluster, type labels→type) via the
@@ -410,6 +443,8 @@ export async function syncIssues(
     try { await store.log("sync", repo, "sync_partial", actor, { errors: out.errors }); } catch { /* never mask the result */ }
   }
 
+  await mirrorUnmirroredDecisions(store, runner, actor);
+
   // gh-626: reconcile non-gh-* rows (groom/review/mirror tasks) whose spec_ref
   // points at a closed issue. The gh-N keying above can't see them, so they
   // sat blocked forever after their issue's work landed elsewhere.
@@ -494,6 +529,52 @@ function branchTaskRefs(headRefName: string | undefined, repo: string, primary: 
 /** Import and map PRs to tasks; link PRs with marker or branch references;
  *  report pr-link as delivery evidence only once that linked PR is merged;
  *  evaluate auto-merge when repo is opted in via policy. */
+
+function parseGithubIssueRef(specRef?: string | null): { repo: string; number: number; kind: "issue" | "pr" } | null {
+  if (!specRef) return null;
+  const m = specRef.match(/github\.com\/([^/]+\/[^/]+)\/(issues|pull)\/(\d+)/i);
+  if (!m) return null;
+  return { repo: m[1], number: Number(m[3]), kind: m[2].toLowerCase() === "pull" ? "pr" : "issue" };
+}
+
+/** ADR-0017: mirror a decided record to the linked GitHub issue/PR as a signed comment. */
+export async function mirrorDecisionToGithub(store: IStore, decision: any, runner: GhRunner = defaultGhRunner, syncActor?: string): Promise<{ mirrored: boolean; url?: string; target?: string; error?: string }> {
+  const task = await store.getTask(decision.task_id);
+  if (!task) return { mirrored: false, error: `task ${decision.task_id} not found` };
+  const ref = parseGithubIssueRef(task.spec_ref);
+  if (!ref) return { mirrored: false, error: "no linked GitHub issue/PR in task.spec_ref" };
+  const jobId = process.env.UNDERWRIGHT_JOB_ID ?? "unknown";
+  // The decider is decision content, not the GitHub writer. Sign with the
+  // recording agent when the MCP caller supplied one, otherwise with the sync
+  // actor or the control-plane identity — never impersonate the human decider.
+  const actor = String(decision.mirror?.recording_actor ?? syncActor ?? "underwright");
+  const chosenLabel = decision.mirror?.chosen_label ?? decision.chosen_option;
+  const lines: Array<string | null> = [
+    "## Human decision (ADR-0017)",
+    "",
+    `- decision_id: \`${decision.id ?? decision.decision_id}\``,
+    `- task: \`${decision.task_id}\``,
+    `- question: ${decision.question}`,
+    `- chosen: \`${decision.chosen_option}\` — ${chosenLabel}`,
+    `- decider: ${decision.decider}`,
+    `- recorded_by: ${decision.recorded_by}${decision.recorded_by === "agent" && decision.recorded_source ? ` (source: ${decision.recorded_source})` : ""}`,
+    decision.supersedes ? `- supersedes: \`${decision.supersedes}\`` : null,
+    decision.gate ? `- gate: \`${decision.gate}\`` : null,
+    "",
+    `— ${actor} (job ${jobId})`,
+  ];
+  const body = lines.filter((x): x is string => x !== null).join("\n");
+  const target = `${ref.repo}#${ref.number}`;
+  try {
+    const out = await runner(`issue comment ${ref.number} --repo ${ref.repo} --body-file -`, body);
+    const url = String(out ?? "").trim().split(/\s+/).find((s: string) => s.startsWith("https://")) || undefined;
+    await store.log("decision", String(decision.id ?? decision.decision_id), "mirrored_github", actor, { target, url: url ?? null });
+    await store.markDecisionMirrored(String(decision.id ?? decision.decision_id), url ?? null, target);
+    return { mirrored: true, url, target };
+  } catch (e: any) {
+    return { mirrored: false, target, error: e?.message ?? String(e) };
+  }
+}
 export async function syncPRs(
   store: IStore,
   repo: string,
