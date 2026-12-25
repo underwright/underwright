@@ -116,3 +116,19 @@ export function sumUsage(usages: (JobUsage | undefined)[]): TaskUsage {
   out.models = [...models].sort();
   return out;
 }
+
+export interface JobResultRow { result: string | null; result_metadata: unknown }
+
+/** Usage of one jobs row: metadata first (SQLite text or Postgres jsonb), then the result JSON. */
+export function jobRowUsage(row: JobResultRow): JobUsage | undefined {
+  let meta = row.result_metadata;
+  if (typeof meta === "string") { try { meta = JSON.parse(meta); } catch { meta = undefined; } }
+  return extractUsage(meta) ?? extractUsage(parseResultJson(row.result));
+}
+
+/** Summed usage per task id, for rows spanning several tasks. */
+export function usageByTask(rows: (JobResultRow & { task_id: string })[]): Record<string, TaskUsage> {
+  const byTask = new Map<string, (JobUsage | undefined)[]>();
+  for (const r of rows) byTask.set(r.task_id, [...(byTask.get(r.task_id) ?? []), jobRowUsage(r)]);
+  return Object.fromEntries([...byTask].map(([id, usages]) => [id, sumUsage(usages)]));
+}

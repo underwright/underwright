@@ -1,6 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
+import type { VelocityData } from "./velocity.js";
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
 import type { OutboxDeliveryState, OutboxLease, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
@@ -297,6 +298,8 @@ export interface IStore {
   digest(args?: string | DigestArgs): Awaitable<DigestResult>;
   /** All tasks with claim + evidence counts, for the intake digest (gh-292). Read-only. */
   intakeTasks(): Awaitable<IntakeTaskRow[]>;
+  /** gh-624: task completions since `sinceIso`, with the estimates and job usage velocity needs. Read-only. */
+  velocityData(sinceIso: string): Awaitable<VelocityData>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */

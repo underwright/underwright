@@ -25,7 +25,8 @@ import { dependencyRefCandidates } from "./dep-refs.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
-import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
+import { jobRowUsage, parseResultJson, sumUsage, usageByTask, withUsage, type JobResultRow } from "./usage.js";
+import { recordPointsClosed, type VelocityData } from "./velocity.js";
 import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
@@ -2233,12 +2234,19 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   taskUsage(id: string) {
     const rows = this.db
       .prepare("SELECT result, result_metadata FROM jobs WHERE task_id=? AND status IN ('done','failed')")
-      .all(id) as { result: string | null; result_metadata: string | null }[];
-    return sumUsage(rows.map(r => {
-      let meta: unknown;
-      try { meta = r.result_metadata ? JSON.parse(r.result_metadata) : undefined; } catch { meta = undefined; }
-      return extractUsage(meta) ?? extractUsage(parseResultJson(r.result));
-    }));
+      .all(id) as JobResultRow[];
+    return sumUsage(rows.map(jobRowUsage));
+  }
+
+  velocityData(sinceIso: string): VelocityData {
+    const closed = `FROM events WHERE entity_type='task' AND action IN ('completed','status:done') AND datetime(created_at) >= datetime(?)`;
+    const jobs = this.db.prepare(`SELECT task_id, result, result_metadata FROM jobs
+      WHERE status IN ('done','failed') AND task_id IN (SELECT entity_id ${closed})`).all(sinceIso) as (JobResultRow & { task_id: string })[];
+    return {
+      tasks: this.db.prepare("SELECT id, estimate, created_at FROM tasks").all() as VelocityData["tasks"],
+      closures: this.db.prepare(`SELECT entity_id AS id, actor, created_at ${closed} ORDER BY id`).all(sinceIso) as VelocityData["closures"],
+      usage: usageByTask(jobs),
+    };
   }
 
   private reviewIds(id: string): string[] {
@@ -2262,6 +2270,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     }
     this.db.prepare("UPDATE tasks SET status=?, updated_at=datetime('now') WHERE id=?").run(status, id);
     this.log("task", id, `status:${status}`, actor);
+    if (status === "done") recordPointsClosed(t, actor);
     this.notifyWatchers(id, `task ${id} → ${status}`);
     if ((status === "done" || status === "in_review") && raw.status !== status) {
       this.unblockDependents(id, actor, raw.status);
@@ -2740,6 +2749,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     this.db.prepare("UPDATE tasks SET status='done', updated_at=datetime('now') WHERE id=?").run(taskId);
     this.db.prepare("DELETE FROM claims WHERE task_id=?").run(taskId);
     this.log("task", taskId, "completed", agentId, { dod: dod.missing });
+    recordPointsClosed(task, agentId);
     this.notifyWatchers(taskId, `task ${taskId} → done`);
     this.unblockDependents(taskId, agentId, task.status);
     this.spawnRubricReview(task, rubric);

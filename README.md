@@ -184,7 +184,21 @@ These are the action types:
 - `groom` reports open, unclaimed tasks that lack `ac_ids` or an estimate. A
   registered `groom` hook can replace it.
 - `node_health` reports approved nodes that are not healthy.
-- `hook` runs a named hook passed to `serveHttp` as `deps.scheduleHooks`.
+- `hook` runs a named hook: one passed to `serveHttp` as `deps.scheduleHooks`, or
+  the built-in `velocity-digest`.
+
+The `velocity-digest` hook posts a `note` artifact with points closed per week,
+trend, cycle time, estimation coverage, and cost per point. Agent closures and
+sync closures are reported as separate lanes. `task_id` names the task that
+receives the artifact; without it the artifact belongs to the board only.
+`weeks` sets how many full weeks to show (default 8):
+
+```json
+{ "name": "velocity-digest", "cron": "0 9 * * 1", "action": { "type": "hook", "hook": "velocity-digest", "task_id": "gh-624" } }
+```
+
+`node scripts/velocity-report.mjs --db-url <url>` (or `--db <sqlite file>`)
+prints the same digest on demand for any board database.
 
 `loadPolicy` validates the schedule and fails with every problem listed, for
 example `schedule[2] "nightly": hour field "25": values must be within 0-23`.

@@ -27,7 +27,8 @@ import { dependencyRefCandidates } from "./dep-refs.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
-import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
+import { jobRowUsage, parseResultJson, sumUsage, usageByTask, withUsage, type JobResultRow } from "./usage.js";
+import { recordPointsClosed, type VelocityData } from "./velocity.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
@@ -2114,13 +2115,20 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   }
 
   async taskUsage(id: string) {
-    const rows = await this.sql<{ result: string | null; result_metadata: unknown }[]>`
+    const rows = await this.sql<JobResultRow[]>`
       SELECT result, result_metadata FROM jobs WHERE task_id=${id} AND status IN ('done','failed')`;
-    return sumUsage(rows.map(r => {
-      let meta = r.result_metadata;
-      if (typeof meta === "string") { try { meta = JSON.parse(meta); } catch { meta = undefined; } }
-      return extractUsage(meta) ?? extractUsage(parseResultJson(r.result));
-    }));
+    return sumUsage(rows.map(jobRowUsage));
+  }
+
+  async velocityData(sinceIso: string): Promise<VelocityData> {
+    const tasks = await this.sql<VelocityData["tasks"]>`SELECT id, estimate, created_at FROM tasks`;
+    const closures = await this.sql<VelocityData["closures"]>`
+      SELECT entity_id AS id, actor, created_at FROM events
+      WHERE entity_type='task' AND action IN ('completed','status:done') AND created_at >= ${sinceIso}::timestamptz ORDER BY events.id`;
+    const jobs = await this.sql<(JobResultRow & { task_id: string })[]>`
+      SELECT task_id, result, result_metadata FROM jobs
+      WHERE status IN ('done','failed') AND task_id = ANY(${[...new Set(closures.map(c => c.id))]})`;
+    return { tasks: [...tasks], closures: [...closures], usage: usageByTask(jobs) };
   }
 
   private async reviewIds(id: string): Promise<string[]> {
@@ -2144,17 +2152,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     }
     await this.sql`UPDATE tasks SET status=${status}, updated_at=now() WHERE id=${id}`;
     await this.log("task", id, `status:${status}`, actor);
-    // velocity metric — the audit log already records the transition, but a
-    // structured metric lets telemetry.jsonl feed a live velocity readout
-    // (scripts/velocity-report.mjs) without re-querying events. Estimate
-    // buckets mirror issue-derive.ts pointsToEstimate.
-    if (status === "done" && raw.status !== "done") {
-      const points = { S: 2, M: 5, L: 8 }[t.estimate as "S" | "M" | "L"] ?? 1;
-      telemetry().metric("task.points_closed", points, {
-        task_id: id, actor, estimate: t.estimate || "none", task_type: t.type ?? "",
-        cycle_days: t.created_at ? Math.round((Date.now() - Date.parse(t.created_at)) / 864000) / 10 : 0,
-      });
-    }
+    if (status === "done") recordPointsClosed(t, actor);
     await this.notifyWatchers(id, `task ${id} → ${status}`);
     if ((status === "done" || status === "in_review") && raw.status !== status) {
       await this.unblockDependents(id, actor, raw.status);
@@ -2593,6 +2591,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     await this.sql`UPDATE tasks SET status='done', updated_at=now() WHERE id=${taskId}`;
     await this.sql`DELETE FROM claims WHERE task_id=${taskId}`;
     await this.log("task", taskId, "completed", agentId, { dod: dod.missing });
+    recordPointsClosed(task, agentId);
     await this.notifyWatchers(taskId, `task ${taskId} → done`);
     await this.unblockDependents(taskId, agentId, task.status);
     await this.spawnRubricReview(task, rubric);
