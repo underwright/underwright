@@ -101,6 +101,15 @@
         "type": "node_health",
         "to": "human"
       }
+    },
+    {
+      "name": "velocity-digest",
+      "cron": "0 9 * * 1",
+      "action": {
+        "type": "hook",
+        "hook": "velocity-digest",
+        "task_id": "gh-624"
+      }
     }
   ],
   "watch": {

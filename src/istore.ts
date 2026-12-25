@@ -1,6 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
+import type { TaskUsage } from "./usage.js";
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
 import type { OutboxDeliveryState, OutboxLease, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
@@ -181,6 +182,17 @@ export interface DecisionRow {
   updated_at: string;
 }
 
+/** gh-624: rows behind the velocity digest (src/velocity.ts). */
+export interface VelocityTaskRow { id: string; estimate: string | null; created_at: string | Date }
+export interface VelocityClosureRow { id: string; actor: string; created_at: string | Date }
+export interface VelocityData {
+  tasks: VelocityTaskRow[];
+  /** Task completions since the requested instant, oldest first. */
+  closures: VelocityClosureRow[];
+  /** Summed job usage per task closed in the window. */
+  usage: Record<string, TaskUsage>;
+}
+
 export interface IStore {
   createNodeEnrollment(a: NodeEnrollmentInput): Awaitable<NodeEnrollment | NodeError>;
   listNodeEnrollments(): Awaitable<any[]>;
@@ -297,6 +309,8 @@ export interface IStore {
   digest(args?: string | DigestArgs): Awaitable<DigestResult>;
   /** All tasks with claim + evidence counts, for the intake digest (gh-292). Read-only. */
   intakeTasks(): Awaitable<IntakeTaskRow[]>;
+  /** gh-624: task completions since `sinceIso`, with the estimates and job usage velocity needs. Read-only. */
+  velocityData(sinceIso: string): Awaitable<VelocityData>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */

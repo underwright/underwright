@@ -20,6 +20,7 @@ import {
   isGroomTask, needsGroom, type GroomCandidate,
 } from "./groom.js";
 import { groomSubjects } from "./worker-scope.js";
+import { buildVelocity, DEFAULT_VELOCITY_WEEKS, formatVelocityDigest, MAX_VELOCITY_WEEKS, velocitySince } from "./velocity.js";
 import { randomUUID } from "node:crypto";
 
 export const SCHEDULER_ACTOR = "scheduler";
@@ -28,7 +29,7 @@ const CRON_LOOKBACK_MINUTES = 10;
 const MINUTE_MS = 60_000;
 
 export type SchedulerStore = Pick<IStore, "claimScheduleSlot" | "finishScheduleSlot" | "log">
-  & Partial<Pick<IStore, "digest" | "submitJob" | "submitNodeTask" | "sendMessage" | "intakeTasks" | "listNodes"
+  & Partial<Pick<IStore, "digest" | "velocityData" | "submitJob" | "submitNodeTask" | "sendMessage" | "intakeTasks" | "listNodes"
     | "getTask" | "createTask" | "updateTask" | "listArtifacts" | "postArtifact">>;
 
 export interface ScheduleContext {
@@ -171,6 +172,32 @@ const BUILTIN: Record<string, ScheduleHook> = {
   },
 };
 
+/** Hooks shipped with the server, run by `{"type":"hook","hook":"<name>"}`.
+ *  Named hooks, not new action types: a build that predates one still loads
+ *  the policy, where an unknown action type fails every loadPolicy(). A
+ *  `deps.scheduleHooks` entry with the same name overrides it. */
+const BUILTIN_HOOKS: Record<string, ScheduleHook> = {
+  /** gh-624: post the velocity digest as an artifact on `task_id`, or on the
+   *  board (no task) when unset. */
+  async "velocity-digest"({ store, entry, now }) {
+    if (!store.velocityData || !store.postArtifact || !store.getTask) throw new Error("store does not support velocity");
+    const { weeks = DEFAULT_VELOCITY_WEEKS, task_id } = entry.action;
+    if (typeof weeks !== "number" || !Number.isInteger(weeks) || weeks < 1 || weeks > MAX_VELOCITY_WEEKS) {
+      throw new Error(`action.weeks must be an integer from 1 to ${MAX_VELOCITY_WEEKS}, got ${JSON.stringify(weeks)}`);
+    }
+    if (task_id !== undefined && (typeof task_id !== "string" || !task_id.trim())) throw new Error("action.task_id must be a non-empty string");
+    const taskId = task_id?.trim();
+    if (taskId && !(await store.getTask(taskId))) throw new Error(`task ${taskId} not found`);
+    const report = buildVelocity(await store.velocityData(velocitySince(now.getTime(), weeks)), { nowMs: now.getTime(), weeks });
+    const res = await store.postArtifact({
+      task_id: taskId, agent_id: SCHEDULER_ACTOR, kind: "note",
+      title: `Velocity digest ${report.generated_at.slice(0, 10)}`, content: formatVelocityDigest(report),
+    });
+    if (res?.error) throw new Error(`postArtifact: ${res.error}`);
+    return { artifact_id: res.id, task_id: taskId ?? null, trend: report.trend };
+  },
+};
+
 /** Build a scheduler without timers. `tick(nowMs)` runs one pass and
  *  resolves to the slots this process fired. `warnings` names policy
  *  blocks that look scheduled but can never fire (gh-588 dead-config
@@ -188,7 +215,10 @@ export function createScheduler(store: SchedulerStore, options: SchedulerOptions
   let lastTick = now() - tickMs;
 
   const resolve = (entry: ScheduleEntry): ScheduleHook | undefined => {
-    if (entry.action.type === "hook") return hooks[String(entry.action.hook)];
+    if (entry.action.type === "hook") {
+      const name = String(entry.action.hook);
+      return hooks[name] ?? BUILTIN_HOOKS[name];
+    }
     return hooks[entry.action.type] ?? BUILTIN[entry.action.type];
   };
 
