@@ -28,6 +28,7 @@ function makeRunner(log, pr = { number: 77, headRefOid: "abc1234def5678abc1234de
     log.push({ cmd, input });
     if (cmd.startsWith("pr list")) return opts.prs ?? [];
     if (cmd.includes("api repos/") && cmd.includes("/files")) return files.join("\n");
+    if (cmd.includes("pr view") && cmd.includes("--json mergeCommit")) return { mergeCommit: { oid: "fedcba9876543210fedcba9876543210fedcba98" } };
     if (cmd.includes("pr view") && cmd.includes("statusCheckRollup")) {
       return { statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] };
     }
@@ -113,6 +114,7 @@ await runCase("positive: eligible PR merges with audit decision", async () => {
     assert(body.review?.reviewer === "reviewer@other", "artifact should include independent reviewer identity");
     assert(String(body.review?.output_excerpt ?? "").includes("PASS"), "artifact should include review/rubric outcome excerpt");
     assert(body.validation?.evidence?.some(e => e.kind === "test_run" && e.agent_id === "impl@host"), "artifact should include concrete validation evidence");
+    assert(body.result?.merge_sha === "fedcba9876543210fedcba9876543210fedcba98", "artifact should include the resulting merge commit SHA");
   } finally {
     await fx.cleanup();
   }

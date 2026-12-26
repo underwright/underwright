@@ -37,6 +37,16 @@ export { repoSlugOf, githubTaskId, githubPrimaryRepo };
 
 export type GhRunner = (cmd: string, input?: string) => any;
 
+async function resolveMergeCommitSha(runner: GhRunner, repo: string, prNumber: number): Promise<string | null> {
+  try {
+    const detail = await runner(`pr view ${prNumber} --repo ${repo} --json mergeCommit`);
+    const oid = detail?.mergeCommit?.oid;
+    return typeof oid === "string" && oid ? oid : null;
+  } catch {
+    return null;
+  }
+}
+
 const defaultGhRunner: GhRunner = (args: string, input?: string) => {
   const opts = { encoding: "utf8" as const, maxBuffer: 64 * 1024 * 1024 };
   if (input !== undefined) {
@@ -1189,6 +1199,7 @@ export interface AutoMergeResult {
   gate?: CheckGateResult;
   error?: string;
   head_sha?: string | null;
+  merge_sha?: string | null;
 }
 
 /** Evaluate PR gate and independent review evidence for a task's linked PR;
@@ -1439,7 +1450,8 @@ export async function autoMergePR(
     return { merged: false, reason: "merge_failed", pr: prNumber, taskId, gate, error: msg };
   }
 
-  const decision = formatAutonomyDecision({ decision: "merge", policy: autonomy, gate: gateDecision, repo, pr: prNumber, taskId, headSha, ...meta, result: { merged: true, method: autonomy.merge.method } });
+  const mergeSha = await resolveMergeCommitSha(runner, repo, prNumber);
+  const decision = formatAutonomyDecision({ decision: "merge", policy: autonomy, gate: gateDecision, repo, pr: prNumber, taskId, headSha, ...meta, result: { merged: true, method: autonomy.merge.method, merge_sha: mergeSha } });
   await store.log("task", taskId, "automerge", actor, {
     repo,
     pr: prNumber,
@@ -1451,6 +1463,7 @@ export async function autoMergePR(
     author: authorAgent,
     author_tier: authorAgent ? tierOf(authorAgent) : null,
     head_sha: headSha,
+    merge_sha: mergeSha,
     policy_digest: autonomy.digest,
     autonomy_mode: autonomy.mode,
   });
@@ -1473,7 +1486,7 @@ export async function autoMergePR(
     await store.setTaskStatus(taskId, "done", actor);
   }
 
-  return { merged: true, pr: prNumber, taskId, gate };
+  return { merged: true, pr: prNumber, taskId, gate, merge_sha: mergeSha };
 }
 
 /** gh-544: PR label + artifact title marking the user-acceptance stage. */
@@ -1487,6 +1500,7 @@ export interface AcceptanceResult {
   taskId: string;
   gate?: CheckGateResult;
   error?: string;
+  merge_sha?: string | null;
 }
 
 function prNumberFor(task: any, explicit?: number | string): number | null {
@@ -1702,6 +1716,7 @@ export async function acceptPR(
     await store.log("task", taskId, "accept_failed", actor, { repo, pr: prNumber, error: msg });
     return { merged: false, reason: "merge_failed", pr: prNumber, taskId, gate, error: msg };
   }
+  const mergeSha = await resolveMergeCommitSha(runner, repo, prNumber);
   try {
     await runner(`pr edit ${prNumber} --repo ${repo} --remove-label ${AWAITING_ACCEPTANCE}`);
   } catch {
@@ -1722,6 +1737,7 @@ export async function acceptPR(
     checks: { ok: gate.ok, total: gate.total, passed: gate.passed },
     validation: { ok: eligibility.validationOk, reason: eligibility.validationReason ?? null },
     risk_match: eligibility.riskMatch,
+    merge_sha: mergeSha,
     at: new Date().toISOString(),
   };
   await store.log("task", taskId, "accepted", actor, {
@@ -1736,8 +1752,9 @@ export async function acceptPR(
     autonomy_mode: autonomy.mode,
     validation_ok: eligibility.validationOk,
     risk_match: eligibility.riskMatch,
+    merge_sha: mergeSha,
   });
   await store.postArtifact({ task_id: taskId, agent_id: actor, kind: "note", title: `autonomy: accepted merge (policy ${autonomy.digest})`, content: JSON.stringify(acceptedDecision, null, 2) });
   if (task.status !== "done") await store.setTaskStatus(taskId, "done", actor);
-  return { merged: true, reason: "accepted", pr: prNumber, taskId, gate };
+  return { merged: true, reason: "accepted", pr: prNumber, taskId, gate, merge_sha: mergeSha };
 }
