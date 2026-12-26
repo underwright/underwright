@@ -970,3 +970,45 @@ it("gh-717: review task with in_review subject passes the pool dep filter when b
   expect(res2.match.skipped.blocked_deps).toBe(1);
   expect(store.nodeQuery("SELECT COUNT(*) c FROM jobs WHERE task_id=?", [normal.id])[0].c).toBe(0);
 });
+it("gh-761: fleet autonomy pause blocks pull-through dispatch and resume restores it", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  await store.createTask(task());
+  await store.setAutonomyState("fleet", true, "tester", "freeze");
+
+  const paused = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(paused.empty).toBe(true);
+  expect(paused.match.skipped.autonomy_paused).toBeGreaterThanOrEqual(1);
+
+  await store.setAutonomyState("fleet", false, "tester", "thaw");
+  const resumed = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(resumed.empty).toBeUndefined();
+  expect(resumed.node_spec.kind).toBe("launch-agent");
+});
+
+it("gh-761: repo autonomy pause blocks feature and subject-derived review dispatch for that repo only", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  const subj = await store.createTask(task({ title: "paused repo subject" }));
+  await store.reportEvidence({ task_id: subj.id, agent_id: "agent-A", kind: "test_run", output: "ok" });
+  await store.setTaskStatus(subj.id, "in_review", "agent-A");
+  await store.createTask(task({ title: "review paused repo subject", type: "review", review_of: subj.id, review_kind: "code", spec_ref: null }));
+  await store.createTask(task({ title: "paused repo feature" }));
+  // Regression for gh-761 review: a paused repo must not consume the whole
+  // candidate pool/window and starve eligible work behind it. Exceed
+  // DISPATCH_CANDIDATE_POOL so filtering only after the pool LIMIT would fail.
+  for (let i = 0; i < 205; i++) {
+    await store.createTask(task({ title: `paused repo filler ${i}`, priority: 1, spec_ref: `https://github.com/underwright/underwright/issues/${100 + i}` }));
+  }
+  const otherTask = await store.createTask(task({ title: "other repo work", priority: 2, spec_ref: "https://github.com/alandennis1024/omnigent/issues/1" }));
+  await store.setAutonomyState("underwright/underwright", true, "tester", "repo freeze");
+
+  const other = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(other.empty).toBeUndefined();
+  expect(other.task_id).toBe(otherTask.id);
+  const pausedRest = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [other.id]);
+  expect(pausedRest.empty).toBe(true);
+  expect(pausedRest.match.skipped.repo_paused).toBeGreaterThanOrEqual(206);
+});

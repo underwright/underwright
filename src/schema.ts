@@ -481,6 +481,14 @@ CREATE TABLE IF NOT EXISTS seat_quota_windows (
   observation_id TEXT,
   PRIMARY KEY (provider, account_key, seat, node, window_key)
 );
+/** gh-761: runtime autonomy pause/freeze state. scope is 'fleet' or a repo
+ *  slug ('owner/name'). value_json holds {paused:boolean, reason?:string}. */
+CREATE TABLE IF NOT EXISTS autonomy_state (
+  scope      TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL DEFAULT '{}',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
 /** gh-560: latest observation of ANY signal type per seat — a queryable
  *  surface for signals without a dedicated projection (account_details,
  *  failure_observation, collector_health, ...). quota_usage/seat_state rows

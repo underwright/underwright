@@ -20,6 +20,7 @@ export interface DispatchTask {
   estimate: string;
   ac_ids: string;
   spec_ref: string | null;
+  subject_spec_ref?: string | null;
   review_kind?: string | null;
   priority: number;
   updated_at: string;
@@ -97,7 +98,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "lane_cap";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "lane_cap" | "autonomy_paused" | "repo_paused";
 
 export interface DispatchMeta {
   eligible: number;

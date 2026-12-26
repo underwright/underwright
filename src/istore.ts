@@ -332,5 +332,10 @@ export interface IStore {
   recordDecision(a: RecordDecisionArgs): Awaitable<any>;
   backfillDecision(a: BackfillDecisionArgs): Awaitable<any>;
   markDecisionMirrored(decisionId: string, url: string | null, target: string | null): Awaitable<any>;
+
+  // gh-761: autonomy pause/freeze controls
+  getAutonomyState(scope: string): Awaitable<{ scope: string; paused: boolean; reason: string | null; updated_by: string; updated_at: string } | null>;
+  setAutonomyState(scope: string, paused: boolean, actor: string, reason?: string): Awaitable<{ scope: string; paused: boolean; reason: string | null; updated_by: string; updated_at: string }>;
+  listAutonomyStates(): Awaitable<Array<{ scope: string; paused: boolean; reason: string | null; updated_by: string; updated_at: string }>>;
   close(): Awaitable<void>;
 }

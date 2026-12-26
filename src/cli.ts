@@ -580,6 +580,42 @@ switch (cmd) {
     break;
   }
 
+  case "autonomy": {
+    const sub = args[0];
+    const store = await openStore(dbPath);
+    const { loadPolicy } = await import("./policy.js");
+    const { getAutonomyPolicy } = await import("./autonomy.js");
+    const policy = loadPolicy();
+    if (sub === "status") {
+      const repoIdx = args.indexOf("--repo");
+      const repo = repoIdx !== -1 ? args[repoIdx + 1] : undefined;
+      const states = await store.listAutonomyStates();
+      if (repo) {
+        const effective = getAutonomyPolicy(repo, policy);
+        const fleet = states.find((s: any) => s.scope === "fleet") ?? null;
+        const rs = states.find((s: any) => s.scope === repo) ?? null;
+        console.log(JSON.stringify({ repo, effective, paused: { fleet, repo: rs }, states }, null, 2));
+      } else {
+        console.log(JSON.stringify({ states, repos: Object.keys((policy as any).autonomy?.repos ?? {}) }, null, 2));
+      }
+    } else if (sub === "pause" || sub === "resume") {
+      const scopeIdx = args.indexOf("--repo");
+      const scope = scopeIdx !== -1 ? args[scopeIdx + 1] : "fleet";
+      const asIdx = args.indexOf("--as");
+      const actor = asIdx !== -1 ? args[asIdx + 1] : "human";
+      const reasonIdx = args.indexOf("--reason");
+      const reason = reasonIdx !== -1 ? args[reasonIdx + 1] : undefined;
+      const paused = sub === "pause";
+      const state = await store.setAutonomyState(scope, paused, actor, reason);
+      console.log(JSON.stringify({ ok: true, state }, null, 2));
+    } else {
+      console.error("usage: underwright autonomy status [--repo owner/name] | pause|resume [--repo owner/name|fleet] [--as ACTOR] [--reason TEXT]");
+      process.exit(1);
+    }
+    await store.close();
+    break;
+  }
+
   case "partyline": {
     // underwright partyline feed [--dry-run] [--repo O/N] [--max N] [--force]
     const sub = args[0];

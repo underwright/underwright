@@ -15,6 +15,7 @@ export interface ReviewRecord {
   head_sha: string | null;
   created_at: string;
   task_id: string;
+  output?: string | null;
 }
 
 /** Review evidence on the task itself plus on its linked review tasks
@@ -31,6 +32,7 @@ export async function collectReviews(store: IStore, task: any): Promise<ReviewRe
         head_sha: reviewedHeadSha(e),
         created_at: String(e.created_at ?? ""),
         task_id: id,
+        output: e.output === undefined ? null : String(e.output ?? ""),
       });
     }
   }
