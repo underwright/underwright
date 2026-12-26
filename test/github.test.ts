@@ -577,7 +577,9 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
       { __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS" },
     ],
   };
-  const openPr = (n: number, marker: string, labels: string[] = [], head = "abc1234") => ({
+  const HEAD = `${"abc1234"}${"0".repeat(33)}`;
+  const NEW_HEAD = `${"def4567"}${"0".repeat(33)}`;
+  const openPr = (n: number, marker: string, labels: string[] = [], head = HEAD) => ({
     number: n,
     title: `PR ${n}`,
     body: `uw:${marker}`,
@@ -605,6 +607,9 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
     const runner = (cmd: string) => {
       cmds.push(cmd);
       if (cmd.startsWith("pr list")) return prs;
+      const prNumber = Number(cmd.match(/^pr view (\d+)/)?.[1]);
+      const pr = prs.find((p) => p.number === prNumber);
+      if (cmd.startsWith("pr view") && cmd.includes("--json headRefOid")) return { headRefOid: pr?.headRefOid ?? HEAD };
       if (cmd.startsWith("pr view")) return green;
       if (cmd.startsWith("label create") || cmd.startsWith("pr edit")) return "";
       if (cmd.startsWith("pr merge")) return "merged";
@@ -644,10 +649,10 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
         const sameHead = fakeRunner([openPr(90, "task-aa")]);
         expect((await syncPRs(store, "org/repo", "pr-sync", { runner: sameHead.runner })).awaiting_acceptance).toEqual([]);
         expect(merges([...again.cmds, ...sameHead.cmds])).toHaveLength(0);
-        // A new head re-stages (fresh notification for the new commit), still no merge.
-        const newHead = fakeRunner([openPr(90, "task-aa", [], "def4567")]);
-        expect((await syncPRs(store, "org/repo", "pr-sync", { runner: newHead.runner })).awaiting_acceptance).toHaveLength(1);
+        const newHead = fakeRunner([openPr(90, "task-aa", [], NEW_HEAD)]);
+        expect((await syncPRs(store, "org/repo", "pr-sync", { runner: newHead.runner })).awaiting_acceptance).toHaveLength(0);
         expect(merges(newHead.cmds)).toHaveLength(0);
+        expect(store.listArtifacts("task-aa").some((a: any) => String(a.content).includes("stale_review_head_sha"))).toBe(true);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

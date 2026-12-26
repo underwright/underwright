@@ -22,6 +22,7 @@ import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
+import { autonomyPaused } from "./autonomy.js";
 import { dependencyRefCandidates } from "./dep-refs.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
@@ -1100,7 +1101,9 @@ export class SqliteStore implements IStore {
       // may update DoR fields on their named subjects; others stay task-scoped.
       const scope = workerScope(task);
       const target = typeof args.task_id === 'string' ? args.task_id : undefined;
-      if ((args.task_id !== undefined && args.task_id !== w.task_id && !crossTaskAllowed(scope, name)) || (args.agent_id !== undefined && args.agent_id !== w.agent_id)) return nodeError('worker scope mismatch', 403);
+      const reviewSubject = task?.type === 'review' && typeof task.review_of === 'string' ? task.review_of : undefined;
+      const reviewRead = reviewSubject === target && (name === 'get_task' || name === 'get_evidence' || name === 'list_artifacts');
+      if ((args.task_id !== undefined && args.task_id !== w.task_id && !crossTaskAllowed(scope, name) && !reviewRead) || (args.agent_id !== undefined && args.agent_id !== w.agent_id)) return nodeError('worker scope mismatch', 403);
       switch (name) {
         case 'get_task': return target && target !== w.task_id ? (s.getTask(target) ?? { error: `task ${target} not found` }) : task;
         case 'board': return { scope, tasks: task ? [task] : [] };
@@ -1127,8 +1130,8 @@ export class SqliteStore implements IStore {
           if (!updated?.error) s.log('task', target, 'subject_updated', w.agent_id, { groom_task_id: w.task_id, subject_task_id: target, job_id: w.job_id, attempt_id: w.attempt_id, fields: Object.keys(patch) });
           return updated;
         }
-        case 'get_evidence': return s.getEvidence(w.task_id);
-        case 'list_artifacts': return s.listArtifacts(w.task_id);
+        case 'get_evidence': return s.getEvidence(target ?? w.task_id);
+        case 'list_artifacts': return s.listArtifacts(target ?? w.task_id);
         case 'claim_task': return s.claimTask(w.task_id, w.agent_id);
         case 'renew_lease': return s.renewLease(w.task_id, w.agent_id);
         case 'release_task': return s.releaseTask(w.task_id, w.agent_id, true);
@@ -1382,9 +1385,9 @@ export class SqliteStore implements IStore {
       ? Number((s.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'") as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const eligibleSql = `estimate<>'' AND ac_ids<>'[]' AND (
-         status='open'${myAgents.size
-           ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
+    const eligibleSql = `tasks.estimate<>'' AND tasks.ac_ids<>'[]' AND (
+         tasks.status='open'${myAgents.size
+           ? ` OR (tasks.status='claimed' AND tasks.id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
            : ""})`;
     // gh-717: dep-blocked tasks are excluded in SQL; count them so the match
     // metadata still explains starvation (skipped.blocked_deps).
@@ -1392,9 +1395,10 @@ export class SqliteStore implements IStore {
       `SELECT COUNT(*) c FROM tasks WHERE ${eligibleSql} AND NOT ${DISPATCH_DEPS_SATISFIED_SQL}`, [...myAgents],
     )) as any[])[0]?.c ?? 0);
     const pool = s.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,cluster FROM tasks
+      `SELECT tasks.id,tasks.title,tasks.type,tasks.estimate,tasks.ac_ids,tasks.spec_ref,tasks.review_kind,tasks.priority,tasks.updated_at,tasks.cluster,subj.spec_ref AS subject_spec_ref FROM tasks
+       LEFT JOIN tasks subj ON subj.id=tasks.review_of
        WHERE ${eligibleSql} AND ${DISPATCH_DEPS_SATISFIED_SQL}
-       ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
+       ORDER BY tasks.priority ASC, tasks.updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
       [...myAgents],
     ) as DispatchTask[];
     // gh-175: rank by fan-out (unfinished dependents), priority, age, review boost.
@@ -1405,6 +1409,11 @@ export class SqliteStore implements IStore {
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
     if (depBlocked > 0) meta.skipped.blocked_deps = depBlocked;
+    if (autonomyPaused(s.getAutonomyState("fleet"))) {
+      if (candidates.length) meta.skipped.autonomy_paused = candidates.length;
+      span.end("ok", undefined, matchAttrs(meta));
+      return meta;
+    }
     const policy = JSON.parse(node.policy_json || "{}");
     // Provider-level exhaustion observed from job results folds into the
     // node's attested caps — quotaAllows then blocks it on every node, and
@@ -1437,6 +1446,8 @@ export class SqliteStore implements IStore {
       const claim = (s.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now]) as any[])[0];
       if (claim && !myAgents.has(claim.agent_id)) { skip("claimed"); continue; }
       if (wipGate && task.type !== "review") { skip("wip_gate"); continue; }
+      const taskRepo = repoFromSpecRef(task.spec_ref) ?? repoFromSpecRef(task.subject_spec_ref);
+      if (taskRepo && autonomyPaused(s.getAutonomyState(taskRepo))) { skip("repo_paused"); continue; }
       // Review tasks depend on their subject to prevent reviewing unfinished
       // work — 'in_review' IS the delivered-awaiting-review state, so it
       // satisfies the dep. Otherwise review ↔ subject deadlock (gh-179).
@@ -2841,9 +2852,16 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   }
 
   private taskRouteMeta(id: string) {
-    const row = this.db.prepare("SELECT type, review_of, review_kind, spec_ref FROM tasks WHERE id=?").get(id) as
-      { type: string; review_of: string | null; review_kind: string | null; spec_ref: string | null } | undefined;
+    const row = this.db.prepare(`SELECT t.type, t.review_of, t.review_kind, t.spec_ref, subj.spec_ref AS subject_spec_ref
+      FROM tasks t LEFT JOIN tasks subj ON subj.id=t.review_of WHERE t.id=?`).get(id) as
+      { type: string; review_of: string | null; review_kind: string | null; spec_ref: string | null; subject_spec_ref?: string | null } | undefined;
     return row ?? null;
+  }
+
+  private autonomyPauseForRoute(meta: { spec_ref?: string | null; subject_spec_ref?: string | null } | null): "fleet" | "repo" | null {
+    if (autonomyPaused(this.getAutonomyState("fleet"))) return "fleet";
+    const repo = repoFromSpecRef(meta?.spec_ref) ?? repoFromSpecRef(meta?.subject_spec_ref);
+    return repo && autonomyPaused(this.getAutonomyState(repo)) ? "repo" : null;
   }
 
   private implementerOf(subjectId: string): string | null {
@@ -2883,6 +2901,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     let self: { task_id: string; agent_id: string } | null = null;
     for (const taskId of candidates) {
       const meta = this.taskRouteMeta(taskId);
+      if (this.autonomyPauseForRoute(meta)) continue;
       if (meta?.type !== "review") {
         normals.push(taskId);
         continue;
@@ -3046,6 +3065,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       }
       const meta = this.taskRouteMeta(row.taskId);
       if (meta?.spec_ref?.startsWith("uw-mirror:")) { mark("mirror_task"); continue; }
+      if (this.autonomyPauseForRoute(meta)) continue;
       const next = meta?.type === "review"
         ? chooseReviewer({
           implementer: meta.review_of ? this.implementerOf(meta.review_of) : null,

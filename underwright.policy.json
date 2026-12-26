@@ -458,7 +458,7 @@
   },
   "autonomy": {
     "version": 1,
-    "mode": "guarded",
+    "mode": "assist",
     "merge": {
       "enabled": true,
       "method": "merge",

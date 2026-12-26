@@ -587,7 +587,8 @@ switch (cmd) {
     const { getAutonomyPolicy } = await import("./autonomy.js");
     const policy = loadPolicy();
     if (sub === "status") {
-      const repo = args[args.indexOf("--repo") + 1];
+      const repoIdx = args.indexOf("--repo");
+      const repo = repoIdx !== -1 ? args[repoIdx + 1] : undefined;
       const states = await store.listAutonomyStates();
       if (repo) {
         const effective = getAutonomyPolicy(repo, policy);

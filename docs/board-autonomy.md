@@ -10,7 +10,7 @@ Declare autonomy in `underwright.policy.json`:
 {
   "autonomy": {
     "version": 1,
-    "mode": "guarded",
+    "mode": "assist",
     "merge": {
       "enabled": true,
       "method": "merge",
@@ -37,7 +37,7 @@ The effective resolved policy and its digest are visible via:
 - MCP: `autonomy_status` (pass `repo`)
 - Web UI: Fleet page shows pause/freeze state; task artifacts show per-decision policy digest.
 
-Backward compatibility: if no `autonomy` block exists, legacy `automerge` config maps to `guarded` (enabled) or `assist` (disabled).
+Backward compatibility: if no `autonomy` block exists, legacy `automerge` config maps to `guarded` (enabled) or `assist` (disabled). When an autonomy block is present, its top-level mode is the default for every synced repo; keep that default `assist` or `off` unless fleet-wide autonomous merge is an intentional operator decision, and opt individual repos into `guarded`/`full` under `autonomy.repos`.
 
 ## Modes
 
@@ -60,14 +60,14 @@ Ineligible PRs produce a single explicit machine-readable gate reason (e.g. `sta
 
 ## Operator controls
 
-Pause/resume (audit-logged, reflected promptly in merge behavior):
+Pause/resume (audit-logged, reflected promptly in merge and dispatch behavior):
 
 - CLI: `underwright autonomy pause --repo owner/name --as human --reason "maintenance"`
 - CLI: `underwright autonomy resume --repo owner/name --as human`
 - CLI: `underwright autonomy pause --as human --reason "fleet freeze"` (fleet-wide)
 - MCP: `set_autonomy_pause` with `scope` = `fleet` or `owner/name`
 
-Manual acceptance (`underwright github accept`) also respects pause/freeze and records an audit/artifact decision.
+Manual acceptance (`underwright github accept`) re-verifies green checks, validation evidence, and an independent review bound to the exact current head SHA; it also respects pause/freeze and records an audit/artifact decision. Risk exceptions do not block this manual path because explicit human acceptance is the required approval, but the risk match is recorded in the acceptance metadata.
 
 ## Audit / artifacts
 
@@ -88,5 +88,5 @@ Events: `autonomy_merged`, `autonomy_refused` (and existing `automerge`/`accepte
 - No bypass of GitHub branch protection or required checks.
 - No merge on stale review head SHA; unresolved head SHA fails closed.
 - Risk exceptions (deploy/security/core-store/schema paths) can require human approval.
-- Pause/freeze blocks autonomous merge and manual acceptance until resumed.
+- Pause/freeze blocks autonomous merge, manual acceptance, and new dispatch for matching work until resumed. Fleet pause gates all repos; repo pause gates tasks whose own or reviewed-subject `spec_ref` belongs to that repo.
 - Validation is self-contained: `node scripts/validate-board-autonomy.mjs` uses fixture store/runner and never merges a real PR.

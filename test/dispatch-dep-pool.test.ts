@@ -39,7 +39,7 @@ describe("PgStore dispatch pool excludes dep-blocked tasks (gh-717)", () => {
       capabilities_json: JSON.stringify({ harnesses: [{ id: "claude", installed: true, auth_status: "ready" }] }),
     };
     const meta = await store.matchForNode("n1", node);
-    const pool = calls.find(q => q.includes("SELECT id,title,type") && q.includes("FROM tasks"));
+    const pool = calls.find(q => q.includes("SELECT tasks.id,tasks.title,tasks.type") && q.includes("FROM tasks"));
     expect(pool).toBeDefined();
     expect(pool).toContain(`AND ${DISPATCH_DEPS_SATISFIED_SQL}`);
     expect(pool).not.toContain("AND NOT NOT EXISTS");

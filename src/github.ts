@@ -1,7 +1,6 @@
 import { execSync } from "node:child_process";
 import type { CreateTaskArgs, IStore, TaskStatus } from "./istore.js";
 import {
-  getAutoMergePolicy,
   getGithubLabelRule,
   getGithubSyncPolicy,
   getIssueClosePolicy,
@@ -21,6 +20,9 @@ import {
   getAutonomyPauseState,
   getAutonomyPolicy,
   hasValidationEvidence,
+  normalizeReviewReason,
+  riskExceptionMatch,
+  validationEvidenceRows,
   type AutonomyGateDecision,
   type ResolvedAutonomyPolicy,
 } from "./autonomy.js";
@@ -592,7 +594,8 @@ export async function syncPRs(
 ) {
   const runner = options.runner ?? defaultGhRunner;
   const policy = options.policy ?? loadPolicy();
-  const amPolicy = getAutoMergePolicy(repo, policy);
+  const autonomy = getAutonomyPolicy(repo, policy);
+  const autonomyMergeEnabled = (autonomy.mode === "guarded" || autonomy.mode === "full") && autonomy.merge.enabled;
   // gh-727: old `gh` rejects headRefOid — retry the list without it and
   // resolve the head lazily, only for open PRs whose gate needs it.
   const listed = await ghJsonWithOptionalHead(
@@ -692,7 +695,7 @@ export async function syncPRs(
         out.closed_tasks.push(marker);
       } else if (pr.state === "OPEN" && !(await ensureHead(pr, marker))) {
         // gh-727: no trustworthy head — fail closed (audited in ensureHead).
-      } else if (pr.state === "OPEN" && amPolicy.enabled) {
+      } else if (pr.state === "OPEN" && autonomyMergeEnabled) {
         await requestReviewIfNeeded(store, marker, pr, actor, out);
         const mRes = await autoMergePR(store, repo, marker, {
           actor,
@@ -748,7 +751,7 @@ export async function syncPRs(
       out.closed_tasks.push(id);
     } else if (pr.state === "OPEN" && !(await ensureHead(pr, id))) {
       out.skipped++;
-    } else if (pr.state === "OPEN" && amPolicy.enabled) {
+    } else if (pr.state === "OPEN" && autonomyMergeEnabled) {
       await requestReviewIfNeeded(store, id, pr, actor, out);
       const mRes = await autoMergePR(store, repo, id, {
         actor,
@@ -1119,34 +1122,61 @@ export async function postEvidenceComment(
   return { posted: `${target}#${number}` };
 }
 
-type ReviewVerdict =
-  | { ok: true; authorAgent: string | null; independentReview: any }
-  | { ok: false; reason: "missing_review" | "self_review"; authorAgent: string | null };
+interface AcceptanceEligibility {
+  ok: boolean;
+  reason?: AutonomyGateDecision["reason"];
+  headSha: string | null;
+  gate?: CheckGateResult;
+  verdict?: Awaited<ReturnType<typeof evaluateReviewGate>>;
+  validationOk: boolean;
+  validationReason?: string;
+  validationEvidence: any[];
+  touchedPaths: string[];
+  touchedPathsError?: string;
+  riskMatch: string | null;
+}
 
-/** Independent-review check shared by the automerge gate and the gh-544
- *  acceptance stage: a passing kind=review evidence row from an agent other
- *  than the task's implementer. */
-async function reviewVerdict(store: IStore, task: any, actor: string): Promise<ReviewVerdict> {
+async function evaluateAcceptanceEligibility(
+  store: IStore,
+  repo: string,
+  task: any,
+  prNumber: number,
+  autonomy: ResolvedAutonomyPolicy,
+  runner: GhRunner,
+  actor: string,
+  explicitHeadSha?: string | null,
+): Promise<AcceptanceEligibility> {
+  let headSha = explicitHeadSha ?? null;
+  if (!headSha) {
+    const resolved = await resolvePrHeadSha(runner, repo, prNumber);
+    headSha = resolved.sha;
+  }
   const evidence = await store.getEvidence(task.id);
-  const systemActors = new Set(["github-adapter", "github-pr-sync", "github-sync", actor]);
-  const nonReviewAuthor = evidence.find(
-    (e: any) => e.kind !== "review" && e.kind !== "ci_check" && e.agent_id && !systemActors.has(e.agent_id)
-  )?.agent_id;
-  const createdByAuthor =
-    task.created_by && !["human", "github-sync", "github-pr-sync", "cli"].includes(task.created_by)
-      ? task.created_by
-      : null;
-  const authorAgent: string | null = task.claim?.agent_id ?? nonReviewAuthor ?? createdByAuthor ?? null;
+  const validationEvidence = validationEvidenceRows(evidence);
+  const validationOk = validationEvidence.length > 0;
+  const validationReason = validationOk ? undefined : "no_passing_validation_evidence";
+  if (!headSha) {
+    return { ok: false, reason: "head_sha_unresolved", headSha: null, validationOk, validationReason, validationEvidence, touchedPaths: [], riskMatch: null };
+  }
 
-  const reviews = evidence.filter(
-    (e: any) =>
-      e.kind === "review" &&
-      (e.exit_code === null || e.exit_code === undefined || e.exit_code === 0)
-  );
-  if (reviews.length === 0) return { ok: false, reason: "missing_review", authorAgent };
-  const independentReview = reviews.find((e: any) => !authorAgent || e.agent_id !== authorAgent);
-  if (!independentReview) return { ok: false, reason: "self_review", authorAgent };
-  return { ok: true, authorAgent, independentReview };
+  const verdict = await evaluateReviewGate(store, task, headSha, actor);
+  if (autonomy.merge.require_independent_review && !verdict.ok) {
+    return { ok: false, reason: normalizeReviewReason(verdict.reason), headSha, verdict, validationOk, validationReason, validationEvidence, touchedPaths: [], riskMatch: null };
+  }
+
+  const gate = await checkPRGate(store, repo, task.id, { actor, runner });
+  if (autonomy.merge.require_green_checks && !gate.ok) {
+    return { ok: false, reason: "checks_not_green", headSha, gate, verdict, validationOk, validationReason, validationEvidence, touchedPaths: [], riskMatch: null };
+  }
+  if (autonomy.merge.require_validation_evidence && !validationOk) {
+    return { ok: false, reason: "missing_validation", headSha, gate, verdict, validationOk, validationReason, validationEvidence, touchedPaths: [], riskMatch: null };
+  }
+
+  const touched = autonomy.risk_exceptions.paths.length > 0
+    ? await resolvePrTouchedPaths(runner, repo, prNumber)
+    : { paths: [] as string[], error: undefined };
+  const riskMatch = riskExceptionMatch(autonomy, task, touched.paths);
+  return { ok: true, headSha, gate, verdict, validationOk, validationReason, validationEvidence, touchedPaths: touched.paths, touchedPathsError: touched.error, riskMatch };
 }
 
 export interface AutoMergeResult {
@@ -1196,11 +1226,35 @@ async function postAutonomyArtifact(
   });
 }
 
-function gateDecisionMeta(gate: CheckGateResult | undefined, review: any, validationOk: boolean, validationReason?: string) {
+function gateDecisionMeta(gate: CheckGateResult | undefined, review: any, validationOk: boolean, validationReason?: string, validationEvidence: any[] = []) {
+  const excerpt = (value: unknown, max = 1200) => {
+    const text = String(value ?? "").trim();
+    return text.length > max ? `${text.slice(0, max)}…` : text || null;
+  };
   return {
     checks: gate ? { ok: gate.ok, total: gate.total, passed: gate.passed, reason: gate.ok ? null : "checks_not_green", checks: gate.checks ?? [] } : null,
-    review: review ? { ok: !!review.ok, reason: review.reason ?? null, author: review.author ?? null, reviewer: review.review?.agent_id ?? null, head_sha: review.review?.head_sha ?? null } : null,
-    validation: { ok: validationOk, reason: validationReason ?? null },
+    review: review ? {
+      ok: !!review.ok,
+      reason: review.reason ?? null,
+      author: review.author ?? null,
+      reviewer: review.review?.agent_id ?? null,
+      review_task_id: review.review?.task_id ?? null,
+      head_sha: review.review?.head_sha ?? null,
+      exit_code: review.review?.exit_code ?? null,
+      output_excerpt: excerpt(review.review?.output),
+    } : null,
+    validation: {
+      ok: validationOk,
+      reason: validationReason ?? null,
+      evidence: validationEvidence.slice(0, 5).map((e: any) => ({
+        kind: e.kind ?? null,
+        agent_id: e.agent_id ?? null,
+        command: e.command ?? null,
+        exit_code: e.exit_code ?? null,
+        created_at: e.created_at ?? null,
+        output_excerpt: excerpt(e.output, 500),
+      })),
+    },
   };
 }
 
@@ -1319,7 +1373,7 @@ export async function autoMergePR(
     repoPaused: pause.repoPaused,
   });
 
-  const meta = gateDecisionMeta(gate, verdict, validationOk, validationReason);
+  const meta = gateDecisionMeta(gate, verdict, validationOk, validationReason, validationEvidenceRows(evidence));
 
   if (!gateDecision.ok) {
     // Preserve legacy precedence: checks_not_green is reported before head/review
@@ -1378,7 +1432,7 @@ export async function autoMergePR(
     await runner(mergeCmd);
   } catch (err: any) {
     const msg = err?.message ?? String(err);
-    if (/conflict|dirty|merge state/i.test(msg)) return handleConflict(msg);
+    if (/conflict|dirty|merge state|cannot be cleanly created/i.test(msg)) return handleConflict(msg);
     const decision = formatAutonomyDecision({ decision: "refuse", policy: autonomy, gate: { ...gateDecision, reason: "merge_failed" }, repo, pr: prNumber, taskId, headSha, ...meta, result: { error: msg } });
     await store.log("task", taskId, "autonomy_refused", actor, decision as any);
     await postAutonomyArtifact(store, taskId, actor, `autonomy: refuse (merge_failed)`, decision);
@@ -1458,6 +1512,24 @@ export async function stageForAcceptance(
   const autonomy = getAutonomyPolicy(repo, policy);
   const pause = await getAutonomyPauseState(store, repo);
   if ((autonomy.mode === "guarded" || autonomy.mode === "full") && autonomy.merge.enabled) {
+    const route = {
+      decision: "route",
+      reason: "automerge_enabled",
+      repo,
+      task_id: taskId,
+      mode: autonomy.mode,
+      policy_digest: autonomy.digest,
+      message: "autonomous merge is enabled; syncPRs evaluates autoMergePR instead of manual-acceptance staging",
+    };
+    await store.log("task", taskId, "autonomy_routed", actor, route);
+    const routedTask = await store.getTask(taskId);
+    if (routedTask) {
+      const content = JSON.stringify(route, null, 2);
+      const existing = await store.listArtifacts(taskId);
+      if (!existing.some((a: any) => a.title === "autonomy: automerge_enabled" && String(a.content ?? "") === content)) {
+        await store.postArtifact({ task_id: taskId, agent_id: actor, kind: "note", title: "autonomy: automerge_enabled", content });
+      }
+    }
     return { staged: false, reason: "automerge_enabled", taskId };
   }
   const task = await store.getTask(taskId);
@@ -1466,12 +1538,17 @@ export async function stageForAcceptance(
   if (prNumber === null) return { staged: false, reason: "no_pr_linked", taskId };
   if (pause.fleetPaused || pause.repoPaused) {
     const reason = pause.fleetPaused ? "fleet_paused" : "repo_paused";
-    await store.log("task", taskId, "autonomy_refused", actor, { repo, pr: prNumber, reason, policy_digest: autonomy.digest, mode: autonomy.mode });
-    await store.postArtifact({ task_id: taskId, agent_id: actor, kind: "note", title: `autonomy: ${reason}`, content: JSON.stringify({ decision: "refuse", reason, repo, pr: prNumber, task_id: taskId, policy_digest: autonomy.digest, mode: autonomy.mode, at: new Date().toISOString() }, null, 2) });
+    const gateDecision: AutonomyGateDecision = { ok: false, reason, mode: autonomy.mode, policy_digest: autonomy.digest, details: { repo, task_id: taskId } };
+    const decision = formatAutonomyDecision({ decision: "refuse", policy: autonomy, gate: gateDecision, repo, pr: prNumber, taskId, headSha: options.pr?.headRefOid ?? null });
+    await store.log("task", taskId, "autonomy_refused", actor, decision as any);
+    await postAutonomyArtifact(store, taskId, actor, `autonomy: ${reason}`, decision);
     return { staged: false, reason, pr: prNumber, taskId };
   }
   if (autonomy.mode === "off") {
-    await store.log("task", taskId, "autonomy_refused", actor, { repo, pr: prNumber, reason: "autonomy_off", policy_digest: autonomy.digest, mode: autonomy.mode });
+    const gateDecision: AutonomyGateDecision = { ok: false, reason: "autonomy_off", mode: autonomy.mode, policy_digest: autonomy.digest, details: { repo, task_id: taskId } };
+    const decision = formatAutonomyDecision({ decision: "refuse", policy: autonomy, gate: gateDecision, repo, pr: prNumber, taskId, headSha: options.pr?.headRefOid ?? null });
+    await store.log("task", taskId, "autonomy_refused", actor, decision as any);
+    await postAutonomyArtifact(store, taskId, actor, "autonomy: autonomy_off", decision);
     return { staged: false, reason: "autonomy_off", pr: prNumber, taskId };
   }
 
@@ -1480,26 +1557,64 @@ export async function stageForAcceptance(
   if (options.pr?.labels?.some((l) => l.name === AWAITING_ACCEPTANCE)) {
     return { staged: false, reason: "already_staged", pr: prNumber, taskId };
   }
-  const head = options.pr?.headRefOid ?? "";
+  const listedHead = options.pr?.headRefOid ?? "";
   const prior = (await store.listArtifacts(taskId)).filter(
     (a: any) => a.kind === "note" && a.title === AWAITING_ACCEPTANCE && String(a.content).includes(`PR #${prNumber} `)
   );
-  if (prior.some((a: any) => !head || String(a.content).includes(`head=${head}`))) {
+  if (listedHead && prior.some((a: any) => String(a.content).includes(`head=${listedHead}`))) {
     return { staged: false, reason: "already_staged", pr: prNumber, taskId };
   }
 
-  // Review check first: it is local, so PRs without a review cost no gh call
-  // and leave no ci_check evidence behind on every sync.
-  const rv = await reviewVerdict(store, task, actor);
-  if (!rv.ok) {
-    await store.log("task", taskId, "autonomy_refused", actor, { repo, pr: prNumber, reason: rv.reason, policy_digest: autonomy.digest, mode: autonomy.mode });
-    return { staged: false, reason: rv.reason, pr: prNumber, taskId };
+  const eligibility = await evaluateAcceptanceEligibility(
+    store,
+    repo,
+    task,
+    prNumber,
+    autonomy,
+    runner,
+    actor,
+    options.pr?.headRefOid ?? null,
+  );
+  const head = eligibility.headSha ?? options.pr?.headRefOid ?? "";
+  if (!listedHead && head && prior.some((a: any) => String(a.content).includes(`head=${head}`))) {
+    return { staged: false, reason: "already_staged", pr: prNumber, taskId };
   }
-  const gate = await checkPRGate(store, repo, taskId, { actor, runner });
-  if (!gate.ok) {
-    await store.log("task", taskId, "autonomy_refused", actor, { repo, pr: prNumber, reason: "checks_not_green", policy_digest: autonomy.digest, mode: autonomy.mode });
-    return { staged: false, reason: "checks_not_green", pr: prNumber, taskId, gate };
+  if (!eligibility.ok) {
+    const reason = eligibility.reason ?? "missing_review";
+    const gateDecision: AutonomyGateDecision = {
+      ok: false,
+      reason,
+      mode: autonomy.mode,
+      policy_digest: autonomy.digest,
+      details: { repo, task_id: taskId, acceptance_path: "stage" },
+    };
+    const meta = gateDecisionMeta(eligibility.gate, eligibility.verdict, eligibility.validationOk, eligibility.validationReason, eligibility.validationEvidence);
+    const decision = formatAutonomyDecision({
+      decision: "refuse",
+      policy: autonomy,
+      gate: gateDecision,
+      repo,
+      pr: prNumber,
+      taskId,
+      headSha: eligibility.headSha,
+      ...meta,
+      result: { staged: false },
+    });
+    await store.log("task", taskId, "autonomy_refused", actor, decision as any);
+    await postAutonomyArtifact(store, taskId, actor, `autonomy: refuse (${reason})`, decision);
+    if (eligibility.verdict && REVIEW_RESPAWN_REASONS.has(eligibility.verdict.reason ?? "")) {
+      await ensureFreshReview(store, taskId, {
+        actor,
+        headSha: eligibility.headSha,
+        prNumber,
+        prUrl: `https://github.com/${repo}/pull/${prNumber}`,
+        reason: eligibility.verdict.reason!,
+      });
+    }
+    return { staged: false, reason, pr: prNumber, taskId, gate: eligibility.gate };
   }
+  const gate = eligibility.gate!;
+  const verdict = eligibility.verdict!;
 
   let labelError: string | undefined;
   try {
@@ -1511,12 +1626,14 @@ export async function stageForAcceptance(
     labelError = err?.message ?? String(err);
   }
 
-  const reviewer = rv.independentReview.agent_id;
+  const reviewer = verdict.review?.agent_id ?? "not-required";
+  const authorAgent = verdict.author;
   const acceptCmd = `underwright github accept --repo ${repo} --task ${taskId}`;
+  const riskNote = eligibility.riskMatch ? ` Risk exception ${eligibility.riskMatch} requires this explicit human acceptance.` : "";
   const summary =
     `PR #${prNumber} (${repo}) for ${taskId} is awaiting acceptance: checks ${gate.passed}/${gate.total} green, ` +
-    `independently reviewed by ${reviewer}${rv.authorAgent ? ` (author ${rv.authorAgent})` : ""}. ` +
-    `automerge is off — nothing merges until you accept: ${acceptCmd}`;
+    `independently reviewed by ${reviewer}${authorAgent ? ` (author ${authorAgent})` : ""}.` +
+    `${riskNote} automerge is off — nothing merges until you accept: ${acceptCmd}`;
   await store.postArtifact({
     task_id: taskId,
     agent_id: actor,
@@ -1529,7 +1646,11 @@ export async function stageForAcceptance(
     pr: prNumber,
     head: head || null,
     reviewer,
-    author: rv.authorAgent,
+    author: authorAgent,
+    policy_digest: autonomy.digest,
+    autonomy_mode: autonomy.mode,
+    validation_ok: eligibility.validationOk,
+    risk_match: eligibility.riskMatch,
     ...(labelError ? { label_error: labelError } : {}),
   });
   await store.sendMessage("human", actor, summary, taskId);
@@ -1567,11 +1688,11 @@ export async function acceptPR(
   if (pause.fleetPaused || pause.repoPaused) {
     return refuse(pause.fleetPaused ? "fleet_paused" : "repo_paused");
   }
-  const rv = await reviewVerdict(store, task, actor);
-  if (!rv.ok) return refuse(rv.reason);
-  if (rv.authorAgent && rv.authorAgent === actor) return refuse("self_accept");
-  const gate = await checkPRGate(store, repo, taskId, { actor, runner });
-  if (!gate.ok) return refuse("checks_not_green", gate);
+  const eligibility = await evaluateAcceptanceEligibility(store, repo, task, prNumber, autonomy, runner, actor, null);
+  if (!eligibility.ok) return refuse(eligibility.reason ?? "missing_review", eligibility.gate);
+  const verdict = eligibility.verdict!;
+  if (verdict.author && verdict.author === actor) return refuse("self_accept", eligibility.gate);
+  const gate = eligibility.gate!;
 
   const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${autonomy.merge.method}${autonomy.merge.delete_branch ? " --delete-branch" : ""}`;
   try {
@@ -1586,16 +1707,35 @@ export async function acceptPR(
   } catch {
     // label may never have been applied; the merge is what matters
   }
-  const acceptedDecision = { decision: "merge", reason: "accepted", repo, pr: prNumber, task_id: taskId, head_sha: null, policy_digest: autonomy.digest, policy_version: autonomy.version, mode: autonomy.mode, reviewer: rv.independentReview.agent_id, author: rv.authorAgent, checks: { ok: gate.ok, total: gate.total, passed: gate.passed }, at: new Date().toISOString() };
+  const acceptedDecision = {
+    decision: "merge",
+    reason: "accepted",
+    repo,
+    pr: prNumber,
+    task_id: taskId,
+    head_sha: eligibility.headSha,
+    policy_digest: autonomy.digest,
+    policy_version: autonomy.version,
+    mode: autonomy.mode,
+    reviewer: verdict.review?.agent_id ?? null,
+    author: verdict.author,
+    checks: { ok: gate.ok, total: gate.total, passed: gate.passed },
+    validation: { ok: eligibility.validationOk, reason: eligibility.validationReason ?? null },
+    risk_match: eligibility.riskMatch,
+    at: new Date().toISOString(),
+  };
   await store.log("task", taskId, "accepted", actor, {
     repo,
     pr: prNumber,
     method: autonomy.merge.method,
     accepted_by: actor,
-    reviewer: rv.independentReview.agent_id,
-    author: rv.authorAgent,
+    reviewer: verdict.review?.agent_id ?? null,
+    author: verdict.author,
+    head_sha: eligibility.headSha,
     policy_digest: autonomy.digest,
     autonomy_mode: autonomy.mode,
+    validation_ok: eligibility.validationOk,
+    risk_match: eligibility.riskMatch,
   });
   await store.postArtifact({ task_id: taskId, agent_id: actor, kind: "note", title: `autonomy: accepted merge (policy ${autonomy.digest})`, content: JSON.stringify(acceptedDecision, null, 2) });
   if (task.status !== "done") await store.setTaskStatus(taskId, "done", actor);

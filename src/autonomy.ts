@@ -208,8 +208,8 @@ export function normalizeReviewReason(reason: string | undefined): AutonomyGateR
   }
 }
 
-export function hasValidationEvidence(evidence: any[]): boolean {
-  return evidence.some((e: any) => {
+export function validationEvidenceRows(evidence: any[]): any[] {
+  return evidence.filter((e: any) => {
     const kind = String(e?.kind ?? "");
     // CI status checks are covered by the green-checks gate; validation evidence
     // is an explicit validation artifact (test/smoke/coverage/contract/mutation).
@@ -217,6 +217,10 @@ export function hasValidationEvidence(evidence: any[]): boolean {
     // exit_code 0 or null (some evidence uses null for informational pass)
     return e.exit_code === 0 || e.exit_code === null || e.exit_code === undefined;
   });
+}
+
+export function hasValidationEvidence(evidence: any[]): boolean {
+  return validationEvidenceRows(evidence).length > 0;
 }
 
 export function riskExceptionMatch(policy: ResolvedAutonomyPolicy, task: any, touchedPaths: string[] = []): string | null {
@@ -279,6 +283,11 @@ export function evaluateAutonomyGate(policy: ResolvedAutonomyPolicy, input: Auto
   }
 
   return { ok: true, reason: "eligible", mode: policy.mode, policy_digest: policy.digest, details };
+}
+
+
+export function autonomyPaused(state: unknown): boolean {
+  return !!(state as any)?.paused;
 }
 
 export async function getAutonomyPauseState(store: IStore, repo: string): Promise<{ fleetPaused: boolean; repoPaused: boolean; states: any[] }> {

@@ -654,6 +654,7 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
   // gh-657: the fleet pane never echoes ?token= into links/forms — it is
   // cookie/bearer/forwarded-identity only (the server trades a query token
   // for the derived session cookie before routing here).
+  if (path === "/autonomy" || path === "/autonomy/") return { redirect: "/fleet#autonomy" };
   if (path === "/fleet" || path.startsWith("/fleet/")) return handleFleetRequest(store, method, path, body, principal, fleet);
   const raw = (k: string) => (body.get(k) ?? "").trim() || undefined;
   // A platform-authenticated user (Databricks Apps) is the actor for every
@@ -910,7 +911,7 @@ ${openRows ? `<h2>Open enrollments (code compare)</h2>
 <table><thead><tr><th>Device</th><th>Expires</th><th></th></tr></thead><tbody>${openRows}</tbody></table>` : ""}
 <h2>Nodes</h2>
 ${data.nodes.length ? `<table><thead><tr><th>Node</th><th>State</th><th>Last poll</th><th></th></tr></thead><tbody>${nodeRows}</tbody></table>` : `<p class="empty">No nodes yet.</p>`}
-<h2>Autonomy</h2>
+<h2 id="autonomy">Autonomy</h2>
 <p class="meta">Board-level merge autonomy pause/freeze state. Use <code>underwright autonomy pause|resume --repo owner/name|fleet --as ACTOR --reason TEXT</code> or the MCP <code>set_autonomy_pause</code> tool.</p>
 ${data.autonomyPolicy ? `<details><summary>Effective autonomy policy (digest per repo)</summary><pre class="desc">${escapeHtml(JSON.stringify(data.autonomyPolicy, null, 2))}</pre></details>` : ""}
 ${(data.autonomyStates ?? []).length ? `<table><thead><tr><th>Scope</th><th>State</th><th>Reason</th><th>Updated by</th><th>Updated</th></tr></thead><tbody>${autonomy}</tbody></table>` : `<p class="empty">No autonomy pauses active (fleet and repos are running).</p>`}

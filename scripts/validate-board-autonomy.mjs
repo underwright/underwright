@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+delete process.env.DATABASE_URL;
 const { openStore } = await import(pathToFileURL(path.join(root, "dist/store.js")).href);
-const { autoMergePR } = await import(pathToFileURL(path.join(root, "dist/github.js")).href);
+const { autoMergePR, syncPRs } = await import(pathToFileURL(path.join(root, "dist/github.js")).href);
 const { getAutonomyPolicy } = await import(pathToFileURL(path.join(root, "dist/autonomy.js")).href);
+const { dispatchGithubEvent } = await import(pathToFileURL(path.join(root, "dist/webhook.js")).href);
+const { handleDashboardRequest } = await import(pathToFileURL(path.join(root, "dist/dashboard.js")).href);
 
 function assert(cond, msg) { if (!cond) throw new Error(msg); }
 
@@ -18,20 +23,41 @@ async function makeFixture() {
   return { dir, db, store, async cleanup() { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 
-function makeRunner(log, pr = { number: 77, headRefOid: "abc1234def5678abc1234def5678abc1234def56", mergeable: "MERGEABLE" }, files = []) {
+function makeRunner(log, pr = { number: 77, headRefOid: "abc1234def5678abc1234def5678abc1234def56", mergeable: "MERGEABLE" }, files = [], opts = {}) {
   return async (cmd, input) => {
     log.push({ cmd, input });
+    if (cmd.startsWith("pr list")) return opts.prs ?? [];
     if (cmd.includes("api repos/") && cmd.includes("/files")) return files.join("\n");
     if (cmd.includes("pr view") && cmd.includes("statusCheckRollup")) {
       return { statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] };
     }
     if (cmd.includes("pr view")) return { ...pr };
     if (cmd.includes("pr checks")) return [{ name: "ci", state: "SUCCESS", bucket: "pass" }];
-    if (cmd.includes("pr merge")) return "merged";
+    if (cmd.includes("pr merge")) {
+      if (opts.mergeError) throw new Error(opts.mergeError);
+      return "merged";
+    }
     if (cmd.includes("pr comment")) return "commented";
     if (cmd.includes("pr edit")) return "edited";
     if (cmd.includes("label create")) return "ok";
     return "";
+  };
+}
+
+
+function syncPr(taskId = "gh-761-test", head = "abc1234def5678abc1234def5678abc1234def56") {
+  return {
+    number: 77,
+    title: "fixture PR",
+    body: `uw:${taskId}`,
+    state: "OPEN",
+    url: `https://github.com/underwright/underwright/pull/77`,
+    headRefName: `uw/${taskId}`,
+    headRefOid: head,
+    labels: [],
+    mergeable: "MERGEABLE",
+    mergeStateStatus: "CLEAN",
+    isDraft: false,
   };
 }
 
@@ -84,6 +110,9 @@ await runCase("positive: eligible PR merges with audit decision", async () => {
     const body = JSON.parse(decision.content);
     assert(body.decision === "merge", "artifact decision should be merge");
     assert(body.policy_digest, "artifact should include policy_digest");
+    assert(body.review?.reviewer === "reviewer@other", "artifact should include independent reviewer identity");
+    assert(String(body.review?.output_excerpt ?? "").includes("PASS"), "artifact should include review/rubric outcome excerpt");
+    assert(body.validation?.evidence?.some(e => e.kind === "test_run" && e.agent_id === "impl@host"), "artifact should include concrete validation evidence");
   } finally {
     await fx.cleanup();
   }
@@ -180,6 +209,204 @@ await runCase("negative: repo pause blocks eligible merge with repo_paused reaso
     assert(res.merged === false, `expected merged=false got ${JSON.stringify(res)}`);
     assert(res.reason === "repo_paused", `expected repo_paused got ${res.reason}`);
     assert(!calls.some(c => c.cmd.includes("pr merge")), "merge must not be invoked");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+
+await runCase("positive: syncPRs operational path merges autonomy-only guarded repo", async () => {
+  const fx = await makeFixture();
+  const calls = [];
+  try {
+    const taskId = await seedTask(fx.store, { id: "gh-761-sync" });
+    const pr = { ...syncPr(taskId), number: 78, url: "https://github.com/underwright/underwright/pull/78" };
+    await fx.store.linkTask(taskId, pr.url);
+    const runner = makeRunner(calls, pr, [], { prs: [pr] });
+    const res = await syncPRs(fx.store, "underwright/underwright", "test-sync", { runner, policy });
+    assert(res.merged.some(m => m.taskId === taskId && m.pr === 78), `expected sync merge got ${JSON.stringify(res)}`);
+    assert(calls.some(c => c.cmd.includes("pr merge 78")), "sync path must invoke gh pr merge");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+await runCase("positive: assist mode stages for acceptance without merging even when legacy automerge is enabled", async () => {
+  const fx = await makeFixture();
+  const calls = [];
+  try {
+    const taskId = await seedTask(fx.store, { id: "gh-761-assist" });
+    const pr = { ...syncPr(taskId), number: 79, url: "https://github.com/underwright/underwright/pull/79" };
+    await fx.store.linkTask(taskId, pr.url);
+    const assistPolicy = {
+      autonomy: { ...policy.autonomy, mode: "assist", repos: {} },
+      automerge: { "underwright/underwright": { enabled: true, method: "merge" } },
+    };
+    const runner = makeRunner(calls, pr, [], { prs: [pr] });
+    const res = await syncPRs(fx.store, "underwright/underwright", "test-sync", { runner, policy: assistPolicy });
+    assert(res.merged.length === 0, `assist must not merge got ${JSON.stringify(res.merged)}`);
+    assert(res.awaiting_acceptance.some(m => m.taskId === taskId && m.pr === 79), `expected awaiting acceptance got ${JSON.stringify(res)}`);
+    assert(!calls.some(c => c.cmd.includes("pr merge")), "assist path must not invoke merge");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+await runCase("negative: real gh cannot-create-clean-merge error is treated as conflict", async () => {
+  const fx = await makeFixture();
+  const calls = [];
+  try {
+    const taskId = await seedTask(fx.store, { id: "gh-761-conflict" });
+    const pr = { ...syncPr(taskId), number: 80, url: "https://github.com/underwright/underwright/pull/80" };
+    await fx.store.linkTask(taskId, pr.url);
+    const runner = makeRunner(calls, pr, [], {
+      prs: [pr],
+      mergeError: "X Pull request underwright/underwright#80 is not mergeable: the merge commit cannot be cleanly created.",
+    });
+    const res = await syncPRs(fx.store, "underwright/underwright", "test-sync", { runner, policy });
+    assert(res.conflicts.some(m => m.taskId === taskId && m.pr === 80), `expected conflict parking got ${JSON.stringify(res)}`);
+    assert(calls.some(c => c.cmd.includes("pr comment 80")), "conflict path must comment visibly on the PR");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+await runCase("negative: repeated paused sync emits one deduped board-visible refusal artifact", async () => {
+  const fx = await makeFixture();
+  const calls = [];
+  try {
+    const taskId = await seedTask(fx.store, { id: "gh-761-pausedstage" });
+    const pr = { ...syncPr(taskId), number: 81, url: "https://github.com/underwright/underwright/pull/81" };
+    await fx.store.linkTask(taskId, pr.url);
+    await fx.store.setAutonomyState("underwright/underwright", true, "human", "hold");
+    const assistPolicy = { autonomy: { ...policy.autonomy, mode: "assist", repos: {} } };
+    const runner = makeRunner(calls, pr, [], { prs: [pr] });
+    await syncPRs(fx.store, "underwright/underwright", "test-sync", { runner, policy: assistPolicy });
+    await syncPRs(fx.store, "underwright/underwright", "test-sync", { runner, policy: assistPolicy });
+    const artifacts = (await fx.store.listArtifacts(taskId)).filter(a => String(a.title).includes("repo_paused"));
+    assert(artifacts.length === 1, `expected one deduped pause artifact, got ${artifacts.length}`);
+    assert(!calls.some(c => c.cmd.includes("pr merge")), "paused path must not invoke merge");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+
+await runCase("positive: CLI autonomy status without --repo does not treat the subcommand as a repo", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uw-autonomy-cli-"));
+  try {
+    const policyPath = path.join(dir, "policy.json");
+    fs.writeFileSync(policyPath, JSON.stringify(policy, null, 2));
+    const out = execFileSync(process.execPath, [path.join(root, "dist/cli.js"), "autonomy", "status"], {
+      cwd: dir,
+      env: { ...process.env, UNDERWRIGHT_POLICY: policyPath },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const parsed = JSON.parse(out);
+    assert(!parsed.repo, `expected no synthetic repo in no-repo status, got ${out}`);
+    assert(Array.isArray(parsed.repos) && parsed.repos.includes("underwright/underwright"), `expected configured repo list, got ${out}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+await runCase("positive: webhook pull_request uses autonomy policy without legacy automerge; negative: off repo ignored", async () => {
+  const fx = await makeFixture();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uw-autonomy-webhook-pol-"));
+  const prior = process.env.UNDERWRIGHT_POLICY;
+  try {
+    const webhookPolicy = {
+      autonomy: { mode: "assist", repos: { "aut/repo": { mode: "guarded" }, "off/repo": { mode: "off" } } },
+    };
+    fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify(webhookPolicy));
+    process.env.UNDERWRIGHT_POLICY = path.join(dir, "policy.json");
+    await fx.store.createTask({ id: "gh-761-webhook", title: "webhook autonomy", spec_ref: "https://github.com/aut/repo/pull/90", ac_ids: [] });
+    const head = "abc1234def5678abc1234def5678abc1234def56";
+    const res = await dispatchGithubEvent(fx.store, "pull_request", {
+      action: "opened",
+      repository: { full_name: "aut/repo" },
+      pull_request: { number: 90, html_url: "https://github.com/aut/repo/pull/90", body: "", head: { ref: "uw/gh-761-webhook", sha: head } },
+    });
+    assert(res.effects.some(e => e.action === "review_requested"), `expected review_requested got ${JSON.stringify(res.effects)}`);
+
+    const off = await dispatchGithubEvent(fx.store, "pull_request", {
+      action: "opened",
+      repository: { full_name: "off/repo" },
+      pull_request: { number: 91, html_url: "https://github.com/off/repo/pull/91", body: "", head: { ref: "uw/x", sha: head } },
+    });
+    assert(off.effects[0]?.action === "ignored" && off.effects[0]?.reason === "autonomy off for repo", `expected off repo ignored got ${JSON.stringify(off.effects)}`);
+  } finally {
+    if (prior === undefined) delete process.env.UNDERWRIGHT_POLICY;
+    else process.env.UNDERWRIGHT_POLICY = prior;
+    fs.rmSync(dir, { recursive: true, force: true });
+    await fx.cleanup();
+  }
+});
+
+
+await runCase("negative/positive: fleet autonomy pause blocks new dispatch and resume restores it", async () => {
+  const fx = await makeFixture();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uw-autonomy-dispatch-pol-"));
+  const prior = process.env.UNDERWRIGHT_POLICY;
+  const priorThrottle = process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS;
+  try {
+    process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS = "0";
+    fs.writeFileSync(path.join(dir, "policy.json"), JSON.stringify({
+      dispatch: {
+        enabled: true,
+        default_workspace: "underwright",
+        workspaces: { "underwright/underwright": "underwright" },
+        harness_order: ["claude"],
+      },
+      dispatcher: { enabled: true, idle_minutes: 60 },
+      model_routing: {
+        enabled: true, default_tier: "standard",
+        models: { claude: { standard: "sonnet" } },
+        flags: { claude: "--model" },
+      },
+    }));
+    process.env.UNDERWRIGHT_POLICY = path.join(dir, "policy.json");
+    const secret = randomBytes(32).toString("hex");
+    const enrollment = await fx.store.createNodeEnrollment({ version: 1, name: "dispatch-node", device_secret_hash: createHash("sha256").update(secret).digest("hex"), platform: "linux", arch: "x64" });
+    await fx.store.approveNodeEnrollment(enrollment.id, enrollment.code, { allowed_task_types: ["launch-agent"], workspace_ids: ["underwright"], repository_ids: [] }, "admin");
+    const issued = await fx.store.exchangeNodeEnrollment(enrollment.id, secret);
+    const session = await fx.store.startNodeSession(issued.token);
+    const caps = await fx.store.putNodeCapabilities(issued.token, session.session_id, 1, {
+      protocol_version: 1,
+      max_concurrency: 1,
+      supported_operation_kinds: ["launch-agent"],
+      harnesses: [{ id: "claude", installed: true, auth_status: "ready", quota: { state: "available" } }],
+    });
+    assert(!caps.error, `capability attestation failed: ${JSON.stringify(caps)}`);
+    await fx.store.createTask({ title: "dispatch pause fixture", estimate: "S", ac_ids: ["ac-dispatch"], spec_ref: "https://github.com/underwright/underwright/issues/761" });
+
+    await fx.store.setAutonomyState("fleet", true, "tester", "freeze");
+    const paused = await fx.store.pollNodeJob(issued.token, session.session_id, 0);
+    assert(paused.empty === true, `expected no job while paused got ${JSON.stringify(paused)}`);
+    assert((paused.match?.skipped?.autonomy_paused ?? 0) >= 1, `expected autonomy_paused dispatch skip got ${JSON.stringify(paused.match)}`);
+
+    await fx.store.setAutonomyState("fleet", false, "tester", "thaw");
+    const resumed = await fx.store.pollNodeJob(issued.token, session.session_id, 0);
+    assert(!resumed.empty && resumed.node_spec?.kind === "launch-agent", `expected dispatch after resume got ${JSON.stringify(resumed)}`);
+  } finally {
+    if (prior === undefined) delete process.env.UNDERWRIGHT_POLICY;
+    else process.env.UNDERWRIGHT_POLICY = prior;
+    if (priorThrottle === undefined) delete process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS;
+    else process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS = priorThrottle;
+    fs.rmSync(dir, { recursive: true, force: true });
+    await fx.cleanup();
+  }
+});
+
+await runCase("positive: /autonomy dashboard route redirects to the fleet autonomy panel", async () => {
+  const fx = await makeFixture();
+  try {
+    const res = await handleDashboardRequest(fx.store, "GET", new URL("http://board.test/autonomy"), new URLSearchParams());
+    assert(res.redirect === "/fleet#autonomy", `expected /fleet#autonomy redirect got ${JSON.stringify(res)}`);
+    const fleet = await handleDashboardRequest(fx.store, "GET", new URL("http://board.test/fleet"), new URLSearchParams());
+    assert(String(fleet.html ?? "").includes('id="autonomy"'), "fleet page should render a named autonomy panel");
   } finally {
     await fx.cleanup();
   }
