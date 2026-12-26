@@ -17,7 +17,8 @@ import {
 import { runNode } from "./node-run.js";
 import { hostname } from "node:os";
 import { executeLeasedJob } from "./runner.js";
-import { openStore, serve, serveHttp } from "./server.js";
+import { formatFleetStatus, openStore, serve, serveHttp } from "./server.js";
+import { resolveStoreSelection } from "./store-select.js";
 import { formatInitResult, initWorkspace } from "./init.js";
 import {
   syncIssues,
@@ -433,6 +434,40 @@ switch (cmd) {
     break;
   }
 
+  case "admin": {
+    // underwright admin fleet-status [--text]
+    // underwright admin pause-node|drain-node|resume-node NODE [--reason TEXT] [--by ACTOR]  (gh-755)
+    // Goes to the board at UNDERWRIGHT_MCP_URL when set, else opens the local store.
+    const usage = "usage: underwright admin fleet-status [--text]\n       underwright admin pause-node|drain-node NODE --reason TEXT [--by ACTOR]\n       underwright admin resume-node NODE [--reason TEXT] [--by ACTOR]";
+    const states = { "pause-node": "paused", "drain-node": "draining", "resume-node": "running" } as const;
+    const sub = args[0];
+    const state = states[sub as keyof typeof states];
+    const node = args[1];
+    if (sub !== "fleet-status" && (!state || !node || node.startsWith("--") || (state !== "running" && !flag("reason")))) {
+      console.error(usage);
+      process.exit(1);
+    }
+    try {
+      const mcpUrl = process.env.UNDERWRIGHT_MCP_URL;
+      const actor = flag("by") ?? "cli", reason = flag("reason");
+      let result: any;
+      if (mcpUrl) {
+        const { callTool } = await import("./mcp-call.js");
+        result = await callTool(mcpUrl, process.env.UNDERWRIGHT_TOKEN, sub.replace("-", "_"), state ? { node, actor, ...(reason ? { reason } : {}) } : {});
+      } else {
+        const selected = resolveStoreSelection(process.env, dbPath);
+        // Opening a missing SQLite file would create an empty board and report an empty fleet.
+        if (selected.ok && selected.backend === "sqlite" && !existsSync(dbPath)) throw new Error(`no board at ${dbPath}; set UNDERWRIGHT_MCP_URL and UNDERWRIGHT_TOKEN, or UNDERWRIGHT_DB`);
+        const store = await openStore(dbPath);
+        try { result = state ? await store.setNodeOperationalState(node, { state, actor, reason }) : await store.fleetStatus(); }
+        finally { await store.close(); }
+      }
+      if (result?.error) throw new Error(result.error);
+      console.log(args.includes("--text") && !state ? formatFleetStatus(result) : JSON.stringify(result, null, 2));
+    } catch (error) { console.error(`underwright admin ${sub}: ${error instanceof Error ? error.message : String(error)}`); process.exitCode = 1; }
+    break;
+  }
+
   case "templates": {
     const store = await openStore(dbPath);
     console.log(JSON.stringify(await store.listTemplates(), null, 2));
@@ -596,6 +631,10 @@ Usage:
   underwright call TOOL [JSON]    Invoke a board MCP tool over HTTP without an MCP client (UNDERWRIGHT_MCP_URL +
                                  UNDERWRIGHT_TOKEN). Workers: call send_message '{"body":"..."}' to reach the human;
                                  call update_task '{"blocked_by":["<id>"]}' to record a blocker edge on the own task.
+  underwright admin fleet-status Fleet snapshot: node state, jobs, capacity, and what each node can work on [--text].
+  underwright admin pause-node NODE --reason TEXT
+                                 Stop new work on a node; running jobs finish. Also drain-node, resume-node [--by ACTOR].
+                                 Uses the board at UNDERWRIGHT_MCP_URL (admin UNDERWRIGHT_TOKEN), else the local store.
   underwright digest             Summarize board delta since --since TS [--to AGENT] [--text].
   underwright digest --intake    Intake lanes: unsynced issues (--repo O/N), untriaged and
                                  fossilized tasks (--stale-hours N, default 24) [--text].

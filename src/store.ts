@@ -1,7 +1,8 @@
 import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
-import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, nodeAcceptsWork, nodeOperationalState, nodeOperationSchema, NODE_OPERATIONAL_AUDIT, resolveNodeRef, outOfRotationAgent, type NodeOperationInput, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { buildFleetStatus, FLEET_JOBS_SQL, FLEET_NODES_SQL, FLEET_RECENT_FAILURES_SQL, FLEET_TASKS_SQL, type FleetStatus } from "./fleet-status.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
-import { NODES_SCHEMA, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import Database from "better-sqlite3";
@@ -672,12 +673,58 @@ export class SqliteStore implements IStore {
 
   listNodes(): any[] {
     const now = Date.now();
-    const rows = this.nodeQuery(`SELECT n.id,n.name,n.state,n.policy_json,n.created_at,n.last_seen_at,n.last_poll_at,n.session_expires_at,
+    const rows = this.nodeQuery(`SELECT n.id,n.name,n.state,n.operational_state,n.operational_reason,n.operational_actor,n.operational_at,n.policy_json,n.created_at,n.last_seen_at,n.last_poll_at,n.session_expires_at,
       n.capabilities_json,n.capabilities_version,n.capabilities_observed_at,
       (SELECT MIN(t.expires_at) FROM node_tokens t WHERE t.node_id=n.id AND t.revoked_at IS NULL) AS credential_expires_at,
       (SELECT id FROM jobs j WHERE j.type='node' AND j.target_node_id=n.id AND j.status='running' LIMIT 1) AS current_job_id
       FROM nodes n ORDER BY n.created_at DESC LIMIT 1000`);
     return rows.map(row => projectNode(row, now));
+  }
+
+  /** gh-755: pause, drain or resume a node by id or unique name. Durable and
+   *  audited; leaseNodeJob re-reads the state before every new lease. */
+  setNodeOperationalState(ref: string, input: NodeOperationInput): any {
+    const parsed = nodeOperationSchema.safeParse(input);
+    if (!parsed.success) return nodeError(parsed.error.issues[0]?.message ?? 'invalid node operation', 400);
+    const { state, actor, reason } = parsed.data;
+    return this.nodeTransaction((s: any) => {
+      const node: any = resolveNodeRef(s.nodeQuery("SELECT * FROM nodes WHERE state<>'revoked' AND (id=? OR name=?)", [ref, ref]) as any[], ref);
+      if (node.error) return node;
+      const from = nodeOperationalState(node);
+      const running = s.nodeQuery("SELECT id FROM jobs WHERE type='node' AND target_node_id=? AND status='running'", [node.id]) as any[];
+      const result = { node_id: node.id, name: node.name, operational_state: state, from, active_jobs: running.length };
+      if (from === state) return { ...result, unchanged: true, reason: node.operational_reason ?? null };
+      const at = new Date().toISOString();
+      s.nodeQuery(
+        "UPDATE nodes SET operational_state=?,operational_reason=?,operational_actor=?,operational_at=?,state=CASE WHEN ?='running' THEN 'approved' ELSE state END WHERE id=?",
+        [state, reason || null, actor, at, state, node.id]);
+      s.nodeAudit(node.id, NODE_OPERATIONAL_AUDIT[state], actor, { from, to: state, reason: reason || null, active_jobs: running.map(j => j.id) });
+      return { ...result, reason: reason || null };
+    });
+  }
+
+  /** gh-755: the operator's one-call view of the fleet and what each node can work on. */
+  fleetStatus(): FleetStatus {
+    const now = Date.now();
+    const provider = resolveCapacityProvider(loadPolicy());
+    const snapshot = this.capacitySnapshot(now);
+    const nodes = this.nodeQuery(FLEET_NODES_SQL) as any[];
+    const rows: any[] = [];
+    for (const n of nodes) rows.push({
+      ...n,
+      capabilities_json: provider.applyToCapabilities(typeof n.capabilities_json === 'string' ? n.capabilities_json : JSON.stringify(n.capabilities_json ?? {}), snapshot),
+      broken: this.observedBrokenHarnesses(n.id, now),
+    });
+    return buildFleetStatus({
+      now, nodes: rows, dispatch: getDispatchPolicy(),
+      jobs: this.nodeQuery(FLEET_JOBS_SQL),
+      tasks: this.nodeQuery(FLEET_TASKS_SQL),
+      recentFailures: this.nodeQuery(FLEET_RECENT_FAILURES_SQL),
+    });
+  }
+
+  private agentsOutOfRotation() {
+    return outOfRotationAgent(this.nodeQuery("SELECT name,state,operational_state FROM nodes WHERE state<>'revoked'"));
   }
 
   /** gh-151: replace an approved node's policy (e.g. flip allow_remote_config).
@@ -920,7 +967,7 @@ export class SqliteStore implements IStore {
     const spec = parsed.data;
     return this.nodeTransaction(s => {
       const targetId = args.target_node_id ?? selectNode(
-        s.nodeQuery("SELECT id,policy_json,capabilities_json,capabilities_observed_at,last_seen_at FROM nodes WHERE state='approved'") as NodeCandidate[],
+        s.nodeQuery("SELECT id,policy_json,capabilities_json,capabilities_observed_at,last_seen_at FROM nodes WHERE state='approved' AND operational_state='running'") as NodeCandidate[],
         spec,
       );
       let configPush: { config_hash: string; sections: string[] } | undefined;
@@ -938,6 +985,7 @@ export class SqliteStore implements IStore {
       if (!targetId) return nodeError(args.target_node_id ? "node unavailable" : "no capable node", 404);
       const node = (s.nodeQuery("SELECT * FROM nodes WHERE id=? AND state='approved'", [targetId]))[0];
       if (!node) return nodeError("node unavailable", 404);
+      if (!nodeAcceptsWork(node)) return nodeError(`node is ${nodeOperationalState(node)}; resume_node before submitting work`, 409);
       const policy = JSON.parse(node.policy_json) as NodePolicy;
       if (!s.nodePolicyAllows(policy, spec, node.capabilities_json, node.capabilities_observed_at)) return nodeError(spec.kind === "launch-agent" ? "launch requires fresh ready capability and approved policy" : "operation not permitted", 403);
       if (spec.kind === 'launch-agent') {
@@ -1237,7 +1285,7 @@ export class SqliteStore implements IStore {
         this.lastPollWrite.set(principal.node_id, Date.now());
         s.nodeQuery("UPDATE nodes SET last_seen_at=?, last_poll_at=? WHERE id=?", [now, now, principal.node_id]);
       }
-      const node = (s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state FROM nodes WHERE id=?", [principal.node_id]))[0];
+      const node = (s.nodeQuery("SELECT name, policy_json, capabilities_json, capabilities_observed_at, state, operational_state FROM nodes WHERE id=?", [principal.node_id]))[0];
       if (!node || (node.state !== "approved" && node.state !== "draining")) return nodeError();
       // gh-91: capacity is the node's attested max_concurrency, not 1. Running
       // jobs from any session on this node count against it.
@@ -1251,6 +1299,9 @@ export class SqliteStore implements IStore {
         const advertised = Number(caps.max_concurrency);
         if (Number.isFinite(advertised)) maxConcurrency = Math.max(1, Math.min(8, Math.floor(advertised)));
       } catch { /* default 1 */ }
+      // gh-755: paused/draining nodes have no capacity for new leases or
+      // matches. Held jobs are redelivered, renewed and finished as usual.
+      if (!nodeAcceptsWork(node)) maxConcurrency = 0;
       const held = running.find((j: any) => j.session_id === sessionId && !exclude.includes(j.id));
       // gh-250: re-deliver the session's already-running job before leasing new
       // work. A slot whose /finish failed transiently drops the job from its
@@ -1965,6 +2016,15 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       );
       if (!cols.has("expected_decider")) this.db.exec("ALTER TABLE decisions ADD COLUMN expected_decider TEXT;");
       this.db.exec("PRAGMA user_version = 16;");
+    }
+    if (v < 17) {
+      // v17 (gh-755): admin pause/drain state on nodes; existing nodes run.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('nodes')").all().map((r: any) => r.name)
+      );
+      for (const [name, ddl] of NODE_OPERATIONAL_COLUMNS)
+        if (!cols.has(name)) this.db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${ddl};`);
+      this.db.exec("PRAGMA user_version = 17;");
     }
   }
 
@@ -2845,6 +2905,12 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       if (reviewer === agentId) self = { task_id: taskId, agent_id: agentId };
     }
     if (self || capped) return self;
+    // gh-755: an agent on a paused/draining node finishes what it holds and is
+    // not handed a next task.
+    if ((this.agentsOutOfRotation())(agentId)) {
+      this.log("task", excludeTaskId, "dispatch_node_parked", DISPATCHER_AGENT, { agent_id: agentId, trigger });
+      return null;
+    }
     for (const taskId of normals) {
       const claimed = this.claimTaskAtomic(taskId, agentId) as { error?: string };
       if (claimed.error) continue;
@@ -2949,7 +3015,8 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
    *  workload 0 and win every sweep, parking tasks under claims nothing reads. */
   private knownAgentWorkloads() {
     const ids = new Set<string>([...this.liveNodeAgentIds(), ...this.recentActorIds(60)]);
-    return [...ids].map(id => ({ id, workload: this.agentWorkload(id) }));
+    const parked = this.agentsOutOfRotation();
+    return [...ids].filter(id => !parked(id)).map(id => ({ id, workload: this.agentWorkload(id) }));
   }
 
   /** Mailbox "your next task" older than idle_minutes, task no longer held → reassign or log once. */
