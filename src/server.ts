@@ -75,6 +75,7 @@ async function readLoginForm(req: IncomingMessage): Promise<URLSearchParams | nu
   return new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
 }
 
+export { formatFleetStatus } from "./fleet-status.js";
 // cli.ts reaches the store through this module so the edge stays cli → server → store.
 export { openStore };
 
@@ -125,6 +126,17 @@ Rules of engagement:
   server.tool("set_node_policy", "Replace an approved node's policy (administrator only). Set allow_remote_config:true to let submit_node_task push configure-node configs to it; allow_remote_update:true for update jobs.", {
     node_id: z.string().max(64), policy: nodePolicySchema,
   }, async a => admin(() => store.setNodePolicy(a.node_id, a.policy, "admin")));
+  // gh-755: fleet operations. Pause/drain stop new leases; neither kills running work.
+  server.tool("fleet_status", "One fleet snapshot (administrator only): per node the heartbeat, operational state, active/queued jobs, workspaces, harness auth/quota, capacity, and which repos it can work on or the exact blocker (missing_workspace, missing_harness_auth, quota_exhausted, paused, ...).", {},
+    async () => admin(() => store.fleetStatus()));
+  const nodeOp = { node: z.string().min(1).max(128).describe("node id, or its name when unique"), actor: z.string().trim().min(1).max(128).optional().describe("who is doing this, for the audit event (default admin)") };
+  const why = z.string().trim().min(1).max(512).describe("recorded in the audit event and shown on the node");
+  server.tool("pause_node", "Take a node out of rotation (administrator only): no new leases or dispatch. The daemon stays enrolled and visible, queued jobs wait, running jobs finish. Undo with resume_node.", { ...nodeOp, reason: why },
+    async a => admin(() => store.setNodeOperationalState(a.node, { state: "paused", actor: a.actor ?? "admin", reason: a.reason })));
+  server.tool("drain_node", "Drain a node before maintenance (administrator only): no new work, running jobs finish. fleet_status reports drained:true once nothing is running.", { ...nodeOp, reason: why },
+    async a => admin(() => store.setNodeOperationalState(a.node, { state: "draining", actor: a.actor ?? "admin", reason: a.reason })));
+  server.tool("resume_node", "Return a paused or draining node to rotation (administrator only).", { ...nodeOp, reason: why.optional() },
+    async a => admin(() => store.setNodeOperationalState(a.node, { state: "running", actor: a.actor ?? "admin", reason: a.reason })));
   server.tool("set_pinned_build", "Pin the fleet-wide desired daemon build (administrator only). Nodes with allow_remote_update consume the pin on heartbeat, verify the artifact (checksum/signature) before swapping, and publish convergence; a failing node keeps its current build and keeps serving. Audited as pin_set.", {
     version: z.string().max(64),
     artifact_url: z.string().url().max(2048).optional(),

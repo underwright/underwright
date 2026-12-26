@@ -2,8 +2,9 @@
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
+import type { FleetStatus } from "./fleet-status.js";
 import type { OutboxDeliveryState, OutboxLease, OutboxPage, OutboxQuery } from "./outbox.js";
-import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
+import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext, NodeOperationInput } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -193,6 +194,10 @@ export interface IStore {
   listNodeEnrollTokens(): Awaitable<any[]>;
   revokeNodeEnrollToken(id: string, actor: string): Awaitable<any>;
   revokeNode(id: string, actor: string): Awaitable<any>;
+  /** gh-755: pause/drain/resume by node id or unique name; audited. */
+  setNodeOperationalState(ref: string, input: NodeOperationInput): Awaitable<any>;
+  /** gh-755: heartbeat, operational state, jobs, capacity and work eligibility per node. */
+  fleetStatus(): Awaitable<FleetStatus>;
   setNodePolicy(id: string, policy: NodePolicy, actor: string): Awaitable<any>;
   /** gh-279: fleet desired-build pin ('all_nodes_v1' scope). */
   setPinnedBuild(input: { version: string; actor: string; artifact_url?: string; artifact_sha256?: string; artifact_signature?: string }): Awaitable<any>;
