@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 delete process.env.DATABASE_URL;
 const { openStore } = await import(pathToFileURL(path.join(root, "dist/store.js")).href);
-const { autoMergePR, syncPRs } = await import(pathToFileURL(path.join(root, "dist/github.js")).href);
+const { autoMergePR, acceptPR, syncPRs } = await import(pathToFileURL(path.join(root, "dist/github.js")).href);
 const { getAutonomyPolicy } = await import(pathToFileURL(path.join(root, "dist/autonomy.js")).href);
 const { dispatchGithubEvent } = await import(pathToFileURL(path.join(root, "dist/webhook.js")).href);
 const { handleDashboardRequest } = await import(pathToFileURL(path.join(root, "dist/dashboard.js")).href);
@@ -394,12 +394,102 @@ await runCase("negative/positive: fleet autonomy pause blocks new dispatch and r
     await fx.store.setAutonomyState("fleet", false, "tester", "thaw");
     const resumed = await fx.store.pollNodeJob(issued.token, session.session_id, 0);
     assert(!resumed.empty && resumed.node_spec?.kind === "launch-agent", `expected dispatch after resume got ${JSON.stringify(resumed)}`);
+
+    // Free the node capacity before probing repo-scoped starvation.
+    await fx.store.finishNodeJob(issued.token, session.session_id, resumed.id, resumed.lease_token, "done", "dispatch resume fixture complete");
+
+    // gh-761 review regression: repo pause must not fill the candidate pool
+    // and starve an eligible task in another repo. Exceed the candidate pool
+    // so filtering after the pool LIMIT would still fail.
+    await fx.store.setAutonomyState("underwright/underwright", true, "tester", "repo-hold");
+    for (let i = 0; i < 205; i++) {
+      await fx.store.createTask({ title: `paused filler ${i}`, estimate: "S", priority: 1, ac_ids: ["ac-paused"], spec_ref: `https://github.com/underwright/underwright/issues/${9000 + i}` });
+    }
+    const other = await fx.store.createTask({ title: "other repo dispatch fixture", estimate: "S", priority: 2, ac_ids: ["ac-other"], spec_ref: "https://github.com/other/repo/issues/1" });
+    const repoPaused = await fx.store.pollNodeJob(issued.token, session.session_id, 0);
+    assert(repoPaused.task_id === other.id, `expected other-repo task despite paused backlog got ${JSON.stringify({ task_id: repoPaused.task_id, other: other.id, match: repoPaused.match })}`);
+    await fx.store.finishNodeJob(issued.token, session.session_id, repoPaused.id, repoPaused.lease_token, "done", "other-repo fixture complete");
+    const pausedRest = await fx.store.pollNodeJob(issued.token, session.session_id, 0);
+    assert(pausedRest.empty === true, `expected no unpaused work after other-repo job got ${JSON.stringify(pausedRest)}`);
+    assert((pausedRest.match?.skipped?.repo_paused ?? 0) >= 205, `expected repo_paused count got ${JSON.stringify(pausedRest.match)}`);
+    await fx.store.setAutonomyState("underwright/underwright", false, "tester", "repo-resume");
   } finally {
     if (prior === undefined) delete process.env.UNDERWRIGHT_POLICY;
     else process.env.UNDERWRIGHT_POLICY = prior;
     if (priorThrottle === undefined) delete process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS;
     else process.env.UNDERWRIGHT_DISPATCH_THROTTLE_MS = priorThrottle;
     fs.rmSync(dir, { recursive: true, force: true });
+    await fx.cleanup();
+  }
+});
+
+await runCase("positive: require_independent_review=false merge is audited and does not throw", async () => {
+  const fx = await makeFixture();
+  const calls = [];
+  try {
+    const taskId = "gh-761-review-optional";
+    await fx.store.createTask({ id: taskId, title: "fixture", spec_ref: "https://github.com/underwright/underwright/pull/82", ac_ids: [], type: "feature", estimate: "S", created_by: "test" });
+    await fx.store.reportEvidence({ task_id: taskId, agent_id: "impl@host", kind: "test_run", command: "npm test", exit_code: 0, output: "ok", ac_ids: [] });
+    const optionalReviewPolicy = {
+      autonomy: {
+        mode: "full",
+        merge: { enabled: true, require_green_checks: true, require_independent_review: false, require_validation_evidence: true },
+      },
+    };
+    const runner = makeRunner(calls, { number: 82, headRefOid: "abc1234def5678abc1234def5678abc1234def56" });
+    const res = await autoMergePR(fx.store, "underwright/underwright", taskId, { actor: "automerge-bot", runner, policy: optionalReviewPolicy, headSha: "abc1234def5678abc1234def5678abc1234def56" });
+    assert(res.merged === true, `expected merged=true got ${JSON.stringify(res)}`);
+    const events = (await fx.store.auditLog(200)).map(e => ({ ...e, data: typeof e.data === 'string' ? JSON.parse(e.data) : e.data }));
+    const merged = events.find(e => e.action === "autonomy_merged");
+    assert(merged, "expected autonomy_merged audit event when review is optional");
+    assert(events.some(e => e.action === "automerge"), "expected legacy automerge audit event when review is optional");
+    assert((await fx.store.getTask(taskId)).status === "done", "task should be done after audited merge");
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+await runCase("negative/positive: manual acceptance enforces validation, dedupes refusals, and records risk lookup failure", async () => {
+  const fx = await makeFixture();
+  const calls = [];
+  try {
+    const acceptPolicy = {
+      autonomy: {
+        mode: "assist",
+        merge: { enabled: false, require_green_checks: true, require_independent_review: true, require_validation_evidence: true },
+        risk_exceptions: { paths: ["src/"], require_human: true },
+      },
+    };
+    const missing = "gh-761-accept-missing-validation";
+    await fx.store.createTask({ id: missing, title: "missing validation", spec_ref: "https://github.com/underwright/underwright/pull/83", ac_ids: [], type: "feature", estimate: "S", created_by: "test" });
+    await fx.store.reportEvidence({ task_id: missing, agent_id: "reviewer@other", kind: "review", command: "review", exit_code: 0, output: "head_sha: abc1234def5678abc1234def5678abc1234def56\nPASS", ac_ids: [] });
+    const runner83 = makeRunner(calls, { number: 83, headRefOid: "abc1234def5678abc1234def5678abc1234def56" });
+    for (let i = 0; i < 3; i++) {
+      const refused = await acceptPR(fx.store, "underwright/underwright", missing, { actor: "operator", runner: runner83, policy: acceptPolicy });
+      assert(refused.merged === false && refused.reason === "missing_validation", `expected missing_validation refusal got ${JSON.stringify(refused)}`);
+    }
+    assert(!calls.some(c => c.cmd.includes("pr merge 83")), "missing-validation accept must not merge");
+    const refusalArtifacts = (await fx.store.listArtifacts(missing)).filter(a => String(a.title).includes("accept: refused"));
+    assert(refusalArtifacts.length === 1, `expected one deduped accept refusal artifact got ${refusalArtifacts.length}`);
+    const refusalAudit = (await fx.store.auditLog(200)).filter(e => e.entity_id === missing && e.action === "accept_refused");
+    assert(refusalAudit.length === 3, `expected three accept_refused audit events got ${refusalAudit.length}`);
+
+    const acceptedId = "gh-761-accept-risk-lookup";
+    await fx.store.createTask({ id: acceptedId, title: "risk lookup audit", spec_ref: "https://github.com/underwright/underwright/pull/84", ac_ids: [], type: "feature", estimate: "S", created_by: "test" });
+    await fx.store.reportEvidence({ task_id: acceptedId, agent_id: "impl@host", kind: "test_run", command: "npm test", exit_code: 0, output: "ok", ac_ids: [] });
+    await fx.store.reportEvidence({ task_id: acceptedId, agent_id: "reviewer@other", kind: "review", command: "review", exit_code: 0, output: "head_sha: abc1234def5678abc1234def5678abc1234def56\nPASS", ac_ids: [] });
+    const failingFilesRunner = async (cmd, input) => {
+      if (cmd.includes("api repos/") && cmd.includes("/files")) throw new Error("502 bad gateway");
+      return makeRunner(calls, { number: 84, headRefOid: "abc1234def5678abc1234def5678abc1234def56" })(cmd, input);
+    };
+    const accepted = await acceptPR(fx.store, "underwright/underwright", acceptedId, { actor: "operator", runner: failingFilesRunner, policy: acceptPolicy });
+    assert(accepted.merged === true, `expected explicit acceptance merge got ${JSON.stringify(accepted)}`);
+    const artifact = (await fx.store.listArtifacts(acceptedId)).find(a => String(a.title).includes("accepted merge"));
+    assert(artifact && String(artifact.content).includes("502 bad gateway"), "accepted artifact must record touched-path lookup failure");
+    const audit = (await fx.store.auditLog(200)).map(e => ({ ...e, data: typeof e.data === 'string' ? JSON.parse(e.data) : e.data }))
+      .find(e => e.entity_id === acceptedId && e.action === "accepted");
+    assert(audit?.data?.touched_paths_error?.includes("502"), `accepted audit must record touched-path lookup failure got ${JSON.stringify(audit)}`);
+  } finally {
     await fx.cleanup();
   }
 });

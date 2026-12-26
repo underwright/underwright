@@ -1417,7 +1417,7 @@ export async function autoMergePR(
     return { merged: false, reason: gateDecision.reason, pr: prNumber, taskId, gate, head_sha: headSha };
   }
 
-  const independentReview = verdict.review!;
+  const independentReview = verdict.review ?? null;
 
   const handleConflict = async (errMsg: string): Promise<AutoMergeResult> => {
     const comment = `Auto-merge aborted for PR #${prNumber} (task \`${taskId}\`): merge conflict detected (${errMsg}). Leaving to assigned agent to resolve.`;
@@ -1428,7 +1428,7 @@ export async function autoMergePR(
       pr: prNumber,
       task_id: taskId,
       author: authorAgent,
-      reviewer: independentReview.agent_id,
+      reviewer: independentReview?.agent_id ?? null,
       error: errMsg,
       policy_digest: autonomy.digest,
     });
@@ -1462,8 +1462,8 @@ export async function autoMergePR(
     task_id: taskId,
     method: autonomy.merge.method,
     merged_by: actor,
-    reviewer: independentReview.agent_id,
-    reviewer_tier: tierOf(independentReview.agent_id),
+    reviewer: independentReview?.agent_id ?? null,
+    reviewer_tier: independentReview?.agent_id ? tierOf(independentReview.agent_id) : null,
     author: authorAgent,
     author_tier: authorAgent ? tierOf(authorAgent) : null,
     head_sha: headSha,
@@ -1481,7 +1481,7 @@ export async function autoMergePR(
       kind: "ci_check",
       command: `gh ${mergeCmd}`,
       exit_code: 0,
-      output: `Auto-merged PR #${prNumber} (${repo}) after green checks and independent review by ${independentReview.agent_id}`,
+      output: `Auto-merged PR #${prNumber} (${repo}) after green checks${independentReview?.agent_id ? ` and independent review by ${independentReview.agent_id}` : " without an independent-review requirement"}`,
       ac_ids: ["automerge"],
     });
   }
@@ -1648,10 +1648,11 @@ export async function stageForAcceptance(
   const authorAgent = verdict.author;
   const acceptCmd = `underwright github accept --repo ${repo} --task ${taskId}`;
   const riskNote = eligibility.riskMatch ? ` Risk exception ${eligibility.riskMatch} requires this explicit human acceptance.` : "";
+  const riskLookupNote = eligibility.touchedPathsError ? ` Warning: PR touched-path lookup failed (${eligibility.touchedPathsError}); risk-path evaluation could not be proven from GitHub.` : "";
   const summary =
     `PR #${prNumber} (${repo}) for ${taskId} is awaiting acceptance: checks ${gate.passed}/${gate.total} green, ` +
     `independently reviewed by ${reviewer}${authorAgent ? ` (author ${authorAgent})` : ""}.` +
-    `${riskNote} automerge is off — nothing merges until you accept: ${acceptCmd}`;
+    `${riskNote}${riskLookupNote} automerge is off — nothing merges until you accept: ${acceptCmd}`;
   await store.postArtifact({
     task_id: taskId,
     agent_id: actor,
@@ -1669,6 +1670,7 @@ export async function stageForAcceptance(
     autonomy_mode: autonomy.mode,
     validation_ok: eligibility.validationOk,
     risk_match: eligibility.riskMatch,
+    touched_paths_error: eligibility.touchedPathsError ?? null,
     ...(labelError ? { label_error: labelError } : {}),
   });
   await store.sendMessage("human", actor, summary, taskId);
@@ -1697,9 +1699,15 @@ export async function acceptPR(
   const prNumber = prNumberFor(task, options.prNumber);
   if (prNumber === null) return { merged: false, reason: "no_pr_linked", taskId, error: `task ${taskId} has no linked pull request` };
 
-  const refuse = async (reason: string, gate?: CheckGateResult): Promise<AcceptanceResult> => {
-    await store.log("task", taskId, "accept_refused", actor, { repo, pr: prNumber, reason, policy_digest: autonomy.digest, mode: autonomy.mode });
-    await store.postArtifact({ task_id: taskId, agent_id: actor, kind: "note", title: `accept: refused (${reason})`, content: JSON.stringify({ decision: "refuse", reason, repo, pr: prNumber, task_id: taskId, actor, policy_digest: autonomy.digest, mode: autonomy.mode, at: new Date().toISOString() }, null, 2) });
+  const refuse = async (reason: string, gate?: CheckGateResult, headSha: string | null = null, details: Record<string, unknown> = {}): Promise<AcceptanceResult> => {
+    const decision = { decision: "refuse", reason, repo, pr: prNumber, task_id: taskId, actor, head_sha: headSha, policy_digest: autonomy.digest, mode: autonomy.mode, ...details };
+    const content = JSON.stringify(decision, null, 2);
+    const title = `accept: refused (${reason})`;
+    await store.log("task", taskId, "accept_refused", actor, { repo, pr: prNumber, reason, head_sha: headSha, policy_digest: autonomy.digest, mode: autonomy.mode, ...details });
+    const existing = await store.listArtifacts(taskId);
+    if (!existing.some((a: any) => a.title === title && String(a.content ?? "") === content)) {
+      await store.postArtifact({ task_id: taskId, agent_id: actor, kind: "note", title, content });
+    }
     return { merged: false, reason, pr: prNumber, taskId, gate, error: `accept refused: ${reason}` };
   };
 
@@ -1707,9 +1715,16 @@ export async function acceptPR(
     return refuse(pause.fleetPaused ? "fleet_paused" : "repo_paused");
   }
   const eligibility = await evaluateAcceptanceEligibility(store, repo, task, prNumber, autonomy, runner, actor, null);
-  if (!eligibility.ok) return refuse(eligibility.reason ?? "missing_review", eligibility.gate);
+  if (!eligibility.ok) {
+    const details = {
+      ...gateDecisionMeta(eligibility.gate, eligibility.verdict, eligibility.validationOk, eligibility.validationReason, eligibility.validationEvidence),
+      risk_match: eligibility.riskMatch,
+      touched_paths_error: eligibility.touchedPathsError ?? null,
+    };
+    return refuse(eligibility.reason ?? "missing_review", eligibility.gate, eligibility.headSha, details);
+  }
   const verdict = eligibility.verdict!;
-  if (verdict.author && verdict.author === actor) return refuse("self_accept", eligibility.gate);
+  if (verdict.author && verdict.author === actor) return refuse("self_accept", eligibility.gate, eligibility.headSha);
   const gate = eligibility.gate!;
 
   const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${autonomy.merge.method}${autonomy.merge.delete_branch ? " --delete-branch" : ""}${mergeHeadGuard(eligibility.headSha)}`;
@@ -1741,6 +1756,8 @@ export async function acceptPR(
     checks: { ok: gate.ok, total: gate.total, passed: gate.passed },
     validation: { ok: eligibility.validationOk, reason: eligibility.validationReason ?? null },
     risk_match: eligibility.riskMatch,
+    touched_paths: eligibility.touchedPaths,
+    touched_paths_error: eligibility.touchedPathsError ?? null,
     merge_sha: mergeSha,
     at: new Date().toISOString(),
   };
@@ -1756,6 +1773,7 @@ export async function acceptPR(
     autonomy_mode: autonomy.mode,
     validation_ok: eligibility.validationOk,
     risk_match: eligibility.riskMatch,
+    touched_paths_error: eligibility.touchedPathsError ?? null,
     merge_sha: mergeSha,
   });
   await store.postArtifact({ task_id: taskId, agent_id: actor, kind: "note", title: `autonomy: accepted merge (policy ${autonomy.digest})`, content: JSON.stringify(acceptedDecision, null, 2) });

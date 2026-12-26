@@ -1108,3 +1108,159 @@ describe("ADR-0017 decision mirror sweep", () => {
     expect(audit.filter(e => e.entity_type === "decision" && e.entity_id === asked.id && e.action === "mirror_failed")).toHaveLength(0);
   });
 });
+
+describe("gh-761 review regressions: autonomy merge/acceptance edge cases", () => {
+  const greenChecks = {
+    statusCheckRollup: [
+      { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" },
+    ],
+  };
+
+  function useRegressionPolicy(pol: object) {
+    const dir = mkdtempSync("/tmp/uw-761-regression-pol-");
+    const file = `${dir}/policy.json`;
+    writeFileSync(file, JSON.stringify(pol));
+    process.env.UNDERWRIGHT_POLICY = file;
+    return dir;
+  }
+
+  function regressionRunner(cmds: string[], overrides: Record<string, unknown> = {}) {
+    return (cmd: string) => {
+      cmds.push(cmd);
+      if (cmd.includes("statusCheckRollup")) return greenChecks;
+      if (cmd.includes("--json headRefOid")) return { headRefOid: HEAD };
+      if (cmd.includes("/files")) {
+        if (overrides.filesError) throw new Error(String(overrides.filesError));
+        return String(overrides.files ?? "");
+      }
+      if (cmd.startsWith("pr merge")) return "merged";
+      if (cmd.includes("--json mergeCommit")) return { mergeCommit: { oid: "fedcba9876543210fedcba9876543210fedcba98" } };
+      if (cmd.startsWith("pr edit")) return "edited";
+      return "";
+    };
+  }
+
+  it("positive: full mode can merge without review only when require_independent_review is explicitly false", async () => {
+    const dir = useRegressionPolicy({
+      autonomy: {
+        mode: "full",
+        merge: { require_independent_review: false, require_validation_evidence: true },
+      },
+    });
+    try {
+      const task = store.createTask({
+        id: "task-761-no-review-required",
+        title: "Policy-optional review merge",
+        spec_ref: "https://github.com/org/repo/pull/80",
+        ac_ids: ["automerge"],
+      });
+      store.claimTask(task.id, "agent-author");
+      store.reportEvidence({ task_id: task.id, agent_id: "agent-author", kind: "test_run", command: "npm test", exit_code: 0 });
+
+      const cmds: string[] = [];
+      const res = await autoMergePR(store, "org/repo", task.id, { actor: "automerge-bot", runner: regressionRunner(cmds) });
+      expect(res.merged).toBe(true);
+      expect(cmds.find((c) => c.startsWith("pr merge"))).toContain(`--match-head-commit ${HEAD}`);
+
+      const events = store.auditLog(100).filter((e: any) => e.entity_id === task.id && e.action === "automerge");
+      const data = typeof events[0].data === "string" ? JSON.parse(events[0].data) : events[0].data;
+      expect(data.reviewer).toBeNull();
+      const evidence = store.getEvidence(task.id).filter((e: any) => e.kind === "ci_check" && String(e.output).includes("Auto-merged"));
+      expect(String(evidence[0]?.output)).not.toContain("undefined");
+      expect(String(evidence[0]?.output)).toContain("without an independent-review requirement");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("negative: explicit acceptance refuses missing validation evidence before merging", async () => {
+    const dir = useRegressionPolicy({
+      autonomy: {
+        mode: "guarded",
+        merge: { enabled: false, require_validation_evidence: true },
+      },
+    });
+    try {
+      const task = store.createTask({
+        id: "task-761-accept-validation",
+        title: "Acceptance validation gate",
+        spec_ref: "https://github.com/org/repo/pull/81",
+      });
+      store.claimTask(task.id, "agent-author");
+      store.reportEvidence({ task_id: task.id, agent_id: "agent-reviewer", kind: "review", exit_code: 0, output: `head_sha: ${HEAD}\nPASS` });
+
+      const cmds: string[] = [];
+      const res = await acceptPR(store, "org/repo", task.id, { actor: "alan", runner: regressionRunner(cmds) });
+      expect(res.merged).toBe(false);
+      expect(res.reason).toBe("missing_validation");
+      expect(cmds.some((c) => c.startsWith("pr merge"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("positive: explicit acceptance records a failed touched-path lookup in artifact and audit", async () => {
+    const dir = useRegressionPolicy({
+      autonomy: {
+        mode: "assist",
+        merge: { enabled: false, require_validation_evidence: true },
+        risk_exceptions: { paths: ["src/"], require_human: true },
+      },
+    });
+    try {
+      const task = store.createTask({
+        id: "task-761-accept-risk-audit",
+        title: "Acceptance risk audit",
+        spec_ref: "https://github.com/org/repo/pull/82",
+      });
+      store.claimTask(task.id, "agent-author");
+      store.reportEvidence({ task_id: task.id, agent_id: "agent-author", kind: "test_run", command: "npm test", exit_code: 0 });
+      store.reportEvidence({ task_id: task.id, agent_id: "agent-reviewer", kind: "review", exit_code: 0, output: `head_sha: ${HEAD}\nPASS` });
+
+      const cmds: string[] = [];
+      const res = await acceptPR(store, "org/repo", task.id, {
+        actor: "alan",
+        runner: regressionRunner(cmds, { filesError: "502 bad gateway" }),
+      });
+      expect(res.merged).toBe(true);
+
+      const accepted = store.auditLog(100).find((e: any) => e.entity_id === task.id && e.action === "accepted");
+      expect(accepted).toBeTruthy();
+      const auditData = typeof accepted.data === "string" ? JSON.parse(accepted.data) : accepted.data;
+      expect(auditData.touched_paths_error).toContain("502");
+      const artifact = (store.listArtifacts(task.id) as any[]).find((a) => String(a.title).includes("accepted merge"));
+      expect(artifact).toBeTruthy();
+      const body = JSON.parse(String(artifact.content));
+      expect(body.touched_paths_error).toContain("502");
+      expect(body.risk_match).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("negative: repeated acceptance refusals are audited each time but artifact-deduped", async () => {
+    const dir = useRegressionPolicy({
+      autonomy: { mode: "assist", merge: { enabled: false } },
+    });
+    try {
+      const task = store.createTask({
+        id: "task-761-accept-dedupe",
+        title: "Acceptance refusal dedupe",
+        spec_ref: "https://github.com/org/repo/pull/83",
+      });
+      store.claimTask(task.id, "agent-author");
+      const runner = regressionRunner([]);
+      for (let i = 0; i < 3; i++) {
+        const res = await acceptPR(store, "org/repo", task.id, { actor: "alan", runner });
+        expect(res.merged).toBe(false);
+        expect(res.reason).toBe("missing_review");
+      }
+      const artifacts = (store.listArtifacts(task.id) as any[]).filter((a) => String(a.title).includes("accept: refused"));
+      expect(artifacts).toHaveLength(1);
+      const audit = store.auditLog(100).filter((e: any) => e.entity_id === task.id && e.action === "accept_refused");
+      expect(audit).toHaveLength(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

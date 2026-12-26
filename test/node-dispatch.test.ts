@@ -996,7 +996,13 @@ it("gh-761: repo autonomy pause blocks feature and subject-derived review dispat
   await store.setTaskStatus(subj.id, "in_review", "agent-A");
   await store.createTask(task({ title: "review paused repo subject", type: "review", review_of: subj.id, review_kind: "code", spec_ref: null }));
   await store.createTask(task({ title: "paused repo feature" }));
-  const otherTask = await store.createTask(task({ title: "other repo work", spec_ref: "https://github.com/alandennis1024/omnigent/issues/1" }));
+  // Regression for gh-761 review: a paused repo must not consume the whole
+  // candidate pool/window and starve eligible work behind it. Exceed
+  // DISPATCH_CANDIDATE_POOL so filtering only after the pool LIMIT would fail.
+  for (let i = 0; i < 205; i++) {
+    await store.createTask(task({ title: `paused repo filler ${i}`, priority: 1, spec_ref: `https://github.com/underwright/underwright/issues/${100 + i}` }));
+  }
+  const otherTask = await store.createTask(task({ title: "other repo work", priority: 2, spec_ref: "https://github.com/alandennis1024/omnigent/issues/1" }));
   await store.setAutonomyState("underwright/underwright", true, "tester", "repo freeze");
 
   const other = await store.pollNodeJob(node.token, node.session.session_id, 0);
@@ -1004,5 +1010,5 @@ it("gh-761: repo autonomy pause blocks feature and subject-derived review dispat
   expect(other.task_id).toBe(otherTask.id);
   const pausedRest = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [other.id]);
   expect(pausedRest.empty).toBe(true);
-  expect(pausedRest.match.skipped.repo_paused).toBeGreaterThanOrEqual(2);
+  expect(pausedRest.match.skipped.repo_paused).toBeGreaterThanOrEqual(206);
 });

@@ -1333,20 +1333,35 @@ export class PgStore implements IStore {
     const depBlocked = Number(((await this.nodeQuery(
       `SELECT COUNT(*) c FROM tasks WHERE ${eligibleSql} AND NOT ${DISPATCH_DEPS_SATISFIED_SQL}`, [...myAgents],
     )) as any[])[0]?.c ?? 0);
-    const pool = (await this.nodeQuery(
+    const pausedRepos = new Set((await this.listAutonomyStates()).filter((state) => state.paused && state.scope !== "fleet").map((state) => state.scope));
+    // Paused-repo tasks are excluded while filling the candidate pool, not
+    // after it: otherwise enough paused work can occupy every ranked slot and
+    // starve runnable tasks in other repos. When any repo is paused, scan the
+    // ordered eligible set in one consistent query before applying the pool
+    // bound in memory; the normal no-pause path remains a single bounded query.
+    const rows = (await this.nodeQuery(
       `SELECT tasks.id,tasks.title,tasks.type,tasks.estimate,tasks.ac_ids,tasks.spec_ref,tasks.review_kind,tasks.priority,tasks.updated_at,tasks.cluster,subj.spec_ref AS subject_spec_ref FROM tasks
        LEFT JOIN tasks subj ON subj.id=tasks.review_of
        WHERE ${eligibleSql} AND ${DISPATCH_DEPS_SATISFIED_SQL}
-       ORDER BY tasks.priority ASC, tasks.updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
+       ORDER BY tasks.priority ASC, tasks.updated_at ASC, tasks.id ASC${pausedRepos.size ? "" : ` LIMIT ${DISPATCH_CANDIDATE_POOL}`}`,
       [...myAgents],
     )) as DispatchTask[];
+    const pool: DispatchTask[] = [];
+    let repoPausedCount = 0;
+    for (const task of rows) {
+      const taskRepo = repoFromSpecRef(task.spec_ref) ?? repoFromSpecRef(task.subject_spec_ref);
+      if (taskRepo && pausedRepos.has(taskRepo)) repoPausedCount++;
+      else if (pool.length < DISPATCH_CANDIDATE_POOL) pool.push(task);
+    }
     // gh-175: rank by fan-out (unfinished dependents), priority, age, review boost.
     const edges = (await this.nodeQuery(
       "SELECT d.task_id, d.blocker_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id WHERE t.status<>'done'", [],
     )) as DependencyEdge[];
-    const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring).slice(0, DISPATCH_CANDIDATE_WINDOW);
+    const ranked = rankDispatchCandidates(pool, edges, dispatch.scoring);
+    const candidates = ranked.slice(0, DISPATCH_CANDIDATE_WINDOW);
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
+    if (repoPausedCount > 0) meta.skipped.repo_paused = repoPausedCount;
     if (depBlocked > 0) meta.skipped.blocked_deps = depBlocked;
     if (autonomyPaused(await this.getAutonomyState("fleet"))) {
       if (candidates.length) meta.skipped.autonomy_paused = candidates.length;
@@ -1376,8 +1391,6 @@ export class PgStore implements IStore {
       const claim = ((await this.nodeQuery("SELECT agent_id FROM claims WHERE task_id=? AND lease_expires>? LIMIT 1", [task.id, now])) as any[])[0];
       if (claim && !myAgents.has(claim.agent_id)) { skip("claimed"); continue; }
       if (wipGate && task.type !== "review") { skip("wip_gate"); continue; }
-      const taskRepo = repoFromSpecRef(task.spec_ref) ?? repoFromSpecRef(task.subject_spec_ref);
-      if (taskRepo && autonomyPaused(await this.getAutonomyState(taskRepo))) { skip("repo_paused"); continue; }
       // Review tasks depend on their subject to prevent reviewing unfinished
       // work — 'in_review' IS the delivered-awaiting-review state, so it
       // satisfies the dep. Otherwise review ↔ subject deadlock (gh-179).
