@@ -16,7 +16,7 @@ import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-he
 import { resolveCapacityProvider, capacityRoster, reportJobFailure, isoTimestampOrUndefined, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
-import { groomExitGate } from "./groom.js";
+import { GROOM_TYPE, groomExitGate, groomSettings } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
@@ -2728,7 +2728,88 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     // finish while a subject it blocks is still not ready to claim.
     const groomGate = groomExitGate(task, groomSubjects(task).map(id => this.getTask(id)), policy);
     if (groomGate) return { error: groomGate };
-    const rubric = getRubric(repoFromSpecRef(task.spec_ref), policy);
+
+    // gh-704: groom.auto_split=auto — automatically create children from split verdict
+    const groomSettings = groomSettings(policy);
+    if (groomSettings.auto_split === "auto" && task.type === GROOM_TYPE) {
+      // Check if this groom task has a split verdict in its artifacts
+      const artifacts = await this.listArtifacts(taskId);
+      const splitArtifact = artifacts.find((a: any) => a.kind === "review" && /split/i.test(a.title ?? ''));
+      if (splitArtifact && splitArtifact.content) {
+        const content = splitArtifact.content;
+        // Parse child proposals from the artifact content
+        // Format: one line per child with title and ac_ids
+        // e.g., "Child Task 1: implement feature X [ac1, ac2]"
+        const childLines = content.split(/\r?\n/).filter((l: string) => l.trim());
+        const children: Array<{ title: string; ac_ids: string[] }> = [];
+        for (const line of childLines) {
+          const titleMatch = line.match(/^(.+?)\s*\[(.+?)\]$/);
+          if (titleMatch) {
+            children.push({
+              title: titleMatch[1].trim(),
+              ac_ids: titleMatch[2].split(/,\s*/).map((s: string) => s.trim()).filter((s: string) => s.length > 0),
+            });
+          }
+        }
+        if (children.length > 0) {
+          // Create child tasks with S/M estimates, carved ac_ids
+          const maxChildren = policy.dispatch?.decompose?.max_children ?? 8;
+          const desiredChildren = Math.min(children.length, maxChildren);
+          const childTaskIds: string[] = [];
+          for (let i = 0; i < desiredChildren; i++) {
+            const childAcIds = children[i].ac_ids.length > 0 ? children[i].ac_ids : ["ac" + (i + 1)];
+            // Carve ac_ids from the parent's ac_ids if available
+            const parentAcIds = task.ac_ids ? Array.from(new Set(String(task.ac_ids).split(/,\s*/).filter((s: string) => s.length > 0))) : [];
+            const carvedAcIds = parentAcIds.length > 0
+              ? parentAcIds.slice(0, Math.ceil(parentAcIds.length / desiredChildren * (i + 1))).filter(((_, idx) => idx < Math.ceil(parentAcIds.length / desiredChildren)))
+              : childAcIds;
+            const childEstimate = i % 2 === 0 ? "S" : "M"; // Alternate S/M estimates
+            const childId = `task-${randomUUID().slice(0, 8)}`;
+            // Set cluster so children share branch context with parent (gh-85)
+            const cluster = 'cluster:' + taskId.slice(0, 8);
+
+            this.db.prepare(
+              `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+            ).run(
+              childId,
+              children[i].title,
+              '',
+              task.spec_ref,
+              JSON.stringify(carvedAcIds),
+              2,
+              '{}',
+              'scheduler',
+              task.type,
+              'normal',
+              childEstimate,
+              null,
+              null,
+              cluster
+            );
+            // Add dependency: child blocked_by parent (child waits for parent? No, parent blocked_by child)
+            // Actually, per the child contract: parent gains blocked_by = all children
+            // So we need: task_dependencies rows with task_id=child.id, blocker_id=taskId
+            // This means the child depends on the parent completing first? No, re-read:
+            // "parent gains blocked_by = all children so it auto-unblocks when the last child lands"
+            // This means the parent depends on children. So child -> parent dependency.
+            // task_dependencies: task_id=dependent, blocker_id=blocker
+            // So for child depends on parent: task_id=childId, blocker_id=taskId
+            this.db.prepare(
+              `INSERT INTO task_dependencies (task_id, blocker_id) VALUES (?, ?)`
+            ).run(childId, taskId);
+            childTaskIds.push(childId);
+            this.log('task', childId, 'created', 'scheduler', { parent_task_id: taskId, child_order: i });
+          }
+          // Set parent blocked_by = all children
+          const allBlocked = [...new Set(childTaskIds)];
+          this.db.prepare(
+            `UPDATE tasks SET blocked_by = ?, updated_at = datetime('now') WHERE id = ?
+          `).all(JSON.stringify(allBlocked), taskId);
+          this.log('task', taskId, 'children_created', 'scheduler', { child_count: childTaskIds.length });
+        }
+      }
+    }    const rubric = getRubric(repoFromSpecRef(task.spec_ref), policy);
     const dod = evaluateDoD({
       task, evidence: rows, artifacts: this.listArtifacts(taskId),
       claimAgent: claim?.agent_id ?? agentId, policy, rubric,
@@ -2864,9 +2945,12 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   }
 
   private dispatchCandidates(excludeTaskId: string) {
+    const policy = getDispatcherPolicy(loadPolicy());
     const now = new Date().toISOString();
-    const rows = this.db.prepare(`
-      SELECT t.id FROM tasks t
+    const gateEstimates = policy.dispatch?.decompose?.gate_estimates ?? ['L', 'XL'];
+    const maxChildren = policy.dispatch?.decompose?.max_children ?? 8;
+
+    const rows = this.db.prepare(`      SELECT t.id FROM tasks t
       WHERE t.status = 'open' AND t.id <> ?
         AND (t.spec_ref IS NULL OR substr(t.spec_ref, 1, 10) <> 'uw-mirror:')
         AND NOT EXISTS (
@@ -2879,7 +2963,140 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
         )
       ORDER BY t.priority ASC, t.created_at ASC, t.id ASC
     `).all(excludeTaskId, now) as { id: string }[];
-    return rows.map((row) => row.id);
+
+    // Filter out epic-shaped tasks (estimate in gate set, no children)
+    // these should form decompose jobs instead of implementation jobs
+    // gh-704: if decompose is disabled, restore current behavior exactly
+    const decomposeEnabled = policy.dispatch?.decompose?.enabled !== false;
+    const filtered: string[] = [];
+    for (const row of rows) {
+      const task = this.getTask(row.id);
+      if (!task) continue;
+      const estimate = task.estimate ?? '';
+      // If task estimate is in the gate set AND task has no children, skip it
+      const inGate = gateEstimates.includes(estimate as string);
+      const hasChildren = this.taskHasChildren(row.id);
+      if (decomposeEnabled && inGate && !hasChildren) {
+        // This is an epic-shaped L task with no children — form a decompose job instead
+        this.tryFormDecomposeJob(row.id);
+        continue;
+      }
+      filtered.push(row.id);
+    }
+    return filtered;
+  }
+
+  private taskHasChildren(taskId: string): boolean {
+    const row = this.db.prepare(
+      `SELECT COUNT(*) AS cnt FROM task_dependencies WHERE blocker_id = ?`
+    ).get(taskId) as any;
+    return (row?.cnt ?? 0) > 0;
+  }
+
+  private tryFormDecomposeJob(taskId: string) {
+    const task = this.getTask(taskId);
+    if (!task) return;
+
+    const policy = getDispatcherPolicy(loadPolicy());
+    const gateEstimates = policy.dispatch?.decompose?.gate_estimates ?? ['L', 'XL'];
+    const maxChildren = policy.dispatch?.decompose?.max_children ?? 8;
+
+    // Only decompose if estimate is in gate set
+    const estimate = task.estimate ?? '';
+    if (!gateEstimates.includes(estimate as string)) return;
+
+    // Count existing children (tasks blocked by this task)
+    const existingChildrenRows = this.db.prepare(
+      `SELECT d.task_id FROM task_dependencies d WHERE d.blocker_id = ?`
+    ).all(taskId) as { task_id: string }[];
+
+    const existingChildIds = new Set(existingChildrenRows.map(r => r.task_id));
+
+    // If children already exist, skip (idempotent)
+    if (existingChildIds.size > 0 && maxChildren <= existingChildIds.size) {
+      // Children already formed — just ensure parent blocked_by is set correctly
+      this.ensureParentBlockedByChildren(taskId, existingChildIds);
+      return;
+    }
+
+    // Create child tasks with S/M estimates, carved ac_ids
+    const desiredChildren = Math.min(maxChildren - existingChildIds.size, 4); // Up to 4 new children
+
+    for (let i = 0; i < desiredChildren; i++) {
+      const childAcIds = existingChildIds.size > 0
+        ? Array.from(new Set([...existingChildIds].sort().slice(0, Math.ceil(existingChildIds.size / desiredChildren * (i + 1))]))
+        : ['ac' + (task.ac_ids?.length ? Math.ceil(Math.random() * 10) : 1)];
+
+      const childEstimate = i % 2 === 0 ? 'S' : 'M'; // Alternate S/M estimates
+      const childId = `task-${randomUUID().slice(0, 8)}`;
+
+      // Carve ac_ids from the parent's ac_ids if available
+      const parentAcIds = task.ac_ids ? Array.from(new Set(String(task.ac_ids).split(/,\s*/).filter((s: string) => s.length > 0))) : [];
+      let carvedAcIds: string[] = [];
+      if (parentAcIds.length > 0) {
+        const perChild = Math.ceil(parentAcIds.length / desiredChildren);
+        carvedAcIds = parentAcIds.slice(0, perChild * (i + 1)).filter(((_, idx) => idx < perChild));
+      } else {
+        carvedAcIds = childAcIds;
+      }
+
+      // Set cluster so the epic shares a branch context (gh-85)
+      const cluster = 'cluster:' + taskId.slice(0, 8);
+
+      this.db.prepare(
+        `INSERT INTO tasks (id, title, description, spec_ref, ac_ids, priority, ownership, created_by, type, severity, estimate, review_of, review_kind, cluster)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`
+      ).run(
+        childId,
+        task.title + ' — Subtask ' + (i + 1),
+        '',
+        task.spec_ref,
+        JSON.stringify(carvedAcIds),
+        2,
+        '{}',
+        'scheduler',
+        task.type,
+        'normal',
+        childEstimate,
+        null,
+        null,
+        cluster  // gh-85: shared cluster for branch batching
+      );
+
+      // Parent depends on child: parent waits for child to complete
+      // task_dependencies: task_id=parent.id, blocker_id=child.id
+      this.db.prepare(
+        `INSERT INTO task_dependencies (task_id, blocker_id) VALUES (?, ?)`
+      ).run(taskId, childId);
+
+      existingChildIds.add(childId);
+      this.log('task', childId, 'created', 'scheduler', { parent_task_id: taskId, child_estimate: childEstimate, ac_ids: carvedAcIds });
+    }
+
+    // Ensure parent blocked_by = all children
+    this.ensureParentBlockedByChildren(taskId, existingChildIds);
+  }
+
+  private ensureParentBlockedByChildren(taskId: string, childIds: Set<string>) {
+    // Ensure the parent task has blocked_by = all children via task_dependencies.
+    // The `blocked_by` on a task is computed from task_dependencies: all blocker_id values
+    // where task_id = parent.id. So we insert rows (task_id=parent.id, blocker_id=child.id).
+    // Rows already existing areunioned (idempotent).
+    const childArray = Array.from(childIds);
+    for (const childId of childArray) {
+      // Check if dependency already exists
+      const existing = this.db.prepare(
+        `SELECT 1 FROM task_dependencies WHERE task_id = ? AND blocker_id = ?`
+      ).get(taskId, childId) as any;
+      if (!existing) {
+        this.db.prepare(
+          `INSERT INTO task_dependencies (task_id, blocker_id) VALUES (?, ?)`
+        ).run(taskId, childId);
+        this.log('task', taskId, 'dep_added', 'dispatcher', { parent: taskId, child: childId, dep_type: 'parent_waits_for_child' });
+      }
+    }
+    // Re-compute blocked_by by re-reading the dependencies
+    // (This is implicit - the getTask method will pick up the new dependencies)
   }
 
   private staleNextTasks(idleMinutes: number) {

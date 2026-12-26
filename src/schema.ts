@@ -269,7 +269,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS search_idx USING fts5(
 // Additive Postgres migration; keep the job shape beside the SQLite source.
 export const PG_JOBS_MIGRATION = `
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS jobs_type_check;
-ALTER TABLE jobs ADD CONSTRAINT jobs_type_check CHECK (type IN ('test','build','deploy','review','agent','node'));
+ALTER TABLE jobs ADD CONSTRAINT jobs_type_check CHECK (type IN ('test','build','deploy','review','agent','node','decompose'));
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS host TEXT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS target_agent_id TEXT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS runner_id TEXT;
