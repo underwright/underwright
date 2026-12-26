@@ -18,6 +18,7 @@
  *  forget an open alert. */
 import type { FleetActivity, IStore } from "./istore.js";
 export type { FleetActivity } from "./istore.js";
+import { nodeAcceptsWork } from "./node-protocol.js";
 import { getHumanNotifyPolicy, loadPolicy, type Policy } from "./policy.js";
 
 const HOUR_MS = 3_600_000;
@@ -140,7 +141,7 @@ export async function snapshotFleet(store: StarvationStore, windowHours: number,
       jobs_done: activity.jobs_done,
       jobs_failed: activity.jobs_failed,
       nodes_approved: approved.length,
-      nodes_capable: approved.filter((n: any) => n.poll_liveness === "polling").length,
+      nodes_capable: approved.filter((n: any) => n.poll_liveness === "polling" && nodeAcceptsWork(n)).length,
     },
   };
 }

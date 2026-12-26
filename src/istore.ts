@@ -2,8 +2,9 @@
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
 import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
+import type { FleetStatus } from "./fleet-status.js";
 import type { OutboxDeliveryState, OutboxLease, OutboxPage, OutboxQuery } from "./outbox.js";
-import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext } from "./node-protocol.js";
+import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext, NodeOperationInput } from "./node-protocol.js";
 
 type Awaitable<T> = T | Promise<T>;
 
@@ -103,6 +104,11 @@ export interface DigestResult {
   sent_to: string | null;
 }
 
+/** gh-754: velocity inputs (see src/velocity.ts computeVelocity). */
+export interface VelocityTransition { id: string; action: string; actor: string | null; created_at: unknown }
+export interface VelocityTask { id: string; estimate?: string | null; type?: string | null; status?: string | null; created_at?: unknown; updated_at?: unknown }
+export interface VelocityInputs { transitions: VelocityTransition[]; tasks: VelocityTask[] }
+
 /** gh-275: fleet activity facts the store can answer cheaply from the events table. */
 export interface FleetActivity {
   jobs_done: number;
@@ -193,6 +199,10 @@ export interface IStore {
   listNodeEnrollTokens(): Awaitable<any[]>;
   revokeNodeEnrollToken(id: string, actor: string): Awaitable<any>;
   revokeNode(id: string, actor: string): Awaitable<any>;
+  /** gh-755: pause/drain/resume by node id or unique name; audited. */
+  setNodeOperationalState(ref: string, input: NodeOperationInput): Awaitable<any>;
+  /** gh-755: heartbeat, operational state, jobs, capacity and work eligibility per node. */
+  fleetStatus(): Awaitable<FleetStatus>;
   setNodePolicy(id: string, policy: NodePolicy, actor: string): Awaitable<any>;
   /** gh-279: fleet desired-build pin ('all_nodes_v1' scope). */
   setPinnedBuild(input: { version: string; actor: string; artifact_url?: string; artifact_sha256?: string; artifact_signature?: string }): Awaitable<any>;
@@ -301,6 +311,10 @@ export interface IStore {
   auditLog(limit?: number): Awaitable<any[]>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
   fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
+  /** gh-754: read-only velocity inputs — task `status:%` events after
+   *  sinceIso (callers re-filter; a backend may return a superset) plus every
+   *  task's id/estimate/type/status/timestamps. Feeds computeVelocity. */
+  velocityInputs(sinceIso: string): Awaitable<VelocityInputs>;
   /** gh-64: atomically claim one cadence slot for a scheduled activity.
    *  Returns true only for the single caller that inserted the receipt (and
    *  audit-logs `schedule/<name>/fired`); false when the slot already fired. */

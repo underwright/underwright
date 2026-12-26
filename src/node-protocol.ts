@@ -168,6 +168,40 @@ export function nodeAuthBackoffMs(failures: number, retryAfterSeconds = 0, rando
   const jitterCap = Math.min(1000, Math.floor(baseMs * 0.2));
   return baseMs + Math.floor(random() * (jitterCap + 1));
 }
+/** gh-755: admin-controlled operational state. `running` nodes take work;
+ *  `paused` and `draining` nodes are leased nothing new, while jobs already
+ *  running renew and finish normally. Neither kills anything. */
+export const NODE_OPERATIONAL_STATES = ['running', 'paused', 'draining'] as const;
+export type NodeOperationalState = typeof NODE_OPERATIONAL_STATES[number];
+export const NODE_OPERATIONAL_AUDIT: Readonly<Record<NodeOperationalState, string>> = { running: 'resumed', paused: 'paused', draining: 'drain_started' };
+export const nodeOperationSchema = z.object({
+  state: z.enum(NODE_OPERATIONAL_STATES),
+  actor: z.string().trim().min(1).max(128),
+  reason: z.string().trim().max(512).default(''),
+}).strict().refine(v => v.state === 'running' || v.reason.length > 0, 'reason required to pause or drain a node');
+export type NodeOperationInput = z.input<typeof nodeOperationSchema>;
+/** Effective state; the legacy enrollment state 'draining' counts as draining. */
+export function nodeOperationalState(node: { state?: string; operational_state?: string | null }): NodeOperationalState {
+  if (node.operational_state === 'paused' || node.operational_state === 'draining') return node.operational_state;
+  return node.state === 'draining' ? 'draining' : 'running';
+}
+export const nodeAcceptsWork = (node: { state?: string; operational_state?: string | null }): boolean => nodeOperationalState(node) === 'running';
+/** Resolve an operator's node reference: exact id, else a unique name. */
+export function resolveNodeRef<T extends { id: string; name: string }>(rows: T[], ref: string): T | NodeError {
+  const byId = rows.find(r => r.id === ref);
+  if (byId) return byId;
+  if (rows.length === 1) return rows[0];
+  return rows.length
+    ? nodeError(`node name ${ref} is ambiguous: ${rows.map(r => r.id).join(', ')}; use the id`, 409)
+    : nodeError('node unavailable', 404);
+}
+/** Agents are named harness@node. True when every live node with the agent's
+ *  host name is out of rotation, so mailbox dispatch must skip the agent. */
+export function outOfRotationAgent(rows: { name: string; state?: string; operational_state?: string | null }[]): (agentId: string) => boolean {
+  const accepting = new Set(rows.filter(nodeAcceptsWork).map(r => r.name));
+  const parked = new Set(rows.filter(r => !nodeAcceptsWork(r) && !accepting.has(r.name)).map(r => r.name));
+  return agentId => parked.has(agentId.slice(agentId.indexOf('@') + 1)) && agentId.includes('@');
+}
 export const NODE_ONLINE_MS = 45_000;
 export const NODE_STALE_MS = 120_000;
 /** Sweeper/renew grace ceiling: a live-claimed job is lease-extended instead of
@@ -252,6 +286,21 @@ export const nodeInventorySchema = z.object({
   /** Optional feature tokens the daemon supports — lets the server ship newer
    *  spec fields only to daemons that can parse them (e.g. "launch-model-flag"). */
   features: z.array(z.string().max(64)).max(32).default([]),
+  /** gh-92: host capacity measurements behind the max_concurrency
+   *  recommendation. Diagnostic only; the numeric max_concurrency remains the
+   *  authoritative attestation for older control planes. */
+  host_profile: z.object({
+    cores: z.number().int().min(1),
+    totalmem_bytes: z.number().int().nonnegative(),
+    freemem_bytes: z.number().int().nonnegative(),
+    loadavg1: z.number().nonnegative(),
+    cgroup_memory_max_bytes: z.number().int().nonnegative().nullable(),
+    cgroup_memory_current_bytes: z.number().int().nonnegative().nullable(),
+    effective_totalmem_bytes: z.number().int().nonnegative(),
+    effective_freemem_bytes: z.number().int().nonnegative(),
+    recommended_concurrency: z.number().int().min(1).max(NODE_MAX_CONCURRENCY),
+    concurrency_source: z.enum(["host-profile", "config-pin"]),
+  }).strict().optional(),
   /** gh-279: convergence state for the desired-build pin, when one is set. */
   pin_status: pinStatusSchema.optional(),
 }).strict();
@@ -293,6 +342,8 @@ export function projectNode(node: any, now = Date.now()) {
   })) : [];
   return {
     id: node.id, name: node.name, state: node.state, liveness,
+    operational_state: nodeOperationalState(node), operational_reason: node.operational_reason ?? null,
+    operational_actor: node.operational_actor ?? null, operational_at: isoTimestamp(node.operational_at),
     credential_expires_at: isoTimestamp(node.credential_expires_at),
     credential_expires_in_days: node.credential_expires_at ? Math.round((Date.parse(node.credential_expires_at) - now) / 86400) / 1000 : null,
     last_seen_at, last_heartbeat_age_ms: last_seen_at ? now - Date.parse(last_seen_at) : null,

@@ -1171,6 +1171,22 @@ async function postAutonomyArtifact(
   title: string,
   decision: ReturnType<typeof formatAutonomyDecision>,
 ) {
+  // PR sync re-evaluates the same head many times. Keep the board-visible
+  // reason durable without flooding the task with duplicate decision artifacts.
+  try {
+    const existing = await store.listArtifacts(taskId);
+    const duplicate = existing.some((a: any) => {
+      if (!String(a.title ?? "").startsWith("autonomy:")) return false;
+      try {
+        const prior = JSON.parse(String(a.content ?? ""));
+        return prior.decision === decision.decision
+          && prior.reason === decision.reason
+          && prior.head_sha === decision.head_sha
+          && prior.policy_digest === decision.policy_digest;
+      } catch { return false; }
+    });
+    if (duplicate) return;
+  } catch { /* artifact dedupe is best-effort; posting is the audit fallback */ }
   await store.postArtifact({
     task_id: taskId,
     agent_id: actor,
@@ -1186,6 +1202,24 @@ function gateDecisionMeta(gate: CheckGateResult | undefined, review: any, valida
     review: review ? { ok: !!review.ok, reason: review.reason ?? null, author: review.author ?? null, reviewer: review.review?.agent_id ?? null, head_sha: review.review?.head_sha ?? null } : null,
     validation: { ok: validationOk, reason: validationReason ?? null },
   };
+}
+
+/** Paths touched by a PR, used only for autonomy risk exceptions. Best effort
+ *  in shape, fail-closed in semantics: callers pass the error into the gate so
+ *  configured path rules require a human when the lookup cannot prove safety. */
+async function resolvePrTouchedPaths(runner: GhRunner, repo: string, prNumber: number): Promise<{ paths: string[]; error?: string }> {
+  try {
+    const out = await runner(`api repos/${repo}/pulls/${prNumber}/files --paginate --jq .[].filename`);
+    if (Array.isArray(out)) {
+      return { paths: out.map((x: any) => String(x?.filename ?? x?.path ?? x ?? "")).filter(Boolean) };
+    }
+    if (typeof out === "string") {
+      return { paths: out.split(/\r?\n/).map((x) => x.trim().replace(/^"|"$/g, "")).filter(Boolean) };
+    }
+    return { paths: [] };
+  } catch (error: any) {
+    return { paths: [], error: error?.message ?? String(error) };
+  }
 }
 
 export async function autoMergePR(
@@ -1264,6 +1298,9 @@ export async function autoMergePR(
   const evidence = await store.getEvidence(taskId);
   const validationOk = hasValidationEvidence(evidence);
   const validationReason = validationOk ? undefined : "no_passing_validation_evidence";
+  const touched: { paths: string[]; error?: string } = autonomy.risk_exceptions.paths.length > 0
+    ? await resolvePrTouchedPaths(runner, repo, prNumber)
+    : { paths: [] };
 
   const gateDecision = evaluateAutonomyGate(autonomy, {
     repo,
@@ -1276,6 +1313,8 @@ export async function autoMergePR(
     headSha,
     validationOk,
     validationReason,
+    touchedPaths: touched.paths,
+    touchedPathsError: touched.error,
     fleetPaused: pause.fleetPaused,
     repoPaused: pause.repoPaused,
   });
@@ -1418,7 +1457,7 @@ export async function stageForAcceptance(
   const policy = options.policy ?? loadPolicy();
   const autonomy = getAutonomyPolicy(repo, policy);
   const pause = await getAutonomyPauseState(store, repo);
-  if (autonomy.mode === "guarded" || autonomy.mode === "full") {
+  if ((autonomy.mode === "guarded" || autonomy.mode === "full") && autonomy.merge.enabled) {
     return { staged: false, reason: "automerge_enabled", taskId };
   }
   const task = await store.getTask(taskId);

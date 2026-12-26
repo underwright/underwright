@@ -18,9 +18,10 @@ async function makeFixture() {
   return { dir, db, store, async cleanup() { await store.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 
-function makeRunner(log, pr = { number: 77, headRefOid: "abc1234def5678abc1234def5678abc1234def56", mergeable: "MERGEABLE" }) {
+function makeRunner(log, pr = { number: 77, headRefOid: "abc1234def5678abc1234def5678abc1234def56", mergeable: "MERGEABLE" }, files = []) {
   return async (cmd, input) => {
     log.push({ cmd, input });
+    if (cmd.includes("api repos/") && cmd.includes("/files")) return files.join("\n");
     if (cmd.includes("pr view") && cmd.includes("statusCheckRollup")) {
       return { statusCheckRollup: [{ __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" }] };
     }
@@ -46,7 +47,7 @@ const policy = {
     version: 1,
     mode: "guarded",
     merge: { enabled: true, method: "merge", require_green_checks: true, require_independent_review: true, require_validation_evidence: true },
-    risk_exceptions: { task_types: ["deploy"], require_human: true },
+    risk_exceptions: { task_types: ["deploy"], paths: ["src/store.ts"], require_human: true },
     repos: { "underwright/underwright": { mode: "guarded" } }
   }
 };
@@ -120,6 +121,29 @@ await runCase("negative: missing validation evidence refused explicitly, no merg
     assert(res.merged === false, `expected merged=false got ${JSON.stringify(res)}`);
     assert(res.reason === "missing_validation", `expected missing_validation got ${res.reason}`);
     assert(!calls.some(c => c.cmd.includes("pr merge")), "merge must not be invoked");
+    const again = await autoMergePR(fx.store, "underwright/underwright", taskId, { actor: "automerge-bot", runner, policy, headSha: "abc1234def5678abc1234def5678abc1234def56" });
+    assert(again.reason === "missing_validation", `expected repeat missing_validation got ${again.reason}`);
+    const refusalArtifacts = (await fx.store.listArtifacts(taskId)).filter(a => String(a.title).includes("missing_validation"));
+    assert(refusalArtifacts.length === 1, `expected one deduped refusal artifact, got ${refusalArtifacts.length}`);
+  } finally {
+    await fx.cleanup();
+  }
+});
+
+await runCase("negative: configured risk path requires human, no merge", async () => {
+  const fx = await makeFixture();
+  const calls = [];
+  try {
+    const taskId = await seedTask(fx.store, { id: "gh-761-riskpath" });
+    const runner = makeRunner(calls, undefined, ["src/store.ts", "src/autonomy.ts"]);
+    const res = await autoMergePR(fx.store, "underwright/underwright", taskId, { actor: "automerge-bot", runner, policy, headSha: "abc1234def5678abc1234def5678abc1234def56" });
+    assert(res.merged === false, `expected merged=false got ${JSON.stringify(res)}`);
+    assert(res.reason === "risk_exception_requires_human", `expected risk_exception_requires_human got ${res.reason}`);
+    assert(!calls.some(c => c.cmd.includes("pr merge")), "merge must not be invoked");
+    const events = (await fx.store.auditLog(200)).map(e => ({ ...e, data: typeof e.data === 'string' ? JSON.parse(e.data) : e.data }));
+    const refused = events.find(e => e.action === "autonomy_refused" && e.data?.reason === "risk_exception_requires_human");
+    assert(refused, "expected autonomy_refused audit event with risk_exception_requires_human");
+    assert(refused.data?.details?.risk_match === "path:src/store.ts" || refused.data?.risk_match === "path:src/store.ts", "expected path risk match in audit");
   } finally {
     await fx.cleanup();
   }

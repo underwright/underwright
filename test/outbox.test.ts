@@ -308,7 +308,7 @@ describe("gh-352 store-parity: SQLite migration", () => {
       const init = { subscriber: "legacy", cursor: 0, attempts: 0, next_attempt_at: null, last_status: null, last_error: null, delivered: 0, dead_lettered: 0 };
       const lease = { owner: "r", now: "2031-01-01T00:00:00.000Z", until: "2031-01-01T00:01:00.000Z" };
       expect(s.acquireOutboxLease(init, lease)).toMatchObject({ cursor: 4, lease_owner: "r" });
-      expect((s as any).db.pragma("user_version", { simple: true })).toBe(16);
+      expect((s as any).db.pragma("user_version", { simple: true })).toBe(17);
     } finally { s.close(); }
   });
 });

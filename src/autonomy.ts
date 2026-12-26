@@ -77,6 +77,8 @@ export interface AutonomyGateInput {
   validationReason?: string;
   /** Files changed / touched paths for risk evaluation (optional). */
   touchedPaths?: string[];
+  /** Set when touched-path lookup failed; path risk rules then fail closed. */
+  touchedPathsError?: string;
   fleetPaused?: boolean;
   repoPaused?: boolean;
 }
@@ -248,8 +250,9 @@ export function evaluateAutonomyGate(policy: ResolvedAutonomyPolicy, input: Auto
   if (policy.mode === "off") {
     return { ok: false, reason: "autonomy_off", mode: policy.mode, policy_digest: policy.digest, details };
   }
-  if (policy.mode === "assist") {
-    // assist: never auto-merge; stage for human acceptance.
+  if (policy.mode === "assist" || !policy.merge.enabled) {
+    // assist (or autonomous mode with merge explicitly disabled): never
+    // auto-merge; stage for human acceptance instead.
     return { ok: false, reason: "autonomy_assist_only", mode: policy.mode, policy_digest: policy.digest, details };
   }
 
@@ -266,6 +269,9 @@ export function evaluateAutonomyGate(policy: ResolvedAutonomyPolicy, input: Auto
 
   if (policy.require_human) {
     return { ok: false, reason: "policy_exception_requires_human", mode: policy.mode, policy_digest: policy.digest, details };
+  }
+  if (policy.risk_exceptions.require_human && policy.risk_exceptions.paths.length > 0 && input.touchedPathsError) {
+    return { ok: false, reason: "risk_exception_requires_human", mode: policy.mode, policy_digest: policy.digest, details: { ...details, risk_match: "path_lookup_failed", path_lookup_error: input.touchedPathsError } };
   }
   const riskMatch = riskExceptionMatch(policy, input.task, input.touchedPaths ?? []);
   if (riskMatch) {
@@ -310,6 +316,7 @@ export function formatAutonomyDecision(input: {
     policy_digest: input.policy.digest,
     mode: input.policy.mode,
     merge: input.policy.merge,
+    details: input.gate.details ?? {},
     checks: input.checks ?? null,
     review: input.review ?? null,
     validation: input.validation ?? null,

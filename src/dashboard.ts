@@ -1,8 +1,10 @@
 // Board dashboard: server-rendered HTML, no dependencies, no client JS required.
 // Auto-refreshes with a meta refresh so it works in any browser without assets.
 // Responsive: on phones/tablets tables collapse into labelled cards (MOBILE_CSS).
+import type { FleetStatus } from "./fleet-status.js";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { getGithubSyncPolicy, loadPolicy } from "./policy.js";
+import { computeVelocity, DEFAULT_VELOCITY_WEEKS, ROLLING_WEEKS, UNESTIMATED_PLACEHOLDER_POINTS, type VelocityReport } from "./velocity.js";
 
 const escapeHtml = (value: unknown): string =>
   String(value ?? "").replace(/[&<>"']/g, (ch) => (
@@ -82,6 +84,69 @@ function section(title: string, items: any[], columns: Column[], rowClass: (item
 ${body}
 </tbody>
 </table>`;
+}
+
+
+// ---------- gh-754: velocity panel ----------
+export const VELOCITY_WINDOWS = [4, 12, 26] as const;
+/** ?velocity_weeks=N, clamped to 1..104; default 12 (same as velocity-report.mjs). */
+export function parseVelocityWeeks(url: URL): number {
+  const n = Math.floor(Number(url.searchParams.get("velocity_weeks")));
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 104) : DEFAULT_VELOCITY_WEEKS;
+}
+
+const fmt1 = (n: number) => n.toFixed(1);
+
+/** Velocity panel. Always renders when /board supplies `velocity`: a report,
+ *  or `{ error }` when the store could not answer — never silently absent. */
+export function renderVelocityPanel(v: VelocityReport | { error: string }, opts: { repos?: string[]; token?: string; refreshSeconds?: number } = {}): string {
+  const scope = (opts.repos ?? []).filter(Boolean);
+  const scopeLabel = scope.length ? ` <span class="count">${escapeHtml(scope.join(" · "))}</span>` : "";
+  if ("error" in v) {
+    return `<section id="velocity" class="velocity" data-velocity-state="unavailable">
+<h2>Velocity${scopeLabel}</h2>
+<p class="empty">velocity unavailable: ${escapeHtml(v.error)}</p>
+</section>`;
+  }
+  const windows = VELOCITY_WINDOWS.map((w) => w === v.weeks_window
+    ? `<strong>${w}w</strong>`
+    : `<a href="/board${qs({ velocity_weeks: String(w), refresh: opts.refreshSeconds ? String(opts.refreshSeconds) : undefined }, opts.token)}#velocity">${w}w</a>`).join(" · ");
+  const t = v.totals;
+  const empty = t.done === 0;
+  const tile = (key: string, value: string, name: string, sub = "") =>
+    `<div class="pane vpane" data-velocity="${key}"><div class="pane-count">${escapeHtml(value)}</div><div class="pane-name">${escapeHtml(name)}</div>${sub ? `<div class="pane-jobs">${escapeHtml(sub)}</div>` : ""}</div>`;
+  const unestPct = t.done ? Math.round(100 * t.unestimated / t.done) : 0;
+  const tiles = [
+    tile("completions", String(t.done), `done · last ${v.weeks_window}w`, `${t.points} pts`),
+    tile("rolling_points", fmt1(v.rolling.points), `pts/wk · rolling`, `${fmt1(v.rolling.done)} done/wk over ${v.rolling.weeks} active wk`),
+    tile("agent_rolling_points", fmt1(v.rolling.agentPoints), "agent pts/wk", `${t.agentDone} done · ${t.agentPoints} pts in window`),
+    tile("system_points", String(t.systemPoints), "sync/system pts", `${t.systemDone} done in window`),
+    tile("cycle", `${fmt1(v.cycle.p50)}/${fmt1(v.cycle.p90)}`, "cycle days p50/p90", `n=${v.cycle.n} · agent ${fmt1(v.cycle.agent.p50)}/${fmt1(v.cycle.agent.p90)}`),
+    tile("unestimated", `${t.unestimated}/${t.done}`, "unestimated done", `${unestPct}% · board coverage ${v.board.coveragePct}%`),
+  ].join("\n");
+  const note = empty
+    ? `<p class="empty" data-velocity-state="empty">no completions in the last ${v.weeks_window} weeks — throughput is 0, cycle time has no samples (n=0).</p>`
+    : `<p class="meta">ISO weeks (Mon 00:00 UTC); first and current week may be partial. Points S=2 · M=5 · L=8. Rolling average = mean of the last ${ROLLING_WEEKS} <em>active</em> weeks (weeks with ≥1 completion). Lanes: sync/system = github-sync/reconcile/watch/groom closures, agent = everything else.</p>`;
+  const disclosure = `<p class="meta" data-velocity="unestimated_disclosure">unestimated completions: <strong>${t.unestimated}</strong> of ${t.done}`
+    + ` — counted as a ${UNESTIMATED_PLACEHOLDER_POINTS}-pt placeholder in the totals above (velocity-report mapping); ADR-0016 counts them as 0, giving <strong>${t.estimatedPoints}</strong> estimated-only pts.`
+    + ` Board estimation coverage ${v.board.coveragePct}% (${v.board.estimated}/${v.board.tasks}).</p>`;
+  const table = section(`Velocity by week (last ${v.weeks_window}w)`, [...v.weeks].reverse(), [
+    { label: "Week", render: (w) => escapeHtml(w.week) },
+    { label: "Done", render: (w) => String(w.done) },
+    { label: "Points", render: (w) => String(w.points) },
+    { label: "Agent done/pts", render: (w) => `${w.agentDone} / ${w.agentPoints}` },
+    { label: "Sync/system done/pts", render: (w) => `${w.systemDone} / ${w.systemPoints}` },
+    { label: "Unestimated", render: (w) => String(w.unestimated) },
+  ]);
+  return `<section id="velocity" class="velocity" data-velocity-state="${empty ? "empty" : "data"}" data-velocity-weeks="${v.weeks_window}">
+<h2>Velocity${scopeLabel} <span class="count">window: ${windows}</span></h2>
+<div class="panes">
+${tiles}
+</div>
+${note}
+${disclosure}
+${table}
+</section>`;
 }
 
 // ---------- Task list filters + sorting (query-param driven, zero JS) ----------
@@ -186,7 +251,7 @@ const field = (key: string, fallback?: string) => (item: any) => escapeHtml(item
 const idTitle = (titleKey: string) => (item: any) => `<code>${escapeHtml(item.id)}</code> <span class="title">${escapeHtml(item[titleKey])}</span>`;
 
 /** Server-rendered, dependency-free read-only view. Auto-refreshes via meta refresh. */
-export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string }; repos?: string[] } = {}): string {
+export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string }; repos?: string[]; velocity?: VelocityReport | { error: string } } = {}): string {
   const refresh = opts.refreshSeconds ?? 5;
   const allTasks = data.tasks ?? [];
   // gh-602: title-level repo identity so per-domain boards are distinguishable.
@@ -252,6 +317,9 @@ tr.blocked td,tr.blocked .title{color:#f6c27a}
 .pane-done{border-top-color:#4ade80}
 .pane-blocked{border-top-color:#f87171}
 .pane-blocked .pane-count{color:#f87171}
+.vpane{border-top-color:#38bdf8;flex-basis:150px}
+.velocity .pane-count{font-size:18px}
+.velocity a{color:#7dd3fc}
 ${MOBILE_CSS}
 </style>
 </head>
@@ -263,6 +331,7 @@ ${MOBILE_CSS}
 </header>
 <p class="meta">jobs: ${escapeHtml(jobSummary)} · tasks: ${tasks.length} · active locks: ${locks.length} · nodes: ${nodes.length}</p>
 ${statusPanes(allTasks, jobs)}
+${opts.velocity ? renderVelocityPanel(opts.velocity, { repos, token: opts.tasks?.token, refreshSeconds: refresh }) : ""}
 
 ${opts.tasks ? taskControls(opts.tasks.query, { token: opts.tasks.token, refreshSeconds: refresh }) : ""}
 ${section("Tasks", tasks, [
@@ -290,6 +359,7 @@ ${section("Active resource locks", locks, [
 ${section("Nodes", nodes, [
   { label: "Node", render: idTitle("name") },
   { label: "State", render: field("state") },
+  { label: "Operational", render: (n) => `<span class="badge">${escapeHtml(n.operational_state ?? "running")}</span>${n.operational_reason ? ` <span class="muted">${escapeHtml(n.operational_reason)}</span>` : ""}` },
   { label: "Liveness", render: field("liveness") },
   { label: "Last heartbeat", render: field("last_seen_at", "—") },
   { label: "Poll", render: (n) => {
@@ -632,6 +702,17 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
   }
   if (path === "/" || path === "/board") {
     const data = await store.dashboard();
+    // gh-754: velocity panel from the durable event log (server-side only).
+    const velocityWeeks = parseVelocityWeeks(url);
+    let velocity: VelocityReport | { error: string };
+    try {
+      if (typeof store.velocityInputs !== "function") throw new Error("store has no velocityInputs");
+      const now = Date.now();
+      const inputs = await store.velocityInputs(new Date(now - velocityWeeks * 7 * 86400000).toISOString());
+      velocity = computeVelocity(inputs, { weeks: velocityWeeks, now });
+    } catch (e: any) {
+      velocity = { error: String(e?.message ?? e) };
+    }
     // gh-602: title-level repo identity — primary first, then other synced repos.
     const sync = getGithubSyncPolicy(loadPolicy());
     const repos = [...(sync.primary_repo ? [sync.primary_repo] : []), ...sync.repos.filter((r) => r !== sync.primary_repo)];
@@ -639,6 +720,7 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
       refreshSeconds: Number(url.searchParams.get("refresh") ?? 15),
       tasks: { query: parseTaskQuery(url), token },
       repos,
+      velocity,
     })
       .replace("<main>", `<main>
 <nav><a href="/chat${tok(token)}">chat</a> · <a href="/fleet${tok(token)}">fleet</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
@@ -755,7 +837,7 @@ const FLEET_STATE_HINT: Record<string, string> = {
   expired: "token expired unused",
 };
 
-export function renderFleetPage(data: { tokens: any[]; nodes: any[]; enrollments: any[]; autonomyStates?: any[]; autonomyPolicy?: any }, ctx: FleetContext & { minted?: any; notice?: string } = {}): string {
+export function renderFleetPage(data: { tokens: any[]; nodes: any[]; enrollments: any[]; fleet?: FleetStatus; autonomyStates?: any[]; autonomyPolicy?: any }, ctx: FleetContext & { minted?: any; notice?: string } = {}): string {
   const origin = ctx.origin ?? "https://your-plane.example";
   const minted = ctx.minted ? workerInstallCommands(origin, ctx.minted.token, ctx.minted.label, ctx.image) : undefined;
   const step = (done: boolean, text: string) => `<li>${done ? "✅" : "⬜"} ${text}</li>`;
@@ -777,12 +859,26 @@ export function renderFleetPage(data: { tokens: any[]; nodes: any[]; enrollments
   }).join("\n");
   const nodeRows = data.nodes.map((n: any) => `<tr><td data-label="Node">${escapeHtml(n.name)} <span class="meta">${escapeHtml(n.id)}</span></td><td data-label="State"><span class="badge">${escapeHtml(n.liveness ?? n.state)}</span></td><td data-label="Last poll">${escapeHtml(n.last_poll_at ?? "—")}</td><td data-label="Actions">${n.state !== "revoked" ? `<form class="inline" method="post" action="/fleet/nodes/${encodeURIComponent(n.id)}/revoke"><button>Revoke</button></form>` : ""}</td></tr>`).join("\n");
   const autonomy = (data.autonomyStates ?? []).map((s: any) => `<tr><td data-label="Scope">${escapeHtml(String(s.scope))}</td><td data-label="Paused">${s.paused ? '<span class="badge">paused</span>' : '<span class="badge">active</span>'}</td><td data-label="Reason">${escapeHtml(s.reason ?? "—")}</td><td data-label="Updated by">${escapeHtml(s.updated_by ?? "—")}</td><td data-label="Updated">${escapeHtml(s.updated_at ?? "—")}</td></tr>`).join("\n");
+  // gh-755: operational view. Controls post to the admin-gated /fleet routes.
+  const control = (id: string, op: string, reason: boolean) => `<form class="inline" method="post" action="/fleet/nodes/${encodeURIComponent(id)}/${op}">${reason ? `<input name="reason" placeholder="reason" required maxlength="512"> ` : ""}<button>${op[0].toUpperCase()}${op.slice(1)}</button></form>`;
+  const statusRows = (data.fleet?.nodes ?? []).map(n => {
+    const who = [n.operational_reason, n.operational_actor && `by ${n.operational_actor}`, n.operational_at].filter(Boolean).join(" · ");
+    const jobs = n.active_jobs.map(j => `${j.task_id ? `<a href="/task/${encodeURIComponent(j.task_id)}">${escapeHtml(j.task_id)}</a>` : escapeHtml(j.kind ?? "job")} <span class="meta">${escapeHtml(j.agent_id)}</span>`).join("<br>") || `<span class="empty">none</span>`;
+    const work = n.work.map(w => `<div><b>${escapeHtml(w.workspace_id)}</b>: ${w.eligible ? `eligible, ${w.ready_tasks.count} ready` : `<span class="blocked">${escapeHtml(w.blockers.map(b => b.code).filter((c, i, a) => a.indexOf(c) === i).join(", "))}</span> <span class="meta">${escapeHtml(w.blockers.map(b => b.detail).join("; "))}</span>`}</div>`).join("") || `<span class="empty">—</span>`;
+    const controls = ctx.adminConfigured === false ? "" : n.operational_state === "running"
+      ? `${control(n.id, "pause", true)} ${control(n.id, "drain", true)}` : control(n.id, "resume", false);
+    return `<tr data-node-id="${escapeHtml(n.id)}" data-operational-state="${n.operational_state}"><td data-label="Node">${escapeHtml(n.name)}</td><td data-label="Operational"><span class="badge">${n.operational_state}</span>${n.drained ? " drained" : ""} <span class="meta">${escapeHtml(who)}</span></td><td data-label="Heartbeat">${escapeHtml(n.liveness)} <span class="meta">${escapeHtml(n.last_heartbeat_at ?? "never")}</span></td><td data-label="Jobs">${n.capacity.active}/${n.capacity.max_concurrency} busy, ${n.queued_jobs.length} queued<br>${jobs}</td><td data-label="Harnesses">${n.harnesses.map(h => `${escapeHtml(h.id)}: ${h.state}`).join("<br>") || "—"}</td><td data-label="Work">${work}</td><td data-label="Actions">${controls}</td></tr>`;
+  }).join("\n");
+  const totals = data.fleet?.totals;
   const types = ["launch-agent", "provision", "install-harness", "run-script"];
   return shell("Fleet · underwright", `
 <nav><a href="/board">← board</a> · <a href="/fleet">refresh</a></nav>
 <h1>Fleet</h1>
 ${ctx.notice ? `<p class="badge">${escapeHtml(ctx.notice)}</p>` : ""}
 ${ctx.adminConfigured === false ? `<p class="blocked">Node enrollment is disabled: start the control plane with UNDERWRIGHT_TOKEN configured (it stays server-side; workers never receive it).</p>` : ""}
+${totals ? `<h2>Fleet status</h2>
+<p class="meta">${totals.nodes} nodes · ${totals.online} online · ${totals.running} running · ${totals.paused} paused · ${totals.draining} draining · ${totals.active_jobs} active jobs · ${totals.queued_jobs} queued · ${totals.free_slots} free slots${data.fleet!.dispatch_enabled ? "" : " · dispatch disabled"}</p>
+${statusRows ? `<table><thead><tr><th>Node</th><th>Operational</th><th>Heartbeat</th><th>Jobs</th><th>Harnesses</th><th>Work</th><th></th></tr></thead><tbody>${statusRows}</tbody></table>` : `<p class="empty">No nodes yet.</p>`}` : ""}
 <h2>Getting started</h2>
 <ol class="setup">
 ${step(ctx.adminConfigured !== false, "Control plane secured (admin credential configured server-side)")}
@@ -829,10 +925,11 @@ ${(data.autonomyStates ?? []).length ? `<table><thead><tr><th>Scope</th><th>Stat
 async function handleFleetRequest(store: any, method: string, path: string, body: URLSearchParams, principal: string | undefined, ctx: FleetContext): Promise<DashboardResult> {
   const actor = principal ?? "dashboard";
   const page = async (extra: { minted?: any; notice?: string } = {}) => {
-    const [tokens, nodes, enrollments, autonomyStates] = await Promise.all([
+    const [tokens, nodes, enrollments, fleet, autonomyStates] = await Promise.all([
       store.listNodeEnrollTokens(),
       store.listNodes(),
       store.listNodeEnrollments(),
+      store.fleetStatus(),
       typeof store.listAutonomyStates === "function" ? store.listAutonomyStates() : Promise.resolve([]),
     ]);
     let autonomyPolicy: any = null;
@@ -845,7 +942,7 @@ async function handleFleetRequest(store: any, method: string, path: string, body
       for (const r of repos) effective[r] = getAutonomyPolicy(r, policy);
       autonomyPolicy = { version: (policy as any)?.autonomy?.version ?? 1, mode: (policy as any)?.autonomy?.mode ?? null, repos: effective };
     } catch { /* best-effort */ }
-    return { html: renderFleetPage({ tokens, nodes, enrollments, autonomyStates, autonomyPolicy }, { ...ctx, ...extra }) };
+    return { html: renderFleetPage({ tokens, nodes, enrollments, fleet, autonomyStates, autonomyPolicy }, { ...ctx, ...extra }) };
   };
   if (method !== "POST") return path === "/fleet" ? page() : { error: "not found", status: 404 };
   if (ctx.adminConfigured === false) return { error: "Configure UNDERWRIGHT_TOKEN before administering nodes", status: 503 };
@@ -879,6 +976,12 @@ async function handleFleetRequest(store: any, method: string, path: string, body
     const linked = tokens.find((t: any) => t.enrollment_id === id && t.state === "pending");
     const policy = linked?.policy ?? { allowed_task_types: ["launch-agent"], workspace_ids: [], repository_ids: [], allow_remote_config: false };
     const r = await store.approveNodeEnrollment(id, linked ? "" : field("code"), policy, actor);
+    return r?.error ? { error: r.error, status: r.status_code ?? 400 } : { redirect: "/fleet" };
+  }
+  m = path.match(/^\/fleet\/nodes\/([^/]+)\/(pause|drain|resume)$/);
+  if (m) {
+    const state = ({ pause: "paused", drain: "draining", resume: "running" } as Record<string, string>)[m[2]];
+    const r = await store.setNodeOperationalState(safeDecode(m[1]) ?? "", { state, actor, reason: field("reason") });
     return r?.error ? { error: r.error, status: r.status_code ?? 400 } : { redirect: "/fleet" };
   }
   m = path.match(/^\/fleet\/nodes\/([^/]+)\/revoke$/);

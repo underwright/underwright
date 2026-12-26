@@ -334,6 +334,16 @@ export const PG_HARNESS_HEALTH_MIGRATION = `
 ALTER TABLE harness_health ADD COLUMN IF NOT EXISTS other_strikes INTEGER NOT NULL DEFAULT 0;
 `;
 
+/** gh-755: admin-set operational state, additive on existing `nodes` tables.
+ *  Separate from `nodes.state` (enrollment lifecycle) so a paused node keeps
+ *  its credential, session and visibility. Both backends migrate from this list. */
+export const NODE_OPERATIONAL_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ["operational_state", "TEXT NOT NULL DEFAULT 'running'"],
+  ["operational_reason", "TEXT"],
+  ["operational_actor", "TEXT"],
+  ["operational_at", "TEXT"],
+];
+
 /** Portable additive node enrollment schema. ISO timestamps sort consistently on both stores. */
 export const NODES_SCHEMA = `
 CREATE TABLE IF NOT EXISTS nodes (
@@ -342,7 +352,9 @@ CREATE TABLE IF NOT EXISTS nodes (
   last_poll_at TEXT,
   session_epoch TEXT, session_expires_at TEXT, capabilities_json TEXT NOT NULL DEFAULT '{}',
   capabilities_version INTEGER NOT NULL DEFAULT 0, capabilities_observed_at TEXT,
-  active_job_ids TEXT
+  active_job_ids TEXT,
+  operational_state TEXT NOT NULL DEFAULT 'running', operational_reason TEXT,
+  operational_actor TEXT, operational_at TEXT
 );
 CREATE TABLE IF NOT EXISTS node_enrollments (
   id TEXT PRIMARY KEY, code_hash TEXT NOT NULL, device_secret_hash TEXT NOT NULL,

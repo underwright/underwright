@@ -84,6 +84,71 @@ worker get per-job `uw_worker_…` tokens. Validate end-to-end with
 `node scripts/validate-enrollment.mjs` (`--docker IMAGE` to exercise the
 container).
 
+## Fleet status, pause and drain (gh-755)
+
+Take a node out of rotation from the control plane instead of stopping its
+systemd units:
+
+```
+underwright admin fleet-status --text
+underwright admin pause-node dell --reason "build freeze" --by alan
+underwright admin drain-node dell --reason "kernel update" --by alan
+underwright admin resume-node dell --by alan
+```
+
+The CLI calls the board at `UNDERWRIGHT_MCP_URL` with the administrator
+`UNDERWRIGHT_TOKEN`. Without a URL it opens the local store. The same operations
+are the admin-only MCP tools `fleet_status`, `pause_node`, `drain_node` and
+`resume_node`, and buttons on the board's `/fleet` page. A node is named by id,
+or by name when only one enrolled node has that name.
+
+| State | New work | Running jobs | Use it for |
+|---|---|---|---|
+| `running` | Leased as usual | Continue | Normal rotation |
+| `paused` | None | Finish normally | Holding a node back for a while |
+| `draining` | None | Finish normally | Emptying a node before maintenance |
+
+Pause and drain apply the same gate; the state records what you intend. Neither
+kills a process. When nothing is left running, `fleet_status` shows
+`drained: true` and the host is safe to stop.
+
+While a node is paused or draining:
+
+- The daemon stays enrolled, keeps its credential and heartbeats, and shows its
+  state next to its liveness, so paused never looks like offline.
+- Jobs already queued for the node wait and are leased after `resume_node`.
+- `submit_node_task` skips the node, and refuses it with 409 when it is the
+  explicit target. That includes `configure-node` and `update`; the pinned build
+  still converges because it travels on the heartbeat.
+- Mailbox dispatch gives no next task to agents named `<harness>@<node>`.
+
+Each transition writes one audit event on the node (`paused`, `drain_started` or
+`resumed`) with the actor, reason, previous state and running job ids. Pause and
+drain require a reason. The actor is self-reported because administrators share
+one token.
+
+`fleet_status` also lists, for each node and workspace, whether the node is
+eligible and what blocks it:
+
+| Blocker | Fix |
+|---|---|
+| `missing_workspace` | Configure the workspace on the host, approve it with `set_node_policy`, or both; the detail says which |
+| `missing_harness` | Install the harness on the host |
+| `missing_harness_auth` | Log the harness in and mark it ready |
+| `quota_exhausted` | Wait for `resets_at`, or add another harness |
+| `harness_unhealthy` | Smoke job failed, quarantined, or a launch failed in the last 15 minutes |
+| `paused`, `draining` | `resume_node` |
+| `offline`, `stale_capabilities` | Check the daemon |
+| `task_type_not_allowed` | Allow `launch-agent` in the node policy |
+| `dispatch_disabled` | Enable `dispatch` in the control-plane policy |
+
+The report is stricter than dispatch in one case: a workspace approved in the
+node policy but not configured on the host is reported as `missing_workspace`,
+while dispatch checks only the policy and would still lease the job. Fix the
+host or the policy when you see it.
+
+Validate with `npm run build && node scripts/validate-fleet-admin.mjs`.
+
 ## Poll-loop error resilience (gh-379)
 
 The poll loop treats HTTP error responses (`status >= 400`, other than the

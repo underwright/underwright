@@ -135,6 +135,16 @@ async function matrix(token) {
       exercised.add(name);
       return JSON.parse(result.content[0].text);
     }
+    const autonomy = await call('autonomy_status', { repo: 'acme/widgets' });
+    assert.equal(autonomy.repo, 'acme/widgets');
+    assert.equal(typeof autonomy.effective.digest, 'string');
+    if (token) {
+      assert.equal((await call('set_autonomy_pause', { scope: 'acme/widgets', paused: true, actor: agent, reason: 'contract' })).state.paused, true);
+      assert.equal((await call('autonomy_status', { repo: 'acme/widgets' })).paused.repo.paused, true);
+      assert.equal((await call('set_autonomy_pause', { scope: 'acme/widgets', paused: false, actor: agent, reason: 'contract done' })).state.paused, false);
+    } else {
+      assert.match((await call('set_autonomy_pause', { scope: 'acme/widgets', paused: true, actor: agent, reason: 'contract' })).error, /Configure UNDERWRIGHT_TOKEN/);
+    }
     const ghSync = await call('github_sync', { repo: 'acme/widgets' });
     const ghPrSync = await call('github_sync_prs', { repo: 'acme/widgets' });
     if (token) {
@@ -157,6 +167,7 @@ async function matrix(token) {
         ['reject_node_enrollment', { enrollment_id: 'fake' }], ['revoke_node', { node_id: 'fake' }],
         ['set_node_policy', { node_id: 'fake', policy: { allowed_task_types: [], workspace_ids: [] } }],
         ['set_pinned_build', { version: '9.9.9-contract' }], ['get_pinned_build', {}],
+        ['fleet_status', {}], ['pause_node', { node: 'fake', reason: 'x' }], ['drain_node', { node: 'fake', reason: 'x' }], ['resume_node', { node: 'fake' }],
         ['submit_node_task', { target_node_id: 'fake', node_spec: { version: 1, kind: 'run-script', payload: {} } }],
       ]) assert.match((await call(name, args)).error, /Configure UNDERWRIGHT_TOKEN/);
     } else {
@@ -188,6 +199,10 @@ async function matrix(token) {
       const pinned = await call('get_pinned_build');
       assert.equal(pinned.pin.version, '9.9.9-contract');
       assert(pinned.nodes.some(row => row.node_id === queueApproved.node_id));
+      assert.equal((await call('pause_node', { node: 'queue-device', reason: 'contract' })).operational_state, 'paused');
+      assert.equal((await call('drain_node', { node: queueApproved.node_id, reason: 'contract' })).from, 'paused');
+      assert.equal((await call('fleet_status')).nodes.find(n => n.id === queueApproved.node_id).operational_state, 'draining');
+      assert.equal((await call('resume_node', { node: queueApproved.node_id })).operational_state, 'running');
       const queueSession = await (await nodePost('/nodes/v1/session', { version: 1 }, queueIssued.token)).json();
       const nodeTask = await call('submit_node_task', { target_node_id: queueApproved.node_id,
         node_spec: { version: 1, kind: 'run-script', workspace_id: 'ws', payload: { argv: ['true'] } } });
