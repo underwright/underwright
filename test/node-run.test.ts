@@ -7,6 +7,7 @@ import { createServer } from "node:http";
 import { SqliteStore } from "../src/store.js";
 import { saveNodeCredential } from "../src/node-client.js";
 import { runNode } from "../src/node-run.js";
+import { hostProfileFromStats } from "../src/node-capacity.js";
 import { BUILD_INFO } from "../src/build-info.js";
 import { NODE_ONLINE_MS, NODE_STALE_MS, nodeSecret } from "../src/node-protocol.js";
 import { renderDashboard } from "../src/dashboard.js";
@@ -187,6 +188,73 @@ it("clamps config.concurrency to the protocol cap of 8 (gh-91)", async () => {
     const caps = JSON.parse((store as any).nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
     expect(caps.max_concurrency).toBe(8);
   }, { timeout: 10_000 });
+  shutdown.abort();
+  await running.catch(() => undefined);
+});
+
+it("profiles host capacity and re-attests when the recommendation materially shifts (gh-92)", async () => {
+  const { store, path, dir } = fixture();
+  const http = await serveHttp(path, "127.0.0.1", 0, "admin-secret");
+  cleanup.push(() => new Promise<void>(resolve => { http.close(() => resolve()); http.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(http.address() as any).port}`;
+  const node = await enrolled(store);
+  saveNodeCredential({ version: 1, url, node_id: node.node_id, token: node.token, expires_at: node.expires_at, insecure_transport: true }, dir);
+  const GiB = 1024 ** 3;
+  const ampleStats = { cores: 8, totalmemBytes: 32 * GiB, freememBytes: 24 * GiB, loadavg1: 1, cgroupMemoryMaxBytes: null, cgroupMemoryCurrentBytes: null };
+  let hostProfile = hostProfileFromStats(ampleStats);
+  const caps = () => JSON.parse(store.nodeQuery("SELECT capabilities_json FROM nodes WHERE id=?", [node.node_id])[0]?.capabilities_json ?? "{}");
+  const statusOf = (id: string) => store.nodeQuery("SELECT status FROM jobs WHERE id=?", [id])[0]?.status;
+  const shutdown = new AbortController();
+  const seen = new Set<string>();
+  let inFlight = 0, maxInFlight = 0;
+  let releaseJobs!: () => void;
+  const gate = new Promise<void>(resolve => { releaseJobs = resolve; });
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 40, capabilitiesMs: 40,
+    executor: async (job: any) => {
+      inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight); seen.add(job.id);
+      await gate;
+      inFlight -= 1;
+      return { status: "done" as const, result: `done:${job.id}` };
+    },
+    config: { workspaces: {} },
+    hostProfile: () => hostProfile,
+    probe: () => ({ protocol_version: 1, harnesses: [0, 1, 2].map((n) => ({ id: `h${n}`, installed: true, auth_status: "ready", quota: { state: "unknown" } })) }),
+  });
+  await vi.waitFor(() => expect(caps().max_concurrency).toBe(4), { timeout: 10_000 });
+  expect(caps().host_profile).toMatchObject({
+    cores: 8,
+    totalmem_bytes: 32 * GiB,
+    freemem_bytes: 24 * GiB,
+    effective_totalmem_bytes: 32 * GiB,
+    loadavg1: 1,
+    recommended_concurrency: 4,
+    concurrency_source: "host-profile",
+  });
+
+  // The recommendation is live worker capacity, not just a diagnostic: two
+  // jobs overlap once the unpinned host profile recommends four slots.
+  const j1 = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: {} } });
+  const j2 = await store.submitNodeTask({ target_node_id: node.node_id, node_spec: { version: 1, kind: "run-script", payload: {} } });
+  await vi.waitFor(() => expect(seen.size).toBe(2), { timeout: 10_000 });
+  expect(maxInFlight).toBe(2);
+
+  // A material pressure shift lowers the attestation, but lowering capacity
+  // drains polling only — it must not kill jobs already in flight.
+  hostProfile = hostProfileFromStats({ ...ampleStats, freememBytes: GiB, loadavg1: 64 });
+  await vi.waitFor(() => expect(caps().max_concurrency).toBe(1), { timeout: 10_000 });
+  expect(caps().host_profile.recommended_concurrency).toBe(1);
+  expect(statusOf(j1.id)).toBe("running");
+  expect(statusOf(j2.id)).toBe("running");
+  releaseJobs();
+  await vi.waitFor(() => {
+    expect(statusOf(j1.id)).toBe("done");
+    expect(statusOf(j2.id)).toBe("done");
+  }, { timeout: 10_000 });
+
+  // When pressure clears the next light re-check restores the attestation.
+  hostProfile = hostProfileFromStats(ampleStats);
+  await vi.waitFor(() => expect(caps().max_concurrency).toBe(4), { timeout: 10_000 });
   shutdown.abort();
   await running.catch(() => undefined);
 });
@@ -429,6 +497,54 @@ it("emits session.reauth source=renew when the lease renewal is denied (gh-333)"
   const telFile = join(dir, "telemetry.jsonl");
   const lines = readFileSync(telFile, "utf8").trim().split("\n").filter(Boolean).map(l => JSON.parse(l));
   expect(lines.some(l => l.name === "session.reauth" && l.source === "renew" && l.status === 409)).toBe(true);
+});
+
+it("drops only host_profile for a mixed-version control plane that accepts smoke (gh-92)", async () => {
+  const { dir } = fixture();
+  const accepted: any[] = [];
+  const plane = createServer((req, res) => {
+    let body = ""; req.on("data", c => body += c);
+    req.on("end", () => {
+      const json = body ? JSON.parse(body) : {};
+      if (req.url === "/nodes/v1/session") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ session_id: "s1", policy: {} }));
+        return;
+      }
+      if (req.url === "/nodes/v1/capabilities") {
+        if (json.inventory?.host_profile) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid inventory" }));
+          return;
+        }
+        accepted.push(json.inventory);
+      }
+      if (req.url === "/nodes/v1/poll") {
+        res.writeHead(204).end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise<void>(r => plane.listen(0, "127.0.0.1", r));
+  cleanup.push(() => new Promise<void>(r => { plane.close(() => r()); plane.closeAllConnections(); }));
+  const url = `http://127.0.0.1:${(plane.address() as any).port}`;
+  saveNodeCredential({ version: 1, url, node_id: "node-x", token: `uw_node_${"0".repeat(64)}`, expires_at: new Date(Date.now() + 86400000).toISOString(), insecure_transport: true }, dir);
+  const GiB = 1024 ** 3;
+  const shutdown = new AbortController();
+  const running = runNode({
+    dir, signal: shutdown.signal, heartbeatMs: 60_000, capabilitiesMs: 60_000,
+    executor: async () => ({ status: "done" as const, result: "x" }),
+    hostProfile: () => hostProfileFromStats({ cores: 8, totalmemBytes: 32 * GiB, freememBytes: 24 * GiB, loadavg1: 1 }),
+    probe: () => ({ protocol_version: 1, harnesses: [{ id: "claude", installed: true, auth_status: "ready", smoke: { ok: true, at: "x" } }] }),
+  });
+  await vi.waitFor(() => expect(accepted.length).toBeGreaterThan(0), { timeout: 10_000 });
+  expect(accepted[0].host_profile).toBeUndefined();
+  expect(accepted[0].max_concurrency).toBe(2);
+  expect(accepted[0].harnesses[0].smoke).toMatchObject({ ok: true });
+  shutdown.abort();
+  await running.catch(() => undefined);
 });
 
 it("carries harness smoke results to the board and falls back for servers that reject the field (gh-288)", async () => {

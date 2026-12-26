@@ -286,6 +286,21 @@ export const nodeInventorySchema = z.object({
   /** Optional feature tokens the daemon supports — lets the server ship newer
    *  spec fields only to daemons that can parse them (e.g. "launch-model-flag"). */
   features: z.array(z.string().max(64)).max(32).default([]),
+  /** gh-92: host capacity measurements behind the max_concurrency
+   *  recommendation. Diagnostic only; the numeric max_concurrency remains the
+   *  authoritative attestation for older control planes. */
+  host_profile: z.object({
+    cores: z.number().int().min(1),
+    totalmem_bytes: z.number().int().nonnegative(),
+    freemem_bytes: z.number().int().nonnegative(),
+    loadavg1: z.number().nonnegative(),
+    cgroup_memory_max_bytes: z.number().int().nonnegative().nullable(),
+    cgroup_memory_current_bytes: z.number().int().nonnegative().nullable(),
+    effective_totalmem_bytes: z.number().int().nonnegative(),
+    effective_freemem_bytes: z.number().int().nonnegative(),
+    recommended_concurrency: z.number().int().min(1).max(NODE_MAX_CONCURRENCY),
+    concurrency_source: z.enum(["host-profile", "config-pin"]),
+  }).strict().optional(),
   /** gh-279: convergence state for the desired-build pin, when one is set. */
   pin_status: pinStatusSchema.optional(),
 }).strict();

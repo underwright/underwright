@@ -70,6 +70,10 @@ async function runUntil(dir: string, events: any[], until: () => boolean, extra:
   const running = runNode({
     dir, signal: shutdown.signal, heartbeatMs: 60_000, capabilitiesMs: 60_000,
     sleep: sleepRecorder(events) as any,
+    // These cases assert the cadence of one polling slot. Pin one slot so
+    // host-profile capacity on large test machines cannot activate sibling
+    // slots and interleave their own backoff timers.
+    config: { workspaces: {}, concurrency: 1 },
     probe: () => ({ protocol_version: 1, harnesses: [] }),
     ...extra,
   });

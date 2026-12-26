@@ -32,14 +32,45 @@ A killed job finishes `failed` with `result_metadata.outcome_reason` of
 (plus `exit_code`), or `spawn_error`; the server copies it to
 `jobs.outcome_reason` so healing watches can tell a timeout from a crash.
 
-`concurrency` (gh-91) sets this node's worker slots: how many node jobs run in
-parallel. It is clamped to the protocol maximum of 8 (a warning is logged when
-clamped). The daemon attests it as `max_concurrency` and reports live
-`current_slots` each capabilities tick; the server leases up to that many
-running jobs per node and prefers nodes with free slots when routing. Each
-slot polls with its own lease and journal — a running job is a child process,
-so a crashed job kills only its own slot. Omit it (or use an operator
-`inventory` object) and the node stays single-slot.
+## Capacity (gh-92)
+
+The daemon profiles its host at session start and re-checks the same cheap
+measurements on every capabilities tick: logical cores, `os.totalmem()`,
+`os.freemem()`, one-minute load average, and cgroup v2 `memory.max` /
+`memory.current` when present. On WSL2 and containers the cgroup ceiling wins
+over the host total; effective free memory is the lower of the OS free memory
+and the cgroup's remaining memory.
+
+The initial recommendation is:
+
+```text
+min(floor(cores * 1.25), floor(effective_memory_gb / 3), ready_harnesses + 1, 8)
+```
+
+It is then degraded for current pressure: at most 2 GiB effective free memory
+fails closed to one slot, below 4 GiB sheds one slot, and each full core of
+one-minute load above the host's core count sheds one slot. `ready_harnesses`
+means harnesses attested `installed: true` plus `auth_status: "ready"`; seats
+past that count are dead capacity. The recommendation never exceeds the
+protocol maximum of 8. The daemon attests the measurements as `host_profile`
+and the resulting numeric `max_concurrency`; older control planes that do not
+know `host_profile` still receive the legacy numeric shape.
+
+`concurrency` in `node-executors.json` is the operator pin and wins over the
+recommendation. Omit it to use host profiling. Values are clamped to the
+protocol maximum of 8 (a warning is logged when clamped). The daemon reports
+live `current_slots` each capabilities tick; the server leases up to
+`max_concurrency` running jobs per node and prefers nodes with free slots when
+routing. Slots exist up to the protocol cap, but only slots below the current
+limit poll. When the recommendation or pin drops, parked slots stop polling
+after their current jobs finish; when it rises, parked slots resume polling.
+Each active slot polls with its own lease and journal — a running job is a
+child process, so a crashed job kills only its own slot. A configure-node push
+that changes `concurrency` therefore no longer requires a daemon restart.
+
+Validator: `node scripts/validate/node-capacity-profile.mjs` exercises positive
+resource/cgroup/operator-pin cases and negative pressure, malformed-input, and
+over-cap cases with PASS/FAIL output.
 
 The packaged installer resolves relative to the installed module and runs the
 reviewed `scripts/install-agents.sh install --agents ID --yes --no-open` resource.
