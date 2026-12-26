@@ -11,6 +11,7 @@
 - [TLS reverse proxy](tls-reverse-proxy.md)
 - [Control-plane HA](ha.md)
 - [GitHub webhook](webhook.md)
+- [Velocity metrics](velocity.md)
 - [Glossary](glossary.md)
 - [Engineering standards](engineering-standards.md)
 - [Architecture decisions](adr/README.md)
