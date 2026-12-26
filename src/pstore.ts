@@ -29,6 +29,7 @@ import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, TaskStatus, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { VelocityInputs } from "./istore.js";
 
 /** jsonb columns may hold a string-wrapped JSON value (migration residue);
  *  unwrap to a real string array, else []. */
@@ -3596,6 +3597,13 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   async lastScheduleFiring(name: string) {
     const rows = await this.sql`SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=${name} ORDER BY fired_at DESC LIMIT 1`;
     return (rows[0] as any) ?? null;
+  }
+
+  async velocityInputs(sinceIso: string): Promise<VelocityInputs> {
+    const transitions = await this.sql`SELECT entity_id AS id, action, actor, created_at FROM events
+      WHERE entity_type='task' AND action LIKE 'status:%' AND created_at > ${sinceIso}::timestamptz ORDER BY id`;
+    const tasks = await this.sql`SELECT id, estimate, type, status, created_at, updated_at FROM tasks`;
+    return { transitions: transitions as unknown as VelocityInputs["transitions"], tasks: tasks as unknown as VelocityInputs["tasks"] };
   }
 
   async fleetActivity(sinceIso: string): Promise<FleetActivity> {
