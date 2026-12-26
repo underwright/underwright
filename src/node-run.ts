@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { nodeStateDirectory, readNodeCredential, saveNodeCredential, secureDirectory } from "./node-client.js";
 import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, NODE_CREDENTIAL_RENEW_SECONDS, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
+import { capacityDecision, clampConcurrency, readyHarnessCount, readHostProfile, type HostProfile } from "./node-capacity.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
@@ -238,6 +239,9 @@ export async function runNode(opts: {
    *  control-plane contact — the service manager restarts us fresh. `0`
    *  disables; env UNDERWRIGHT_NODE_WATCHDOG_MS; default 10 min. */
   contactWatchdogMs?: number;
+  /** gh-92: host capacity reader. Injectable so tests can vary cores,
+   *  memory pressure, cgroup ceilings, and load deterministically. */
+  hostProfile?: () => HostProfile;
 } = {}): Promise<"restart" | undefined> {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
@@ -277,6 +281,18 @@ export async function runNode(opts: {
   const pinStatusForInventory = (): { target: string; phase: PinState["phase"]; reason?: string; at: string } | undefined =>
     pinState ? { target: pinState.target, phase: pinState.phase, ...(pinState.reason ? { reason: pinState.reason } : {}), at: pinState.at } : undefined;
   const probe = opts.probe ?? (() => ({ ...defaultInventoryProbe(), ...(config?.inventory as object | undefined) }));
+  const hostProfileProbe = opts.hostProfile ?? (() => readHostProfile());
+  let lastHostProfile: HostProfile = {
+    cores: 1, totalmem_bytes: 0, freemem_bytes: 0, loadavg1: 0,
+    cgroup_memory_max_bytes: null, cgroup_memory_current_bytes: null,
+    effective_totalmem_bytes: 0, effective_freemem_bytes: 0,
+  };
+  const readCapacityProfile = () => {
+    try { lastHostProfile = hostProfileProbe(); }
+    catch (error) { tel.event("capacity.profile_error", { error: error instanceof Error ? error.message : String(error) }); }
+    return lastHostProfile;
+  };
+  readCapacityProfile();
   const heartbeatMs = opts.heartbeatMs ?? 15_000;
   const capabilitiesMs = opts.capabilitiesMs ?? 60_000;
   const abort = new AbortController();
@@ -286,13 +302,36 @@ export async function runNode(opts: {
   signal.addEventListener("abort", onAbort);
   let session_id = "";
   let capabilities_version = 0;
-  // gh-91: N parallel worker loops. The jobs themselves already run as child
-  // processes via the executor registry — the serial part was only the
-  // poll/execute/finish bookkeeping, which is now per-slot.
-  const maxConcurrency = Math.max(1, Math.min(NODE_MAX_CONCURRENCY, Math.floor(opts.config?.concurrency ?? 1) || 1));
-  if (opts.config?.concurrency !== undefined && Math.floor(opts.config.concurrency) !== maxConcurrency) {
-    console.error(`[underwright-node] config.concurrency=${opts.config.concurrency} clamped to ${maxConcurrency}`);
+  // gh-91/gh-92: worker bookkeeping is per-slot. Slots exist up to the
+  // protocol cap, but only slots below this mutable limit poll; capacity
+  // re-profiling can therefore lower or restore polling concurrency without
+  // killing jobs already running in parked slots.
+  let slotLimit = capacityDecision(lastHostProfile, readyHarnessCount(config?.inventory), config?.concurrency).concurrency;
+  const capacityWaiters = new Set<() => void>();
+  const setSlotLimit = (next: number) => {
+    if (next === slotLimit) return;
+    const previous = slotLimit;
+    slotLimit = next;
+    tel.event("capacity.slots", { from: previous, to: next });
+    for (const wake of [...capacityWaiters]) wake();
+  };
+  const waitForCapacityChange = (sig: AbortSignal) => new Promise<void>(resolve => {
+    let timer: NodeJS.Timeout | undefined;
+    const done = () => {
+      if (timer) clearTimeout(timer);
+      capacityWaiters.delete(done);
+      sig.removeEventListener("abort", done);
+      resolve();
+    };
+    timer = setTimeout(done, 5000);
+    timer.unref?.();
+    capacityWaiters.add(done);
+    sig.addEventListener("abort", done, { once: true });
+  });
+  if (opts.config?.concurrency !== undefined && clampConcurrency(opts.config.concurrency) !== opts.config.concurrency) {
+    console.error(`[underwright-node] config.concurrency=${opts.config.concurrency} clamped to ${slotLimit}`);
   }
+  tel.event("capacity.initial", { slots: slotLimit, source: config?.concurrency !== undefined ? "config-pin" : "host-profile" });
   const activeJobs = new Set<string>();
   const backoff = async (error: any, sig: AbortSignal) => {
     const wait = Math.max(1, Math.min(30, Number(error?.retry_after) || 1 + Math.floor(Math.random() * 3)));
@@ -420,25 +459,43 @@ export async function runNode(opts: {
             probed.supported_operation_kinds = configSupportedKinds(config);
             probed.approved_workspace_ids = Object.keys(config.workspaces ?? {});
           }
+          const profile = readCapacityProfile();
+          const capacity = capacityDecision(profile, readyHarnessCount(probed), config?.concurrency);
+          setSlotLimit(capacity.concurrency);
+          const host_profile = { ...profile, recommended_concurrency: capacity.recommended, concurrency_source: capacity.source };
           const features = ["launch-model-flag", "worktree-mcp", ...(opts.configPath ? [NODE_FEATURE_CONFIGURE] : []), ...(opts.applyUpdate ? [NODE_FEATURE_UPDATE] : [])];
           const pin_status = pinStatusForInventory();
-          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: maxConcurrency, current_slots: activeJobs.size, features, ...(pin_status ? { pin_status } : {}) };
+          const inventory = { ...probed, daemon_version: BUILD_INFO.version, build_time: BUILD_INFO.build_time, max_concurrency: capacity.concurrency, current_slots: activeJobs.size, host_profile, features, ...(pin_status ? { pin_status } : {}) };
           capabilities_version += 1;
-          let result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory }, "PUT", sessionAbort.signal);
-          // gh-288 compat: servers predating the harness `smoke` field
-          // reject it (strict schema). attest already folded the smoke
-          // outcome into auth_status/quota, so re-send without it.
-          const hs = (inventory as { harnesses?: Array<Record<string, unknown>> }).harnesses;
-          if (result.status === 400 && Array.isArray(hs) && hs.some((h) => h && "smoke" in h)) {
+          let outbound: any = inventory;
+          const putCapabilities = async () => await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: outbound }, "PUT", sessionAbort.signal);
+          let result = await putCapabilities();
+          // Compat with older control planes whose strict inventory schema
+          // predates newer diagnostic fields. Strip cumulatively: a daemon
+          // several versions ahead can otherwise ping-pong between smoke,
+          // pin_status, and host_profile and never produce a legacy shape.
+          // gh-92 compat: a pre-host-profile control plane keeps the legacy
+          // numeric max_concurrency but drops the diagnostic object. Try the
+          // newest additive field first so a mixed-version server keeps smoke
+          // and pin data it does understand.
+          if (result.status === 400 && "host_profile" in outbound) {
             capabilities_version += 1;
-            const legacy = { ...inventory, harnesses: hs.map(({ smoke: _smoke, ...h }) => h) };
-            result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+            const { host_profile: _hostProfile, ...legacy } = outbound as any;
+            outbound = legacy;
+            result = await putCapabilities();
           }
           // gh-279 compat: servers predating pin_status reject it the same way.
-          if (result.status === 400 && "pin_status" in inventory) {
+          if (result.status === 400 && "pin_status" in outbound) {
             capabilities_version += 1;
-            const { pin_status: _pin, ...legacy } = inventory as any;
-            result = await plane("/nodes/v1/capabilities", { session_id, version: capabilities_version, inventory: legacy }, "PUT", sessionAbort.signal);
+            const { pin_status: _pin, ...legacy } = outbound as any;
+            outbound = legacy;
+            result = await putCapabilities();
+          }
+          const hs = () => (outbound as { harnesses?: Array<Record<string, unknown>> }).harnesses;
+          if (result.status === 400 && Array.isArray(hs()) && hs()!.some((h) => h && "smoke" in h)) {
+            capabilities_version += 1;
+            outbound = { ...outbound, harnesses: hs()!.map(({ smoke: _smoke, ...h }) => h) };
+            result = await putCapabilities();
           }
           if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "capabilities", status: result.status }); sessionAbort.abort(); }
           // Surface silent attestation failures — a schema/policy rejection
@@ -507,7 +564,7 @@ export async function runNode(opts: {
             tel.event("config.push", { outcome: "rejected", pushed_hash: applied.pushed_hash, errors: errors.length });
             return { status: "failed", result: `config rejected on host: ${JSON.stringify(errors)}`.slice(0, 8000), metadata: { config_applied: false, ...base, issues: errors.slice(0, 20) } };
           }
-          const restart_required = (applied.config!.concurrency ?? 1) !== (config?.concurrency ?? 1) ? ["concurrency"] : [];
+          const restart_required: string[] = [];
           config = { ...applied.config!, onSpawn: undefined, applyConfig: undefined };
           let attestation: Record<string, unknown>;
           try {
@@ -536,13 +593,25 @@ export async function runNode(opts: {
           }
         };
         const work = async (slot: number) => {
-          // Stagger slot starts so a fleet restart doesn't stampede the poll endpoint.
-          if (slot) await sleep((slot * 250) + Math.floor(Math.random() * 250), sessionAbort.signal).catch(() => undefined);
+          // Parked slots must not even enter the stagger path: test/probe
+          // harnesses inject immediate sleeps, and a fleet of inactive slots
+          // would otherwise busy-loop before discovering they have no capacity.
+          if (slot) {
+            while (slot >= slotLimit && !sessionAbort.signal.aborted) await waitForCapacityChange(sessionAbort.signal);
+            if (sessionAbort.signal.aborted) return;
+            // Stagger active slot starts so a fleet restart doesn't stampede
+            // the poll endpoint.
+            await sleep((slot * 250) + Math.floor(Math.random() * 250), sessionAbort.signal).catch(() => undefined);
+          }
           // gh-379: consecutive HTTP-error polls back off exponentially
           // (1s doubling, jittered, retry-after honoured). Reset on any
           // healthy response — a held 204 empty re-polls with no added delay.
           let pollFailures = 0;
           while (!sessionAbort.signal.aborted) {
+            if (slot >= slotLimit) {
+              await waitForCapacityChange(sessionAbort.signal);
+              continue;
+            }
             let job: any;
             let held = false;
             try {
@@ -634,7 +703,7 @@ export async function runNode(opts: {
             }
           }
         };
-        const loops = [beat, caps, ...Array.from({ length: maxConcurrency }, (_v, i) => () => work(i))]
+        const loops = [beat, caps, ...Array.from({ length: NODE_MAX_CONCURRENCY }, (_v, i) => () => work(i))]
           .map(async (loop, li) => { try { await loop(); } catch (error) { tel.event("loop.exit", { loop: li, error: error instanceof Error ? error.message : String(error) }); sessionAbort.abort(); throw error; } });
         const settled = await Promise.allSettled(loops);
         const failure = settled.find(r => r.status === 'rejected');
