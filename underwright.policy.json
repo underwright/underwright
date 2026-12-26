@@ -456,6 +456,28 @@
       }
     }
   },
+  "autonomy": {
+    "version": 1,
+    "mode": "guarded",
+    "merge": {
+      "enabled": true,
+      "method": "merge",
+      "delete_branch": false,
+      "require_green_checks": true,
+      "require_independent_review": true,
+      "require_validation_evidence": true
+    },
+    "risk_exceptions": {
+      "task_types": ["deploy", "security"],
+      "paths": ["src/schema.ts", "src/store.ts", "src/pstore.ts"],
+      "require_human": true
+    },
+    "repos": {
+      "underwright/underwright": {
+        "mode": "guarded"
+      }
+    }
+  },
   "automerge": {
     "underwright/underwright": {
       "enabled": true,

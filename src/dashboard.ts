@@ -755,7 +755,7 @@ const FLEET_STATE_HINT: Record<string, string> = {
   expired: "token expired unused",
 };
 
-export function renderFleetPage(data: { tokens: any[]; nodes: any[]; enrollments: any[] }, ctx: FleetContext & { minted?: any; notice?: string } = {}): string {
+export function renderFleetPage(data: { tokens: any[]; nodes: any[]; enrollments: any[]; autonomyStates?: any[]; autonomyPolicy?: any }, ctx: FleetContext & { minted?: any; notice?: string } = {}): string {
   const origin = ctx.origin ?? "https://your-plane.example";
   const minted = ctx.minted ? workerInstallCommands(origin, ctx.minted.token, ctx.minted.label, ctx.image) : undefined;
   const step = (done: boolean, text: string) => `<li>${done ? "✅" : "⬜"} ${text}</li>`;
@@ -776,6 +776,7 @@ export function renderFleetPage(data: { tokens: any[]; nodes: any[]; enrollments
     return `<tr><td data-label="Device">${escapeHtml(m.name)} <span class="meta">${escapeHtml(m.platform)}/${escapeHtml(m.arch)}</span></td><td data-label="Expires">${escapeHtml(e.expires_at)}</td><td data-label="Actions"><form class="inline" method="post" action="/fleet/enrollments/${encodeURIComponent(e.id)}/approve"><input name="code" placeholder="code shown on device" required maxlength="64"> <button>Approve</button></form> <form class="inline" method="post" action="/fleet/enrollments/${encodeURIComponent(e.id)}/reject"><button>Reject</button></form></td></tr>`;
   }).join("\n");
   const nodeRows = data.nodes.map((n: any) => `<tr><td data-label="Node">${escapeHtml(n.name)} <span class="meta">${escapeHtml(n.id)}</span></td><td data-label="State"><span class="badge">${escapeHtml(n.liveness ?? n.state)}</span></td><td data-label="Last poll">${escapeHtml(n.last_poll_at ?? "—")}</td><td data-label="Actions">${n.state !== "revoked" ? `<form class="inline" method="post" action="/fleet/nodes/${encodeURIComponent(n.id)}/revoke"><button>Revoke</button></form>` : ""}</td></tr>`).join("\n");
+  const autonomy = (data.autonomyStates ?? []).map((s: any) => `<tr><td data-label="Scope">${escapeHtml(String(s.scope))}</td><td data-label="Paused">${s.paused ? '<span class="badge">paused</span>' : '<span class="badge">active</span>'}</td><td data-label="Reason">${escapeHtml(s.reason ?? "—")}</td><td data-label="Updated by">${escapeHtml(s.updated_by ?? "—")}</td><td data-label="Updated">${escapeHtml(s.updated_at ?? "—")}</td></tr>`).join("\n");
   const types = ["launch-agent", "provision", "install-harness", "run-script"];
   return shell("Fleet · underwright", `
 <nav><a href="/board">← board</a> · <a href="/fleet">refresh</a></nav>
@@ -813,6 +814,10 @@ ${openRows ? `<h2>Open enrollments (code compare)</h2>
 <table><thead><tr><th>Device</th><th>Expires</th><th></th></tr></thead><tbody>${openRows}</tbody></table>` : ""}
 <h2>Nodes</h2>
 ${data.nodes.length ? `<table><thead><tr><th>Node</th><th>State</th><th>Last poll</th><th></th></tr></thead><tbody>${nodeRows}</tbody></table>` : `<p class="empty">No nodes yet.</p>`}
+<h2>Autonomy</h2>
+<p class="meta">Board-level merge autonomy pause/freeze state. Use <code>underwright autonomy pause|resume --repo owner/name|fleet --as ACTOR --reason TEXT</code> or the MCP <code>set_autonomy_pause</code> tool.</p>
+${data.autonomyPolicy ? `<details><summary>Effective autonomy policy (digest per repo)</summary><pre class="desc">${escapeHtml(JSON.stringify(data.autonomyPolicy, null, 2))}</pre></details>` : ""}
+${(data.autonomyStates ?? []).length ? `<table><thead><tr><th>Scope</th><th>State</th><th>Reason</th><th>Updated by</th><th>Updated</th></tr></thead><tbody>${autonomy}</tbody></table>` : `<p class="empty">No autonomy pauses active (fleet and repos are running).</p>`}
 <h2>Credentials</h2>
 <ul>
 <li><b>Humans</b> sign in with forwarded identity (OAuth / platform SSO) or a browser session; the session cookie holds a derived value, never the admin token.</li>
@@ -824,8 +829,23 @@ ${data.nodes.length ? `<table><thead><tr><th>Node</th><th>State</th><th>Last pol
 async function handleFleetRequest(store: any, method: string, path: string, body: URLSearchParams, principal: string | undefined, ctx: FleetContext): Promise<DashboardResult> {
   const actor = principal ?? "dashboard";
   const page = async (extra: { minted?: any; notice?: string } = {}) => {
-    const [tokens, nodes, enrollments] = await Promise.all([store.listNodeEnrollTokens(), store.listNodes(), store.listNodeEnrollments()]);
-    return { html: renderFleetPage({ tokens, nodes, enrollments }, { ...ctx, ...extra }) };
+    const [tokens, nodes, enrollments, autonomyStates] = await Promise.all([
+      store.listNodeEnrollTokens(),
+      store.listNodes(),
+      store.listNodeEnrollments(),
+      typeof store.listAutonomyStates === "function" ? store.listAutonomyStates() : Promise.resolve([]),
+    ]);
+    let autonomyPolicy: any = null;
+    try {
+      const { loadPolicy } = await import("./policy.js");
+      const { getAutonomyPolicy } = await import("./autonomy.js");
+      const policy = loadPolicy();
+      const repos = Object.keys((policy as any)?.autonomy?.repos ?? {});
+      const effective: any = {};
+      for (const r of repos) effective[r] = getAutonomyPolicy(r, policy);
+      autonomyPolicy = { version: (policy as any)?.autonomy?.version ?? 1, mode: (policy as any)?.autonomy?.mode ?? null, repos: effective };
+    } catch { /* best-effort */ }
+    return { html: renderFleetPage({ tokens, nodes, enrollments, autonomyStates, autonomyPolicy }, { ...ctx, ...extra }) };
   };
   if (method !== "POST") return path === "/fleet" ? page() : { error: "not found", status: 404 };
   if (ctx.adminConfigured === false) return { error: "Configure UNDERWRIGHT_TOKEN before administering nodes", status: 503 };

@@ -3438,6 +3438,37 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     };
   }
 
+  // --- gh-761: autonomy pause/freeze controls ---
+
+  getAutonomyState(scope: string) {
+    const row = this.db.prepare("SELECT scope, value_json, updated_by, updated_at FROM autonomy_state WHERE scope=?").get(scope) as any;
+    if (!row) return null;
+    let v: any = {};
+    try { v = JSON.parse(row.value_json ?? "{}"); } catch { v = {}; }
+    return { scope: String(row.scope), paused: !!v.paused, reason: typeof v.reason === "string" ? v.reason : null, updated_by: String(row.updated_by ?? ""), updated_at: normalizeTimestamp(row.updated_at) ?? String(row.updated_at) };
+  }
+
+  setAutonomyState(scope: string, paused: boolean, actor: string, reason?: string) {
+    return this.db.transaction(() => {
+      const now = new Date().toISOString();
+      const value = { paused: !!paused, ...(reason ? { reason } : {}) };
+      this.db.prepare(`INSERT INTO autonomy_state(scope,value_json,updated_by,updated_at) VALUES (?,?,?,?)
+        ON CONFLICT(scope) DO UPDATE SET value_json=excluded.value_json, updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+        .run(scope, JSON.stringify(value), actor, now);
+      this.log("autonomy", scope, paused ? "paused" : "resumed", actor, { scope, paused: !!paused, reason: reason ?? null });
+      return { scope, paused: !!paused, reason: reason ?? null, updated_by: actor, updated_at: normalizeTimestamp(now) ?? now };
+    })();
+  }
+
+  listAutonomyStates() {
+    const rows = this.db.prepare("SELECT scope, value_json, updated_by, updated_at FROM autonomy_state ORDER BY scope ASC").all() as any[];
+    return rows.map((row) => {
+      let v: any = {};
+      try { v = JSON.parse(row.value_json ?? "{}"); } catch { v = {}; }
+      return { scope: String(row.scope), paused: !!v.paused, reason: typeof v.reason === "string" ? v.reason : null, updated_by: String(row.updated_by ?? ""), updated_at: normalizeTimestamp(row.updated_at) ?? String(row.updated_at) };
+    });
+  }
+
   // --- ADR-0017: decisions ---
 
   private rowToDecision(row: any): any {

@@ -277,6 +277,13 @@ CREATE TABLE IF NOT EXISTS locks (
   lease_expires TIMESTAMPTZ NOT NULL,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+/** gh-761: runtime autonomy pause/freeze state. */
+CREATE TABLE IF NOT EXISTS autonomy_state (
+  scope      TEXT PRIMARY KEY,
+  value_json JSONB NOT NULL DEFAULT '{}',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS events (
   id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   entity_type TEXT NOT NULL,
@@ -3610,6 +3617,35 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       last_action: (last?.action as FleetActivity["last_action"]) ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // --- gh-761: autonomy pause/freeze controls ---
+
+  async getAutonomyState(scope: string) {
+    const rows = await this.sql`SELECT scope, value_json, updated_by, updated_at FROM autonomy_state WHERE scope=${scope}`;
+    const row = rows[0] as any;
+    if (!row) return null;
+    let v: any = {};
+    try { v = typeof row.value_json === 'string' ? JSON.parse(row.value_json) : (row.value_json ?? {}); } catch { v = {}; }
+    return { scope: String(row.scope), paused: !!v.paused, reason: typeof v.reason === 'string' ? v.reason : null, updated_by: String(row.updated_by ?? ''), updated_at: normalizeTimestamp(row.updated_at) ?? String(row.updated_at ?? '') };
+  }
+
+  async setAutonomyState(scope: string, paused: boolean, actor: string, reason?: string) {
+    const now = new Date().toISOString();
+    const value = { paused: !!paused, ...(reason ? { reason } : {}) };
+    await this.sql`INSERT INTO autonomy_state(scope,value_json,updated_by,updated_at) VALUES (${scope}, ${this.sql.json(value as any)}, ${actor}, ${now})
+      ON CONFLICT(scope) DO UPDATE SET value_json=excluded.value_json, updated_by=excluded.updated_by, updated_at=excluded.updated_at`;
+    await this.log("autonomy", scope, paused ? "paused" : "resumed", actor, { scope, paused: !!paused, reason: reason ?? null });
+    return { scope, paused: !!paused, reason: reason ?? null, updated_by: actor, updated_at: normalizeTimestamp(now) ?? now };
+  }
+
+  async listAutonomyStates() {
+    const rows = await this.sql`SELECT scope, value_json, updated_by, updated_at FROM autonomy_state ORDER BY scope ASC`;
+    return (rows as any[]).map((row) => {
+      let v: any = {};
+      try { v = typeof row.value_json === 'string' ? JSON.parse(row.value_json) : (row.value_json ?? {}); } catch { v = {}; }
+      return { scope: String(row.scope), paused: !!v.paused, reason: typeof v.reason === 'string' ? v.reason : null, updated_by: String(row.updated_by ?? ''), updated_at: normalizeTimestamp(row.updated_at) ?? String(row.updated_at ?? '') };
+    });
   }
 
   // --- ADR-0017: decisions ---

@@ -123,7 +123,7 @@ describe("gh-543 head-sha-freshness", () => {
     review("t-stale", "agy@box", OLD);
     const cmds: string[] = [];
     const res = await autoMergePR(store, REPO, "t-stale", { runner: runner(106, cmds) });
-    expect(res).toMatchObject({ merged: false, reason: "stale_review", head_sha: HEAD });
+    expect(res).toMatchObject({ merged: false, reason: "stale_review_head_sha", head_sha: HEAD });
     expect(merges(cmds)).toEqual([]);
 
     const reviews = store.getTask("t-stale").reviews as string[];
@@ -151,7 +151,7 @@ describe("gh-543 head-sha-freshness", () => {
     implemented("t-nosha", 107);
     review("t-nosha", "agy@box", null);
     const res = await autoMergePR(store, REPO, "t-nosha", { runner: runner(107, []) });
-    expect(res.reason).toBe("stale_review");
+    expect(res.reason).toBe("stale_review_head_sha");
   });
 
   it("negative: newest fresh verdict FAIL blocks the merge without respawning a review", async () => {

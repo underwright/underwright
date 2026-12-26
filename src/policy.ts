@@ -504,6 +504,8 @@ export interface Policy {
   /** Per-repo rubrics keyed "owner/name" (resolved from task.spec_ref), "*"
    *  fallback. Prompt injection + DoD merge + auto-review — see RubricRule. */
   rubrics?: Record<string, RubricRule>;
+  /** gh-761: board-level autonomy mode/merge-gate policy (per-repo). See autonomy.ts. */
+  autonomy?: unknown;
   /** Per-repo GitHub label → task field mapping keyed "owner/name", "*"
    *  fallback. Drives estimate/priority/type/cluster on issue sync. */
   github_labels?: Record<string, GithubLabelRule>;
