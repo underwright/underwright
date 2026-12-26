@@ -4,6 +4,7 @@
 import type { FleetStatus } from "./fleet-status.js";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { getGithubSyncPolicy, loadPolicy } from "./policy.js";
+import { computeVelocity, DEFAULT_VELOCITY_WEEKS, ROLLING_WEEKS, UNESTIMATED_PLACEHOLDER_POINTS, type VelocityReport } from "./velocity.js";
 
 const escapeHtml = (value: unknown): string =>
   String(value ?? "").replace(/[&<>"']/g, (ch) => (
@@ -83,6 +84,69 @@ function section(title: string, items: any[], columns: Column[], rowClass: (item
 ${body}
 </tbody>
 </table>`;
+}
+
+
+// ---------- gh-754: velocity panel ----------
+export const VELOCITY_WINDOWS = [4, 12, 26] as const;
+/** ?velocity_weeks=N, clamped to 1..104; default 12 (same as velocity-report.mjs). */
+export function parseVelocityWeeks(url: URL): number {
+  const n = Math.floor(Number(url.searchParams.get("velocity_weeks")));
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 104) : DEFAULT_VELOCITY_WEEKS;
+}
+
+const fmt1 = (n: number) => n.toFixed(1);
+
+/** Velocity panel. Always renders when /board supplies `velocity`: a report,
+ *  or `{ error }` when the store could not answer — never silently absent. */
+export function renderVelocityPanel(v: VelocityReport | { error: string }, opts: { repos?: string[]; token?: string; refreshSeconds?: number } = {}): string {
+  const scope = (opts.repos ?? []).filter(Boolean);
+  const scopeLabel = scope.length ? ` <span class="count">${escapeHtml(scope.join(" · "))}</span>` : "";
+  if ("error" in v) {
+    return `<section id="velocity" class="velocity" data-velocity-state="unavailable">
+<h2>Velocity${scopeLabel}</h2>
+<p class="empty">velocity unavailable: ${escapeHtml(v.error)}</p>
+</section>`;
+  }
+  const windows = VELOCITY_WINDOWS.map((w) => w === v.weeks_window
+    ? `<strong>${w}w</strong>`
+    : `<a href="/board${qs({ velocity_weeks: String(w), refresh: opts.refreshSeconds ? String(opts.refreshSeconds) : undefined }, opts.token)}#velocity">${w}w</a>`).join(" · ");
+  const t = v.totals;
+  const empty = t.done === 0;
+  const tile = (key: string, value: string, name: string, sub = "") =>
+    `<div class="pane vpane" data-velocity="${key}"><div class="pane-count">${escapeHtml(value)}</div><div class="pane-name">${escapeHtml(name)}</div>${sub ? `<div class="pane-jobs">${escapeHtml(sub)}</div>` : ""}</div>`;
+  const unestPct = t.done ? Math.round(100 * t.unestimated / t.done) : 0;
+  const tiles = [
+    tile("completions", String(t.done), `done · last ${v.weeks_window}w`, `${t.points} pts`),
+    tile("rolling_points", fmt1(v.rolling.points), `pts/wk · rolling`, `${fmt1(v.rolling.done)} done/wk over ${v.rolling.weeks} active wk`),
+    tile("agent_rolling_points", fmt1(v.rolling.agentPoints), "agent pts/wk", `${t.agentDone} done · ${t.agentPoints} pts in window`),
+    tile("system_points", String(t.systemPoints), "sync/system pts", `${t.systemDone} done in window`),
+    tile("cycle", `${fmt1(v.cycle.p50)}/${fmt1(v.cycle.p90)}`, "cycle days p50/p90", `n=${v.cycle.n} · agent ${fmt1(v.cycle.agent.p50)}/${fmt1(v.cycle.agent.p90)}`),
+    tile("unestimated", `${t.unestimated}/${t.done}`, "unestimated done", `${unestPct}% · board coverage ${v.board.coveragePct}%`),
+  ].join("\n");
+  const note = empty
+    ? `<p class="empty" data-velocity-state="empty">no completions in the last ${v.weeks_window} weeks — throughput is 0, cycle time has no samples (n=0).</p>`
+    : `<p class="meta">ISO weeks (Mon 00:00 UTC); first and current week may be partial. Points S=2 · M=5 · L=8. Rolling average = mean of the last ${ROLLING_WEEKS} <em>active</em> weeks (weeks with ≥1 completion). Lanes: sync/system = github-sync/reconcile/watch/groom closures, agent = everything else.</p>`;
+  const disclosure = `<p class="meta" data-velocity="unestimated_disclosure">unestimated completions: <strong>${t.unestimated}</strong> of ${t.done}`
+    + ` — counted as a ${UNESTIMATED_PLACEHOLDER_POINTS}-pt placeholder in the totals above (velocity-report mapping); ADR-0016 counts them as 0, giving <strong>${t.estimatedPoints}</strong> estimated-only pts.`
+    + ` Board estimation coverage ${v.board.coveragePct}% (${v.board.estimated}/${v.board.tasks}).</p>`;
+  const table = section(`Velocity by week (last ${v.weeks_window}w)`, [...v.weeks].reverse(), [
+    { label: "Week", render: (w) => escapeHtml(w.week) },
+    { label: "Done", render: (w) => String(w.done) },
+    { label: "Points", render: (w) => String(w.points) },
+    { label: "Agent done/pts", render: (w) => `${w.agentDone} / ${w.agentPoints}` },
+    { label: "Sync/system done/pts", render: (w) => `${w.systemDone} / ${w.systemPoints}` },
+    { label: "Unestimated", render: (w) => String(w.unestimated) },
+  ]);
+  return `<section id="velocity" class="velocity" data-velocity-state="${empty ? "empty" : "data"}" data-velocity-weeks="${v.weeks_window}">
+<h2>Velocity${scopeLabel} <span class="count">window: ${windows}</span></h2>
+<div class="panes">
+${tiles}
+</div>
+${note}
+${disclosure}
+${table}
+</section>`;
 }
 
 // ---------- Task list filters + sorting (query-param driven, zero JS) ----------
@@ -187,7 +251,7 @@ const field = (key: string, fallback?: string) => (item: any) => escapeHtml(item
 const idTitle = (titleKey: string) => (item: any) => `<code>${escapeHtml(item.id)}</code> <span class="title">${escapeHtml(item[titleKey])}</span>`;
 
 /** Server-rendered, dependency-free read-only view. Auto-refreshes via meta refresh. */
-export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string }; repos?: string[] } = {}): string {
+export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string }; repos?: string[]; velocity?: VelocityReport | { error: string } } = {}): string {
   const refresh = opts.refreshSeconds ?? 5;
   const allTasks = data.tasks ?? [];
   // gh-602: title-level repo identity so per-domain boards are distinguishable.
@@ -253,6 +317,9 @@ tr.blocked td,tr.blocked .title{color:#f6c27a}
 .pane-done{border-top-color:#4ade80}
 .pane-blocked{border-top-color:#f87171}
 .pane-blocked .pane-count{color:#f87171}
+.vpane{border-top-color:#38bdf8;flex-basis:150px}
+.velocity .pane-count{font-size:18px}
+.velocity a{color:#7dd3fc}
 ${MOBILE_CSS}
 </style>
 </head>
@@ -264,6 +331,7 @@ ${MOBILE_CSS}
 </header>
 <p class="meta">jobs: ${escapeHtml(jobSummary)} · tasks: ${tasks.length} · active locks: ${locks.length} · nodes: ${nodes.length}</p>
 ${statusPanes(allTasks, jobs)}
+${opts.velocity ? renderVelocityPanel(opts.velocity, { repos, token: opts.tasks?.token, refreshSeconds: refresh }) : ""}
 
 ${opts.tasks ? taskControls(opts.tasks.query, { token: opts.tasks.token, refreshSeconds: refresh }) : ""}
 ${section("Tasks", tasks, [
@@ -634,6 +702,17 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
   }
   if (path === "/" || path === "/board") {
     const data = await store.dashboard();
+    // gh-754: velocity panel from the durable event log (server-side only).
+    const velocityWeeks = parseVelocityWeeks(url);
+    let velocity: VelocityReport | { error: string };
+    try {
+      if (typeof store.velocityInputs !== "function") throw new Error("store has no velocityInputs");
+      const now = Date.now();
+      const inputs = await store.velocityInputs(new Date(now - velocityWeeks * 7 * 86400000).toISOString());
+      velocity = computeVelocity(inputs, { weeks: velocityWeeks, now });
+    } catch (e: any) {
+      velocity = { error: String(e?.message ?? e) };
+    }
     // gh-602: title-level repo identity — primary first, then other synced repos.
     const sync = getGithubSyncPolicy(loadPolicy());
     const repos = [...(sync.primary_repo ? [sync.primary_repo] : []), ...sync.repos.filter((r) => r !== sync.primary_repo)];
@@ -641,6 +720,7 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
       refreshSeconds: Number(url.searchParams.get("refresh") ?? 15),
       tasks: { query: parseTaskQuery(url), token },
       repos,
+      velocity,
     })
       .replace("<main>", `<main>
 <nav><a href="/chat${tok(token)}">chat</a> · <a href="/fleet${tok(token)}">fleet</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)

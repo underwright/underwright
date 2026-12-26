@@ -28,6 +28,7 @@ import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
 import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { VelocityInputs } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
 export type { TaskStatus } from "./istore.js";
@@ -3489,6 +3490,14 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   lastScheduleFiring(name: string) {
     return (this.db.prepare("SELECT name, slot, fired_at, status, detail FROM schedule_firings WHERE name=? ORDER BY fired_at DESC LIMIT 1")
       .get(name) as any) ?? null;
+  }
+
+  velocityInputs(sinceIso: string): VelocityInputs {
+    // Date-prefix bound tolerates legacy 'YYYY-MM-DD HH:MM:SS' rows; computeVelocity re-filters exactly.
+    const transitions = this.db.prepare(`SELECT entity_id AS id, action, actor, created_at FROM events
+      WHERE entity_type='task' AND action LIKE 'status:%' AND created_at >= ? ORDER BY id`).all(sinceIso.slice(0, 10)) as any[];
+    const tasks = this.db.prepare("SELECT id, estimate, type, status, created_at, updated_at FROM tasks").all() as any[];
+    return { transitions, tasks };
   }
 
   fleetActivity(sinceIso: string): FleetActivity {
