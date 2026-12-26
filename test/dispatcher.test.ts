@@ -159,6 +159,21 @@ describe("agent loop docs", () => {
       .replaceAll("{{job_id}}", "job-y");
     expect(rendered).toContain("— claude@alandennis (job job-y)");
   });
+
+  it("tells launched and interactive agents to fan out cluster work (gh-700)", async () => {
+    const { buildLaunchSpec } = await import("../src/node-dispatch.js");
+    const { AGENTS_MD } = await import("../src/init.js");
+    const { prompt } = buildLaunchSpec({
+      taskId: "task-x", agentId: "claude@alandennis", host: "alandennis",
+      jobId: "job-y", workspace: "ws", harness: "claude",
+    }).payload;
+    const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
+    for (const text of [prompt, agents, AGENTS_MD]) {
+      expect(text).toMatch(/parallelizable work[^.]*subagent facility/);
+      expect(text).toMatch(/epic-shaped[^.]*create_task[^.]*blocked_by/);
+    }
+    expect(prompt).not.toMatch(/\{\{\w+\}\}/);
+  });
 });
 
 for (const backend of ["sqlite", "postgres"] as const) {
