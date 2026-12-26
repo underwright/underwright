@@ -37,6 +37,10 @@ export { repoSlugOf, githubTaskId, githubPrimaryRepo };
 
 export type GhRunner = (cmd: string, input?: string) => any;
 
+function mergeHeadGuard(headSha: string | null | undefined): string {
+  return typeof headSha === "string" && /^[0-9a-f]{40}$/i.test(headSha) ? ` --match-head-commit ${headSha}` : "";
+}
+
 async function resolveMergeCommitSha(runner: GhRunner, repo: string, prNumber: number): Promise<string | null> {
   try {
     const detail = await runner(`pr view ${prNumber} --repo ${repo} --json mergeCommit`);
@@ -1438,7 +1442,7 @@ export async function autoMergePR(
     return handleConflict("PR is CONFLICTING / DIRTY");
   }
 
-  const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${autonomy.merge.method}${autonomy.merge.delete_branch ? " --delete-branch" : ""}`;
+  const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${autonomy.merge.method}${autonomy.merge.delete_branch ? " --delete-branch" : ""}${mergeHeadGuard(headSha)}`;
   try {
     await runner(mergeCmd);
   } catch (err: any) {
@@ -1708,7 +1712,7 @@ export async function acceptPR(
   if (verdict.author && verdict.author === actor) return refuse("self_accept", eligibility.gate);
   const gate = eligibility.gate!;
 
-  const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${autonomy.merge.method}${autonomy.merge.delete_branch ? " --delete-branch" : ""}`;
+  const mergeCmd = `pr merge ${prNumber} --repo ${repo} --${autonomy.merge.method}${autonomy.merge.delete_branch ? " --delete-branch" : ""}${mergeHeadGuard(eligibility.headSha)}`;
   try {
     await runner(mergeCmd);
   } catch (err: any) {

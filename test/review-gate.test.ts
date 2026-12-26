@@ -73,7 +73,7 @@ describe("gh-543 stronger-tier-gate", () => {
     const cmds: string[] = [];
     const res = await autoMergePR(store, REPO, "t-pos", { runner: runner(101, cmds) });
     expect(res).toMatchObject({ merged: true, pr: 101 });
-    expect(merges(cmds)).toEqual([`pr merge 101 --repo ${REPO} --merge`]);
+    expect(merges(cmds)).toEqual([`pr merge 101 --repo ${REPO} --merge --match-head-commit ${HEAD}`]);
     const ev = store.auditLog(100).find((e: any) => e.entity_id === "t-pos" && e.action === "automerge");
     const data = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
     expect(data).toMatchObject({ reviewer: "agy@box", reviewer_tier: 2, author: "claude@yoga", author_tier: 2, head_sha: HEAD });

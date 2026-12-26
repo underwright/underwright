@@ -416,7 +416,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
 
       const res = await syncPRs(store, "org/repo", "automerge-bot", { runner });
       expect(res.merged).toEqual([{ taskId: "task-am-pass", pr: 71 }]);
-      expect(cmds).toContain("pr merge 71 --repo org/repo --squash --delete-branch");
+      expect(cmds).toContain("pr merge 71 --repo org/repo --squash --delete-branch --match-head-commit " + HEAD);
       expect(store.getTask("task-am-pass").status).toBe("done");
 
       const events = store.auditLog(50).filter((e: any) => e.entity_id === "task-am-pass" && e.action === "automerge");
@@ -706,7 +706,7 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
       const { runner, cmds } = fakeRunner([]);
       const res = await acceptPR(store, "org/repo", "task-acc", { actor: "alan", runner });
       expect(res).toMatchObject({ merged: true, reason: "accepted", pr: 94 });
-      expect(merges(cmds)).toEqual(["pr merge 94 --repo org/repo --squash"]);
+      expect(merges(cmds)).toEqual(["pr merge 94 --repo org/repo --squash --match-head-commit " + HEAD]);
       expect(cmds).toContain(`pr edit 94 --repo org/repo --remove-label ${AWAITING_ACCEPTANCE}`);
       expect(store.getTask("task-acc").status).toBe("done");
       const ev = store.auditLog(100).filter((e: any) => e.entity_id === "task-acc" && e.action === "accepted");

@@ -99,7 +99,9 @@ await runCase("positive: eligible PR merges with audit decision", async () => {
     const runner = makeRunner(calls);
     const res = await autoMergePR(fx.store, "underwright/underwright", taskId, { actor: "automerge-bot", runner, policy, headSha: "abc1234def5678abc1234def5678abc1234def56" });
     assert(res.merged === true, `expected merged=true got ${JSON.stringify(res)}`);
-    assert(calls.some(c => c.cmd.includes("pr merge")), "expected gh pr merge to be invoked");
+    const mergeCall = calls.find(c => c.cmd.includes("pr merge"));
+    assert(mergeCall, "expected gh pr merge to be invoked");
+    assert(mergeCall.cmd.includes("--match-head-commit abc1234def5678abc1234def5678abc1234def56"), "merge must be pinned to the reviewed head commit");
     const events = (await fx.store.auditLog(200)).map(e => ({ ...e, data: typeof e.data === 'string' ? JSON.parse(e.data) : e.data }));
     const merged = events.find(e => e.action === "autonomy_merged");
     assert(merged, "expected autonomy_merged audit event");
