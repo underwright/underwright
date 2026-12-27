@@ -30,6 +30,10 @@
     "./seats": {
       "types": "./dist/seats.d.ts",
       "import": "./dist/seats.js"
+    },
+    "./boards": {
+      "types": "./dist/boards.d.ts",
+      "import": "./dist/boards.js"
     }
   },
   "bin": {

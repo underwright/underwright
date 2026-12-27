@@ -78,6 +78,13 @@ mechanics as an interface whose stub fails cleanly when no updater is
 injected; the updater itself (install, pin/rollback, fleet rollout) is pro
 code, per the stubs-only rule.
 
+**Amendment 2026-12-27 (underwright-pro#9):** added `./boards` to the
+declared surface for pro's board-of-boards page. It exposes the per-repo
+rollup read (`loadRepoBoards`, `buildRepoBoards`, `repoBoardData`, over the new
+`IStore.repoBoardInputs`), the board renderer with an optional single-repo
+`scope`, and the dashboard session helpers (`dashboardAuth`, `sessionCookie`)
+so plugin routes share the OSS sign-in. OSS mounts no multi-repo page itself.
+
 **Build/CI and version skew.** Pro build = `npm ci` on the pinned OSS
 package + pro modules (`tsc`). The pro repo pins an exact `underwright`
 version and bumps it at least weekly; its CI builds against both the

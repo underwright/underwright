@@ -47,6 +47,16 @@ export type DashboardData = {
   providers?: any[];
 };
 
+/** Render one repo's slice of the board at a route other than /board. Fleet-wide
+ *  sections (nodes, providers, events) are omitted: they are not the repo's. */
+export interface BoardScope {
+  title: string;
+  /** Route the filter form submits to, and the query params it must keep. */
+  path: string;
+  params?: Record<string, string>;
+  back?: { href: string; label: string };
+}
+
 /** Narrow screens (phones, portrait tablets): tables collapse into labelled cards,
  *  tap targets grow, and inputs use 16px text so iOS does not zoom on focus. */
 export const MOBILE_CSS = `@media (max-width:720px){
@@ -231,32 +241,36 @@ export function filterSortTasks(tasks: any[], query: TaskListQuery): any[] {
 }
 
 /** GET form for the task list. Zero JS; the token rides as a hidden field so it survives submit. */
-function taskControls(query: TaskListQuery, opts: { token?: string; refreshSeconds?: number }): string {
+function taskControls(query: TaskListQuery, opts: { token?: string; refreshSeconds?: number; scope?: BoardScope }): string {
+  const { path = "/board", params = {} } = opts.scope ?? {};
   const sel = (name: string, options: readonly string[], current: string) =>
     `<select name="${name}">${options.map((o) => `<option value="${o}"${o === current ? " selected" : ""}>${o}</option>`).join("")}</select>`;
   const hidden = [
+    ...Object.entries(params).map(([k, v]) => `<input type="hidden" name="${escapeHtml(k)}" value="${escapeHtml(v)}">`),
     opts.token ? `<input type="hidden" name="token" value="${escapeHtml(opts.token)}">` : "",
     opts.refreshSeconds !== undefined ? `<input type="hidden" name="refresh" value="${escapeHtml(String(opts.refreshSeconds))}">` : "",
   ].join("");
-  return `<form class="inline task-filters" method="get" action="/board">${hidden}
+  return `<form class="inline task-filters" method="get" action="${escapeHtml(path)}">${hidden}
 ${sel("status", TASK_STATUS_FILTERS, query.status)}
 <input name="q" placeholder="search id or title" value="${escapeHtml(query.q)}">
 ${sel("sort", TASK_SORTS, query.sort)}
 <button>Apply</button>
-<a href="/board${opts.token ? `?token=${encodeURIComponent(opts.token)}` : ""}">clear</a>
+<a href="${escapeHtml(path + qs(params, opts.token))}">clear</a>
 </form>`;
 }
 
 const field = (key: string, fallback?: string) => (item: any) => escapeHtml(item?.[key] ?? fallback);
+const taskLink = (t: any) => `<a href="/task/${encodeURIComponent(t.id)}"><code>${escapeHtml(t.id)}</code></a> <span class="title">${escapeHtml(t.title)}</span>`;
 const idTitle = (titleKey: string) => (item: any) => `<code>${escapeHtml(item.id)}</code> <span class="title">${escapeHtml(item[titleKey])}</span>`;
 
 /** Server-rendered, dependency-free read-only view. Auto-refreshes via meta refresh. */
-export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string }; repos?: string[]; velocity?: VelocityReport | { error: string } } = {}): string {
+export function renderDashboard(data: DashboardData, opts: { refreshSeconds?: number; tasks?: { query: TaskListQuery; token?: string }; repos?: string[]; velocity?: VelocityReport | { error: string }; scope?: BoardScope } = {}): string {
   const refresh = opts.refreshSeconds ?? 5;
   const allTasks = data.tasks ?? [];
   // gh-602: title-level repo identity so per-domain boards are distinguishable.
   const repos = (opts.repos ?? []).filter(Boolean);
-  const boardTitle = repos.length ? `Underwright board — ${repos.join(" · ")}` : "Underwright board";
+  const scope = opts.scope;
+  const boardTitle = scope ? scope.title : repos.length ? `Underwright board — ${repos.join(" · ")}` : "Underwright board";
   // Filter/sort controls are shown only when a task query is supplied (the /board route does).
   const tasks = opts.tasks ? filterSortTasks(allTasks, opts.tasks.query) : allTasks;
   const escalations = tasks.filter((task) => isBlockedTask(task));
@@ -319,23 +333,24 @@ tr.blocked td,tr.blocked .title{color:#f6c27a}
 .pane-blocked .pane-count{color:#f87171}
 .vpane{border-top-color:#38bdf8;flex-basis:150px}
 .velocity .pane-count{font-size:18px}
-.velocity a{color:#7dd3fc}
+.velocity a,nav a,td a,.task-filters a{color:#7dd3fc}
 ${MOBILE_CSS}
 </style>
 </head>
 <body>
-<main>
+<main>${scope?.back ? `
+<nav><a href="${escapeHtml(scope.back.href)}">${escapeHtml(scope.back.label)}</a></nav>` : ""}
 <header>
 <h1>${escapeHtml(boardTitle)}</h1>
 <p class="meta">read-only · auto-refresh ${refresh}s · rendered ${escapeHtml(new Date().toISOString())}</p>
 </header>
-<p class="meta">jobs: ${escapeHtml(jobSummary)} · tasks: ${tasks.length} · active locks: ${locks.length} · nodes: ${nodes.length}</p>
+<p class="meta">jobs: ${escapeHtml(jobSummary)} · tasks: ${tasks.length} · active locks: ${locks.length}${scope ? "" : ` · nodes: ${nodes.length}`}</p>
 ${statusPanes(allTasks, jobs)}
 ${opts.velocity ? renderVelocityPanel(opts.velocity, { repos, token: opts.tasks?.token, refreshSeconds: refresh }) : ""}
 
-${opts.tasks ? taskControls(opts.tasks.query, { token: opts.tasks.token, refreshSeconds: refresh }) : ""}
+${opts.tasks ? taskControls(opts.tasks.query, { token: opts.tasks.token, refreshSeconds: refresh, scope }) : ""}
 ${section("Tasks", tasks, [
-  { label: "Task", render: (t) => idTitle("title")(t) + (Number(t.blocked_artifacts) > 0 ? ` <span class="badge-blocked">escalation</span>` : "") },
+  { label: "Task", render: (t) => (scope ? taskLink : idTitle("title"))(t) + (Number(t.blocked_artifacts) > 0 ? ` <span class="badge-blocked">escalation</span>` : "") },
   { label: "Status", render: field("status") },
   { label: "Priority", render: field("priority") },
   { label: "Claimed by", render: field("claimed_by", "—") },
@@ -343,7 +358,7 @@ ${section("Tasks", tasks, [
 ], (t) => isBlockedTask(t) ? "blocked" : "")}
 
 ${section("Blocked escalations", escalations, [
-  { label: "Task", render: idTitle("title") },
+  { label: "Task", render: scope ? taskLink : idTitle("title") },
   { label: "Status", render: field("status") },
   { label: "Claimed by", render: field("claimed_by", "—") },
   { label: "Escalations", render: field("blocked_artifacts") },
@@ -356,7 +371,7 @@ ${section("Active resource locks", locks, [
   { label: "Lease expires", render: field("lease_expires") },
 ])}
 
-${section("Nodes", nodes, [
+${scope ? "" : section("Nodes", nodes, [
   { label: "Node", render: idTitle("name") },
   { label: "State", render: field("state") },
   { label: "Operational", render: (n) => `<span class="badge">${escapeHtml(n.operational_state ?? "running")}</span>${n.operational_reason ? ` <span class="muted">${escapeHtml(n.operational_reason)}</span>` : ""}` },
@@ -371,7 +386,7 @@ ${section("Nodes", nodes, [
   { label: "Harnesses", render: (n) => escapeHtml((n.harnesses ?? []).map((h: any) => h.id).join(", ") || "—") },
 ])}
 
-${section("Providers", providers, [
+${scope ? "" : section("Providers", providers, [
   { label: "Provider", render: field("id") },
   { label: "Nodes", render: (p) => `${p.ready}/${p.nodes} ready` },
   { label: "Quota", render: (p) => p.exhausted
@@ -393,7 +408,7 @@ ${section("Open jobs", jobs, [
   { label: "Created", render: field("created_at") },
 ])}
 
-${section("Recent events", events, [
+${scope ? "" : section("Recent events", events, [
   { label: "Time", render: field("created_at") },
   { label: "Actor", render: field("actor") },
   { label: "Action", render: field("action") },
