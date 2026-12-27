@@ -1,7 +1,7 @@
 // The control-plane store contract. Call sites always `await` results;
 // implementations may be sync (SQLite) or async (Postgres/Lakebase).
 
-import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, RegisterHelperArgs } from "./helper-library.js";
+import type { CurateHelperArgs, GetHelperArgs, HarvestHelpersArgs, HelperCaller, RegisterHelperArgs } from "./helper-library.js";
 import type { FleetStatus } from "./fleet-status.js";
 import type { OutboxDeliveryState, OutboxLease, OutboxPage, OutboxQuery } from "./outbox.js";
 import type { EnrollTokenMintInput, NodeEnrollmentInput, NodePolicy, NodePrincipal, NodeError, NodeEnrollment, NodeSpec, NodeAuthContext, NodeOperationInput } from "./node-protocol.js";
@@ -287,17 +287,22 @@ export interface IStore {
   /** gh-558 reuse library: register/update a helper; content-hash dedupe
    *  rejects a body already in the library (returns duplicate_of). */
   registerHelper(a: RegisterHelperArgs, opts?: { harvest?: boolean }): Awaitable<any>;
-  /** Helper source + metadata; deprecated helpers only with include_deprecated. */
-  getHelper(a: GetHelperArgs): Awaitable<any>;
+  /** Helper source + metadata; only servable statuses unless
+   *  include_deprecated/include_unlisted; records a read-telemetry row. */
+  getHelper(a: GetHelperArgs, caller?: HelperCaller): Awaitable<any>;
   /** Helper metadata (no source); excludes deprecated unless status asks for it. */
   listHelpers(a?: { status?: string; limit?: number }): Awaitable<any[]>;
-  /** Move a helper through candidate → curated → deprecated (audit-logged). */
+  /** Move a helper through its gated lifecycle (gh-729 audit-logged). */
   curateHelper(a: CurateHelperArgs): Awaitable<any>;
+  /** Threaded reviewer notes for one helper (gh-729). */
+  helperReviews(id: string): Awaitable<any[]>;
+  /** Reuse-library cache-hit metrics (gh-729). */
+  helperMetrics(): Awaitable<any>;
   /** Propose candidate helpers from a job's changed files. */
   harvestHelpers(a: HarvestHelpersArgs): Awaitable<any>;
   /** Done agent/node jobs finished since sinceIso (harvest sweep input). */
   recentFinishedJobs(sinceIso: string, limit?: number): Awaitable<any[]>;
-  searchContext(query: string, kinds?: string[]): Awaitable<any[]>;
+  searchContext(query: string, kinds?: string[], caller?: HelperCaller): Awaitable<any[]>;
   submitJob(a: SubmitJobArgs): Awaitable<any>;
   nextJob(agentId: string, host?: string, ttlSeconds?: number): Awaitable<any>;
   finishJob(jobId: string, status: "done" | "failed", result: string, agentId: string, token: string): Awaitable<any>;

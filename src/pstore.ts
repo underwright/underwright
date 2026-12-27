@@ -2,11 +2,11 @@ import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, lan
 import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, nodeAcceptsWork, nodeOperationalState, nodeOperationSchema, NODE_OPERATIONAL_AUDIT, resolveNodeRef, outOfRotationAgent, type NodeOperationInput, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { buildFleetStatus, FLEET_JOBS_SQL, FLEET_NODES_SQL, FLEET_RECENT_FAILURES_SQL, FLEET_TASKS_SQL, type FleetStatus } from "./fleet-status.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
-import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, DECISIONS_SCHEMA } from "./schema.js";
+import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, HELPER_READS_SCHEMA_PG, HELPER_REVIEWS_SCHEMA_PG, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, DECISIONS_SCHEMA } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import postgres from "postgres";
-import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
+import { buildHelperCandidates, checkCurateHelper, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, helperRegistrationStatus, isHelperServable, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type HelperCaller, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
@@ -940,9 +940,9 @@ export class PgStore implements IStore {
         case 'post_artifact': return s.postArtifact({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any);
         case 'report_evidence': return s.reportEvidence(foldHeadSha({ ...args, task_id: w.task_id, agent_id: w.agent_id } as any) as any);
         case 'record_progress': return s.recordProgress({ ...args, task_id: w.task_id, agent_id: w.agent_id, job_id: w.job_id, attempt_id: w.attempt_id } as any);
-        case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined);
-        case 'get_helper': return s.getHelper({ id: args.id as string | undefined, path: args.path as string | undefined, symbol: args.symbol as string | undefined });
-        case 'register_helper': return s.registerHelper({ path: String(args.path ?? ''), symbol: args.symbol as string | undefined, kind: String(args.kind ?? 'util'), summary: String(args.summary ?? ''), content: args.content as string | undefined, usage: args.usage as string | undefined, agent_id: w.agent_id, status: 'candidate', source_job_id: w.job_id, source_task_id: w.task_id });
+        case 'search_context': return s.searchContext(String(args.query ?? ""), args.kinds as string[] | undefined, w);
+        case 'get_helper': return s.getHelper({ id: args.id as string | undefined, path: args.path as string | undefined, symbol: args.symbol as string | undefined }, w);
+        case 'register_helper': return s.registerHelper({ path: String(args.path ?? ''), symbol: args.symbol as string | undefined, kind: String(args.kind ?? 'util'), summary: String(args.summary ?? ''), content: args.content as string | undefined, usage: args.usage as string | undefined, why: args.why as string | undefined, tests: args.tests as string | undefined, test_evidence: args.test_evidence as string | undefined, test_status: args.test_status as string | undefined, agent_id: w.agent_id, source_job_id: w.job_id, source_task_id: w.task_id });
         case 'send_message': return s.sendMessage("human", w.agent_id, String(args.body ?? ""), w.task_id);
         default: return nodeError('worker tool denied', 403);
       }
@@ -1899,6 +1899,9 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     // gh-558: reuse-library columns + indexes, shared with SQLite via schema.ts.
     for (const [name, ddl] of HELPER_LIBRARY_COLUMNS) await sql.unsafe(`ALTER TABLE helpers ADD COLUMN IF NOT EXISTS ${name} ${ddl}`);
     await sql.unsafe(HELPERS_INDEXES);
+    // gh-729: read telemetry + review-note tables.
+    await sql.unsafe(HELPER_READS_SCHEMA_PG);
+    await sql.unsafe(HELPER_REVIEWS_SCHEMA_PG);
     return new PgStore(sql);
   }
 
@@ -3338,7 +3341,10 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     const language = a.language ?? (content ? helperLanguage(a.path) : "");
     const dupOf = async (tx: PgStore) => {
       if (!hash) return null;
-      const [dup] = await tx.sql<any[]>`SELECT id, status FROM helpers WHERE content_hash=${hash}`;
+      // gh-729: exclude the same (path, symbol) row so rework can attach
+      // quality fields to unchanged source.
+      const [dup] = await tx.sql<any[]>`SELECT d.id, d.status FROM helpers d WHERE d.content_hash=${hash}
+        AND NOT EXISTS (SELECT 1 FROM helpers p WHERE p.id = d.id AND p.path=${a.path} AND p.symbol=${symbol})`;
       if (!dup) return null;
       await tx.log("helper", dup.id, "duplicate_rejected", a.agent_id, { path: a.path, symbol, content_hash: hash, source_job_id: a.source_job_id ?? null });
       return { error: `duplicate content: already registered as ${dup.id} (${dup.status})`, duplicate_of: dup.id, status: dup.status, content_hash: hash };
@@ -3352,23 +3358,30 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
         if (prior) {
           if (prior.status === "deprecated")
             return { error: `helper ${prior.id} at ${a.path}${symbol ? `#${symbol}` : ""} is deprecated; curate_helper it back before updating`, id: prior.id, status: prior.status };
-          if (opts.harvest && prior.status !== "candidate")
+          if (opts.harvest && prior.status !== "candidate" && prior.status !== "incomplete")
             return { error: `path held by ${prior.status} helper ${prior.id}`, id: prior.id, status: prior.status, held: true };
           const changed = !!hash && hash !== prior.content_hash;
-          const status = a.status ?? (changed ? "candidate" : prior.status || "candidate");
+          if (opts.harvest && !changed)
+            return { duplicate_of: prior.id, status: prior.status, content_hash: prior.content_hash };
+          const merged = { usage: a.usage ?? prior.usage ?? "", why: a.why ?? prior.why ?? "",
+            tests: a.tests ?? prior.tests ?? "", test_evidence: a.test_evidence ?? prior.test_evidence ?? "" };
+          const status = a.status ?? (changed || prior.status === "incomplete" || !prior.status
+            ? helperRegistrationStatus({ ...a, ...merged }) : prior.status);
           const newHash = hash || prior.content_hash;
           await tx.sql`UPDATE helpers SET agent_id=${a.agent_id}, kind=${a.kind}, summary=${a.summary},
               content=${hash ? content : prior.content}, content_hash=${newHash}, status=${status},
-              usage=${a.usage ?? prior.usage ?? ""}, language=${language || prior.language || ""},
+              usage=${merged.usage}, why=${merged.why}, tests=${merged.tests}, test_evidence=${merged.test_evidence},
+              test_status=${a.test_status ?? prior.test_status ?? ""}, language=${language || prior.language || ""},
               source_job_id=COALESCE(${a.source_job_id ?? null}, source_job_id), source_task_id=COALESCE(${a.source_task_id ?? null}, source_task_id),
               updated_at=${now} WHERE id=${prior.id}`;
           await tx.log("helper", prior.id, "updated", a.agent_id, { path: a.path, symbol, status, content_hash: newHash, content_changed: changed });
           return { id: prior.id, status, content_hash: newHash || null, updated: true, module: helperModuleSpecifier(prior.id) };
         }
         const id = `hlp-${randomUUID().slice(0, 8)}`;
-        const status = a.status ?? "candidate";
-        await tx.sql`INSERT INTO helpers (id, agent_id, path, symbol, kind, summary, content, content_hash, status, usage, language, source_job_id, source_task_id, updated_at)
-          VALUES (${id},${a.agent_id},${a.path},${symbol},${a.kind},${a.summary},${content},${hash},${status},${a.usage ?? ""},${language},
+        const status = helperRegistrationStatus(a);
+        await tx.sql`INSERT INTO helpers (id, agent_id, path, symbol, kind, summary, content, content_hash, status, usage, why, tests, test_evidence, test_status, language, source_job_id, source_task_id, updated_at)
+          VALUES (${id},${a.agent_id},${a.path},${symbol},${a.kind},${a.summary},${content},${hash},${status},${a.usage ?? ""},
+          ${a.why ?? ""},${a.tests ?? ""},${a.test_evidence ?? ""},${a.test_status ?? ""},${language},
           ${a.source_job_id ?? null},${a.source_task_id ?? null},${now})`;
         await tx.log("helper", id, "registered", a.agent_id, { path: a.path, symbol, kind: a.kind, status, content_hash: hash || null, source_job_id: a.source_job_id ?? null });
         return { id, status, content_hash: hash || null, module: helperModuleSpecifier(id) };
@@ -3380,13 +3393,25 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     }
   }
 
-  async getHelper(a: GetHelperArgs): Promise<any> {
+  /** gh-729: one telemetry row per read call; failures never break the read. */
+  private async recordHelperRead(tool: string, query: string, hit: boolean, helperIds: string[], caller?: HelperCaller) {
+    await this.sql`INSERT INTO helper_reads (tool, query, hit, helper_ids, agent_id, job_id, task_id)
+      VALUES (${tool},${query},${hit ? 1 : 0},${JSON.stringify(helperIds)},${caller?.agent_id ?? ""},${caller?.job_id ?? null},${caller?.task_id ?? null})`;
+  }
+
+  async getHelper(a: GetHelperArgs, caller?: HelperCaller): Promise<any> {
     const [r] = a.id
       ? await this.sql<any[]>`SELECT * FROM helpers WHERE id=${a.id}`
       : a.path ? await this.sql<any[]>`SELECT * FROM helpers WHERE path=${a.path} AND symbol=${a.symbol ?? ""}` : [];
-    if (!r) return { error: a.id || a.path ? "helper not found" : "id or path required" };
-    if (r.status === "deprecated" && !a.include_deprecated)
-      return { error: `helper ${r.id} is deprecated`, id: r.id, status: "deprecated" };
+    if (!r) {
+      await this.recordHelperRead("get_helper", a.id ?? `${a.path}#${a.symbol ?? ""}`, false, [], caller).catch(() => {});
+      return { error: a.id || a.path ? "helper not found" : "id or path required" };
+    }
+    if (!isHelperServable(r.status) && !a.include_deprecated && !a.include_unlisted) {
+      await this.recordHelperRead("get_helper", r.id, false, [], caller).catch(() => {});
+      return { error: `helper ${r.id} is ${r.status}`, id: r.id, status: r.status };
+    }
+    await this.recordHelperRead("get_helper", r.id, true, [r.id], caller).catch(() => {});
     return projectHelper(r);
   }
 
@@ -3398,23 +3423,49 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     return rows.map((r) => projectHelper(r, false));
   }
 
+  /** Threaded reviewer notes for one helper (gh-729). */
+  async helperReviews(id: string): Promise<any[]> {
+    return this.sql<any[]>`SELECT * FROM helper_reviews WHERE helper_id=${id} ORDER BY id`;
+  }
+
   async curateHelper(a: CurateHelperArgs): Promise<any> {
     if (!isHelperStatus(a.status)) return { error: `status must be one of ${HELPER_STATUSES.join(", ")}` };
     return this.atomic(async tx => {
-      const [r] = await tx.sql<any[]>`SELECT id, status FROM helpers WHERE id=${a.id} FOR UPDATE`;
-      if (!r) return { error: "helper not found" };
+      const [r] = await tx.sql<any[]>`SELECT * FROM helpers WHERE id=${a.id} FOR UPDATE`;
+      const bad = checkCurateHelper(r, a);
+      if (bad) return { error: bad };
       if (r.status === a.status) return { id: r.id, status: r.status, unchanged: true };
       await tx.sql`UPDATE helpers SET status=${a.status}, updated_at=${new Date().toISOString()} WHERE id=${a.id}`;
-      await tx.log("helper", a.id, `status_${a.status}`, a.agent_id, { from: r.status, to: a.status, reason: a.reason ?? "" });
+      const note = (a.note ?? a.reason ?? "").trim();
+      if (note || a.status === "needs_revision" || a.status === "in_review" || a.status === "curated")
+        await tx.sql`INSERT INTO helper_reviews (helper_id, agent_id, status, note) VALUES (${a.id},${a.agent_id},${a.status},${note})`;
+      await tx.log("helper", a.id, `status_${a.status}`, a.agent_id, { from: r.status, to: a.status, reason: a.reason ?? "", note });
       return { id: a.id, status: a.status, from: r.status };
     });
+  }
+
+  /** gh-729 cache-hit metrics — same shape as SqliteStore.helperMetrics. */
+  async helperMetrics(): Promise<any> {
+    const jsonAgg = (rows: any[]) => rows;
+    const reads = await this.sql<any[]>`SELECT tool, hit, COUNT(*)::int n FROM helper_reads GROUP BY tool, hit`;
+    const readsByAgent = await this.sql<any[]>`SELECT agent_id, tool, COALESCE(SUM(hit),0)::int hits, COUNT(*)::int calls
+      FROM helper_reads GROUP BY agent_id, tool ORDER BY calls DESC LIMIT 20`;
+    const topHelpers = await this.sql<any[]>`SELECT j.value::text helper_id, COUNT(*)::int reads
+      FROM helper_reads r, jsonb_array_elements_text(r.helper_ids::jsonb) j WHERE r.hit=1
+      GROUP BY j.value ORDER BY reads DESC LIMIT 20`;
+    const statuses = await this.sql<any[]>`SELECT status, COUNT(*)::int n FROM helpers GROUP BY status`;
+    const reviews = await this.sql<any[]>`SELECT status, COUNT(*)::int n FROM helper_reviews GROUP BY status`;
+    const [lat] = await this.sql<any[]>`SELECT AVG(EXTRACT(EPOCH FROM (updated_at - created_at)) / 3600.0) median_avg_hours FROM helpers WHERE status='curated'`;
+    const [span] = await this.sql<any[]>`SELECT MIN(created_at) first, MAX(created_at) last FROM helper_reads`;
+    return { reads, reads_by_agent: jsonAgg(readsByAgent), top_helpers: topHelpers, statuses, reviews,
+      review_latency_hours: lat, first_read_at: span?.first ?? null, last_read_at: span?.last ?? null };
   }
 
   async harvestHelpers(a: HarvestHelpersArgs): Promise<any> {
     const { candidates, skipped } = buildHelperCandidates(a.files ?? []);
     const proposed: any[] = []; const duplicates: any[] = [];
     for (const c of candidates) {
-      const r = await this.registerHelper({ ...c, agent_id: a.agent_id, status: "candidate", source_job_id: a.job_id, source_task_id: a.task_id }, { harvest: true });
+      const r = await this.registerHelper({ ...c, agent_id: a.agent_id, source_job_id: a.job_id, source_task_id: a.task_id }, { harvest: true });
       if (r.duplicate_of) duplicates.push({ path: c.path, duplicate_of: r.duplicate_of, status: r.status });
       else if (r.error) skipped.push({ path: c.path, reason: r.error });
       else proposed.push({ id: r.id, path: c.path, symbol: c.symbol, updated: !!r.updated });
@@ -3431,7 +3482,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       ORDER BY finished_at LIMIT ${n}`;
   }
 
-  async searchContext(query: string, kinds?: string[]) {
+  async searchContext(query: string, kinds?: string[], caller?: HelperCaller) {
     const want = new Set(kinds?.length ? kinds : ["helper", "artifact"]);
     const q = query.trim().split(/\s+/).map((w) => w.replace(/[^\w]/g, "")).filter(Boolean).join(" & ");
     if (!q) return [];
@@ -3440,7 +3491,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       const helpers = await this.sql<any[]>`
         SELECT 'helper' AS entity_type, id AS entity_id, coalesce(nullif(symbol,''), path) AS title,
                summary AS snippet, status FROM helpers
-        WHERE status <> 'deprecated'
+        WHERE status IN ('candidate', 'in_review', 'curated')
           AND to_tsvector('english', path || ' ' || symbol || ' ' || summary) @@ to_tsquery('english', ${q})
         LIMIT 15`;
       out.push(...helpers.map((h) => ({ ...h, module: helperModuleSpecifier(h.entity_id) })));
@@ -3459,6 +3510,8 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
         WHERE to_tsvector('english', kind || ' ' || output) @@ to_tsquery('english', ${q})
         LIMIT 15`);
     }
+    const helperHits = out.filter((r) => r.entity_type === "helper").map((r) => r.entity_id);
+    await this.recordHelperRead("search_context", query, helperHits.length > 0, helperHits, caller).catch(() => {});
     return out;
   }
 

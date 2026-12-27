@@ -627,13 +627,20 @@ ALTER TABLE outbox_deliveries ADD COLUMN IF NOT EXISTS lease_until TEXT;
 // for dedupe, and a lifecycle status (candidate → curated → deprecated). Both
 // backends add these columns from this one list (SQLite: user_version
 // migration; Postgres: ADD COLUMN IF NOT EXISTS) so the shapes cannot drift.
-export const HELPER_STATUSES = ["candidate", "curated", "deprecated"] as const;
+export const HELPER_STATUSES = ["incomplete", "candidate", "in_review", "needs_revision", "curated", "deprecated"] as const;
 export type HelperStatus = typeof HELPER_STATUSES[number];
+/** gh-729: only these statuses may be served by search_context / get_helper.
+ *  incomplete and needs_revision are work-in-progress; deprecated is dead. */
+export const HELPER_SERVABLE_STATUSES = ["candidate", "in_review", "curated"] as const;
 export const HELPER_LIBRARY_COLUMNS: ReadonlyArray<readonly [string, string]> = [
   ["content", "TEXT NOT NULL DEFAULT ''"],
   ["content_hash", "TEXT NOT NULL DEFAULT ''"],
   ["status", "TEXT NOT NULL DEFAULT 'candidate'"],
   ["usage", "TEXT NOT NULL DEFAULT ''"],
+  ["why", "TEXT NOT NULL DEFAULT ''"],
+  ["tests", "TEXT NOT NULL DEFAULT ''"],
+  ["test_evidence", "TEXT NOT NULL DEFAULT ''"],
+  ["test_status", "TEXT NOT NULL DEFAULT ''"],
   ["language", "TEXT NOT NULL DEFAULT ''"],
   ["source_job_id", "TEXT"],
   ["source_task_id", "TEXT"],
@@ -644,4 +651,54 @@ export const HELPER_LIBRARY_COLUMNS: ReadonlyArray<readonly [string, string]> = 
 export const HELPERS_INDEXES = `
 CREATE UNIQUE INDEX IF NOT EXISTS helpers_content_hash ON helpers(content_hash) WHERE content_hash <> '';
 CREATE INDEX IF NOT EXISTS helpers_status ON helpers(status);
+`;
+
+// gh-729: read telemetry — every search_context/get_helper call leaves a row,
+// so cache hits (a helper actually fetched) and misses are measurable and
+// attributable to the calling agent/job/task. One row per call.
+const HELPER_READS_COLS = `
+  tool        TEXT NOT NULL,             -- search_context | get_helper
+  query       TEXT NOT NULL DEFAULT '',
+  hit         INTEGER NOT NULL,          -- 1 = a helper was returned/fetched
+  helper_ids  TEXT NOT NULL DEFAULT '[]',-- JSON array of helper ids surfaced
+  agent_id    TEXT NOT NULL DEFAULT '',
+  job_id      TEXT,
+  task_id     TEXT`;
+export const HELPER_READS_SCHEMA_SQLITE = `
+CREATE TABLE IF NOT EXISTS helper_reads (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,${HELPER_READS_COLS},
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS helper_reads_created ON helper_reads(created_at);
+CREATE INDEX IF NOT EXISTS helper_reads_agent ON helper_reads(agent_id);
+`;
+export const HELPER_READS_SCHEMA_PG = `
+CREATE TABLE IF NOT EXISTS helper_reads (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,${HELPER_READS_COLS},
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS helper_reads_created ON helper_reads(created_at);
+CREATE INDEX IF NOT EXISTS helper_reads_agent ON helper_reads(agent_id);
+`;
+
+// gh-729: threaded reviewer notes — each needs_revision/in_review/curated
+// transition may carry a note; the thread is the review record.
+const HELPER_REVIEWS_COLS = `
+  helper_id   TEXT NOT NULL REFERENCES helpers(id),
+  agent_id    TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  note        TEXT NOT NULL DEFAULT ''`;
+export const HELPER_REVIEWS_SCHEMA_SQLITE = `
+CREATE TABLE IF NOT EXISTS helper_reviews (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,${HELPER_REVIEWS_COLS},
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS helper_reviews_helper ON helper_reviews(helper_id);
+`;
+export const HELPER_REVIEWS_SCHEMA_PG = `
+CREATE TABLE IF NOT EXISTS helper_reviews (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,${HELPER_REVIEWS_COLS},
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS helper_reviews_helper ON helper_reviews(helper_id);
 `;

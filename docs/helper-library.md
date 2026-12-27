@@ -1,18 +1,55 @@
-# Reuse library (gh-558)
+# Reuse library (gh-558, gh-729)
 
-Helper code written during real work is **harvested**, **curated**, and
+Helper code written during real work is **harvested**, **reviewed**, and
 **exposed** back to future agents.
 
 ## Lifecycle
 
-| status       | meaning                                         | served by `get_helper` / `search_context` |
-|--------------|-------------------------------------------------|-------------------------------------------|
-| `candidate`  | proposed (harvested, or registered by a worker) | yes, marked `candidate`                   |
-| `curated`    | reviewed and safe to reuse                      | yes, marked `curated`                     |
-| `deprecated` | superseded or broken                            | no (only `get_helper include_deprecated`) |
+| status           | meaning                                                       | served by `get_helper` / `search_context` |
+|------------------|---------------------------------------------------------------|--------------------------------------------|
+| `incomplete`     | missing quality fields (`usage`, `why`, `tests`, `test_evidence`) | no (only `get_helper include_unlisted`) |
+| `candidate`      | quality-complete, awaiting review                             | yes, marked `candidate`                    |
+| `in_review`      | being evaluated by a reviewer                                 | yes, marked `in_review`                    |
+| `needs_revision` | review requested changes (rework)                             | no (only `get_helper include_unlisted`)    |
+| `curated`        | reviewed and safe to reuse                                    | yes, marked `curated`                      |
+| `deprecated`     | superseded or broken                                          | no (only `get_helper include_deprecated`)  |
 
-`curate_helper {id, status, agent_id, reason}` moves a helper between states
-and writes an audit event `helper/<id>/status_<status>`.
+`curate_helper {id, status, agent_id, reason, note}` moves a helper between
+states, writes an audit event `helper/<id>/status_<status>`, and appends a
+threaded row to `helper_reviews` for `in_review`, `needs_revision` and
+`curated` transitions (or whenever `note` is given). `helper_reviews {id}`
+returns the thread.
+
+### Quality gate (gh-729)
+
+- A registration that omits any of `usage`, `why`, `tests`, `test_evidence`
+  lands in `incomplete` — harvested helpers start there too. Updating the
+  helper (`register_helper` at the same `path`+`symbol`) with the missing
+  fields promotes it to `candidate`; unchanged source updates in place
+  rather than tripping dedupe.
+- `curated` is refused unless **all four** quality fields are present, the
+  helper has source, and `test_status` is not `failing`.
+- `needs_revision` requires `note` (or `reason`) naming what must change —
+  e.g. which rubric dimensions failed. The rework loop is:
+  `needs_revision` → fix / attach fields via `register_helper` →
+  `in_review` → `curated`.
+
+### Read telemetry + cache hits
+
+Every `search_context` and `get_helper` call writes one `helper_reads` row:
+tool, query, hit/miss, the helper ids surfaced, and the caller's
+`agent_id`/`job_id`/`task_id` when provided (worker dispatches pass the
+worker automatically; direct callers may pass them as optional args).
+Telemetry failures never break a read.
+
+`helper_metrics` reports the cache story:
+
+- `reads` — hits/misses per tool (the cache-hit rate),
+- `reads_by_agent` — per-agent calls and hits (who is reusing),
+- `top_helpers` — most-served helper ids (reuse attribution),
+- `statuses` — the curation funnel (incomplete → candidate → … → curated),
+- `reviews` — review transitions by status,
+- `review_latency_hours`, `first_read_at`, `last_read_at`.
 
 ## Dedupe
 
@@ -21,9 +58,10 @@ endings and trailing whitespace normalized. A unique partial index
 (`helpers_content_hash`) means a body can exist only once. Registering a body
 that is already there, under any path and in any state including
 `deprecated`, returns `{ error, duplicate_of, status }` and never creates a
-new row. Registering again at the same `(path, symbol)` with new content
-updates that helper in place and resets it to `candidate`. A deprecated path
-cannot be updated until someone curates it back.
+new row — except at the same `(path, symbol)`, which updates that helper in
+place so rework can attach quality fields to unchanged source. New content at
+an existing path re-enters the gate (incomplete/candidate by the fields).
+A deprecated path cannot be updated until someone curates it back.
 
 ## Harvest
 
@@ -39,16 +77,26 @@ every 10 minutes, and the first pass looks back 24h. Each pass:
    and keeps added or modified files under `scripts/**`, `utils/**`,
    `helpers/**`, plus any `*validat*` file. It never takes tests, `dist/`, or
    dot-dirs, and caps each file at 64 KiB,
-4. calls `harvestHelpers`. The store registers each file as a `candidate`
-   with `source_job_id` and `source_task_id`, and logs `helper/<job>/harvested`.
-   Harvest never overwrites a curated helper's path.
+4. calls `harvestHelpers`. The store registers each file as an `incomplete`
+   helper (no quality fields yet) with `source_job_id` and `source_task_id`,
+   and logs `helper/<job>/harvested`. Harvest never overwrites a helper held
+   in `in_review`, `needs_revision`, `curated`, or `deprecated`.
 
 Disable the sweep with `UNDERWRIGHT_HELPER_HARVEST=0`. To point it at another
 checkout, set `UNDERWRIGHT_HELPER_HARVEST_REPO`. Agents can also call
 `harvest_helpers` with `{path, content}` files directly.
 
 Task-scoped workers get `search_context`, `get_helper` and `register_helper`.
-A worker registration is always a `candidate` attributed to the worker's job.
+A worker registration is attributed to the worker's job and lands
+`incomplete` until its quality fields are filled. Worker reads and searches
+are attributed in `helper_reads` automatically.
+
+## Validation
+
+`node scripts/validate/729.mjs` exercises the lifecycle gate, rework loop,
+telemetry and metrics end-to-end (positive + negative cases; exit non-zero
+on failure). `scripts/validate/558.mjs` still covers the dedupe/harvest
+contract. Unit coverage is in `test/helper-library.test.ts`.
 
 ## Codemode contract
 

@@ -310,9 +310,11 @@ async function matrix(token) {
     assert.equal(speckitRes.artifacts.length, 1);
     assert(speckitRes.ac_ids.includes('http-ac'));
     assert.match((await call('register_helper', { agent_id: agent, path: 'contract/helper.ts',
-      symbol: 'matrixhelper', kind: 'fixture', summary: 'matrixhelper HTTP fixture' })).id, /^hlp-/);
+      symbol: 'matrixhelper', kind: 'fixture', summary: 'matrixhelper HTTP fixture',
+      usage: 'm', why: 'contract', tests: 'contract.test', test_evidence: 'contract PASS' })).id, /^hlp-/);
     const hlp2 = await call('register_helper', { agent_id: agent, path: 'contract/helper2.ts',
-      symbol: 'matrixhelper2', kind: 'fixture', summary: 'matrixhelper2 HTTP fixture', content: 'export const x = 1;' });
+      symbol: 'matrixhelper2', kind: 'fixture', summary: 'matrixhelper2 HTTP fixture', content: 'export const x = 1;',
+      usage: 'x', why: 'contract fixture', tests: 'contract.test', test_evidence: 'contract PASS' });
     assert.match(hlp2.id, /^hlp-/);
     const hlpGot = await call('get_helper', { id: hlp2.id });
     assert.equal(hlpGot.id, hlp2.id);
@@ -321,6 +323,9 @@ async function matrix(token) {
     assert.equal(hlpGot.module, `underwright:helper/${hlp2.id}`);
     assert((await call('list_helpers', {})).some(h => h.id === hlp2.id));
     assert.equal((await call('curate_helper', { id: hlp2.id, status: 'curated', agent_id: agent })).status, 'curated');
+    assert((await call('helper_reviews', { id: hlp2.id })).some(r => r.status === 'curated'));
+    const hm = await call('helper_metrics', {});
+    assert(Array.isArray(hm.reads) && Array.isArray(hm.statuses) && Array.isArray(hm.reviews));
     await call('curate_helper', { id: hlp2.id, status: 'deprecated', agent_id: agent });
     assert.match((await call('get_helper', { id: hlp2.id })).error, /deprecated/);
     assert.deepEqual(await call('harvest_helpers', { agent_id: agent, job_id: 'contract-job', files: [] }),

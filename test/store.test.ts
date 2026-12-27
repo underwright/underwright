@@ -64,7 +64,7 @@ describe("evidence gate", () => {
 
 describe("helper index", () => {
   it("registers helpers discoverable via search", () => {
-    store.registerHelper({ agent_id: "a", path: "src/u/log.ts", symbol: "log", kind: "util", summary: "structured logger" });
+    store.registerHelper({ agent_id: "a", path: "src/u/log.ts", symbol: "log", kind: "util", summary: "structured logger", usage: "log(x)", why: "shared logging", tests: "log.test.ts", test_evidence: "PASS" });
     const hits = store.searchContext("logger");
     expect(hits.length).toBeGreaterThan(0);
     expect(hits[0].entity_type).toBe("helper");
