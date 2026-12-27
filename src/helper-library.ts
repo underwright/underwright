@@ -7,9 +7,9 @@
 //            specifier (helperModuleSpecifier) that a future codemode runtime
 //            can resolve as `import … from "underwright:helper/<id>"`.
 import { createHash } from "node:crypto";
-import { HELPER_STATUSES, type HelperStatus } from "./schema.js";
+import { HELPER_STATUSES, HELPER_SERVABLE_STATUSES, type HelperStatus } from "./schema.js";
 
-export { HELPER_STATUSES, type HelperStatus };
+export { HELPER_STATUSES, HELPER_SERVABLE_STATUSES, type HelperStatus };
 
 /** Largest helper body the library stores or harvests (bytes). */
 export const MAX_HELPER_BYTES = 64 * 1024;
@@ -120,6 +120,8 @@ export function projectHelper(r: any, withContent = true) {
   const out: any = {
     id: r.id, path: r.path, symbol: r.symbol, kind: r.kind, summary: r.summary,
     status: r.status || "candidate", language: r.language || "", usage: r.usage || "",
+    why: r.why || "", tests: r.tests || "", test_evidence: r.test_evidence || "",
+    test_status: r.test_status || "", missing: helperMissingFields(r),
     content_hash: r.content_hash || null, has_source: !!r.content,
     source_job_id: r.source_job_id ?? null, source_task_id: r.source_task_id ?? null,
     agent_id: r.agent_id, created_at: r.created_at, updated_at: r.updated_at ?? null,
@@ -131,17 +133,58 @@ export function projectHelper(r: any, withContent = true) {
 
 export interface RegisterHelperArgs {
   agent_id: string; path: string; symbol?: string; kind: string; summary: string;
-  content?: string; usage?: string; language?: string; status?: string;
+  content?: string; usage?: string; why?: string; tests?: string; test_evidence?: string;
+  test_status?: string; language?: string; status?: string;
   source_job_id?: string; source_task_id?: string;
 }
-export interface GetHelperArgs { id?: string; path?: string; symbol?: string; include_deprecated?: boolean }
-export interface CurateHelperArgs { id: string; status: string; agent_id: string; reason?: string }
+export interface GetHelperArgs {
+  id?: string; path?: string; symbol?: string;
+  include_deprecated?: boolean;
+  /** gh-729: also serve incomplete/needs_revision rows (review + triage tooling). */
+  include_unlisted?: boolean;
+}
+export interface CurateHelperArgs { id: string; status: string; agent_id: string; reason?: string; note?: string }
 export interface HarvestHelpersArgs { agent_id: string; job_id?: string; task_id?: string; files: HarvestFile[] }
+export interface HelperCaller { agent_id?: string; job_id?: string; task_id?: string }
+
+/** gh-729 quality gate: fields a helper must carry before it can be `candidate`
+ *  (i.e. served to agents). Missing any of these lands it in `incomplete`. */
+export const HELPER_QUALITY_FIELDS = ["usage", "why", "tests", "test_evidence"] as const;
+export function helperMissingFields(r: { usage?: string; why?: string; tests?: string; test_evidence?: string }): string[] {
+  return HELPER_QUALITY_FIELDS.filter((f) => !(r as any)[f]?.trim());
+}
+
+/** Registration status: explicit candidate/curated wins (curate_helper
+ *  enforces the bar for `curated` itself); otherwise incomplete until every
+ *  quality field is present. Harvests land here too. */
+export function helperRegistrationStatus(a: RegisterHelperArgs): string {
+  if (a.status) return a.status;
+  return helperMissingFields(a).length ? "incomplete" : "candidate";
+}
+
+/** May this status be served to agents through search/get? */
+export const isHelperServable = (status: string) =>
+  (HELPER_SERVABLE_STATUSES as readonly string[]).includes(status);
+
+/** gh-729 curate gates. Returns null when the transition is allowed. */
+export function checkCurateHelper(r: { status: string; content?: string; test_status?: string; usage?: string; why?: string; tests?: string; test_evidence?: string } | null, a: CurateHelperArgs): string | null {
+  if (!r) return "helper not found";
+  if (r.status === a.status) return null;
+  if (a.status === "curated") {
+    const missing = helperMissingFields(r);
+    if (missing.length) return `cannot curate: missing quality fields (${missing.join(", ")}) — fill them or curate to needs_revision`;
+    if (r.test_status === "failing") return "cannot curate: test_status is failing";
+    if (!r.content) return "cannot curate: helper has no source content";
+  }
+  if (a.status === "needs_revision" && !(a.note ?? a.reason)?.trim())
+    return "needs_revision requires a note naming what to fix (e.g. the failed rubric dimensions)";
+  return null;
+}
 
 /** Validation shared by both backends' registerHelper. */
 export function checkRegisterHelper(a: RegisterHelperArgs): string | null {
-  if (a.status !== undefined && a.status !== "candidate" && a.status !== "curated")
-    return "status must be candidate or curated at registration (use curate_helper to deprecate)";
+  if (a.status !== undefined && a.status !== "candidate" && a.status !== "curated" && a.status !== "incomplete")
+    return "status must be candidate, curated or incomplete at registration (use curate_helper for review states)";
   if (a.content !== undefined && Buffer.byteLength(a.content) > MAX_HELPER_BYTES)
     return `content exceeds ${MAX_HELPER_BYTES} bytes`;
   return null;

@@ -305,7 +305,10 @@ Rules of engagement:
   server.tool("search_context", "Search shared knowledge: helpers, specs, handoffs, prior decisions. Call before writing new shared code.", {
     query: z.string(),
     kinds: z.array(z.enum(["helper", "artifact", "evidence", "symbol"])).optional(),
-  }, async ({ query, kinds }) => text(await store.searchContext(query, kinds)));
+    agent_id: z.string().optional().describe("caller identity for reuse telemetry (gh-729)"),
+    job_id: z.string().optional(),
+    task_id: z.string().optional(),
+  }, async ({ query, kinds, agent_id, job_id, task_id }) => text(await store.searchContext(query, kinds, { agent_id, job_id, task_id })));
 
   const codeStore = () => {
     const c = store as any;
@@ -341,28 +344,44 @@ Rules of engagement:
     summary: z.string(),
     content: z.string().max(65536).optional().describe("helper source; stored and served by get_helper"),
     usage: z.string().max(8000).optional().describe("how to call it: example invocation, args, caveats"),
+    why: z.string().max(4000).optional().describe("when to reach for this helper — the reuse rationale (gh-729)"),
+    tests: z.string().max(4000).optional().describe("test names/paths proving it works"),
+    test_evidence: z.string().max(4000).optional().describe("cited run/verdict for the tests"),
+    test_status: z.enum(["none", "passing", "failing"]).optional(),
     language: z.string().max(32).optional(),
-    status: z.enum(["candidate", "curated"]).optional().describe("default candidate; curated means reviewed"),
+    status: z.enum(["candidate", "curated", "incomplete"]).optional().describe("default: incomplete until usage/why/tests/test_evidence are all present"),
   }, async (a) => text(await store.registerHelper(a)));
 
-  server.tool("get_helper", "Fetch a helper's source + metadata from the reuse library by id (or path + symbol). Returns status (candidate|curated) and a stable module specifier (underwright:helper/<id>). Deprecated helpers are refused unless include_deprecated.", {
+  server.tool("get_helper", "Fetch a helper's source + metadata from the reuse library by id (or path + symbol). Returns status and a stable module specifier (underwright:helper/<id>). Only candidate/in_review/curated helpers are served; incomplete, needs_revision and deprecated are refused unless include_unlisted/include_deprecated.", {
     id: z.string().optional(),
     path: z.string().optional(),
     symbol: z.string().optional(),
     include_deprecated: z.boolean().optional(),
-  }, async (a) => text(await store.getHelper(a)));
+    include_unlisted: z.boolean().optional(),
+    agent_id: z.string().optional().describe("caller identity for reuse telemetry (gh-729)"),
+    job_id: z.string().optional(),
+    task_id: z.string().optional(),
+  }, async ({ agent_id, job_id, task_id, ...a }) => text(await store.getHelper(a, { agent_id, job_id, task_id })));
 
   server.tool("list_helpers", "List reuse-library helpers (metadata only, no source). Excludes deprecated unless status=deprecated.", {
-    status: z.enum(["candidate", "curated", "deprecated"]).optional(),
+    status: z.enum(["incomplete", "candidate", "in_review", "needs_revision", "curated", "deprecated"]).optional(),
     limit: z.number().int().min(1).max(500).optional(),
   }, async (a) => text(await store.listHelpers(a)));
 
-  server.tool("curate_helper", "Move a helper through its lifecycle: candidate → curated (reviewed, safe to reuse) → deprecated (never served as fresh).", {
+  server.tool("curate_helper", "Move a helper through its lifecycle: incomplete → candidate → in_review → curated | needs_revision → deprecated. curated requires usage+why+tests+test_evidence and test_status!=failing; needs_revision requires a note.", {
     id: z.string(),
-    status: z.enum(["candidate", "curated", "deprecated"]),
+    status: z.enum(["incomplete", "candidate", "in_review", "needs_revision", "curated", "deprecated"]),
     agent_id: z.string(),
     reason: z.string().max(2000).optional(),
+    note: z.string().max(4000).optional().describe("threaded reviewer note (required for needs_revision)"),
   }, async (a) => text(await store.curateHelper(a)));
+
+  server.tool("helper_reviews", "Show the threaded reviewer notes for one helper (gh-729).", {
+    id: z.string(),
+  }, async (a) => text(await store.helperReviews(a.id)));
+
+  server.tool("helper_metrics", "Reuse-library cache-hit metrics: reads by tool/outcome, reads by agent, top-reused helpers, curation funnel, review throughput (gh-729).", {},
+    async () => text(await store.helperMetrics()));
 
   server.tool("harvest_helpers", "Propose candidate helpers from a job's changed files (scripts/**, utils/**, helpers/**, validators). Duplicates by content hash are reported, not re-registered.", {
     agent_id: z.string(),

@@ -21,6 +21,8 @@ function fixture() {
   return store;
 }
 const SRC = `// Retry a promise-returning fn with backoff.\nexport async function retry(fn, n = 3) {\n  for (let i = 0; ; i++) { try { return await fn(); } catch (e) { if (i >= n) throw e; } }\n}\n`;
+// gh-729 quality gate: all four fields must be present for candidate/curated.
+const QUALITY = { usage: "await retry(() => f())", why: "flake-prone IO calls", tests: "test/utils/retry.test.ts", test_evidence: "vitest run 2026-12-27 PASS" };
 
 describe("helper-library (pure)", () => {
   it("selects helper-shaped paths only", () => {
@@ -55,10 +57,10 @@ describe("helper-library (pure)", () => {
 describe("SqliteStore reuse library", () => {
   it("register → get round trip serves source, status and module specifier", () => {
     const s = fixture();
-    const r = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", symbol: "retry", kind: "util", summary: "retry with backoff", content: SRC, usage: "await retry(() => f())" });
+    const r = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", symbol: "retry", kind: "util", summary: "retry with backoff", content: SRC, ...QUALITY });
     expect(r.status).toBe("candidate");
     const h = s.getHelper({ id: r.id });
-    expect(h).toMatchObject({ id: r.id, status: "candidate", content: SRC, usage: "await retry(() => f())", language: "typescript", module: `underwright:helper/${r.id}` });
+    expect(h).toMatchObject({ id: r.id, status: "candidate", content: SRC, usage: QUALITY.usage, language: "typescript", module: `underwright:helper/${r.id}` });
     expect(s.getHelper({ path: "src/utils/retry.ts", symbol: "retry" }).id).toBe(r.id);
     expect(s.curateHelper({ id: r.id, status: "curated", agent_id: "reviewer" })).toMatchObject({ status: "curated", from: "candidate" });
     expect(s.getHelper({ id: r.id }).status).toBe("curated");
@@ -81,7 +83,7 @@ describe("SqliteStore reuse library", () => {
 
   it("deprecated helpers are not served, searched, listed, or revived by re-registration", () => {
     const s = fixture();
-    const r = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "retry with backoff", content: SRC });
+    const r = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "retry with backoff", content: SRC, ...QUALITY });
     s.curateHelper({ id: r.id, status: "deprecated", agent_id: "reviewer", reason: "superseded" });
     expect(s.getHelper({ id: r.id })).toMatchObject({ error: expect.stringMatching(/deprecated/), status: "deprecated" });
     expect(s.getHelper({ id: r.id, include_deprecated: true }).content).toBe(SRC);
@@ -94,7 +96,7 @@ describe("SqliteStore reuse library", () => {
   it("path re-registration with new content updates in place and resets to candidate", () => {
     const s = fixture();
     const r = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "x", content: SRC, status: "curated" });
-    const u = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "x2", content: SRC + "// v2\n" });
+    const u = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "x2", content: SRC + "// v2\n", ...QUALITY });
     expect(u).toMatchObject({ id: r.id, updated: true, status: "candidate" });
     // metadata-only legacy registration still works and returns the real id
     const m = s.registerHelper({ agent_id: "a", path: "docs/pattern.md", kind: "pattern", summary: "a pattern" });
@@ -106,15 +108,73 @@ describe("SqliteStore reuse library", () => {
     s.createTask({ id: "t1", title: "t" });
     const first = s.harvestHelpers({ agent_id: "w", job_id: "job-1", task_id: "t1", files: [{ path: "scripts/probe.mjs", content: SRC }, { path: "src/x.ts", content: "x" }] });
     expect(first.proposed).toHaveLength(1);
-    expect(s.getHelper({ id: first.proposed[0].id })).toMatchObject({ status: "candidate", source_job_id: "job-1", source_task_id: "t1" });
+    // gh-729: harvested helpers land incomplete until quality fields are filled.
+    expect(s.getHelper({ id: first.proposed[0].id, include_unlisted: true }))
+      .toMatchObject({ status: "incomplete", source_job_id: "job-1", source_task_id: "t1" });
     const again = s.harvestHelpers({ agent_id: "w", job_id: "job-2", files: [{ path: "scripts/probe.mjs", content: SRC }] });
     expect(again.proposed).toEqual([]);
     expect(again.duplicates[0].duplicate_of).toBe(first.proposed[0].id);
+    // filling the quality fields promotes incomplete → candidate, then curate.
+    s.registerHelper({ agent_id: "w", path: "scripts/probe.mjs", symbol: "retry", kind: "util", summary: "retry", content: SRC, ...QUALITY });
+    expect(s.getHelper({ id: first.proposed[0].id })).toMatchObject({ status: "candidate" });
     s.curateHelper({ id: first.proposed[0].id, status: "curated", agent_id: "r" });
     const edit = s.harvestHelpers({ agent_id: "w", job_id: "job-3", files: [{ path: "scripts/probe.mjs", content: SRC + "// tweak\n" }] });
     expect(edit.proposed).toEqual([]);
     expect(edit.skipped[0].reason).toMatch(/held by curated/);
     expect(s.getHelper({ id: first.proposed[0].id }).content).toBe(SRC);
+  });
+
+  it("gh-729: registration without quality fields lands incomplete and is not served", () => {
+    const s = fixture();
+    const r = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "x", content: SRC });
+    expect(r.status).toBe("incomplete");
+    expect(s.getHelper({ id: r.id }).error).toMatch(/incomplete/);
+    expect(s.getHelper({ id: r.id, include_unlisted: true }).content).toBe(SRC);
+    expect(s.searchContext("backoff", ["helper"])).toEqual([]);
+    // filling the fields on update promotes it to candidate and serves it
+    const u = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "x", content: SRC, ...QUALITY });
+    expect(u).toMatchObject({ id: r.id, status: "candidate" });
+    expect(s.getHelper({ id: r.id }).content).toBe(SRC);
+  });
+
+  it("gh-729: curate gate — curated needs all quality fields, needs_revision needs a note", () => {
+    const s = fixture();
+    const r = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "x", content: SRC });
+    expect(s.curateHelper({ id: r.id, status: "curated", agent_id: "rev" }).error).toMatch(/missing|usage|why|tests/);
+    expect(s.curateHelper({ id: r.id, status: "in_review", agent_id: "rev" })).toMatchObject({ status: "in_review" });
+    expect(s.getHelper({ id: r.id }).status).toBe("in_review");
+    expect(s.curateHelper({ id: r.id, status: "needs_revision", agent_id: "rev" }).error).toMatch(/note|reason/);
+    expect(s.curateHelper({ id: r.id, status: "needs_revision", agent_id: "rev", note: "add usage example" })).toMatchObject({ status: "needs_revision" });
+    expect(s.getHelper({ id: r.id, include_unlisted: true }).status).toBe("needs_revision");
+    expect(s.getHelper({ id: r.id }).error).toMatch(/needs_revision/);
+    // rework: attach the fields, re-enter review, approve
+    s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "x", content: SRC, ...QUALITY });
+    s.curateHelper({ id: r.id, status: "in_review", agent_id: "rev" });
+    expect(s.curateHelper({ id: r.id, status: "curated", agent_id: "rev", note: "lgtm" })).toMatchObject({ status: "curated" });
+    const notes = s.helperReviews(r.id);
+    expect(notes.map((n: any) => n.status)).toEqual(["in_review", "needs_revision", "in_review", "curated"]);
+    expect(notes[1].note).toBe("add usage example");
+    // failing tests can never be curated
+    const bad = s.registerHelper({ agent_id: "a", path: "src/utils/bad.ts", kind: "util", summary: "x", content: SRC + "// bad\n", ...QUALITY, test_status: "failing" });
+    expect(s.curateHelper({ id: bad.id, status: "curated", agent_id: "rev" }).error).toMatch(/failing/);
+  });
+
+  it("gh-729: read telemetry records hits/misses with caller attribution and feeds metrics", () => {
+    const s = fixture();
+    const r = s.registerHelper({ agent_id: "a", path: "src/utils/retry.ts", kind: "util", summary: "retry with backoff", content: SRC, ...QUALITY });
+    s.searchContext("backoff", ["helper"], { agent_id: "w1", job_id: "j1", task_id: "t1" });
+    s.searchContext("nonexistentterm", ["helper"], { agent_id: "w2" });
+    s.getHelper({ id: r.id }, { agent_id: "w1", job_id: "j1", task_id: "t1" });
+    s.getHelper({ id: "hlp-missing" }, { agent_id: "w3" });
+    const reads = s.db.prepare("SELECT * FROM helper_reads ORDER BY id").all();
+    expect(reads).toHaveLength(4);
+    expect(reads.map((x: any) => [x.tool, x.hit])).toEqual([["search_context", 1], ["search_context", 0], ["get_helper", 1], ["get_helper", 0]]);
+    expect(reads[0]).toMatchObject({ agent_id: "w1", job_id: "j1", task_id: "t1" });
+    expect(JSON.parse(reads[0].helper_ids)).toEqual([r.id]);
+    const m = s.helperMetrics();
+    expect(m.reads.find((x: any) => x.tool === "search_context" && x.hit === 1).n).toBe(1);
+    expect(m.top_helpers[0]).toMatchObject({ helper_id: r.id });
+    expect(m.statuses.find((x: any) => x.status === "candidate").n).toBe(1);
   });
 });
 
@@ -145,8 +205,8 @@ describe("harvest sweep from git", () => {
     const r: any = await harvestJob(s, dir, job);
     expect(r.head).toBe(head);
     expect(r.proposed.map((p: any) => p.path).sort()).toEqual(["scripts/check-ports.sh", "src/utils/slug.ts"]);
-    const slug = s.getHelper({ path: "src/utils/slug.ts", symbol: "slugify" });
-    expect(slug).toMatchObject({ status: "candidate", source_job_id: "job-h1", summary: "Slugify a title." });
+    const slug = s.getHelper({ path: "src/utils/slug.ts", symbol: "slugify", include_unlisted: true });
+    expect(slug).toMatchObject({ status: "incomplete", source_job_id: "job-h1", summary: "Slugify a title." });
     // via the sweep + recentFinishedJobs: a done agent job row
     s.db.prepare("INSERT INTO jobs (id, task_id, agent_id, type, command, status, result, finished_at) VALUES (?,?,?,?,?,?,?,datetime('now'))")
       .run("job-h2", "t1", "claude@test", "agent", "", "done", `UW-RESULT branch=uw/t1 head=${head}`);
@@ -173,7 +233,7 @@ it.skipIf(!process.env.UNDERWRIGHT_TEST_DATABASE_URL)("PgStore reuse library par
   const body = `${SRC}// ${tag}\n`;
   const ids: string[] = [];
   try {
-    const r = await s.registerHelper({ agent_id: "a", path: `src/utils/${tag}.ts`, symbol: "retry", kind: "util", summary: "retry with backoff", content: body });
+    const r = await s.registerHelper({ agent_id: "a", path: `src/utils/${tag}.ts`, symbol: "retry", kind: "util", summary: "retry with backoff", content: body, ...QUALITY });
     ids.push(r.id);
     expect(await s.getHelper({ id: r.id })).toMatchObject({ content: body, status: "candidate", module: `underwright:helper/${r.id}` });
     expect(await s.registerHelper({ agent_id: "b", path: `scripts/${tag}.mjs`, kind: "util", summary: "y", content: body.replace(/\n/g, "\r\n") })).toMatchObject({ duplicate_of: r.id });

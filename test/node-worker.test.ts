@@ -79,7 +79,7 @@ it('workers propose candidate helpers attributed to their job and fetch them bac
   const names = (await c.listTools()).tools.map(t => t.name);
   expect(names).toEqual(expect.arrayContaining(['search_context', 'get_helper', 'register_helper']));
   expect(names).not.toContain('curate_helper');
-  const reg = JSON.parse((await c.callTool({ name: 'register_helper', arguments: { path: 'scripts/x.mjs', kind: 'util', summary: 'x helper', content: 'export const x = 1;\n' } }) as any).content[0].text);
+  const reg = JSON.parse((await c.callTool({ name: 'register_helper', arguments: { path: 'scripts/x.mjs', kind: 'util', summary: 'x helper', content: 'export const x = 1;\n', usage: 'x()', why: 'reuse', tests: 'x.test.ts', test_evidence: 'PASS' } }) as any).content[0].text);
   expect(reg.status).toBe('candidate');
   const got = JSON.parse((await c.callTool({ name: 'get_helper', arguments: { id: reg.id } }) as any).content[0].text);
   expect(got).toMatchObject({ content: 'export const x = 1;\n', agent_id: 'worker', source_job_id: f.job.id, source_task_id: 'mine', status: 'candidate' });
