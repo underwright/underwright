@@ -15,6 +15,7 @@ it("declares only the reviewed OSS public entrypoints", () => {
     // gh-574: the CapacityProvider seam pro registers through
     "./capacity": { types: "./dist/capacity.d.ts", import: "./dist/capacity.js" },
     "./seats": { types: "./dist/seats.d.ts", import: "./dist/seats.js" },
+    "./boards": { types: "./dist/boards.d.ts", import: "./dist/boards.js" },
   });
 });
 

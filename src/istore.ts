@@ -109,6 +109,13 @@ export interface VelocityTransition { id: string; action: string; actor: string 
 export interface VelocityTask { id: string; estimate?: string | null; type?: string | null; status?: string | null; created_at?: unknown; updated_at?: unknown }
 export interface VelocityInputs { transitions: VelocityTransition[]; tasks: VelocityTask[] }
 
+/** underwright-pro#9: per-repo board inputs (see src/repo-boards.ts). */
+export interface RepoBoardTask {
+  id: string; title: string; type: string; priority: number; spec_ref: string | null; status: string;
+  updated_at: string | null; claimed_by: string | null; lease_expires: string | null; blocked_artifacts: number;
+}
+export interface RepoBoardInputs { tasks: RepoBoardTask[]; jobs: any[]; locks: any[]; syncs: { repo: string; action: string; at: string | null }[] }
+
 /** gh-275: fleet activity facts the store can answer cheaply from the events table. */
 export interface FleetActivity {
   jobs_done: number;
@@ -315,6 +322,9 @@ export interface IStore {
    *  sinceIso (callers re-filter; a backend may return a superset) plus every
    *  task's id/estimate/type/status/timestamps. Feeds computeVelocity. */
   velocityInputs(sinceIso: string): Awaitable<VelocityInputs>;
+  /** Read-only rows behind the per-repo board rollup (underwright-pro#9);
+   *  feeds buildRepoBoards / repoBoardData in `underwright/boards`. */
+  repoBoardInputs(): Awaitable<RepoBoardInputs>;
   /** gh-64: atomically claim one cadence slot for a scheduled activity.
    *  Returns true only for the single caller that inserted the receipt (and
    *  audit-logs `schedule/<name>/fired`); false when the slot already fired. */
