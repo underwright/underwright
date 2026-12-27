@@ -324,6 +324,9 @@ async function matrix(token) {
     assert((await call('list_helpers', {})).some(h => h.id === hlp2.id));
     assert.equal((await call('curate_helper', { id: hlp2.id, status: 'curated', agent_id: agent })).status, 'curated');
     assert((await call('helper_reviews', { id: hlp2.id })).some(r => r.status === 'curated'));
+    const hs = await call('score_helper', { id: hlp2.id });
+    assert.equal(hs.id, hlp2.id);
+    assert(['approve', 'rework'].includes(hs.decision) && Array.isArray(hs.checks));
     const hm = await call('helper_metrics', {});
     assert(Array.isArray(hm.reads) && Array.isArray(hm.statuses) && Array.isArray(hm.reviews));
     await call('curate_helper', { id: hlp2.id, status: 'deprecated', agent_id: agent });

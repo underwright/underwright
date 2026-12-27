@@ -34,6 +34,26 @@ returns the thread.
   `needs_revision` → fix / attach fields via `register_helper` →
   `in_review` → `curated`.
 
+### Quality rubric + gating score (gh-765)
+
+`score_helper {id}` runs the deterministic rubric in
+`src/helper-library.ts` (`helperRubric`). Same score for human (#766) and
+automated (#767) reviewers — no judgement calls.
+
+| dimension      | weight | hard gate | checks |
+|----------------|-------:|-----------|--------|
+| `has_source`   | 15 | yes | source present, ≤64 KiB |
+| `safe_content` | 15 | yes | no secret-shaped strings (AWS/GitHub/Slack/Databricks keys, `password=`/`token=` literals, PEM blocks) |
+| `purpose`      | 15 | yes | summary ≥10 chars + `why` |
+| `test_evidence`| 20 | yes | `tests` + `test_evidence` present, `test_status != failing` |
+| `usage_docs`   | 15 | no  | `usage` looks like an invocation |
+| `identity`     | 10 | no  | helper-shaped path or named symbol |
+| `completeness` | 10 | no  | all four quality fields present |
+
+Decision: `approve` when no hard check fails **and** score ≥ 80
+(`HELPER_RUBRIC_THRESHOLD`); otherwise `rework` and `missing[]` lists one
+`<dimension_id>: <fix>` rework criterion per failing check.
+
 ### Read telemetry + cache hits
 
 Every `search_context` and `get_helper` call writes one `helper_reads` row:
@@ -94,9 +114,10 @@ are attributed in `helper_reads` automatically.
 ## Validation
 
 `node scripts/validate/729.mjs` exercises the lifecycle gate, rework loop,
-telemetry and metrics end-to-end (positive + negative cases; exit non-zero
-on failure). `scripts/validate/558.mjs` still covers the dedupe/harvest
-contract. Unit coverage is in `test/helper-library.test.ts`.
+telemetry and metrics end-to-end; `scripts/validate/765.mjs` covers the
+rubric score, gate and rework criteria; `scripts/validate/558.mjs` covers
+the dedupe/harvest contract. All print PASS/FAIL and exit non-zero on
+failure. Unit coverage is in `test/helper-library.test.ts`.
 
 ## Codemode contract
 

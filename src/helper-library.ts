@@ -189,3 +189,84 @@ export function checkRegisterHelper(a: RegisterHelperArgs): string | null {
     return `content exceeds ${MAX_HELPER_BYTES} bytes`;
   return null;
 }
+
+// ---- gh-765: machine-readable quality rubric -----------------------------
+
+export interface RubricCheck {
+  id: string;          // stable machine id — reviewers and auto-pipeline key on these
+  passed: boolean;
+  score: number;       // points earned 0..weight
+  weight: number;      // points available (dimensions sum to 100)
+  hard: boolean;       // hard gate: failure blocks approval regardless of total
+  detail: string;      // what was observed
+  fix: string;         // rework criterion — what to change to pass
+}
+
+export interface HelperRubricResult {
+  score: number;                    // 0..100
+  threshold: number;                // approval gate
+  decision: "approve" | "rework";   // hard-fail OR score<threshold → rework
+  checks: RubricCheck[];
+  missing: string[];                // rework criteria for the failing checks
+}
+
+export const HELPER_RUBRIC_THRESHOLD = 80;
+
+/** Secret-shaped strings that must never ship in a shared helper. */
+const SECRET_PATTERNS = [
+  /AKIA[0-9A-Z]{16}/, /-----BEGIN [A-Z ]*PRIVATE KEY-----/, /\bdapi[0-9a-f]{16,}\b/i,
+  /\b(password|passwd|secret|api[_-]?key|token)\s*[:=]\s*["'][^"'\n]{8,}/i,
+  /xox[baprs]-[0-9A-Za-z-]{10,}/, /gh[pousr]_[0-9A-Za-z]{20,}/,
+];
+
+/** gh-765 rubric. Weights sum to 100; `hard` dimensions veto approval.
+ *  Deliberately deterministic — no LLM judgement — so the gate is the same
+ *  for human (#766) and automated (#767) reviewers. */
+export function helperRubric(r: {
+  content?: string | null; summary?: string; usage?: string; why?: string;
+  tests?: string; test_evidence?: string; test_status?: string;
+  path?: string; kind?: string; symbol?: string | null;
+}): HelperRubricResult {
+  const content = r.content ?? "";
+  const bytes = content ? Buffer.byteLength(content) : 0;
+  const check = (id: string, weight: number, hard: boolean, passed: boolean, detail: string, fix: string): RubricCheck =>
+    ({ id, passed, score: passed ? weight : 0, weight, hard, detail, fix });
+  const checks: RubricCheck[] = [
+    check("has_source", 15, true, bytes > 0 && bytes <= MAX_HELPER_BYTES,
+      bytes ? `source ${bytes}B` : "no source content",
+      "register the helper with `content` — the library serves source, not pointers"),
+    check("safe_content", 15, true,
+      bytes > 0 && !SECRET_PATTERNS.some((p) => p.test(content)),
+      bytes ? (SECRET_PATTERNS.some((p) => p.test(content)) ? "secret-shaped string in source" : "no secret-shaped strings") : "no source to scan",
+      "remove credentials/keys/tokens from the helper body before review"),
+    check("purpose", 15, true,
+      !!(r.summary?.trim() && r.summary.trim().length >= 10 && r.why?.trim()),
+      `summary ${r.summary?.trim().length ?? 0} chars, why ${r.why ? "present" : "missing"}`,
+      "write a one-line summary (≥10 chars) and `why`: when to reach for this helper"),
+    check("usage_docs", 15, false,
+      !!(r.usage?.trim() && /[({$`]|--?\w/.test(r.usage)),
+      r.usage?.trim() ? "usage example present" : "usage missing or non-invocation",
+      "add `usage`: an example invocation (call, args, caveats) an agent can adapt"),
+    check("test_evidence", 20, true,
+      !!(r.tests?.trim() && r.test_evidence?.trim()) && r.test_status !== "failing",
+      !r.tests?.trim() ? "tests field missing"
+        : !r.test_evidence?.trim() ? "test_evidence missing"
+        : r.test_status === "failing" ? "test_status=failing" : "tests + evidence present",
+      "cite `tests` (names/paths) and `test_evidence` (the run and its verdict); a failing suite must be fixed, not curated"),
+    check("identity", 10, false,
+      !!(r.path?.trim() && (isHelperCandidatePath(r.path) || r.symbol?.trim())),
+      `path=${r.path ?? ""} symbol=${r.symbol ?? ""}`,
+      "give the helper a helper-shaped path (scripts/**, utils/**, helpers/**, validators) or a named symbol"),
+    check("completeness", 10, false,
+      helperMissingFields(r).length === 0,
+      helperMissingFields(r).length ? `missing: ${helperMissingFields(r).join(", ")}` : "all quality fields present",
+      "fill every quality field: usage, why, tests, test_evidence"),
+  ];
+  const score = checks.reduce((n, c) => n + c.score, 0);
+  const hardFailed = checks.some((c) => c.hard && !c.passed);
+  const decision = !hardFailed && score >= HELPER_RUBRIC_THRESHOLD ? "approve" : "rework";
+  return {
+    score, threshold: HELPER_RUBRIC_THRESHOLD, decision, checks,
+    missing: checks.filter((c) => !c.passed).map((c) => `${c.id}: ${c.fix}`),
+  };
+}
