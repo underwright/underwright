@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { rmSync } from "node:fs";
 import { SqliteStore } from "../src/store.js";
-import { renderDashboard, parseTaskQuery, filterSortTasks, handleDashboardRequest } from "../src/dashboard.js";
+import { renderDashboard, parseTaskQuery, filterSortTasks, handleDashboardRequest, renderHelpersPage } from "../src/dashboard.js";
 
 const DB = "/tmp/uw-test-dashboard.db";
 let store: SqliteStore;
@@ -172,5 +172,45 @@ describe("dashboard rendering", () => {
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<script>alert(1)</script>");
     expect(html).not.toContain("<form");
+  });
+});
+
+describe("helpers page (gh-769)", () => {
+  const QUALITY = { usage: "x()", why: "reuse", tests: "t.ts", test_evidence: "PASS" };
+
+  it("renders review queue, helper table, and metrics", async () => {
+    const queued = store.registerHelper({ agent_id: "w", path: "scripts/q.mjs", kind: "util", summary: "queued helper for review", content: "export const q=1;\n", ...QUALITY });
+    store.curateHelper({ id: queued.id, status: "in_review", agent_id: "ops" });
+    store.getHelper({ id: queued.id }, { agent_id: "w" }); // one read → hit telemetry
+
+    const helpers = store.listHelpers({ limit: 100 });
+    const html = renderHelpersPage({ helpers, metrics: store.helperMetrics() });
+    expect(html).toContain("Reusable helper library");
+    expect(html).toContain("Review queue");
+    expect(html).toContain(queued.id);
+    expect(html).toContain("in_review");
+    expect(html).toContain("Reads by tool");
+    expect(html).toContain("Lifecycle funnel");
+    expect(html).toContain("Review activity by agent");
+    expect(html).toContain("get_helper");
+  });
+
+  it("serves /helpers via the dashboard router with status filter", async () => {
+    const q = store.registerHelper({ agent_id: "w", path: "scripts/q.mjs", kind: "util", summary: "queued helper again ok", content: "export const q=2;\n", ...QUALITY });
+    store.curateHelper({ id: q.id, status: "in_review", agent_id: "ops" });
+    const res = await handleDashboardRequest(store, "GET", new URL("http://x/helpers?status=in_review"), new URLSearchParams(), "tok");
+    expect(res.html).toContain(q.id);
+    expect(res.html).toContain('href="/helpers?status=curated&token=tok"');
+    const all = await handleDashboardRequest(store, "GET", new URL("http://x/helpers"), new URLSearchParams(), "tok");
+    expect(all.html).toContain("Helpers");
+  });
+
+  it("board nav links to /helpers", () => {
+    const html = renderDashboard({ tasks: [] });
+    // nav link is injected by the /board handler, not renderDashboard — assert
+    // through the router instead.
+    return handleDashboardRequest(store, "GET", new URL("http://x/board"), new URLSearchParams(), "tok").then((r) => {
+      expect(r.html).toContain('href="/helpers?token=tok"');
+    });
   });
 });

@@ -581,6 +581,53 @@ export function renderChatLog(me: string, peer: string, messages: any[], opts: {
     .replace("<body>", '<body style="padding:8px">');
 }
 
+// ---------- gh-769: helper library browser ----------
+
+const HELPER_STATUS_CLS: Record<string, string> = {
+  curated: "poll-ok", in_review: "pane-in_review", needs_revision: "blocked",
+  candidate: "", incomplete: "muted", deprecated: "muted",
+};
+
+/** /helpers — reuse-library browser: review queue, all helpers, metrics. */
+export function renderHelpersPage(data: { helpers: any[]; metrics: any }, opts: { token?: string; status?: string } = {}): string {
+  const t = opts.token;
+  const { helpers, metrics } = data;
+  const inReview = helpers.filter((h) => h.status === "in_review");
+  const statusLinks = ["", "in_review", "candidate", "needs_revision", "incomplete", "curated", "deprecated"]
+    .map((s) => `<a href="/helpers${qs({ status: s || undefined }, t)}"${s === (opts.status ?? "") ? ' style="font-weight:700"' : ""}>${s || "all"}</a>`).join(" · ");
+  const helperCols: Column[] = [
+    { label: "Helper", render: (h) => `<code>${escapeHtml(h.id)}</code> ${escapeHtml(h.path ?? "")}${h.symbol ? `#${escapeHtml(h.symbol)}` : ""}` },
+    { label: "Kind", render: field("kind") },
+    { label: "Status", render: (h) => `<span class="${HELPER_STATUS_CLS[h.status] ?? ""}">${escapeHtml(h.status)}</span>` },
+    { label: "Score", render: (h) => escapeHtml(h.rubric_score != null ? String(h.rubric_score) : "—") },
+    { label: "Summary", render: field("summary") },
+    { label: "Agent", render: field("agent_id", "—") },
+    { label: "Updated", render: field("updated_at") },
+  ];
+  const m = metrics && !metrics.error ? metrics : null;
+  const readRows = (m?.reads ?? []).map((r: any) => ({ tool: r.tool, hit: r.hit ? "hit" : "miss", n: r.n }));
+  const body = `
+<nav><a href="/board${tok(t)}">← board</a> · ${statusLinks}</nav>
+<h1>Reusable helper library</h1>
+<p class="meta">gh-729 reuse governance · lifecycle: incomplete → candidate → in_review → curated (needs_revision = rework, deprecated = dead)</p>
+${section("Review queue — in_review helpers awaiting a human verdict", inReview, helperCols, () => "blocked")}
+${section(opts.status ? `Helpers — ${opts.status}` : "Helpers", helpers, helperCols)}
+${m ? section("Reads by tool / outcome (cache hits & misses)", readRows, [
+    { label: "Tool", render: field("tool") }, { label: "Outcome", render: field("hit") }, { label: "Calls", render: field("n") },
+  ]) : ""}
+${m ? section("Top reused helpers", m.top_helpers ?? [], [
+    { label: "Helper", render: (h) => `<code>${escapeHtml(h.helper_id)}</code>` }, { label: "Reads", render: field("reads") },
+  ]) : ""}
+${m ? section("Lifecycle funnel", m.statuses ?? [], [
+    { label: "Status", render: field("status") }, { label: "Count", render: field("n") },
+  ]) : ""}
+${m ? section("Review activity by agent (auto vs human)", m.reviews_by_agent ?? [], [
+    { label: "Reviewer", render: field("agent_id") }, { label: "Reviews", render: field("n") },
+  ]) : `<p class="empty">metrics unavailable</p>`}
+<p class="meta">reads: first ${escapeHtml(m?.first_read_at ?? "—")} · last ${escapeHtml(m?.last_read_at ?? "—")} · avg time to curated ${escapeHtml(m?.review_latency_hours?.median_avg_hours != null ? `${Number(m.review_latency_hours.median_avg_hours).toFixed(1)}h` : "—")}</p>`;
+  return shell("Helper library", body);
+}
+
 // ---------- Remote reach: dashboard auth ----------
 // Phones can't set Authorization headers on plain links, and ?token= in every
 // URL leaks into history/screenshots. /login?token=… trades the token for an
@@ -700,6 +747,12 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
     }
     return { error: "unknown action", status: 404 };
   }
+  if (path === "/helpers") {
+    const status = url.searchParams.get("status") || undefined;
+    const helpers = await store.listHelpers({ status, limit: 500 });
+    const metrics = typeof store.helperMetrics === "function" ? await store.helperMetrics() : { error: "no helperMetrics" };
+    return { html: renderHelpersPage({ helpers, metrics }, { token, status }) };
+  }
   if (path === "/" || path === "/board") {
     const data = await store.dashboard();
     // gh-754: velocity panel from the durable event log (server-side only).
@@ -723,7 +776,7 @@ export async function handleDashboardRequest(store: any, method: string, url: UR
       velocity,
     })
       .replace("<main>", `<main>
-<nav><a href="/chat${tok(token)}">chat</a> · <a href="/fleet${tok(token)}">fleet</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
+<nav><a href="/chat${tok(token)}">chat</a> · <a href="/fleet${tok(token)}">fleet</a> · <a href="/helpers${tok(token)}">helpers</a> · <a href="/inbox/${encodeURIComponent(principal ?? DEFAULT_OPERATOR)}${tok(token)}">inbox</a>${principal ? ` · signed in as ${escapeHtml(principal)}` : ""}</nav>`)
       .replace("</main>", `
 <h2>Create task</h2>
 <form class="stack" method="post" action="/tasks${tok(token)}">

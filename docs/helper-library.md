@@ -97,6 +97,14 @@ for the 60–84 band. Rework re-enters by re-registering (same `path`+`symbol`)
 or `curate_helper {status: in_review}`; `needs_revision` helpers are not
 served until re-reviewed.
 
+### Board UI (gh-769)
+
+`/helpers` on the dashboard is the library browser: review queue
+(`in_review` helpers, flagged), the full table filterable by `?status=`,
+rubric scores, and the metrics panel — reads by tool/outcome, top-reused
+helpers, lifecycle funnel, and review activity split by reviewer
+(`auto-reviewer` vs humans). Linked from the board nav.
+
 ### Read telemetry + cache hits
 
 Every `search_context` and `get_helper` call writes one `helper_reads` row:
