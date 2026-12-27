@@ -78,6 +78,27 @@ mechanics as an interface whose stub fails cleanly when no updater is
 injected; the updater itself (install, pin/rollback, fleet rollout) is pro
 code, per the stubs-only rule.
 
+**Amendment 2026-12-27 (underwright-pro#10): platform packs.** Pro is one
+product with one license system; platform support is an adapter pack, not a
+fork or a second lifecycle engine. The tiers are:
+
+- OSS core: unchanged by this amendment.
+- Generic Pro (`underwright-pro`): the vendor-neutral Pro roster above, the
+  license gate, and the platform-pack contracts (identity, execution,
+  artifacts, governance, evaluation, deployment, usage).
+- Databricks pack (`underwright-pro-databricks`): the first pack, separately
+  packaged and deployed as a Databricks App, entitled by `databricks-pack`.
+- Fabric pack: a possible later pack behind the same contracts. Only the
+  `fabric-pack` entitlement name is reserved.
+
+Generic Pro names no platform service, and one pack's entitlement never enables
+another. All gating stays in the pro repo. This supersedes the line in gh-654
+that read this ADR as placing the entitlement gate in the OSS tree: gh-654's
+Databricks Jobs backend and UC Volumes store are parts of the Databricks pack.
+Where the OSS server lacks a hook a pack needs, the hook lands here first as a
+vendor-neutral public export. The full feature roster is
+`docs/product-taxonomy.md` in the pro repo.
+
 **Build/CI and version skew.** Pro build = `npm ci` on the pinned OSS
 package + pro modules (`tsc`). The pro repo pins an exact `underwright`
 version and bumps it at least weekly; its CI builds against both the
