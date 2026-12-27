@@ -122,6 +122,7 @@ export function projectHelper(r: any, withContent = true) {
     status: r.status || "candidate", language: r.language || "", usage: r.usage || "",
     why: r.why || "", tests: r.tests || "", test_evidence: r.test_evidence || "",
     test_status: r.test_status || "", missing: helperMissingFields(r),
+    rubric_score: r.rubric_score ?? null,
     content_hash: r.content_hash || null, has_source: !!r.content,
     source_job_id: r.source_job_id ?? null, source_task_id: r.source_task_id ?? null,
     agent_id: r.agent_id, created_at: r.created_at, updated_at: r.updated_at ?? null,
@@ -211,6 +212,30 @@ export interface HelperRubricResult {
 }
 
 export const HELPER_RUBRIC_THRESHOLD = 80;
+
+// ---- gh-767: automated first-pass review ----------------------------------
+
+/** Agent id recorded on auto-review transitions. */
+export const AUTO_REVIEWER = "auto-reviewer";
+/** Score bands: >=85 auto-curate, 60-84 human band, <60/hard-fail rework. */
+export const AUTO_APPROVE_SCORE = 85;
+export const AUTO_REVIEW_SCORE = 60;
+/** Daily cap so a broken scorer cannot flood `curated`. */
+export const AUTO_APPROVE_DAILY_LIMIT = 20;
+
+/** Map a rubric result onto the auto-review transition for a registration.
+ *  Returns null when the helper is a metadata shell (nothing to review). */
+export function helperAutoStatus(r: { content?: string | null }, rub: HelperRubricResult):
+  { status: HelperStatus; note: string } | null {
+  if (!r.content?.trim()) return null;
+  const breakdown = rub.checks.map((c) => `${c.id}=${c.passed ? c.weight : 0}/${c.weight}`).join(" ");
+  const head = `auto_review score=${rub.score}/100`;
+  if (rub.decision === "approve" && rub.score >= AUTO_APPROVE_SCORE)
+    return { status: "curated", note: `${head} auto-approved: ${breakdown}` };
+  if (rub.decision !== "approve" || rub.score < AUTO_REVIEW_SCORE)
+    return { status: "needs_revision", note: `${head} below gate: ${breakdown} :: ${rub.missing.join(" | ")}` };
+  return { status: "in_review", note: `${head} routed to human review: ${breakdown}` };
+}
 
 /** Secret-shaped strings that must never ship in a shared helper. */
 const SECRET_PATTERNS = [

@@ -642,6 +642,8 @@ export const HELPER_LIBRARY_COLUMNS: ReadonlyArray<readonly [string, string]> = 
   ["test_evidence", "TEXT NOT NULL DEFAULT ''"],
   ["test_status", "TEXT NOT NULL DEFAULT ''"],
   ["language", "TEXT NOT NULL DEFAULT ''"],
+  ["rubric_score", "INTEGER"],
+  ["rubric_json", "TEXT NOT NULL DEFAULT ''"],
   ["source_job_id", "TEXT"],
   ["source_task_id", "TEXT"],
   ["updated_at", "TEXT"],

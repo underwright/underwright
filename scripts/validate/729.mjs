@@ -36,39 +36,41 @@ async function main() {
   const dir = mkdtempSync(join(tmpdir(), 'uw-validate-729-'));
   const store = new SqliteStore(join(dir, 'store.db'));
   try {
-    // ---- lifecycle + quality gate
-    const reg = store.registerHelper({ agent_id: 'validate', path: 'src/utils/retry.ts', symbol: 'retry', kind: 'util', summary: 'retry with backoff', content: SRC });
-    check('registration without quality fields lands incomplete', reg.status === 'incomplete', JSON.stringify(reg));
-    check('incomplete is not served by get_helper', !!store.getHelper({ id: reg.id }).error);
-    check('incomplete is served with include_unlisted', store.getHelper({ id: reg.id, include_unlisted: true }).content === SRC);
-    check('incomplete is invisible to search_context', !store.searchContext('backoff', ['helper']).length);
+    // ---- lifecycle + quality gate (gh-767: registrations are auto-reviewed)
+    const meta = store.registerHelper({ agent_id: 'validate', path: 'docs/pattern.md', kind: 'pattern', summary: 'a pattern' });
+    check('metadata-only registration lands incomplete', meta.status === 'incomplete', JSON.stringify(meta));
+    const reg = store.registerHelper({ agent_id: 'validate', path: 'src/utils/retry.ts', symbol: 'retry', kind: 'util', summary: 'x', content: SRC });
+    check('registration without quality fields → auto-review needs_revision', reg.status === 'needs_revision', JSON.stringify(reg));
+    check('unservable status refused by get_helper', !!store.getHelper({ id: reg.id }).error);
+    check('served with include_unlisted', store.getHelper({ id: reg.id, include_unlisted: true }).content === SRC);
+    check('invisible to search_context', !store.searchContext('backoff', ['helper']).length);
     const earlyCurate = store.curateHelper({ id: reg.id, status: 'curated', agent_id: 'rev' });
     check('curated refused while quality fields missing', !!earlyCurate.error && /missing/.test(earlyCurate.error), earlyCurate.error);
 
     const promoted = store.registerHelper({ agent_id: 'validate', path: 'src/utils/retry.ts', symbol: 'retry', kind: 'util', summary: 'retry with backoff', content: SRC, ...QUALITY });
-    check('filling quality fields promotes to candidate', promoted.id === reg.id && promoted.status === 'candidate', JSON.stringify(promoted));
-    check('candidate is served', store.getHelper({ id: reg.id }).content === SRC);
+    check('rework re-scores → auto-approved curated', promoted.id === reg.id && promoted.status === 'curated', JSON.stringify(promoted));
+    check('curated is served', store.getHelper({ id: reg.id }).content === SRC);
 
-    check('candidate → in_review', store.curateHelper({ id: reg.id, status: 'in_review', agent_id: 'rev' }).status === 'in_review');
+    check('curated → in_review', store.curateHelper({ id: reg.id, status: 'in_review', agent_id: 'rev' }).status === 'in_review');
     const noNote = store.curateHelper({ id: reg.id, status: 'needs_revision', agent_id: 'rev' });
     check('needs_revision without a note is refused', !!noNote.error && /note/.test(noNote.error), noNote.error);
     check('needs_revision with a note transitions', store.curateHelper({ id: reg.id, status: 'needs_revision', agent_id: 'rev', note: 'add usage example' }).status === 'needs_revision');
     check('needs_revision is not served', !!store.getHelper({ id: reg.id }).error);
     check('needs_revision is invisible to search_context', !store.searchContext('backoff', ['helper']).length);
 
-    // ---- rework flow: same source, fields attached, back through review
+    // ---- rework flow: same source, fields still attached, back through review
     const rework = store.registerHelper({ agent_id: 'validate', path: 'src/utils/retry.ts', symbol: 'retry', kind: 'util', summary: 'retry with backoff', content: SRC, ...QUALITY });
-    check('rework with unchanged source updates in place (no duplicate error)', rework.id === reg.id && !rework.duplicate_of, JSON.stringify(rework));
-    store.curateHelper({ id: reg.id, status: 'in_review', agent_id: 'rev' });
-    const done = store.curateHelper({ id: reg.id, status: 'curated', agent_id: 'rev', note: 'lgtm' });
-    check('reworked helper reaches curated', done.status === 'curated', JSON.stringify(done));
+    check('rework with unchanged source updates in place and auto-approves', rework.id === reg.id && rework.status === 'curated' && !rework.duplicate_of, JSON.stringify(rework));
     const notes = store.helperReviews(reg.id);
-    check('review thread recorded every transition with notes',
-      notes.map((n) => n.status).join(',') === 'in_review,needs_revision,in_review,curated' && notes[1].note === 'add usage example',
-      JSON.stringify(notes.map((n) => [n.status, n.note])));
+    check('review thread records auto + human transitions with notes',
+      notes.some((n) => n.agent_id === 'auto-reviewer' && n.status === 'needs_revision')
+        && notes.some((n) => n.note === 'add usage example')
+        && notes.some((n) => n.agent_id === 'auto-reviewer' && n.status === 'curated'),
+      JSON.stringify(notes.map((n) => [n.agent_id, n.status])));
 
     // ---- negative: failing tests can never be curated
     const bad = store.registerHelper({ agent_id: 'validate', path: 'src/utils/bad.ts', kind: 'util', summary: 'x', content: SRC + '// v2\n', ...QUALITY, test_status: 'failing' });
+    check('test_status=failing auto-routes to needs_revision', bad.status === 'needs_revision', JSON.stringify(bad));
     const badCurate = store.curateHelper({ id: bad.id, status: 'curated', agent_id: 'rev' });
     check('test_status=failing refused at curated gate', !!badCurate.error && /failing/.test(badCurate.error), badCurate.error);
 

@@ -7,7 +7,7 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 
 import Database from "better-sqlite3";
 import { resolveStoreSelection } from "./store-select.js";
-import { buildHelperCandidates, checkCurateHelper, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, helperRegistrationStatus, isHelperServable, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type HelperCaller, type RegisterHelperArgs } from "./helper-library.js";
+import { buildHelperCandidates, checkCurateHelper, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, helperRegistrationStatus, helperRubric, helperAutoStatus, isHelperServable, isHelperStatus, projectHelper, AUTO_REVIEWER, AUTO_APPROVE_DAILY_LIMIT, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type HelperCaller, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, DISPATCH_DEPS_SATISFIED_SQL, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
@@ -2039,6 +2039,15 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
         if (!cols.has(name)) this.db.exec(`ALTER TABLE helpers ADD COLUMN ${name} ${ddl};`);
       this.db.exec("PRAGMA user_version = 18;");
     }
+    if (v < 19) {
+      // v19 (gh-767): rubric score columns on helpers.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('helpers')").all().map((r: any) => r.name)
+      );
+      for (const [name, ddl] of HELPER_LIBRARY_COLUMNS)
+        if (!cols.has(name)) this.db.exec(`ALTER TABLE helpers ADD COLUMN ${name} ${ddl};`);
+      this.db.exec("PRAGMA user_version = 19;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {
@@ -3124,13 +3133,13 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       if (prior) {
         if (prior.status === "deprecated")
           return { error: `helper ${prior.id} at ${args.path}${symbol ? `#${symbol}` : ""} is deprecated; curate_helper it back before updating`, id: prior.id, status: prior.status };
-        if (opts.harvest && prior.status !== "candidate" && prior.status !== "incomplete")
-          return { error: `path held by ${prior.status} helper ${prior.id}`, id: prior.id, status: prior.status, held: true };
         const changed = !!hash && hash !== prior.content_hash;
-        // gh-729: the dup check excludes the prior row so rework can update
-        // quality fields; a harvest of unchanged content is still a duplicate.
+        // gh-729/767: unchanged content at the same path is a duplicate
+        // regardless of status; held check applies to *changed* content only.
         if (opts.harvest && !changed)
           return { duplicate_of: prior.id, status: prior.status, content_hash: prior.content_hash };
+        if (opts.harvest && prior.status !== "candidate" && prior.status !== "incomplete" && prior.status !== "needs_revision")
+          return { error: `path held by ${prior.status} helper ${prior.id}`, id: prior.id, status: prior.status, held: true };
         const merged = { usage: args.usage ?? prior.usage ?? "", why: args.why ?? prior.why ?? "",
           tests: args.tests ?? prior.tests ?? "", test_evidence: args.test_evidence ?? prior.test_evidence ?? "" };
         // gh-729: new content re-enters the gate; filling the missing quality
@@ -3145,7 +3154,8 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
             language || prior.language || "", args.source_job_id ?? null, args.source_task_id ?? null, now, prior.id);
         this.reindexHelper(prior.id);
         this.log("helper", prior.id, "updated", args.agent_id, { path: args.path, symbol, status, content_hash: hash || prior.content_hash, content_changed: changed });
-        return { id: prior.id, status, content_hash: (hash || prior.content_hash) || null, updated: true, module: helperModuleSpecifier(prior.id) };
+        const final = this.applyAutoReview(prior.id, status, !!args.status);
+        return { id: prior.id, status: final, content_hash: (hash || prior.content_hash) || null, updated: true, module: helperModuleSpecifier(prior.id) };
       }
       const id = `hlp-${randomUUID().slice(0, 8)}`;
       const status = helperRegistrationStatus(args);
@@ -3156,8 +3166,51 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
           args.source_job_id ?? null, args.source_task_id ?? null, now);
       this.reindexHelper(id);
       this.log("helper", id, "registered", args.agent_id, { path: args.path, symbol, kind: args.kind, status, content_hash: hash || null, source_job_id: args.source_job_id ?? null });
-      return { id, status, content_hash: hash || null, module: helperModuleSpecifier(id) };
+      const final = this.applyAutoReview(id, status, !!args.status);
+      return { id, status: final, content_hash: hash || null, module: helperModuleSpecifier(id) };
     })();
+  }
+
+  /** gh-767 automated first pass: every registration/update gets scored and
+   *  the score stored; when the caller did not pin a status, the rubric drives
+   *  the transition — >=85 curated (rate-limited daily), 60-84 in_review,
+   *  <60/hard-fail needs_revision with the rework criteria as the note.
+   *  Metadata shells (no content) stay incomplete. Returns the final status. */
+  private applyAutoReview(id: string, status: string, explicit: boolean): string {
+    const r = this.db.prepare("SELECT * FROM helpers WHERE id=?").get(id) as any;
+    const rub = helperRubric(r);
+    this.db.prepare("UPDATE helpers SET rubric_score=?, rubric_json=? WHERE id=?")
+      .run(rub.score, JSON.stringify(rub), id);
+    const auto = helperAutoStatus(r, rub);
+    if (explicit || !auto) return status;
+    // gh-767 guard: `review.auto_approve_helpers: false` caps auto review at
+    // in_review — scoring/rework still apply, approval stays human.
+    if (auto.status === "curated" && (loadPolicy() as any)?.review?.auto_approve_helpers === false) {
+      this.db.prepare("UPDATE helpers SET status='in_review', updated_at=? WHERE id=?").run(new Date().toISOString(), id);
+      this.db.prepare("INSERT INTO helper_reviews (helper_id, agent_id, status, note) VALUES (?,?,?,?)")
+        .run(id, AUTO_REVIEWER, "in_review", `auto_review score=${rub.score}/100 routed to human review: policy review.auto_approve_helpers=false`);
+      this.reindexHelper(id);
+      this.log("helper", id, "auto_review", AUTO_REVIEWER, { from: status, to: "in_review", score: rub.score, threshold: rub.threshold, auto_approve: false });
+      return "in_review";
+    }
+    if (auto.status === status) return status;
+    if (auto.status === "curated") {
+      const today = new Date().toISOString().slice(0, 10);
+      const approved = (this.db.prepare(
+        "SELECT COUNT(*) n FROM helper_reviews WHERE agent_id=? AND status='curated' AND created_at >= ?"
+      ).get(AUTO_REVIEWER, `${today}T00:00:00`) as any).n;
+      if (approved >= AUTO_APPROVE_DAILY_LIMIT) {
+        this.db.prepare("INSERT INTO helper_reviews (helper_id, agent_id, status, note) VALUES (?,?,?,?)")
+          .run(id, AUTO_REVIEWER, r.status, `auto_review score=${rub.score}/100 withheld: daily auto-approve cap (${AUTO_APPROVE_DAILY_LIMIT}) reached`);
+        return status;
+      }
+    }
+    this.db.prepare("UPDATE helpers SET status=?, updated_at=? WHERE id=?").run(auto.status, new Date().toISOString(), id);
+    this.db.prepare("INSERT INTO helper_reviews (helper_id, agent_id, status, note) VALUES (?,?,?,?)")
+      .run(id, AUTO_REVIEWER, auto.status, auto.note);
+    this.reindexHelper(id);
+    this.log("helper", id, "auto_review", AUTO_REVIEWER, { from: status, to: auto.status, score: rub.score, threshold: rub.threshold });
+    return auto.status;
   }
 
   /** Search index mirrors the helper row; statuses outside
@@ -3236,6 +3289,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
                       WHERE helper_reads.hit=1 GROUP BY json_each.value ORDER BY reads DESC LIMIT 20`),
       statuses: q("SELECT status, COUNT(*) n FROM helpers GROUP BY status"),
       reviews: q("SELECT status, COUNT(*) n FROM helper_reviews GROUP BY status"),
+      reviews_by_agent: q("SELECT agent_id, status, COUNT(*) n FROM helper_reviews GROUP BY agent_id, status"),
       review_latency_hours: one(`SELECT AVG((julianday(h.updated_at) - julianday(h.created_at)) * 24.0) median_avg_hours
                                  FROM helpers h WHERE h.status='curated'`),
       first_read_at: one("SELECT MIN(created_at) t FROM helper_reads")?.t ?? null,
