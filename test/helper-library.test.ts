@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { SqliteStore } from "../src/store.js";
-import { buildHelperCandidates, guessHelperSummary, guessHelperSymbol, helperContentHash, isHelperCandidatePath } from "../src/helper-library.js";
+import { buildHelperCandidates, guessHelperSummary, guessHelperSymbol, helperContentHash, helperRubric, HELPER_RUBRIC_THRESHOLD, isHelperCandidatePath } from "../src/helper-library.js";
 import { harvestJob, sweepHelperHarvest } from "../src/helper-harvest.js";
 
 const cleanup: (() => unknown)[] = [];
@@ -51,6 +51,45 @@ describe("helper-library (pure)", () => {
     ]);
     expect(r.candidates.map((c) => c.path)).toEqual(["scripts/a.mjs"]);
     expect(r.skipped.map((s) => s.reason)).toEqual(["duplicate in batch", "path not a helper location", "empty"]);
+  });
+});
+
+describe("helperRubric (gh-765)", () => {
+  const good = { content: SRC, summary: "retry with backoff", ...QUALITY, path: "src/utils/retry.ts", symbol: "retry", kind: "util" };
+  it("approves a complete helper at the gate score", () => {
+    const r = helperRubric(good);
+    expect(r.decision).toBe("approve");
+    expect(r.score).toBe(100);
+    expect(r.threshold).toBe(HELPER_RUBRIC_THRESHOLD);
+    expect(r.missing).toEqual([]);
+  });
+  it("hard-fails a helper with no source even when metadata is perfect", () => {
+    const r = helperRubric({ ...good, content: "" });
+    expect(r.decision).toBe("rework");
+    expect(r.checks.find((c) => c.id === "has_source")).toMatchObject({ passed: false, hard: true });
+    expect(r.missing.some((m) => m.startsWith("has_source"))).toBe(true);
+    // safe_content also hard-fails when there is no source to scan
+  });
+  it("hard-fails secret-shaped content", () => {
+    const r = helperRubric({ ...good, content: 'const KEY = "AKIAIOSFODNN7EXAMPLE";\n' });
+    expect(r.decision).toBe("rework");
+    expect(r.checks.find((c) => c.id === "safe_content")!.passed).toBe(false);
+  });
+  it("hard-fails failing tests and missing evidence", () => {
+    expect(helperRubric({ ...good, test_status: "failing" }).decision).toBe("rework");
+    expect(helperRubric({ ...good, test_evidence: "" }).checks.find((c) => c.id === "test_evidence")!.passed).toBe(false);
+  });
+  it("rework decision below the threshold without hard failures", () => {
+    const r = helperRubric({ ...good, usage: "", tests: "", test_evidence: "" });
+    // test_evidence hard-fails too, so force only the soft dims down:
+    const soft = helperRubric({ ...good, usage: "" });
+    expect(soft.decision).toBe("rework");
+    expect(soft.score).toBe(75); // 100 - 15 usage_docs - 10 completeness (soft dims only)
+    expect(soft.checks.find((c) => c.id === "usage_docs")!.passed).toBe(false);
+    expect(r.decision).toBe("rework");
+  });
+  it("weights sum to 100", () => {
+    expect(helperRubric({}).checks.reduce((n, c) => n + c.weight, 0)).toBe(100);
   });
 });
 

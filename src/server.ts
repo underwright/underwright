@@ -15,6 +15,7 @@ import { indexWorkspace } from "./codeindex.js";
 import { intakeDigest } from "./intake.js";
 import { startLeaseSweeper, startOutboxDelivery } from "./sweeper.js";
 import { startHelperHarvest } from "./helper-harvest.js";
+import { helperRubric } from "./helper-library.js";
 import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
@@ -379,6 +380,14 @@ Rules of engagement:
   server.tool("helper_reviews", "Show the threaded reviewer notes for one helper (gh-729).", {
     id: z.string(),
   }, async (a) => text(await store.helperReviews(a.id)));
+
+  server.tool("score_helper", "Apply the gh-765 quality rubric to a helper: per-dimension checks with weights, a 0-100 score, the gating threshold, decision (approve|rework), and the rework criteria for every failing check. Deterministic — same score for human and automated reviewers.", {
+    id: z.string(),
+  }, async (a) => {
+    const h = await store.getHelper({ id: a.id, include_deprecated: true, include_unlisted: true });
+    if (h.error) return text(h);
+    return text({ id: h.id, status: h.status, ...helperRubric(h) });
+  });
 
   server.tool("helper_metrics", "Reuse-library cache-hit metrics: reads by tool/outcome, reads by agent, top-reused helpers, curation funnel, review throughput (gh-729).", {},
     async () => text(await store.helperMetrics()));
