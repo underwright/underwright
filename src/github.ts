@@ -26,7 +26,7 @@ export { repoSlugOf, githubTaskId, githubPrimaryRepo };
 
 export type GhRunner = (cmd: string, input?: string) => any;
 
-const defaultGhRunner: GhRunner = (args: string, input?: string) => {
+export const defaultGhRunner: GhRunner = (args: string, input?: string) => {
   const opts = { encoding: "utf8" as const, maxBuffer: 64 * 1024 * 1024 };
   if (input !== undefined) {
     return execSync(`gh ${args}`, { ...opts, input });

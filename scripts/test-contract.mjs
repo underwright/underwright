@@ -324,6 +324,17 @@ async function matrix(token) {
     assert((await call('list_helpers', {})).some(h => h.id === hlp2.id));
     assert.equal((await call('curate_helper', { id: hlp2.id, status: 'curated', agent_id: agent })).status, 'curated');
     assert((await call('helper_reviews', { id: hlp2.id })).some(r => r.status === 'curated'));
+    assert(Array.isArray(await call('helper_review_queue', {})));
+    // gh-766 tools are wired via the githubSync ghRunner dep — absent in this
+    // contract server. With no token they fail closed on admin auth first.
+    const enqErr = (await call('enqueue_helper_review', { repo: 'o/r' })).error;
+    const synErr = (await call('sync_helper_reviews', { repo: 'o/r' })).error;
+    const synRes = await call('sync_helper_reviews', { repo: 'o/r' });
+    assert.match(enqErr, token ? /not wired|no helpers/ : /UNDERWRIGHT_TOKEN/);
+    // With a token + wired runner, 'o/r' may fail gh-side (error string) or
+    // resolve to an empty issue list ({scanned, applied, errors}) — both fine.
+    if (token) assert.ok(synRes.error === undefined ? 'scanned' in synRes : /not wired|gh issue list failed/.test(synRes.error));
+    else assert.match(synRes.error, /UNDERWRIGHT_TOKEN/);
     const hs = await call('score_helper', { id: hlp2.id });
     assert.equal(hs.id, hlp2.id);
     assert(['approve', 'rework'].includes(hs.decision) && Array.isArray(hs.checks));
