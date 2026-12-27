@@ -6,7 +6,7 @@ import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, TASK_D
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import postgres from "postgres";
-import { buildHelperCandidates, checkCurateHelper, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, helperRegistrationStatus, isHelperServable, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type HelperCaller, type RegisterHelperArgs } from "./helper-library.js";
+import { buildHelperCandidates, checkCurateHelper, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, helperRegistrationStatus, helperRubric, helperAutoStatus, isHelperServable, isHelperStatus, projectHelper, AUTO_REVIEWER, AUTO_APPROVE_DAILY_LIMIT, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type HelperCaller, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
 import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
@@ -3358,11 +3358,11 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
         if (prior) {
           if (prior.status === "deprecated")
             return { error: `helper ${prior.id} at ${a.path}${symbol ? `#${symbol}` : ""} is deprecated; curate_helper it back before updating`, id: prior.id, status: prior.status };
-          if (opts.harvest && prior.status !== "candidate" && prior.status !== "incomplete")
-            return { error: `path held by ${prior.status} helper ${prior.id}`, id: prior.id, status: prior.status, held: true };
           const changed = !!hash && hash !== prior.content_hash;
           if (opts.harvest && !changed)
             return { duplicate_of: prior.id, status: prior.status, content_hash: prior.content_hash };
+          if (opts.harvest && prior.status !== "candidate" && prior.status !== "incomplete" && prior.status !== "needs_revision")
+            return { error: `path held by ${prior.status} helper ${prior.id}`, id: prior.id, status: prior.status, held: true };
           const merged = { usage: a.usage ?? prior.usage ?? "", why: a.why ?? prior.why ?? "",
             tests: a.tests ?? prior.tests ?? "", test_evidence: a.test_evidence ?? prior.test_evidence ?? "" };
           const status = a.status ?? (changed || prior.status === "incomplete" || !prior.status
@@ -3375,7 +3375,8 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
               source_job_id=COALESCE(${a.source_job_id ?? null}, source_job_id), source_task_id=COALESCE(${a.source_task_id ?? null}, source_task_id),
               updated_at=${now} WHERE id=${prior.id}`;
           await tx.log("helper", prior.id, "updated", a.agent_id, { path: a.path, symbol, status, content_hash: newHash, content_changed: changed });
-          return { id: prior.id, status, content_hash: newHash || null, updated: true, module: helperModuleSpecifier(prior.id) };
+          const final = await this.applyAutoReviewTx(tx, prior.id, status, !!a.status);
+          return { id: prior.id, status: final, content_hash: newHash || null, updated: true, module: helperModuleSpecifier(prior.id) };
         }
         const id = `hlp-${randomUUID().slice(0, 8)}`;
         const status = helperRegistrationStatus(a);
@@ -3384,13 +3385,45 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
           ${a.why ?? ""},${a.tests ?? ""},${a.test_evidence ?? ""},${a.test_status ?? ""},${language},
           ${a.source_job_id ?? null},${a.source_task_id ?? null},${now})`;
         await tx.log("helper", id, "registered", a.agent_id, { path: a.path, symbol, kind: a.kind, status, content_hash: hash || null, source_job_id: a.source_job_id ?? null });
-        return { id, status, content_hash: hash || null, module: helperModuleSpecifier(id) };
+        const final = await this.applyAutoReviewTx(tx, id, status, !!a.status);
+        return { id, status: final, content_hash: hash || null, module: helperModuleSpecifier(id) };
       });
     } catch (e: any) {
       // Concurrent insert of the same body lost the race on helpers_content_hash.
       if (e?.code === "23505" && hash) { const dup = await dupOf(this); if (dup) return dup; }
       throw e;
     }
+  }
+
+  /** gh-767 automated first pass — same contract as
+   *  SqliteStore.applyAutoReview. Runs inside the registration transaction. */
+  private async applyAutoReviewTx(tx: PgStore, id: string, status: string, explicit: boolean): Promise<string> {
+    const [r] = await tx.sql<any[]>`SELECT * FROM helpers WHERE id=${id}`;
+    const rub = helperRubric(r);
+    await tx.sql`UPDATE helpers SET rubric_score=${rub.score}, rubric_json=${JSON.stringify(rub)} WHERE id=${id}`;
+    const auto = helperAutoStatus(r, rub);
+    if (explicit || !auto) return status;
+    const now = new Date().toISOString();
+    if (auto.status === "curated" && (loadPolicy() as any)?.review?.auto_approve_helpers === false) {
+      await tx.sql`UPDATE helpers SET status='in_review', updated_at=${now} WHERE id=${id}`;
+      await tx.sql`INSERT INTO helper_reviews (helper_id, agent_id, status, note) VALUES (${id},${AUTO_REVIEWER},'in_review',${`auto_review score=${rub.score}/100 routed to human review: policy review.auto_approve_helpers=false`})`;
+      await tx.log("helper", id, "auto_review", AUTO_REVIEWER, { from: status, to: "in_review", score: rub.score, threshold: rub.threshold, auto_approve: false });
+      return "in_review";
+    }
+    if (auto.status === status) return status;
+    if (auto.status === "curated") {
+      const today = now.slice(0, 10);
+      const [{ n: approved }] = await tx.sql<any[]>`SELECT COUNT(*)::int n FROM helper_reviews
+        WHERE agent_id=${AUTO_REVIEWER} AND status='curated' AND created_at >= ${`${today}T00:00:00`}::timestamptz`;
+      if (approved >= AUTO_APPROVE_DAILY_LIMIT) {
+        await tx.sql`INSERT INTO helper_reviews (helper_id, agent_id, status, note) VALUES (${id},${AUTO_REVIEWER},${status},${`auto_review score=${rub.score}/100 withheld: daily auto-approve cap (${AUTO_APPROVE_DAILY_LIMIT}) reached`})`;
+        return status;
+      }
+    }
+    await tx.sql`UPDATE helpers SET status=${auto.status}, updated_at=${now} WHERE id=${id}`;
+    await tx.sql`INSERT INTO helper_reviews (helper_id, agent_id, status, note) VALUES (${id},${AUTO_REVIEWER},${auto.status},${auto.note})`;
+    await tx.log("helper", id, "auto_review", AUTO_REVIEWER, { from: status, to: auto.status, score: rub.score, threshold: rub.threshold });
+    return auto.status;
   }
 
   /** gh-729: one telemetry row per read call; failures never break the read. */
@@ -3455,9 +3488,10 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       GROUP BY j.value ORDER BY reads DESC LIMIT 20`;
     const statuses = await this.sql<any[]>`SELECT status, COUNT(*)::int n FROM helpers GROUP BY status`;
     const reviews = await this.sql<any[]>`SELECT status, COUNT(*)::int n FROM helper_reviews GROUP BY status`;
+    const reviewsByAgent = await this.sql<any[]>`SELECT agent_id, status, COUNT(*)::int n FROM helper_reviews GROUP BY agent_id, status`;
     const [lat] = await this.sql<any[]>`SELECT AVG(EXTRACT(EPOCH FROM (updated_at - created_at)) / 3600.0) median_avg_hours FROM helpers WHERE status='curated'`;
     const [span] = await this.sql<any[]>`SELECT MIN(created_at) first, MAX(created_at) last FROM helper_reads`;
-    return { reads, reads_by_agent: jsonAgg(readsByAgent), top_helpers: topHelpers, statuses, reviews,
+    return { reads, reads_by_agent: jsonAgg(readsByAgent), top_helpers: topHelpers, statuses, reviews, reviews_by_agent: reviewsByAgent,
       review_latency_hours: lat, first_read_at: span?.first ?? null, last_read_at: span?.last ?? null };
   }
 

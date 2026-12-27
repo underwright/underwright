@@ -319,7 +319,7 @@ async function matrix(token) {
     const hlpGot = await call('get_helper', { id: hlp2.id });
     assert.equal(hlpGot.id, hlp2.id);
     assert.equal(hlpGot.content, 'export const x = 1;');
-    assert.equal(hlpGot.status, 'candidate');
+    assert.equal(hlpGot.status, 'curated'); // gh-767: auto-approved on entry
     assert.equal(hlpGot.module, `underwright:helper/${hlp2.id}`);
     assert((await call('list_helpers', {})).some(h => h.id === hlp2.id));
     assert.equal((await call('curate_helper', { id: hlp2.id, status: 'curated', agent_id: agent })).status, 'curated');

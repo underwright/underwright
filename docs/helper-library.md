@@ -54,6 +54,28 @@ Decision: `approve` when no hard check fails **and** score ≥ 80
 (`HELPER_RUBRIC_THRESHOLD`); otherwise `rework` and `missing[]` lists one
 `<dimension_id>: <fix>` rework criterion per failing check.
 
+### Automated review on entry (gh-767)
+
+Every `register_helper` call that carries source content is scored by the
+rubric immediately and transitioned by `auto-reviewer` (an audit identity,
+not a person):
+
+| score / hard gates | status |
+|---|---|
+| ≥ 85, no hard failure | `curated` (auto-approved) |
+| 60–84 | `in_review` (queued for a human) |
+| < 60 or any hard failure | `needs_revision` (rework criteria in the review note) |
+| no source content | stays `incomplete` |
+
+The decision note records the score and the per-dimension breakdown, and the
+transition lands in `helper_reviews` + a `helper/<id>/auto_review` audit
+event — auto and human reviews are distinguishable in `helper_metrics`
+(`reviews_by_agent`). An explicitly supplied `status` still wins (harvests,
+manual transitions), and the `curated` quality gate is final — a failing
+`test_status` can never be curated, by anyone. Auto-approvals are capped at
+20/day; set `review.auto_approve_helpers: false` in policy to route
+high-scoring helpers to `in_review` for human sign-off instead.
+
 ### Read telemetry + cache hits
 
 Every `search_context` and `get_helper` call writes one `helper_reads` row:

@@ -57,7 +57,7 @@ async function main() {
     const QUALITY = { usage: 'parseTrailer(line)', why: 'job trailers everywhere', tests: 'test/trailer.test.ts', test_evidence: 'vitest PASS' };
     const reg = store.registerHelper({ agent_id: 'validate', path: 'src/utils/trailer.ts', symbol: 'parseTrailer', kind: 'util', summary: 'parse UW-RESULT trailer', content: SRC, ...QUALITY });
     const got = store.getHelper({ id: reg.id });
-    check('register_helper stores a candidate', reg.status === 'candidate' && !!reg.content_hash, JSON.stringify(reg));
+    check('register_helper stores + auto-reviews (gh-767)', ['candidate', 'curated'].includes(reg.status) && !!reg.content_hash, JSON.stringify(reg));
     check('get_helper returns source + metadata', got.content === SRC && got.usage === 'parseTrailer(line)' && got.path === 'src/utils/trailer.ts' && got.module === `underwright:helper/${reg.id}`, `status=${got.status} module=${got.module}`);
     store.curateHelper({ id: reg.id, status: 'curated', agent_id: 'validate', reason: 'reviewed' });
     const curated = store.listHelpers({ status: 'curated' }).map((h) => h.id);
@@ -72,10 +72,11 @@ async function main() {
       .run('job-fx1', 'fx-1', 'claude@validate', 'agent', '', 'done', `work done\nUW-RESULT branch=uw/fx-1 head=${head} pr=none tests=ok`, new Date().toISOString());
     const swept = await sweepHelperHarvest(store, repo, new Date(Date.now() - 3600_000).toISOString());
     const proposed = swept.flatMap((r) => r.proposed ?? []);
-    // gh-729: harvested helpers land incomplete (no quality fields) until rework.
+    // gh-729/767: harvested helpers have content but no quality fields → the
+    // auto review routes them to needs_revision until rework.
     const cand = proposed.length ? store.getHelper({ id: proposed[0].id, include_unlisted: true }) : null;
     check('sweep harvested exactly the helper file from the fixture job', proposed.length === 1 && proposed[0].path === 'scripts/wait-for-port.mjs', JSON.stringify(proposed));
-    check('harvested helper is an attributed incomplete', cand?.status === 'incomplete' && cand?.source_job_id === 'job-fx1' && cand?.symbol === 'waitForPort' && /Wait until a TCP port/.test(cand?.summary ?? ''), JSON.stringify(cand && { status: cand.status, source_job_id: cand.source_job_id, symbol: cand.symbol }));
+    check('harvested helper is an attributed needs_revision', cand?.status === 'needs_revision' && cand?.source_job_id === 'job-fx1' && cand?.symbol === 'waitForPort' && /Wait until a TCP port/.test(cand?.summary ?? ''), JSON.stringify(cand && { status: cand.status, source_job_id: cand.source_job_id, symbol: cand.symbol }));
     const harvestEvent = store.db.prepare("SELECT COUNT(*) n FROM events WHERE entity_type='helper' AND action='harvested' AND entity_id='job-fx1'").get().n;
     check('harvest is audit-logged', harvestEvent === 1);
 
