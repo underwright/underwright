@@ -76,6 +76,27 @@ manual transitions), and the `curated` quality gate is final — a failing
 20/day; set `review.auto_approve_helpers: false` in policy to route
 high-scoring helpers to `in_review` for human sign-off instead.
 
+### Human review via GitHub issues (gh-766)
+
+`in_review` is the human queue. Three tools drive it end to end:
+
+- `helper_review_queue` — read-only list of `in_review` helpers, oldest first.
+- `enqueue_helper_review {repo}` — files a GitHub issue (`helper-review`
+  label, `Review helper candidates <date> (N)`) whose body is one checkbox
+  line per helper: id, `path#symbol`, rubric score, summary.
+- `sync_helper_reviews {repo}` — scans open `helper-review` issues' comments
+  for verdicts and applies them through `curate_helper`:
+  `helper-review: approve <id>` → `curated`,
+  `revise <id> <reason>` → `needs_revision` (note required),
+  `reject <id> <reason>` → `deprecated`. The GitHub login is recorded as the
+  reviewer in `helper_reviews`. Idempotent — verdicts already in effect are
+  skipped; `dry_run` reports without transitioning.
+
+The sync never approves on its own: a human comment is the only authority
+for the 60–84 band. Rework re-enters by re-registering (same `path`+`symbol`)
+or `curate_helper {status: in_review}`; `needs_revision` helpers are not
+served until re-reviewed.
+
 ### Read telemetry + cache hits
 
 Every `search_context` and `get_helper` call writes one `helper_reads` row:

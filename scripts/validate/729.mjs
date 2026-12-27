@@ -94,6 +94,34 @@ async function main() {
     check('helper_metrics reports per-agent reads',
       m.reads_by_agent.filter((r) => r.agent_id === 'w1').reduce((n, r) => n + r.hits, 0) === 2,
       JSON.stringify(m.reads_by_agent));
+
+    // ---- gh-766: GitHub-issue human review flow (mock runner, no real GH)
+    const { enqueueHelperReview, syncHelperReviews, helperReviewQueue, parseHelperVerdicts } =
+      await import(pathToFileURL(dist('helper-review.js')).href);
+    const q = store.registerHelper({ agent_id: 'w2', path: 'scripts/reviewme.mjs', kind: 'util', summary: 'helper queued for human review', content: SRC + '// reviewme\n', ...QUALITY });
+    store.curateHelper({ id: q.id, status: 'in_review', agent_id: 'ops' });
+    check('helper_review_queue lists in_review helpers', (await helperReviewQueue(store)).some((h) => h.id === q.id));
+    let issueBody = '';
+    const enqRunner = (cmd, input) => { if (cmd.startsWith('issue create')) { issueBody = input; return 'https://gh.example/issues/9\n'; } return ''; };
+    const enq = await enqueueHelperReview(store, { repo: 'o/r', runner: enqRunner });
+    check('enqueue_helper_review files an issue listing the queue', enq.issue_url?.includes('issues/9') && enq.helpers.includes(q.id) && issueBody.includes(`\`${q.id}\``));
+    check('verdict parser extracts approve/revise/reject with reasons',
+      JSON.stringify(parseHelperVerdicts(`helper-review: approve ${q.id}\nhelper-review: revise hlp-x99 missing docs`)) ===
+      JSON.stringify([{ action: 'approve', id: q.id, reason: undefined }, { action: 'revise', id: 'hlp-x99', reason: 'missing docs' }]));
+    const syncRunner = (cmd) => cmd.startsWith('issue list')
+      ? [{ number: 9, title: 'Review helper candidates', url: enq.issue_url }]
+      : [{ body: `helper-review: revise ${q.id} needs better tests`, user: 'reviewer1' }];
+    const sync1 = await syncHelperReviews(store, { repo: 'o/r', runner: syncRunner });
+    check('sync applies human revise verdict → needs_revision + note',
+      sync1.applied.some((x) => x.id === q.id && x.to === 'needs_revision') &&
+      store.getHelper({ id: q.id, include_unlisted: true }).status === 'needs_revision' &&
+      store.helperReviews(q.id).at(-1).note === 'needs better tests',
+      JSON.stringify(sync1));
+    const sync2 = await syncHelperReviews(store, { repo: 'o/r', runner: (cmd) => cmd.startsWith('issue list')
+      ? [{ number: 9, title: 'x', url: 'u' }] : [{ body: `helper-review: approve ${q.id}`, user: 'reviewer1' }] });
+    check('sync applies approve → curated (human is authoritative)', sync2.applied.some((x) => x.id === q.id && x.to === 'curated'));
+    const sync3 = await syncHelperReviews(store, { repo: 'o/r', runner: (cmd) => cmd.startsWith('issue list') ? [] : [] });
+    check('sync is a no-op when no review issues are open', sync3.applied.length === 0);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

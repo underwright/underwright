@@ -18,6 +18,7 @@ import { startHelperHarvest } from "./helper-harvest.js";
 import { helperRubric } from "./helper-library.js";
 import { startStarvationMonitor } from "./starvation.js";
 import { startGithubSyncScheduler, type SyncIssues } from "./sync-scheduler.js";
+import { enqueueHelperReview, syncHelperReviews, helperReviewQueue } from "./helper-review.js";
 import { startScheduler, type ScheduleHook } from "./scheduler.js";
 import { handleDashboardRequest, dashboardAuth, sessionCookie, renderLoginForm, SESSION_COOKIE, type FleetContext } from "./dashboard.js";
 import { handleGithubWebhookHttp, isGithubWebhookRequest, webhookSecretFromEnv } from "./webhook.js";
@@ -38,6 +39,8 @@ export interface ServeDeps {
     prs?: (store: IStore, repo: string) => Promise<unknown>;
     /** ADR-0017: post a signed decision mirror comment to the linked GitHub issue/PR. */
     mirrorDecision?: (store: IStore, decision: any) => Promise<{ mirrored: boolean; url?: string; target?: string; error?: string }>;
+    /** gh-766: `gh` runner for helper-review issue create/comment sync. */
+    ghRunner?: (cmd: string, input?: string) => any;
   };
   /** gh-64: named hooks for policy `schedule` actions (e.g. a `groom` override). */
   scheduleHooks?: Record<string, ScheduleHook>;
@@ -391,6 +394,26 @@ Rules of engagement:
 
   server.tool("helper_metrics", "Reuse-library cache-hit metrics: reads by tool/outcome, reads by agent, top-reused helpers, curation funnel, review throughput (gh-729).", {},
     async () => text(await store.helperMetrics()));
+
+  server.tool("helper_review_queue", "Helpers sitting in_review, oldest first — the human review queue (gh-766).", {
+    limit: z.number().optional(),
+  }, async (a) => text(await helperReviewQueue(store, a.limit)));
+
+  server.tool("enqueue_helper_review", "File a GitHub issue listing in_review helpers as a verdict checklist (gh-766). Reviewers comment `helper-review: approve|revise|reject <id> [reason]`; sync_helper_reviews applies the transitions.", {
+    repo: z.string(),
+    limit: z.number().optional(),
+    agent_id: z.string().optional(),
+  }, async (a) => admin(() => deps.githubSync?.ghRunner
+    ? enqueueHelperReview(store, { ...a, runner: deps.githubSync.ghRunner })
+    : { error: "github adapter not wired by this entrypoint" }));
+
+  server.tool("sync_helper_reviews", "Read verdict comments on open helper-review issues and apply them via curate_helper (approve→curated, revise→needs_revision, reject→deprecated). Idempotent; the human comment is the authority (gh-766).", {
+    repo: z.string(),
+    agent_id: z.string().optional(),
+    dry_run: z.boolean().optional(),
+  }, async (a) => admin(() => deps.githubSync?.ghRunner
+    ? syncHelperReviews(store, { ...a, runner: deps.githubSync.ghRunner })
+    : { error: "github adapter not wired by this entrypoint" }));
 
   server.tool("harvest_helpers", "Propose candidate helpers from a job's changed files (scripts/**, utils/**, helpers/**, validators). Duplicates by content hash are reported, not re-registered.", {
     agent_id: z.string(),
