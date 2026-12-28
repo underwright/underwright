@@ -136,7 +136,7 @@ export const HARNESS_DEFS: readonly HarnessDef[] = [
   {
     id: "copilot",
     binaries: ["copilot"],
-    nativeArgs: ["-p", "--allow-all-tools"],
+    nativeArgs: ["--allow-all-tools", "-p"],
     unattended: {
       ok: (a) => a.some((x) => x === "--allow-all-tools" || x === "--allow-all" || x === "--yolo"),
       hint: "--allow-all-tools",
@@ -163,7 +163,7 @@ export const HARNESS_DEFS: readonly HarnessDef[] = [
   {
     id: "perplexity-agent",
     binaries: ["perplexity"],
-    nativeArgs: ["-p", "--yolo"],
+    nativeArgs: ["--yolo", "-p"],
     unattended: {
       ok: (a) => has(a, "--yolo") || has(a, "-y") || pair(a, "--approval-mode", "yolo"),
       hint: "--yolo",
