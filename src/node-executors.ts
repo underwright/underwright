@@ -434,6 +434,13 @@ export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string, b
   } catch { mkdirSync(dir, { recursive: true }); }
   const mcp = writeWorkerMcpConfigs(dir, task.worker, (task.params as any)?.harness);
   const env = { ...mcp.env };
+  // gh-778: codex ignores project .codex/config.toml unless the dir is a
+  // trusted project. Register the fresh launch dir in the daemon user's
+  // global config so the worker-MCP table actually loads. Trusted entries
+  // are per-path; a new worktree is untrusted by default.
+  if ((task.params as any)?.harness === 'codex') {
+    upsertTomlTable(join(homedir(), '.codex', 'config.toml'), `projects.${JSON.stringify(dir)}`, 'trust_level = "trusted"');
+  }
   let base: string | undefined;
   if (remote) {
     env.UNDERWRIGHT_BASE = remote.name;
