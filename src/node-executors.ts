@@ -370,6 +370,14 @@ export function writeWorkerMcpConfigs(dir: string, worker?: Record<string, strin
   writeMergedMcpJson(join(dir, '.kimi-code', 'mcp.json'), { url, bearerTokenEnvVar: 'UNDERWRIGHT_TOKEN' });
   if (harness === 'kimi') env.KIMI_CODE_TRUST_WORKSPACE = '1';
 
+  // gh-778: codex only reads project .codex/config.toml from trusted projects;
+  // a fresh launch dir is untrusted by default. Register it in the daemon
+  // user's global config so the worker-MCP table actually loads. Lives here,
+  // not in prepareLaunchDir, so the smoke path gets the same treatment.
+  if (harness === 'codex') {
+    upsertTomlTable(join(homedir(), '.codex', 'config.toml'), `projects.${JSON.stringify(dir)}`, 'trust_level = "trusted"');
+  }
+
   // Kilo (opencode engine) reads project-level kilo.jsonc in the launch cwd —
   // verified against kilo 7.10.0 (`kilo mcp list` surfaces it). Same schema as
   // opencode.json; {env:NAME} interpolation defers the token to runtime.
@@ -434,13 +442,6 @@ export function prepareLaunchDir(root: string, task: NodeTask, cwdSub: string, b
   } catch { mkdirSync(dir, { recursive: true }); }
   const mcp = writeWorkerMcpConfigs(dir, task.worker, (task.params as any)?.harness);
   const env = { ...mcp.env };
-  // gh-778: codex ignores project .codex/config.toml unless the dir is a
-  // trusted project. Register the fresh launch dir in the daemon user's
-  // global config so the worker-MCP table actually loads. Trusted entries
-  // are per-path; a new worktree is untrusted by default.
-  if ((task.params as any)?.harness === 'codex') {
-    upsertTomlTable(join(homedir(), '.codex', 'config.toml'), `projects.${JSON.stringify(dir)}`, 'trust_level = "trusted"');
-  }
   let base: string | undefined;
   if (remote) {
     env.UNDERWRIGHT_BASE = remote.name;
