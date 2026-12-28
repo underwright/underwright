@@ -132,6 +132,7 @@ export const HARNESS_DEFS: readonly HarnessDef[] = [
     promptSep: "--",
     omni: "devin-native",
     tier: 0,
+    packaged: true,
   },
   {
     id: "copilot",

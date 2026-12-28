@@ -30,7 +30,7 @@ DEVICE_AUTH=0
 SELECTED_CSV="all"
 FAILURES=0
 
-ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot muse genie)
+ALL_AGENTS=(codex claude antigravity kimi opencode command-code cline grok cursor kilo perplexity perplexity-agent copilot muse genie devin)
 SELECTED_AGENTS=()
 
 # Official references, also printed by `sources`.
@@ -165,6 +165,7 @@ agent_label() {
     copilot) echo "GitHub Copilot CLI" ;;
     muse) echo "Muse Code" ;;
     genie) echo "Genie Code CLI" ;;
+    devin) echo "Devin CLI" ;;
     *) echo "$1" ;;
   esac
 }
@@ -238,6 +239,7 @@ resolve_bin() {
     copilot) native_bin copilot 2>/dev/null || true ;;
     muse) native_bin muse 2>/dev/null || true ;;
     genie) native_bin genie 2>/dev/null || true ;;
+    devin) native_bin devin 2>/dev/null || true ;;
   esac
 }
 
@@ -406,6 +408,7 @@ install_agent() {
       ;;
     muse) install_muse_launcher "$label" ;;
     genie) run_official_installer "$label" "$URL_GENIE_INSTALL" ;;
+    devin) run_official_installer "$label" "https://cli.devin.ai/install.sh" ;;
   esac
   local rc=$?
   hash -r 2>/dev/null || true
@@ -601,6 +604,15 @@ auth_agent() {
         "$bin" login || rc=$?
       fi
       ;;
+    devin)
+      if (( DEVICE_AUTH )); then
+        say "Using Devin's manual-token flow for headless sessions. Open the printed URL on any trusted device to mint a token, then paste it here."
+        "$bin" auth login --force-manual-token-flow || rc=$?
+      else
+        say "Devin opens browser-based auth with a localhost redirect. In a headless session, run 'devin auth login --force-manual-token-flow'."
+        "$bin" auth login || rc=$?
+      fi
+      ;;
     muse)
       if env_auth_present META_API_KEY; then
         ok "META_API_KEY is set (value intentionally hidden). It takes priority over the Meta account login; ensure long-running services receive it through their own environment."
@@ -746,6 +758,9 @@ verify_auth_agent() {
       print_env_presence COPILOT_GITHUB_TOKEN
       print_env_presence GH_TOKEN
       print_env_presence GITHUB_TOKEN
+      ;;
+    devin)
+      "$bin" auth status || { rc=$?; warn "Devin is not authenticated; run 'devin auth login' (or --force-manual-token-flow headless), then retry."; }
       ;;
     muse)
       # MUSE_NO_AUTO_UPDATE keeps the probe from downloading or signing in.
