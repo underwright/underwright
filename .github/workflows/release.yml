@@ -31,6 +31,8 @@ jobs:
       - run: npm test
       - run: npm run test:contract
       - run: npm pack --dry-run
+      # npm trusted publishing (OIDC): npm >= 11.5.1 authenticates via the
+      # GitHub OIDC token when the package has a trusted publisher configured
+      # on npmjs.com — no NPM_TOKEN secret involved (decision 27756).
+      - run: npm install -g npm@^11.5.1
       - run: npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
