@@ -187,6 +187,21 @@ function pgPasswordProvider(): (() => Promise<string>) | undefined {
   };
 }
 
+type PgClientOptions = NonNullable<Parameters<typeof postgres>[1]>;
+
+/** Shared Postgres client factory — every pool (store, election, migration)
+ *  must ride the Lakebase OAuth bridge or it dies when the 45-min token does.
+ *  A URL that already carries a password means role auth: postgres.js prefers
+ *  the explicit `password` option over URL userinfo, so attaching the bridge
+ *  would silently shadow `uw_cp_<instance>` with the admin token.
+ *  (Converged from deploy/2026-12-15 — gh-785.) */
+export function pgClient(url: string, opts: PgClientOptions = {}) {
+  let needsToken = true;
+  try { needsToken = !new URL(url).password; } catch { /* let postgres.js report it */ }
+  const pw = needsToken ? pgPasswordProvider() : undefined;
+  return postgres(url, { ...(pw ? { password: pw } : {}), ...opts });
+}
+
 const DDL = `
 CREATE TABLE IF NOT EXISTS tasks (
   id          TEXT PRIMARY KEY,
