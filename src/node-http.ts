@@ -127,7 +127,7 @@ export async function handleNodeHttp(store: IStore, req: IncomingMessage, res: S
       let leader_url: string | undefined;
       try { leader_url = await (store as IStore & { leaderHint?: () => Promise<string | undefined> }).leaderHint?.(); }
       catch { leader_url = undefined; }
-      reply(503, { error: 'not-leader', ...(leader_url ? { leader_url } : {}) });
+      reply(503, { error: 'not leader', retry_after: 3, ...(leader_url ? { leader_url } : {}) });
       return;
     }
     // Never echo schema inputs, JSON bodies, credentials or internal SQL errors.

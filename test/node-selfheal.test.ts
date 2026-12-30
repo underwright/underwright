@@ -202,7 +202,8 @@ describe("fenced write → not-leader response", () => {
     await handleNodeHttp(store, fakeNodeReq({ version: 1 }), res, true);
     expect(res.status).toBe(503);
     const body = JSON.parse(res.body);
-    expect(body.error).toBe("not-leader");
+    expect(body.error).toBe("not leader");
+    expect(body.retry_after).toBe(3);
     expect(body.leader_url).toBe("http://leader:8741");
   });
 
@@ -211,7 +212,7 @@ describe("fenced write → not-leader response", () => {
     const res = fakeRes();
     await handleNodeHttp(store, fakeNodeReq({ version: 1 }), res, true);
     expect(res.status).toBe(503);
-    expect(JSON.parse(res.body).error).toBe("not-leader");
+    expect(JSON.parse(res.body).error).toBe("not leader");
     expect(JSON.parse(res.body).leader_url).toBeUndefined();
   });
 
