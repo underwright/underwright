@@ -37,7 +37,7 @@ export interface ExecutorConfig {
   // launch-agent targets. `promptSep` is inserted between the config args and
   // the appended prompt so the prompt can never be parsed as a positional
   // (gh-247: devin's `-p/--print [<PROMPT>]` conflicts with its `[PATH]...`).
-  harnesses?: Record<string, { executable: string; args?: string[]; promptSep?: string }>;
+  harnesses?: Record<string, { executable: string; args?: string[]; promptSep?: string; env?: Record<string, string> }>;
   installers?: Record<string, { executable: string; args?: string[] }>;  // install-harness targets
   scripts?: Record<string, { executable: string; args?: string[] }>;     // run-script targets
   envAllow?: string[];                                      // extra env names to pass through
@@ -60,7 +60,7 @@ export interface ExecutorConfig {
 
 /** Wire schema for a node-executors.json document (gh-151). Strict: a push
  *  with an unknown top-level key is refused rather than half-understood. */
-const entry = z.object({ executable: z.string().min(1).max(4096), args: z.array(z.string().max(4096)).max(64).optional() }).strict();
+const entry = z.object({ executable: z.string().min(1).max(4096), args: z.array(z.string().max(4096)).max(64).optional(), env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(8192)).optional() }).strict();
 const table = <T extends z.ZodTypeAny>(v: T) => z.record(z.string().min(1).max(128), v)
   .refine(r => Object.keys(r).length <= 64, { message: 'at most 64 entries' });
 /** gh-679: a workspace may declare the base branch job worktrees are cut
@@ -302,6 +302,21 @@ export function writeWorkerMcpConfigs(dir: string, worker?: Record<string, strin
   writeMergedMcpJson(join(dir, '.kimi-code', 'mcp.json'), { url, bearerTokenEnvVar: 'UNDERWRIGHT_TOKEN' });
   if (harness === 'kimi') env.KIMI_CODE_TRUST_WORKSPACE = '1';
 
+  // gh-778: codex only reads project .codex/config.toml from trusted projects;
+  // a fresh launch dir is untrusted by default. Register it in the daemon
+  // user's global config so the worker-MCP table actually loads. Lives here,
+  // not in prepareLaunchDir, so the smoke path gets the same treatment.
+  if (harness === 'codex') {
+    upsertTomlTable(join(homedir(), '.codex', 'config.toml'), `projects.${JSON.stringify(dir)}`, 'trust_level = "trusted"');
+  }
+
+  // Kilo (opencode engine) reads project-level kilo.jsonc in the launch cwd —
+  // verified against kilo 7.10.0 (`kilo mcp list` surfaces it). Same schema as
+  // opencode.json; {env:NAME} interpolation defers the token to runtime.
+  writeJson(join(dir, 'kilo.jsonc'), {
+    mcp: { underwright: { type: 'remote', url, enabled: true, oauth: false, headers: { Authorization: 'Bearer {env:UNDERWRIGHT_TOKEN}' } } },
+  });
+
   // Antigravity workspace config. No env expansion in remote headers yet, so
   // this is the only generated config containing the scoped token itself.
   if (harness === 'agy' || harness === 'antigravity') {
@@ -319,9 +334,9 @@ export function writeWorkerMcpConfigs(dir: string, worker?: Record<string, strin
   const files = [
     '.mcp.json', '.claude/settings.local.json', '.cursor/mcp.json',
     '.codex/config.toml', '.grok/config.toml', '.kimi-code/mcp.json',
-    '.agents/mcp_config.json', '.uw/mcp/opencode.json', '.uw/mcp/cline_mcp_settings.json', '.perplexity/settings.json', '.copilot/mcp-config.json',
+    '.agents/mcp_config.json', '.uw/mcp/opencode.json', '.uw/mcp/cline_mcp_settings.json', '.perplexity/settings.json', '.copilot/mcp-config.json', 'kilo.jsonc',
   ];
-  exclude(dir, '.mcp.json', '.claude/', '.cursor/', '.codex/', '.grok/', '.kimi-code/', '.agents/', '.uw/', '.perplexity/', '.copilot/');
+  exclude(dir, '.mcp.json', '.claude/', '.cursor/', '.codex/', '.grok/', '.kimi-code/', '.agents/', '.uw/', '.perplexity/', '.copilot/', 'kilo.jsonc');
   skipTracked(dir, ...files);
   return { env };
 }
@@ -440,8 +455,9 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
       const tail = sep ? [sep, p.prompt] : [p.prompt];
       const prep = prepareLaunchDir(workspace(p.workspace_id), task, p.cwd, workspaceBase(p.workspace_id));
       const args = [...modelArgs, ...(h.args ?? []), ...tail];
-      // gh-447 unconditional kimi trust + gh-368 per-harness config envs
-      const env = { ...(p.harness === "kimi" ? { KIMI_CODE_TRUST_WORKSPACE: "1" } : {}), ...(prep.env ?? {}) };
+      // gh-447 unconditional kimi trust + gh-368/gh-778 per-harness config envs:
+      // operator-declared h.env applies first, worker-MCP prep.env wins.
+      const env = { ...(h.env ?? {}), ...(p.harness === "kimi" ? { KIMI_CODE_TRUST_WORKSPACE: "1" } : {}), ...(prep.env ?? {}) };
       return { executable: h.executable, args, cwd: prep.cwd, env: Object.keys(env).length ? env : undefined, launch: { promptIndex: args.length - 1, workspace_id: p.workspace_id, harness: p.harness, branch: prep.branch, base: prep.base } };
     }
     case 'provision': {

@@ -145,11 +145,11 @@ describe("gh-288 probe defaults", () => {
     const found = probeHarnesses(bin);
     expect(found.claude.args).toEqual(["-p", "--dangerously-skip-permissions"]);
     expect(found.cursor.args).toEqual(["-p", "--force", "--trust"]);
-    expect(found.copilot.args).toEqual(["-p", "--allow-all-tools"]);
+    expect(found.copilot.args).toEqual(["--allow-all-tools", "-p"]);
     expect(found["command-code"].args).toEqual(["-t", "--yolo", "--print"]);
     expect(found.grok.args).toEqual(["--permission-mode", "bypassPermissions", "--single"]);
     expect(found.devin.args).toEqual(["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"]);
-    expect(found["perplexity-agent"].args).toEqual(["-p", "--yolo"]);
+    expect(found["perplexity-agent"].args).toEqual(["--yolo", "-p"]);
     const report = validateConfig({ workspaces: { home: tmp() }, harnesses: found }, bin);
     expect(report.issues.filter((i) => i.section === "harnesses")).toEqual([]);
   });

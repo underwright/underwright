@@ -39,9 +39,9 @@ const LEGACY_NATIVE: Record<string, string[]> = {
   grok: ["--permission-mode", "bypassPermissions", "--single"],
   "command-code": ["-t", "--yolo", "--print"],
   cursor: ["-p", "--force", "--trust"],
-  copilot: ["-p", "--allow-all-tools"],
+  copilot: ["--allow-all-tools", "-p"],
   devin: ["--permission-mode", "dangerous", "--respect-workspace-trust", "false", "--print"],
-  "perplexity-agent": ["-p", "--yolo"],
+  "perplexity-agent": ["--yolo", "-p"],
 };
 
 const LEGACY_TIERS: Record<string, number> = {
@@ -112,7 +112,7 @@ describe("harness registry derives the legacy maps", () => {
     });
     expect([...PER_REQUEST_BILLING_HARNESSES]).toEqual(["perplexity-agent", "perplexity", "pplx"]);
     for (const id of LEGACY_PACKAGED) expect(PACKAGED_INSTALL_HARNESSES).toContain(id);
-    expect(PACKAGED_INSTALL_HARNESSES.filter((id) => !LEGACY_PACKAGED.includes(id)).sort()).toEqual(["genie", "muse"]);
+    expect(PACKAGED_INSTALL_HARNESSES.filter((id) => !LEGACY_PACKAGED.includes(id)).sort()).toEqual(["devin", "genie", "muse"]);
   });
 
   it("re-exports the same objects the old modules published", () => {
