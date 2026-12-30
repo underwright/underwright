@@ -276,6 +276,23 @@ describe('gh-447 workspace trust for unattended launches', () => {
     const other = await reg.execute(task('launch-agent', { workspace_id: 'w1', harness: 'other', prompt: 'PROMPT-XYZ' }));
     expect(other.result.trim()).toBe('');
   });
+
+  it('gh-778 applies configured harness env to the job, with worker env winning', async () => {
+    const { cfg, policy } = setup();
+    cfg.harnesses = {
+      h: {
+        executable: node,
+        args: ['-e', 'console.log(JSON.stringify({a:process.env.MY_FLAG??null,b:process.env.UNDERWRIGHT_MCP_URL??null}))'],
+        env: { MY_FLAG: 'configured', UNDERWRIGHT_MCP_URL: 'harness-should-lose' },
+      },
+    };
+    const reg = createExecutorRegistry(policy, cfg);
+    const t = task('launch-agent', { workspace_id: 'w1', harness: 'h', prompt: 'PROMPT-XYZ' });
+    t.worker = { UNDERWRIGHT_MCP_URL: 'http://x/worker/mcp', UNDERWRIGHT_TOKEN: 'uw_worker_' + 'a'.repeat(64) };
+    const r = await reg.execute(t);
+    expect(r.status).toBe('done');
+    expect(JSON.parse(r.result)).toEqual({ a: 'configured', b: 'http://x/worker/mcp' });
+  });
 });
 
 describe('prepareLaunchDir worker MCP config matrix', () => {
@@ -336,6 +353,18 @@ describe('prepareLaunchDir worker MCP config matrix', () => {
     // token must be embedded like agy/antigravity
     expect(cfg.mcpServers.underwright.headers.Authorization).toBe('Bearer ' + t.worker!.UNDERWRIGHT_TOKEN);
     expect(raw).not.toContain('${');
+  });
+
+  it('gh-778 writes project kilo.jsonc with the worker MCP and env-token indirection', async () => {
+    const { ws } = await gitRepo();
+    const { prepareLaunchDir } = await import('../src/node-executors.js');
+    const r = prepareLaunchDir(ws, launchTask('kilo'), '.');
+    const fs = await import('node:fs');
+    const raw = fs.readFileSync(join(r.cwd, 'kilo.jsonc'), 'utf8');
+    const cfg = JSON.parse(raw);
+    expect(cfg.mcp.underwright).toMatchObject({ type: 'remote', url: 'http://x/worker/mcp', enabled: true, oauth: false });
+    expect(cfg.mcp.underwright.headers.Authorization).toBe('Bearer {env:UNDERWRIGHT_TOKEN}');
+    expect(raw).not.toContain('uw_worker_');
   });
 
   it('preserves pre-existing MCP servers while replacing only the underwright entry', async () => {

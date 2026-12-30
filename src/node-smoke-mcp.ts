@@ -85,7 +85,7 @@ const lastLine = (text: string) =>
  *  a scratch worktree carrying an Underwright-style .mcp.json pointed at a
  *  stub server. Pass requires the marker file AND a tools/call at the stub. */
 export async function smokeHarnessMcp(
-  h: { id: string; executable: string; args?: string[]; promptSep?: string },
+  h: { id: string; executable: string; args?: string[]; promptSep?: string; env?: Record<string, string> },
   opts: { envAllow?: string[]; timeoutMs?: number; run?: (plan: { executable: string; args: string[]; cwd: string }) => Promise<NodeResult>; now?: () => number; stub?: SmokeMcpStub } = {},
 ): Promise<SmokeResult> {
   const now = opts.now ?? Date.now;
@@ -100,7 +100,7 @@ export async function smokeHarnessMcp(
     // whose real config lives elsewhere, and false positives for the reverse.
     const worker = { UNDERWRIGHT_MCP_URL: stub.url, UNDERWRIGHT_TOKEN: stub.token };
     const mcp = writeWorkerMcpConfigs(cwd, worker, h.id);
-    const env = { ...worker, ...mcp.env };
+    const env = { ...(h.env ?? {}), ...worker, ...mcp.env };
     const plan = { executable: h.executable, args: [...(h.args ?? []), ...(h.promptSep ? [h.promptSep] : []), SMOKE_MCP_PROMPT], cwd, env };
     const res = await (opts.run ?? ((p) => runPlan(p, { workspaces: {}, envAllow: opts.envAllow, timeoutMs: opts.timeoutMs ?? 180_000, maxOutput: 8000 })))(plan);
     let wrote = false;

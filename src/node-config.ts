@@ -206,14 +206,14 @@ const lastLine = (text: string) =>
 /** Run one lightweight end-to-end job through the harness exactly as a fleet
  *  job would (same argv shape, sanitized env, envAllow) in a scratch dir. */
 export async function smokeHarness(
-  h: { executable: string; args?: string[]; promptSep?: string },
+  h: { executable: string; args?: string[]; promptSep?: string; env?: Record<string, string> },
   opts: { envAllow?: string[]; timeoutMs?: number; run?: (plan: { executable: string; args: string[]; cwd: string }) => Promise<NodeResult>; now?: () => number } = {},
 ): Promise<SmokeResult> {
   const now = opts.now ?? Date.now;
   const started = now();
   const cwd = mkdtempSync(join(tmpdir(), "uw-smoke-"));
   try {
-    const plan = { executable: h.executable, args: [...(h.args ?? []), ...(h.promptSep ? [h.promptSep] : []), SMOKE_PROMPT], cwd };
+    const plan = { executable: h.executable, args: [...(h.args ?? []), ...(h.promptSep ? [h.promptSep] : []), SMOKE_PROMPT], cwd, env: h.env };
     const res = await (opts.run ?? ((p) => runPlan(p, { workspaces: {}, envAllow: opts.envAllow, timeoutMs: opts.timeoutMs ?? 180_000, maxOutput: 8000 })))(plan);
     let wrote = false;
     try { wrote = readFileSync(join(cwd, SMOKE_FILE), "utf8").includes(SMOKE_MARKER); } catch { /* not written */ }
