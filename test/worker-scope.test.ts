@@ -101,6 +101,27 @@ for (const backend of ["sqlite", "postgres"]) {
       expect(await call("post_artifact", { task_id: other, kind: "note", content: "x" })).toMatchObject({ status_code: 403 });
     });
 
+    it("review workers can read their subject's evidence and artifacts, but not writes or unrelated tasks", async () => {
+      const subject = `subj-${u()}`, review = `review-${u()}`, other = `other-${u()}`, agent = `claude@test-${u()}`;
+      await store.createTask({ id: subject, title: "implementation", type: "feature" });
+      await store.reportEvidence({ task_id: subject, agent_id: "impl@test", kind: "test_run", command: "npm test", exit_code: 0, output: "ok" });
+      await store.postArtifact({ task_id: subject, agent_id: "impl@test", kind: "note", title: "handoff", content: "implementation notes" });
+      await store.createTask({ id: review, title: "review subject", type: "review", review_of: subject });
+      await store.createTask({ id: other, title: "unrelated" });
+      const { token } = await worker(review, agent);
+      const call = (name: string, args: Record<string, unknown> = {}) => store.workerTool(token, name, args);
+
+      expect(await call("get_task", { task_id: subject })).toMatchObject({ id: subject });
+      const evidence = await call("get_evidence", { task_id: subject });
+      expect(evidence.some((e: any) => e.command === "npm test")).toBe(true);
+      const artifacts = await call("list_artifacts", { task_id: subject });
+      expect(artifacts.some((a: any) => a.title === "handoff")).toBe(true);
+
+      expect(await call("get_evidence", { task_id: other })).toMatchObject({ status_code: 403 });
+      expect(await call("list_artifacts", { task_id: other })).toMatchObject({ status_code: 403 });
+      expect(await call("post_artifact", { task_id: subject, kind: "note", content: "write attempt" })).toMatchObject({ status_code: 403 });
+    });
+
     it("implementation tasks keep task-scoped tools (regression)", async () => {
       const impl = `impl-${u()}`, other = `other-${u()}`, agent = `claude@test-${u()}`;
       await store.createTask({ id: impl, title: "implement", type: "feature" });

@@ -28,6 +28,7 @@ import { normalizeOutboxQuery, parseEventsQuery } from "./outbox.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { foldHeadSha, HEAD_SHA_RE } from "./review-sha.js";
+import { getAutonomyPolicy } from "./autonomy.js";
 
 /** Adapters wired by the entrypoint (cli.ts / pro serve) — the depcruise
  *  github-adapter-only rule keeps server.ts from importing github.ts. */
@@ -60,7 +61,7 @@ export type { Policy } from "./policy.js";
 
 const isDashboardPath = (path: string | undefined): boolean => {
   const p = (path ?? "").split("?")[0];
-  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout|fleet)(\/|$)/.test(p);
+  return p === "/" || /^\/(board|task|inbox|tasks|messages|chat|login|logout|fleet|autonomy)(\/|$)/.test(p);
 };
 
 /** gh-656: read a urlencoded /login body, capped small — null when oversized. */
@@ -123,6 +124,31 @@ Rules of engagement:
   server.tool("github_sync_prs", "Sync linked PR state into task evidence — `underwright github sync-prs` over HTTP.", {
     repo: z.string().max(128),
   }, async a => admin(() => deps.githubSync?.prs ? deps.githubSync.prs(store, a.repo) : { error: "github adapter not wired by this entrypoint" }));
+
+  server.tool("autonomy_status", "Show effective board-level autonomy policy (mode, merge gates, risk exceptions, digest) and pause/freeze state for a repo (or all paused scopes).", {
+    repo: z.string().max(128).optional(),
+  }, async a => {
+    const { loadPolicy } = await import("./policy.js");
+    const policy = loadPolicy();
+    const states = await store.listAutonomyStates();
+    if (a.repo) {
+      const effective = getAutonomyPolicy(a.repo, policy);
+      const repoState = states.find((s: any) => s.scope === a.repo) ?? null;
+      const fleet = states.find((s: any) => s.scope === "fleet") ?? null;
+      return text({ repo: a.repo, effective, paused: { fleet, repo: repoState }, states });
+    }
+    return text({ states, note: "pass repo to see effective resolved policy + digest" });
+  });
+
+  server.tool("set_autonomy_pause", "Pause or resume board-level autonomy fleet-wide or for one repo. Audit-logged. Reflected promptly in merge/dispatch behavior.", {
+    scope: z.string().min(1).max(128).describe("'fleet' for fleet-wide, or a repo slug like owner/name"),
+    paused: z.boolean(),
+    actor: z.string().min(1).max(128),
+    reason: z.string().max(500).optional(),
+  }, async a => admin(async () => {
+    const state = await store.setAutonomyState(a.scope, a.paused, a.actor, a.reason);
+    return { ok: true, state };
+  }));
   server.tool("set_node_policy", "Replace an approved node's policy (administrator only). Set allow_remote_config:true to let submit_node_task push configure-node configs to it; allow_remote_update:true for update jobs.", {
     node_id: z.string().max(64), policy: nodePolicySchema,
   }, async a => admin(() => store.setNodePolicy(a.node_id, a.policy, "admin")));

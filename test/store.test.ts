@@ -229,3 +229,19 @@ describe("mailbox", () => {
     expect(note[0].body).toContain("in_review");
   });
 });
+
+describe("autonomy state", () => {
+  it("sets, reads, lists, and resumes pause scopes with audit rows", () => {
+    expect(store.getAutonomyState("fleet")).toBeNull();
+    const paused = store.setAutonomyState("fleet", true, "tester", "freeze") as any;
+    expect(paused).toMatchObject({ scope: "fleet", paused: true, reason: "freeze", updated_by: "tester" });
+    expect((store.getAutonomyState("fleet") as any).paused).toBe(true);
+    expect((store.listAutonomyStates() as any[]).map(s => s.scope)).toEqual(["fleet"]);
+
+    const resumed = store.setAutonomyState("fleet", false, "tester") as any;
+    expect(resumed.paused).toBe(false);
+    expect((store.getAutonomyState("fleet") as any).reason).toBeNull();
+    const actions = (store.auditLog(20) as any[]).filter(e => e.entity_type === "autonomy").map(e => e.action);
+    expect(actions).toEqual(["resumed", "paused"]);
+  });
+});

@@ -9,7 +9,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { IStore } from "./istore.js";
-import { getAutoMergePolicy, getGithubLabelRule, labelsToTaskFields, loadPolicy } from "./policy.js";
+import { getGithubLabelRule, labelsToTaskFields, loadPolicy } from "./policy.js";
+import { getAutonomyPolicy } from "./autonomy.js";
 import { deriveIssueFields } from "./issue-derive.js";
 import { ensureFreshReview, evaluateReviewGate, REVIEW_RESPAWN_REASONS } from "./review-gate.js";
 import { githubPrimaryRepo, githubTaskId } from "./github-ids.js";
@@ -269,7 +270,7 @@ async function onIssue(store: IStore, payload: any, actor: string): Promise<Webh
 
 const PR_REVIEW_ACTIONS = new Set(["opened", "reopened", "synchronize", "ready_for_review"]);
 
-/** gh-543 spawn-on-PR: a PR opened or pushed on an automerge repo gets a review
+/** gh-543 spawn-on-PR: a PR opened or pushed in an autonomy-enabled repo gets a review
  *  task bound to its new head unless a fresh qualifying review already exists —
  *  including PRs whose task closed before the PR was opened. */
 async function onPullRequest(store: IStore, payload: any, actor: string): Promise<WebhookEffect[]> {
@@ -279,8 +280,9 @@ async function onPullRequest(store: IStore, payload: any, actor: string): Promis
   if (!PR_REVIEW_ACTIONS.has(action)) return [{ action: "ignored", reason: `pull_request ${action || "unknown"}` }];
   if (pr.draft === true) return [{ action: "ignored", reason: "draft" }];
   const repo = typeof payload?.repository?.full_name === "string" ? payload.repository.full_name : "";
-  if (!repo || !getAutoMergePolicy(repo, loadPolicy()).enabled) {
-    return [{ action: "ignored", reason: "automerge not enabled for repo" }];
+  const autonomy = getAutonomyPolicy(repo, loadPolicy());
+  if (!repo || autonomy.mode === "off") {
+    return [{ action: "ignored", reason: "autonomy off for repo" }];
   }
   const number = asNumber(pr.number);
   if (number == null) return [{ action: "ignored", reason: "missing pr number" }];

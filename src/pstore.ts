@@ -24,6 +24,7 @@ import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
 import { foldHeadSha } from "./review-sha.js";
+import { autonomyPaused } from "./autonomy.js";
 import { dependencyRefCandidates } from "./dep-refs.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
@@ -278,6 +279,13 @@ CREATE TABLE IF NOT EXISTS locks (
   task_id       TEXT,
   lease_expires TIMESTAMPTZ NOT NULL,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+/** gh-761: runtime autonomy pause/freeze state. */
+CREATE TABLE IF NOT EXISTS autonomy_state (
+  scope      TEXT PRIMARY KEY,
+  value_json JSONB NOT NULL DEFAULT '{}',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS events (
   id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -904,7 +912,9 @@ export class PgStore implements IStore {
       // may update DoR fields on their named subjects; others stay task-scoped.
       const scope = workerScope(task);
       const target = typeof args.task_id === 'string' ? args.task_id : undefined;
-      if ((args.task_id !== undefined && args.task_id !== w.task_id && !crossTaskAllowed(scope, name)) || (args.agent_id !== undefined && args.agent_id !== w.agent_id)) return nodeError('worker scope mismatch', 403);
+      const reviewSubject = task?.type === 'review' && typeof task.review_of === 'string' ? task.review_of : undefined;
+      const reviewRead = reviewSubject === target && (name === 'get_task' || name === 'get_evidence' || name === 'list_artifacts');
+      if ((args.task_id !== undefined && args.task_id !== w.task_id && !crossTaskAllowed(scope, name) && !reviewRead) || (args.agent_id !== undefined && args.agent_id !== w.agent_id)) return nodeError('worker scope mismatch', 403);
       switch (name) {
         case 'get_task': return target && target !== w.task_id ? (await s.getTask(target) ?? { error: `task ${target} not found` }) : task;
         case 'board': return { scope, tasks: task ? [task] : [] };
@@ -931,8 +941,8 @@ export class PgStore implements IStore {
           if (!updated?.error) await s.log('task', target, 'subject_updated', w.agent_id, { groom_task_id: w.task_id, subject_task_id: target, job_id: w.job_id, attempt_id: w.attempt_id, fields: Object.keys(patch) });
           return updated;
         }
-        case 'get_evidence': return s.getEvidence(w.task_id);
-        case 'list_artifacts': return s.listArtifacts(w.task_id);
+        case 'get_evidence': return s.getEvidence(target ?? w.task_id);
+        case 'list_artifacts': return s.listArtifacts(target ?? w.task_id);
         case 'claim_task': return s.claimTaskAtomic(w.task_id, w.agent_id, 1800);
         case 'renew_lease': return s.renewLease(w.task_id, w.agent_id);
         case 'release_task': return s.releaseTaskAtomic(w.task_id, w.agent_id, true);
@@ -1314,29 +1324,50 @@ export class PgStore implements IStore {
       ? Number(((await this.nodeQuery("SELECT COUNT(*) c FROM tasks WHERE status='in_review'")) as any[])[0]?.c ?? 0)
       : 0;
     const wipGate = dispatch.review_wip_limit > 0 && inReview > dispatch.review_wip_limit;
-    const eligibleSql = `estimate<>'' AND ac_ids<>'[]' AND (
-         status='open'${myAgents.size
-           ? ` OR (status='claimed' AND id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
+    const eligibleSql = `tasks.estimate<>'' AND tasks.ac_ids<>'[]' AND (
+         tasks.status='open'${myAgents.size
+           ? ` OR (tasks.status='claimed' AND tasks.id IN (SELECT task_id FROM claims WHERE agent_id IN (${[...myAgents].map(() => "?").join(",")})))`
            : ""})`;
     // gh-717: dep-blocked tasks are excluded in SQL; count them so the match
     // metadata still explains starvation (skipped.blocked_deps).
     const depBlocked = Number(((await this.nodeQuery(
       `SELECT COUNT(*) c FROM tasks WHERE ${eligibleSql} AND NOT ${DISPATCH_DEPS_SATISFIED_SQL}`, [...myAgents],
     )) as any[])[0]?.c ?? 0);
-    const pool = (await this.nodeQuery(
-      `SELECT id,title,type,estimate,ac_ids,spec_ref,review_kind,priority,updated_at,cluster FROM tasks
+    const pausedRepos = new Set((await this.listAutonomyStates()).filter((state) => state.paused && state.scope !== "fleet").map((state) => state.scope));
+    // Paused-repo tasks are excluded while filling the candidate pool, not
+    // after it: otherwise enough paused work can occupy every ranked slot and
+    // starve runnable tasks in other repos. When any repo is paused, scan the
+    // ordered eligible set in one consistent query before applying the pool
+    // bound in memory; the normal no-pause path remains a single bounded query.
+    const rows = (await this.nodeQuery(
+      `SELECT tasks.id,tasks.title,tasks.type,tasks.estimate,tasks.ac_ids,tasks.spec_ref,tasks.review_kind,tasks.priority,tasks.updated_at,tasks.cluster,subj.spec_ref AS subject_spec_ref FROM tasks
+       LEFT JOIN tasks subj ON subj.id=tasks.review_of
        WHERE ${eligibleSql} AND ${DISPATCH_DEPS_SATISFIED_SQL}
-       ORDER BY priority ASC, updated_at ASC LIMIT ${DISPATCH_CANDIDATE_POOL}`,
+       ORDER BY tasks.priority ASC, tasks.updated_at ASC, tasks.id ASC${pausedRepos.size ? "" : ` LIMIT ${DISPATCH_CANDIDATE_POOL}`}`,
       [...myAgents],
     )) as DispatchTask[];
+    const pool: DispatchTask[] = [];
+    let repoPausedCount = 0;
+    for (const task of rows) {
+      const taskRepo = repoFromSpecRef(task.spec_ref) ?? repoFromSpecRef(task.subject_spec_ref);
+      if (taskRepo && pausedRepos.has(taskRepo)) repoPausedCount++;
+      else if (pool.length < DISPATCH_CANDIDATE_POOL) pool.push(task);
+    }
     // gh-175: rank by fan-out (unfinished dependents), priority, age, review boost.
     const edges = (await this.nodeQuery(
       "SELECT d.task_id, d.blocker_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id WHERE t.status<>'done'", [],
     )) as DependencyEdge[];
-    const candidates = rankDispatchCandidates(pool, edges, dispatch.scoring).slice(0, DISPATCH_CANDIDATE_WINDOW);
+    const ranked = rankDispatchCandidates(pool, edges, dispatch.scoring);
+    const candidates = ranked.slice(0, DISPATCH_CANDIDATE_WINDOW);
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
+    if (repoPausedCount > 0) meta.skipped.repo_paused = repoPausedCount;
     if (depBlocked > 0) meta.skipped.blocked_deps = depBlocked;
+    if (autonomyPaused(await this.getAutonomyState("fleet"))) {
+      if (candidates.length) meta.skipped.autonomy_paused = candidates.length;
+      span.end("ok", undefined, matchAttrs(meta));
+      return meta;
+    }
     const policy = typeof node.policy_json === "string" ? JSON.parse(node.policy_json || "{}") : node.policy_json;
     let capsJson = await this.capacityCapabilities(
       typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {}),
@@ -1488,6 +1519,9 @@ export class PgStore implements IStore {
     const now = new Date().toISOString();
     const taskRow = (await this.nodeQuery("SELECT status, type, estimate, ac_ids, spec_ref, review_kind FROM tasks WHERE id=?", [selection.task.id]))[0];
     if (!taskRow || (taskRow.status !== "open" && taskRow.status !== "claimed")) return false;
+    if (autonomyPaused(await this.getAutonomyState("fleet"))) return false;
+    const selectedRepo = repoFromSpecRef(selection.task.spec_ref) ?? repoFromSpecRef(selection.task.subject_spec_ref);
+    if (selectedRepo && autonomyPaused(await this.getAutonomyState(selectedRepo))) return false;
     const jsonInputEqual = (a: unknown, b: unknown) => {
       const normalize = (value: unknown) => {
         if (typeof value === "string") {
@@ -2687,9 +2721,16 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   }
 
   private async taskRouteMeta(id: string) {
-    const [row] = await this.sql<{ type: string; review_of: string | null; review_kind: string | null; spec_ref: string | null }[]>`
-      SELECT type, review_of, review_kind, spec_ref FROM tasks WHERE id=${id}`;
+    const [row] = await this.sql<{ type: string; review_of: string | null; review_kind: string | null; spec_ref: string | null; subject_spec_ref?: string | null }[]>`
+      SELECT t.type, t.review_of, t.review_kind, t.spec_ref, subj.spec_ref AS subject_spec_ref
+      FROM tasks t LEFT JOIN tasks subj ON subj.id=t.review_of WHERE t.id=${id}`;
     return row ?? null;
+  }
+
+  private async autonomyPauseForRoute(meta: { spec_ref?: string | null; subject_spec_ref?: string | null } | null): Promise<"fleet" | "repo" | null> {
+    if (autonomyPaused(await this.getAutonomyState("fleet"))) return "fleet";
+    const repo = repoFromSpecRef(meta?.spec_ref) ?? repoFromSpecRef(meta?.subject_spec_ref);
+    return repo && autonomyPaused(await this.getAutonomyState(repo)) ? "repo" : null;
   }
 
   private async implementerOf(subjectId: string): Promise<string | null> {
@@ -2726,6 +2767,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     let self: { task_id: string; agent_id: string } | null = null;
     for (const taskId of candidates) {
       const meta = await this.taskRouteMeta(taskId);
+      if (await this.autonomyPauseForRoute(meta)) continue;
       if (meta?.type !== "review") {
         normals.push(taskId);
         continue;
@@ -3297,6 +3339,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       }
       const meta = await this.taskRouteMeta(row.taskId);
       if (meta?.spec_ref?.startsWith("uw-mirror:")) { await mark("mirror_task"); continue; }
+      if (await this.autonomyPauseForRoute(meta)) continue;
       const next = meta?.type === "review"
         ? chooseReviewer({
           implementer: meta.review_of ? await this.implementerOf(meta.review_of) : null,
@@ -3677,6 +3720,37 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       last_action: (last?.action as FleetActivity["last_action"]) ?? null,
       last_at: last ? normalizeTimestamp(last.created_at) : null,
     };
+  }
+
+  // --- gh-761: autonomy pause/freeze controls ---
+
+  async getAutonomyState(scope: string) {
+    const rows = await this.sql`SELECT scope, value_json, updated_by, updated_at FROM autonomy_state WHERE scope=${scope}`;
+    const row = rows[0] as any;
+    if (!row) return null;
+    let v: any = {};
+    try { v = typeof row.value_json === 'string' ? JSON.parse(row.value_json) : (row.value_json ?? {}); } catch { v = {}; }
+    return { scope: String(row.scope), paused: !!v.paused, reason: typeof v.reason === 'string' ? v.reason : null, updated_by: String(row.updated_by ?? ''), updated_at: normalizeTimestamp(row.updated_at) ?? String(row.updated_at ?? '') };
+  }
+
+  async setAutonomyState(scope: string, paused: boolean, actor: string, reason?: string) {
+    const now = new Date().toISOString();
+    return this.atomic(async tx => {
+      const value = { paused: !!paused, ...(reason ? { reason } : {}) };
+      await tx.sql`INSERT INTO autonomy_state(scope,value_json,updated_by,updated_at) VALUES (${scope}, ${tx.sql.json(value as any)}, ${actor}, ${now})
+        ON CONFLICT(scope) DO UPDATE SET value_json=excluded.value_json, updated_by=excluded.updated_by, updated_at=excluded.updated_at`;
+      await tx.log("autonomy", scope, paused ? "paused" : "resumed", actor, { scope, paused: !!paused, reason: reason ?? null });
+      return { scope, paused: !!paused, reason: reason ?? null, updated_by: actor, updated_at: normalizeTimestamp(now) ?? now };
+    });
+  }
+
+  async listAutonomyStates() {
+    const rows = await this.sql`SELECT scope, value_json, updated_by, updated_at FROM autonomy_state ORDER BY scope ASC`;
+    return (rows as any[]).map((row) => {
+      let v: any = {};
+      try { v = typeof row.value_json === 'string' ? JSON.parse(row.value_json) : (row.value_json ?? {}); } catch { v = {}; }
+      return { scope: String(row.scope), paused: !!v.paused, reason: typeof v.reason === 'string' ? v.reason : null, updated_by: String(row.updated_by ?? ''), updated_at: normalizeTimestamp(row.updated_at) ?? String(row.updated_at ?? '') };
+    });
   }
 
   // --- ADR-0017: decisions ---

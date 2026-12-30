@@ -135,6 +135,16 @@ async function matrix(token) {
       exercised.add(name);
       return JSON.parse(result.content[0].text);
     }
+    const autonomy = await call('autonomy_status', { repo: 'acme/widgets' });
+    assert.equal(autonomy.repo, 'acme/widgets');
+    assert.equal(typeof autonomy.effective.digest, 'string');
+    if (token) {
+      assert.equal((await call('set_autonomy_pause', { scope: 'acme/widgets', paused: true, actor: agent, reason: 'contract' })).state.paused, true);
+      assert.equal((await call('autonomy_status', { repo: 'acme/widgets' })).paused.repo.paused, true);
+      assert.equal((await call('set_autonomy_pause', { scope: 'acme/widgets', paused: false, actor: agent, reason: 'contract done' })).state.paused, false);
+    } else {
+      assert.match((await call('set_autonomy_pause', { scope: 'acme/widgets', paused: true, actor: agent, reason: 'contract' })).error, /Configure UNDERWRIGHT_TOKEN/);
+    }
     const ghSync = await call('github_sync', { repo: 'acme/widgets' });
     const ghPrSync = await call('github_sync_prs', { repo: 'acme/widgets' });
     if (token) {

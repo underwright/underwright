@@ -416,7 +416,7 @@ describe("automerge: PR green + independent review -> merge to main", () => {
 
       const res = await syncPRs(store, "org/repo", "automerge-bot", { runner });
       expect(res.merged).toEqual([{ taskId: "task-am-pass", pr: 71 }]);
-      expect(cmds).toContain("pr merge 71 --repo org/repo --squash --delete-branch");
+      expect(cmds).toContain("pr merge 71 --repo org/repo --squash --delete-branch --match-head-commit " + HEAD);
       expect(store.getTask("task-am-pass").status).toBe("done");
 
       const events = store.auditLog(50).filter((e: any) => e.entity_id === "task-am-pass" && e.action === "automerge");
@@ -577,7 +577,9 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
       { __typename: "CheckRun", name: "test", status: "COMPLETED", conclusion: "SUCCESS" },
     ],
   };
-  const openPr = (n: number, marker: string, labels: string[] = [], head = "abc1234") => ({
+  const HEAD = `${"abc1234"}${"0".repeat(33)}`;
+  const NEW_HEAD = `${"def4567"}${"0".repeat(33)}`;
+  const openPr = (n: number, marker: string, labels: string[] = [], head = HEAD) => ({
     number: n,
     title: `PR ${n}`,
     body: `uw:${marker}`,
@@ -605,6 +607,9 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
     const runner = (cmd: string) => {
       cmds.push(cmd);
       if (cmd.startsWith("pr list")) return prs;
+      const prNumber = Number(cmd.match(/^pr view (\d+)/)?.[1]);
+      const pr = prs.find((p) => p.number === prNumber);
+      if (cmd.startsWith("pr view") && cmd.includes("--json headRefOid")) return { headRefOid: pr?.headRefOid ?? HEAD };
       if (cmd.startsWith("pr view")) return green;
       if (cmd.startsWith("label create") || cmd.startsWith("pr edit")) return "";
       if (cmd.startsWith("pr merge")) return "merged";
@@ -644,10 +649,10 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
         const sameHead = fakeRunner([openPr(90, "task-aa")]);
         expect((await syncPRs(store, "org/repo", "pr-sync", { runner: sameHead.runner })).awaiting_acceptance).toEqual([]);
         expect(merges([...again.cmds, ...sameHead.cmds])).toHaveLength(0);
-        // A new head re-stages (fresh notification for the new commit), still no merge.
-        const newHead = fakeRunner([openPr(90, "task-aa", [], "def4567")]);
-        expect((await syncPRs(store, "org/repo", "pr-sync", { runner: newHead.runner })).awaiting_acceptance).toHaveLength(1);
+        const newHead = fakeRunner([openPr(90, "task-aa", [], NEW_HEAD)]);
+        expect((await syncPRs(store, "org/repo", "pr-sync", { runner: newHead.runner })).awaiting_acceptance).toHaveLength(0);
         expect(merges(newHead.cmds)).toHaveLength(0);
+        expect(store.listArtifacts("task-aa").some((a: any) => String(a.content).includes("stale_review_head_sha"))).toBe(true);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -701,7 +706,7 @@ describe("gh-544: automerge off → awaiting-acceptance stage, explicit accept m
       const { runner, cmds } = fakeRunner([]);
       const res = await acceptPR(store, "org/repo", "task-acc", { actor: "alan", runner });
       expect(res).toMatchObject({ merged: true, reason: "accepted", pr: 94 });
-      expect(merges(cmds)).toEqual(["pr merge 94 --repo org/repo --squash"]);
+      expect(merges(cmds)).toEqual(["pr merge 94 --repo org/repo --squash --match-head-commit " + HEAD]);
       expect(cmds).toContain(`pr edit 94 --repo org/repo --remove-label ${AWAITING_ACCEPTANCE}`);
       expect(store.getTask("task-acc").status).toBe("done");
       const ev = store.auditLog(100).filter((e: any) => e.entity_id === "task-acc" && e.action === "accepted");
@@ -1101,5 +1106,161 @@ describe("ADR-0017 decision mirror sweep", () => {
     expect(comments).toHaveLength(0);
     const audit = store.auditLog(500) as any[];
     expect(audit.filter(e => e.entity_type === "decision" && e.entity_id === asked.id && e.action === "mirror_failed")).toHaveLength(0);
+  });
+});
+
+describe("gh-761 review regressions: autonomy merge/acceptance edge cases", () => {
+  const greenChecks = {
+    statusCheckRollup: [
+      { __typename: "CheckRun", name: "ci", status: "COMPLETED", conclusion: "SUCCESS" },
+    ],
+  };
+
+  function useRegressionPolicy(pol: object) {
+    const dir = mkdtempSync("/tmp/uw-761-regression-pol-");
+    const file = `${dir}/policy.json`;
+    writeFileSync(file, JSON.stringify(pol));
+    process.env.UNDERWRIGHT_POLICY = file;
+    return dir;
+  }
+
+  function regressionRunner(cmds: string[], overrides: Record<string, unknown> = {}) {
+    return (cmd: string) => {
+      cmds.push(cmd);
+      if (cmd.includes("statusCheckRollup")) return greenChecks;
+      if (cmd.includes("--json headRefOid")) return { headRefOid: HEAD };
+      if (cmd.includes("/files")) {
+        if (overrides.filesError) throw new Error(String(overrides.filesError));
+        return String(overrides.files ?? "");
+      }
+      if (cmd.startsWith("pr merge")) return "merged";
+      if (cmd.includes("--json mergeCommit")) return { mergeCommit: { oid: "fedcba9876543210fedcba9876543210fedcba98" } };
+      if (cmd.startsWith("pr edit")) return "edited";
+      return "";
+    };
+  }
+
+  it("positive: full mode can merge without review only when require_independent_review is explicitly false", async () => {
+    const dir = useRegressionPolicy({
+      autonomy: {
+        mode: "full",
+        merge: { require_independent_review: false, require_validation_evidence: true },
+      },
+    });
+    try {
+      const task = store.createTask({
+        id: "task-761-no-review-required",
+        title: "Policy-optional review merge",
+        spec_ref: "https://github.com/org/repo/pull/80",
+        ac_ids: ["automerge"],
+      });
+      store.claimTask(task.id, "agent-author");
+      store.reportEvidence({ task_id: task.id, agent_id: "agent-author", kind: "test_run", command: "npm test", exit_code: 0 });
+
+      const cmds: string[] = [];
+      const res = await autoMergePR(store, "org/repo", task.id, { actor: "automerge-bot", runner: regressionRunner(cmds) });
+      expect(res.merged).toBe(true);
+      expect(cmds.find((c) => c.startsWith("pr merge"))).toContain(`--match-head-commit ${HEAD}`);
+
+      const events = store.auditLog(100).filter((e: any) => e.entity_id === task.id && e.action === "automerge");
+      const data = typeof events[0].data === "string" ? JSON.parse(events[0].data) : events[0].data;
+      expect(data.reviewer).toBeNull();
+      const evidence = store.getEvidence(task.id).filter((e: any) => e.kind === "ci_check" && String(e.output).includes("Auto-merged"));
+      expect(String(evidence[0]?.output)).not.toContain("undefined");
+      expect(String(evidence[0]?.output)).toContain("without an independent-review requirement");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("negative: explicit acceptance refuses missing validation evidence before merging", async () => {
+    const dir = useRegressionPolicy({
+      autonomy: {
+        mode: "guarded",
+        merge: { enabled: false, require_validation_evidence: true },
+      },
+    });
+    try {
+      const task = store.createTask({
+        id: "task-761-accept-validation",
+        title: "Acceptance validation gate",
+        spec_ref: "https://github.com/org/repo/pull/81",
+      });
+      store.claimTask(task.id, "agent-author");
+      store.reportEvidence({ task_id: task.id, agent_id: "agent-reviewer", kind: "review", exit_code: 0, output: `head_sha: ${HEAD}\nPASS` });
+
+      const cmds: string[] = [];
+      const res = await acceptPR(store, "org/repo", task.id, { actor: "alan", runner: regressionRunner(cmds) });
+      expect(res.merged).toBe(false);
+      expect(res.reason).toBe("missing_validation");
+      expect(cmds.some((c) => c.startsWith("pr merge"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("positive: explicit acceptance records a failed touched-path lookup in artifact and audit", async () => {
+    const dir = useRegressionPolicy({
+      autonomy: {
+        mode: "assist",
+        merge: { enabled: false, require_validation_evidence: true },
+        risk_exceptions: { paths: ["src/"], require_human: true },
+      },
+    });
+    try {
+      const task = store.createTask({
+        id: "task-761-accept-risk-audit",
+        title: "Acceptance risk audit",
+        spec_ref: "https://github.com/org/repo/pull/82",
+      });
+      store.claimTask(task.id, "agent-author");
+      store.reportEvidence({ task_id: task.id, agent_id: "agent-author", kind: "test_run", command: "npm test", exit_code: 0 });
+      store.reportEvidence({ task_id: task.id, agent_id: "agent-reviewer", kind: "review", exit_code: 0, output: `head_sha: ${HEAD}\nPASS` });
+
+      const cmds: string[] = [];
+      const res = await acceptPR(store, "org/repo", task.id, {
+        actor: "alan",
+        runner: regressionRunner(cmds, { filesError: "502 bad gateway" }),
+      });
+      expect(res.merged).toBe(true);
+
+      const accepted = store.auditLog(100).find((e: any) => e.entity_id === task.id && e.action === "accepted");
+      expect(accepted).toBeTruthy();
+      const auditData = typeof accepted.data === "string" ? JSON.parse(accepted.data) : accepted.data;
+      expect(auditData.touched_paths_error).toContain("502");
+      const artifact = (store.listArtifacts(task.id) as any[]).find((a) => String(a.title).includes("accepted merge"));
+      expect(artifact).toBeTruthy();
+      const body = JSON.parse(String(artifact.content));
+      expect(body.touched_paths_error).toContain("502");
+      expect(body.risk_match).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("negative: repeated acceptance refusals are audited each time but artifact-deduped", async () => {
+    const dir = useRegressionPolicy({
+      autonomy: { mode: "assist", merge: { enabled: false } },
+    });
+    try {
+      const task = store.createTask({
+        id: "task-761-accept-dedupe",
+        title: "Acceptance refusal dedupe",
+        spec_ref: "https://github.com/org/repo/pull/83",
+      });
+      store.claimTask(task.id, "agent-author");
+      const runner = regressionRunner([]);
+      for (let i = 0; i < 3; i++) {
+        const res = await acceptPR(store, "org/repo", task.id, { actor: "alan", runner });
+        expect(res.merged).toBe(false);
+        expect(res.reason).toBe("missing_review");
+      }
+      const artifacts = (store.listArtifacts(task.id) as any[]).filter((a) => String(a.title).includes("accept: refused"));
+      expect(artifacts).toHaveLength(1);
+      const audit = store.auditLog(100).filter((e: any) => e.entity_id === task.id && e.action === "accept_refused");
+      expect(audit).toHaveLength(3);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

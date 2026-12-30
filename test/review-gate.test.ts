@@ -73,7 +73,7 @@ describe("gh-543 stronger-tier-gate", () => {
     const cmds: string[] = [];
     const res = await autoMergePR(store, REPO, "t-pos", { runner: runner(101, cmds) });
     expect(res).toMatchObject({ merged: true, pr: 101 });
-    expect(merges(cmds)).toEqual([`pr merge 101 --repo ${REPO} --merge`]);
+    expect(merges(cmds)).toEqual([`pr merge 101 --repo ${REPO} --merge --match-head-commit ${HEAD}`]);
     const ev = store.auditLog(100).find((e: any) => e.entity_id === "t-pos" && e.action === "automerge");
     const data = typeof ev.data === "string" ? JSON.parse(ev.data) : ev.data;
     expect(data).toMatchObject({ reviewer: "agy@box", reviewer_tier: 2, author: "claude@yoga", author_tier: 2, head_sha: HEAD });
@@ -123,7 +123,7 @@ describe("gh-543 head-sha-freshness", () => {
     review("t-stale", "agy@box", OLD);
     const cmds: string[] = [];
     const res = await autoMergePR(store, REPO, "t-stale", { runner: runner(106, cmds) });
-    expect(res).toMatchObject({ merged: false, reason: "stale_review", head_sha: HEAD });
+    expect(res).toMatchObject({ merged: false, reason: "stale_review_head_sha", head_sha: HEAD });
     expect(merges(cmds)).toEqual([]);
 
     const reviews = store.getTask("t-stale").reviews as string[];
@@ -151,7 +151,7 @@ describe("gh-543 head-sha-freshness", () => {
     implemented("t-nosha", 107);
     review("t-nosha", "agy@box", null);
     const res = await autoMergePR(store, REPO, "t-nosha", { runner: runner(107, []) });
-    expect(res.reason).toBe("stale_review");
+    expect(res.reason).toBe("stale_review_head_sha");
   });
 
   it("negative: newest fresh verdict FAIL blocks the merge without respawning a review", async () => {
@@ -177,12 +177,29 @@ describe("gh-543 head-sha-freshness", () => {
     const rt = store.getTask((store.getTask("gh-77").reviews as string[])[0]);
     expect(rt.description).toContain(`head_sha: ${HEAD}`);
 
+    writeFileSync(`${polDir}/policy.json`, JSON.stringify({
+      automerge: { [REPO]: { enabled: true, method: "merge" } },
+      autonomy: { mode: "assist", repos: { "other/repo": { mode: "off" } } },
+    }));
     const off = await dispatchGithubEvent(store, "pull_request", {
       action: "synchronize",
       repository: { full_name: "other/repo" },
       pull_request: { number: 109, head: { sha: HEAD } },
     });
-    expect(off.effects[0]).toMatchObject({ action: "ignored", reason: "automerge not enabled for repo" });
+    expect(off.effects[0]).toMatchObject({ action: "ignored", reason: "autonomy off for repo" });
+  });
+
+  it("webhook pull_request uses autonomy policy even without legacy automerge", async () => {
+    writeFileSync(`${polDir}/policy.json`, JSON.stringify({
+      autonomy: { mode: "assist", repos: { "aut/repo": { mode: "guarded" } } },
+    }));
+    store.createTask({ id: "t-aut", title: "autonomy-only PR", spec_ref: "https://github.com/aut/repo/pull/111" });
+    const res = await dispatchGithubEvent(store, "pull_request", {
+      action: "opened",
+      repository: { full_name: "aut/repo" },
+      pull_request: { number: 111, html_url: "https://github.com/aut/repo/pull/111", body: "", head: { ref: "uw/t-aut", sha: HEAD } },
+    });
+    expect(res.effects).toEqual([expect.objectContaining({ action: "review_requested", reason: "missing_review" })]);
   });
 });
 
