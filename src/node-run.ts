@@ -1,6 +1,6 @@
 /** Outbound daemon with independent liveness and lease loops, typed execution and durable receipts. */
 import { BUILD_INFO } from "./build-info.js";
-import { createExecutorRegistry, effectiveTimeoutMs, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult, type UpdatePlan } from './node-executors.js';
+import { createExecutorRegistry, redact, type ConfigurePlan, type ExecutorConfig, type NodeResult, type UpdatePlan } from './node-executors.js';
 import { applyNodeConfig } from './node-config.js';
 import { NODE_MAX_CONCURRENCY, NODE_JOB_RENEW_GIVE_UP_MS, NODE_FEATURE_CONFIGURE, NODE_FEATURE_UPDATE } from './node-protocol.js';
 import { AttemptJournal, processStart } from './node-journal.js';
@@ -417,7 +417,7 @@ export async function runNode(opts: {
           if (!config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
             ...config,
-            timeoutMs: effectiveTimeoutMs(config.timeoutMs, job.node_spec.timeout_seconds),
+            specTimeoutSeconds: job.node_spec.timeout_seconds,
             onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
             applyConfig: opts.configPath ? applyPushedConfig : undefined,
             applyUpdate: opts.applyUpdate,

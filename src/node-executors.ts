@@ -48,6 +48,10 @@ export interface ExecutorConfig {
   /** Operator ceiling (ms) on any single job's runtime; a spec's
    *  timeout_seconds cannot exceed it (gh-332, see effectiveTimeoutMs). */
   timeoutMs?: number;
+  /** gh-795: this job's dispatch budget (node_spec.timeout_seconds), set by
+   *  the daemon per job. When the operator ceiling would truncate it, the
+   *  registry refuses pre-launch instead of killing the job mid-run. */
+  specTimeoutSeconds?: number;
   onSpawn?: (pid: number) => void;
   maxOutput?: number;
   /** gh-327: locally approved pre_exec/post_exec hooks. Only the operator's
@@ -729,12 +733,23 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
       if (!cfg.applyUpdate) return { status: 'failed', result: 'denied: this runner cannot apply update', metadata: { update_applied: false } };
       return cfg.applyUpdate(plan);
     }
+    // gh-795: a ceiling below the spec budget would kill the job mid-run at
+    // the ceiling (190 such kills in 30d). Refuse in seconds with the class
+    // that keeps the task strike-free; dispatch can route elsewhere.
+    const effectiveMs = effectiveTimeoutMs(cfg.timeoutMs, cfg.specTimeoutSeconds);
+    const requestedMs = Number.isFinite(cfg.specTimeoutSeconds) && (cfg.specTimeoutSeconds as number) > 0
+      ? (cfg.specTimeoutSeconds as number) * 1000 : undefined;
+    if (requestedMs !== undefined && effectiveMs < requestedMs) {
+      return { status: 'failed', result: `refused: node timeout ceiling ${effectiveMs}ms is below job spec budget ${requestedMs}ms — raise timeoutMs in node config or route to another node`,
+        metadata: { outcome_reason: 'env_broken', timeout_ms: effectiveMs, spec_timeout_ms: requestedMs } };
+    }
+    const runCfg: ExecutorConfig = { ...cfg, timeoutMs: effectiveMs };
     let plan: Plan;
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = { ...(plan.env ?? {}), ...(task.worker ?? {}) };
-    if (!cfg.hooks) return runPlan(plan, cfg, signal);
-    return executeWithHooks(task, plan, cfg, signal);
+    if (!cfg.hooks) return runPlan(plan, runCfg, signal);
+    return executeWithHooks(task, plan, runCfg, signal);
   };
   return {
     execute,
