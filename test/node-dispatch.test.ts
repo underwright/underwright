@@ -175,7 +175,7 @@ it("gh-332: policy dispatch.timeouts overrides the estimate budget, clamped to t
   expect(launchTimeoutSeconds("XL", pol)).toBe(LAUNCH_TIMEOUT_MAX_SECONDS);
 });
 
-it("gh-332: a timeout kill is recorded as outcome_reason=timeout, a crash as exit_nonzero", async () => {
+it("gh-332/gh-801: a timeout kill is recorded as outcome_reason=timeout, a crash is classified work_failed", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
   await attest(store, node);
@@ -192,7 +192,9 @@ it("gh-332: a timeout kill is recorded as outcome_reason=timeout, a crash as exi
   const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [j1.id]);
   expect(j2.id).not.toBe(j1.id);
   await store.finishNodeJob(node.token, node.session.session_id, j2.id, j2.lease_token, "failed", "boom", { outcome_reason: "exit_nonzero", exit_code: 1 });
-  expect(store.nodeQuery("SELECT outcome_reason FROM jobs WHERE id=?", [j2.id])[0].outcome_reason).toBe("exit_nonzero");
+  // gh-801: the store classifies a reported exit_nonzero from its result
+  // tail; a generic crash with no environmental signature is work_failed.
+  expect(store.nodeQuery("SELECT outcome_reason FROM jobs WHERE id=?", [j2.id])[0].outcome_reason).toBe("work_failed");
 });
 
 it("skips ineligible tasks and explains starvation in match metadata", async () => {

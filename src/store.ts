@@ -13,7 +13,7 @@ import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as 
 import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, DISPATCH_DEPS_SATISFIED_SQL, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type SkipReason } from "./node-dispatch.js";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
-import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
+import { aggregateProviders, classifyFailure, classifyJobOutcome, isStrikeExemptOutcome, parseResetAt } from "./provider-health.js";
 import { resolveCapacityProvider, capacityRoster, reportJobFailure, isoTimestampOrUndefined, type CapacitySnapshot } from "./capacity.js";
 import { telemetry } from "./telemetry.js";
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
@@ -1238,8 +1238,7 @@ export class SqliteStore implements IStore {
       `SELECT status, outcome_reason FROM jobs WHERE task_id=? AND type='node' AND dedupe_key=? AND status IN ('done','failed')
        ORDER BY finished_at DESC LIMIT ?`, [job.task_id, job.dedupe_key, LIMIT]) as any[];
     const streak = recent.length >= LIMIT && recent.every(j =>
-      j.status === 'failed' && !isHookOutcome(j.outcome_reason)
-      && !['quota_exhausted', 'task_closed'].includes(j.outcome_reason ?? ''));
+      j.status === 'failed' && !isStrikeExemptOutcome(j.outcome_reason));
     if (!streak) return;
     const moved = this.nodeQuery(
       "UPDATE tasks SET status='blocked', updated_at=datetime('now') WHERE id=? AND status IN ('open','claimed') RETURNING id",
@@ -1672,8 +1671,11 @@ export class SqliteStore implements IStore {
       const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const reportedReason = nodeOutcomeReason(status, metaObj);
-      const outcomeReason = !isHookOutcome(reportedReason) && ["rate_limit", "billing"].includes(classifyFailure(bounded))
-        ? "quota_exhausted" : reportedReason;
+      // gh-801: exit_nonzero (or no reported reason) is classified from the
+      // result tail into its retry disposition; specific reported reasons
+      // (timeout, aborted, spawn_error, hook_*) keep their meaning.
+      const outcomeReason = !isHookOutcome(reportedReason) && (reportedReason === "exit_nonzero" || reportedReason === null)
+        ? (classifyJobOutcome(bounded) ?? reportedReason) : reportedReason;
       const updated = s.nodeQuery(
         `UPDATE jobs SET status=?, result=?, finished_at=?, lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
          WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>? RETURNING id`,
