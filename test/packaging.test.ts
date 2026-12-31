@@ -90,7 +90,10 @@ describe("npm packaging, release CI, and install docs (gh-25)", () => {
     expect(workflow).toContain("npm test");
     expect(workflow).toContain("npm run test:contract");
     expect(workflow).toContain("npm publish --provenance --access public");
-    expect(workflow).toContain("NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}");
+    // Trusted publishing (decision 27756): OIDC via id-token, no NPM_TOKEN secret.
+    expect(workflow).toContain("npm install -g npm@^11.5.1");
+    expect(workflow).not.toContain("NODE_AUTH_TOKEN");
+    expect(workflow).not.toContain("secrets.NPM_TOKEN");
   });
 
   it("install-doc: documents global install, npx usage, and release version bump in README", () => {
