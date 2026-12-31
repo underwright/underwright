@@ -2051,6 +2051,31 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
         if (!cols.has(name)) this.db.exec(`ALTER TABLE nodes ADD COLUMN ${name} ${ddl};`);
       this.db.exec("PRAGMA user_version = 17;");
     }
+    if (v < 18) {
+      // v18 (gh-788): node-dispatch job columns. bb2666e added them to
+      // JOBS_SCHEMA and edited the v8 rebuild, but DBs already at v>= 8 never
+      // re-ran it, so the SQLite path bricked at JOBS_INDEXES while Postgres
+      // self-healed via ADD COLUMN IF NOT EXISTS. Same columns, guarded the
+      // same way as v14.
+      const cols = new Set(
+        this.db.prepare("SELECT name FROM pragma_table_info('jobs')").all().map((r: any) => r.name)
+      );
+      const nodeJobColumns: [string, string][] = [
+        ["target_node_id", "TEXT"],
+        ["node_spec", "TEXT"],
+        ["attempt_id", "TEXT"],
+        ["session_id", "TEXT"],
+        ["dedupe_key", "TEXT"],
+        ["retry_of", "TEXT"],
+        ["receipt_digest", "TEXT"],
+        ["receipt_status", "TEXT"],
+        ["outcome_reason", "TEXT"],
+        ["result_metadata", "TEXT"],
+      ];
+      for (const [name, ddl] of nodeJobColumns)
+        if (!cols.has(name)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${name} ${ddl};`);
+      this.db.exec("PRAGMA user_version = 18;");
+    }
   }
 
   notifyWatchers(taskId: string, body: string) {

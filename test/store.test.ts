@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { SqliteStore } from "../src/store.js";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
 
 // Contract suite: the same expectations run against any backend.
 // Point DATABASE_URL at Postgres/Lakebase to exercise PgStore identically.
@@ -243,5 +246,32 @@ describe("autonomy state", () => {
     expect((store.getAutonomyState("fleet") as any).reason).toBeNull();
     const actions = (store.auditLog(20) as any[]).filter(e => e.entity_type === "autonomy").map(e => e.action);
     expect(actions).toEqual(["resumed", "paused"]);
+  });
+});
+
+describe("gh-788: node-job column migration", () => {
+  it.each([8, 15, 17])("opens a pre-node database at user_version %i, adds the columns, keeps rows", (from) => {
+    const dir = mkdtempSync(join(tmpdir(), "uw-788-mig-"));
+    try {
+      const path = join(dir, "s.db");
+      new SqliteStore(path).close();
+      const raw = new Database(path);
+      raw.exec("DROP INDEX IF EXISTS jobs_target_node; DROP INDEX IF EXISTS jobs_active_dedupe; DROP INDEX IF EXISTS jobs_active_dispatch_task;");
+      for (const c of ["target_node_id", "node_spec", "attempt_id", "session_id", "dedupe_key", "retry_of", "receipt_digest", "receipt_status", "outcome_reason", "result_metadata"])
+        raw.exec(`ALTER TABLE jobs DROP COLUMN ${c}`);
+      raw.exec(`INSERT INTO jobs(id,task_id,agent_id,type,status,command,result,created_at) VALUES ('job-old',NULL,'legacy','test','done','echo ok','','2026-01-01T00:00:00Z'); PRAGMA user_version = ${from};`);
+      raw.close();
+      const legacy: any = new SqliteStore(path);
+      try {
+        expect(legacy.db.pragma("user_version", { simple: true })).toBe(18);
+        const cols = new Set(legacy.db.prepare("SELECT name FROM pragma_table_info('jobs')").all().map((r: any) => r.name));
+        for (const c of ["target_node_id", "node_spec", "attempt_id", "session_id", "dedupe_key", "retry_of", "receipt_digest", "receipt_status", "outcome_reason", "result_metadata"])
+          expect(cols.has(c)).toBe(true);
+        expect(legacy.db.prepare("SELECT id,status,result FROM jobs WHERE id='job-old'").get()).toEqual({ id: "job-old", status: "done", result: "" });
+      } finally { legacy.close(); }
+      // idempotent: a second open at v18 is a no-op
+      const again: any = new SqliteStore(path);
+      try { expect(again.db.pragma("user_version", { simple: true })).toBe(18); } finally { again.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 });
