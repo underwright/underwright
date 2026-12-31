@@ -43,4 +43,23 @@ describe("PgStore.connect notice handling", () => {
     spy.mockRestore();
     expect(writes).toEqual([]);
   });
+
+  // gh-785 follow-up (yoga cutover 2026-12-31): PgStore.connect must route
+  // through pgClient, which attaches the UW_PG_TOKEN_CMD bridge only for
+  // passwordless URLs. Attaching it unconditionally both breaks startup when
+  // the bridge credential has expired and silently shadows member-role auth
+  // (postgres.js prefers the password option over URL userinfo).
+  it("does not attach the token bridge when the URL already carries a password", async () => {
+    process.env.UW_PG_TOKEN_CMD = "false"; // would fail if ever executed
+    await PgStore.connect("postgres://uw_cp_underwright_yoga:rolepw@example.invalid/db?sslmode=require");
+    expect(captured.length).toBe(1);
+    expect(captured[0].opts.password).toBeUndefined();
+  });
+
+  it("attaches the token bridge for passwordless URLs", async () => {
+    process.env.UW_PG_TOKEN_CMD = "echo tok";
+    await PgStore.connect("postgres://admin@example.invalid/db?sslmode=require");
+    expect(captured.length).toBe(1);
+    expect(typeof captured[0].opts.password).toBe("function");
+  });
 });

@@ -1902,16 +1902,16 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   }
 
   static async connect(url: string) {
-    const pw = pgPasswordProvider();
     // Notices (IF NOT EXISTS DDL fires one per object per connection) must not
     // reach stdout: CLI commands print JSON there and consumers parse it.
-    const sql = pgInstrumented(postgres(url, {
+    // pgClient attaches the UW_PG_TOKEN_CMD bridge only for passwordless URLs,
+    // so member-role URLs (uw_cp_<instance>) are never shadowed by it.
+    const sql = pgInstrumented(pgClient(url, {
       // gh-611: 5 conns was the burst bottleneck — 32-way node gate + MCP calls
       // queued seconds per acquisition. 16 covers the gate with headroom; the
       // pooler host terminates client conns cheaply. Override via UW_PG_POOL_MAX.
       max: Math.max(1, Math.min(64, Number(process.env.UW_PG_POOL_MAX) || 16)),
       onnotice: (n) => console.error("pg notice:", n.message ?? n),
-      ...(pw ? { password: pw } : {}),
     }));
     await sql.unsafe(DDL);
     await sql.unsafe(NODES_SCHEMA);
