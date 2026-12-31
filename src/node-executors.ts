@@ -6,7 +6,7 @@
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -554,6 +554,20 @@ export function planTask(task: NodeTask, policy: NodePolicy, cfg: ExecutorConfig
   }
 }
 
+/** gh-799/gh-457: env entries that name a host directory (*_HOME/*_DIR,
+ *  e.g. a seat's CODEX_HOME) must exist on this node. Returns one message
+ *  per missing path, phrased like the harness CLIs' own errors so result
+ *  tails classify identically. Shared by config validation, attestation,
+ *  and the pre-launch check. */
+export function missingEnvPaths(env: Record<string, string> | undefined): string[] {
+  const out: string[] = [];
+  for (const [key, value] of Object.entries(env ?? {})) {
+    if (!/(_HOME|_DIR)$/.test(key) || typeof value !== 'string' || !isAbsolute(value)) continue;
+    if (!existsSync(value)) out.push(`${key} points to "${value}", but that path does not exist`);
+  }
+  return out;
+}
+
 export const redact = (text: string) =>
   text.replace(/uw_(?:node|worker)_[a-f0-9]{16,}/g, '[redacted]')
     .replace(/\b(Bearer\s+)[A-Za-z0-9._~+\/=-]{8,}/gi, '$1[redacted]')
@@ -748,6 +762,14 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
     try { plan = planTask(task, policy, cfg); }
     catch (e) { return { status: 'failed', result: e instanceof PolicyError ? `denied: ${e.message}` : 'invalid task parameters' }; }
     plan.env = { ...(plan.env ?? {}), ...(task.worker ?? {}) };
+    // gh-799/gh-457: a seat/env directory that does not exist on this node
+    // is refused pre-spawn (env_broken, strike-exempt) — not discovered by
+    // the harness CLI after a full launch (222 such jobs in 30d).
+    const missing = missingEnvPaths(plan.env);
+    if (missing.length) {
+      return { status: 'failed', result: `refused: ${missing[0]} on this node — fix the seat/env config; not launching`,
+        metadata: { outcome_reason: 'env_broken' } };
+    }
     if (!cfg.hooks) return runPlan(plan, runCfg, signal);
     return executeWithHooks(task, plan, runCfg, signal);
   };

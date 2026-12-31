@@ -128,6 +128,41 @@ describe("attestHarnesses", () => {
     expect(hs.find((h: any) => h.id === "codex")).toMatchObject({ installed: true, auth_status: "ready" });
     expect(hs.find((h: any) => h.id === "gone")).toMatchObject({ installed: false, auth_status: "unknown" });
   });
+
+  it("gh-799 Node DoR: config defects synthesize a blocking config smoke at attest", () => {
+    const bin = fakeBin(["claude", "codex"]);
+    const config = attestHarnesses({
+      workspaces: { home: tmp() },
+      harnesses: {
+        // native claude without its unattended flag: every tool call refused
+        claude: { executable: join(bin, "claude"), args: ["-p"] },
+        // configured env path that does not exist on this host
+        codex: { executable: join(bin, "codex"), env: { CODEX_HOME: "/nonexistent/.codex-seat-gmail" } },
+      },
+    }, bin);
+    const hs = (config.inventory as any).harnesses;
+    for (const id of ["claude", "codex"]) {
+      const h = hs.find((x: any) => x.id === id);
+      expect(h.installed, id).toBe(true);
+      expect(h.smoke?.ok, id).toBe(false);
+      expect(h.smoke?.kind, id).toBe("config");
+      expect(h.auth_status, id).not.toBe("ready");
+    }
+    expect(hs.find((x: any) => x.id === "codex").smoke.detail).toContain("CODEX_HOME");
+    // a fresh passing smoke proves the node anyway — config heuristics yield to evidence
+    const proven = attestHarnesses({
+      workspaces: { home: tmp() },
+      harnesses: { claude: { executable: join(bin, "claude"), args: ["-p"] } },
+    }, bin, { claude: { ok: true, at: "2026-12-31T00:00:00Z" } });
+    expect((proven.inventory as any).harnesses[0]).toMatchObject({ auth_status: "ready", smoke: { ok: true } });
+    // validate reports the missing env path as an error, not a warning
+    const report = validateConfig({
+      workspaces: { home: tmp() },
+      harnesses: { codex: { executable: join(bin, "codex"), env: { CODEX_HOME: "/nonexistent/.codex-seat-gmail" } } },
+    }, bin);
+    expect(report.issues.some((i) => i.level === "error" && i.id === "codex" && i.message.includes("CODEX_HOME"))).toBe(true);
+    expect(report.ok).toBe(false);
+  });
 });
 
 /** Fake harness CLI with a given shell body (runs in the smoke scratch dir). */
