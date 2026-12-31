@@ -103,6 +103,24 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 `;
 
+/** gh-797: heartbeat and capabilities-refresh rows are liveness samples.
+ *  Current truth lives on nodes (last_seen_at, capabilities_*, active_job_ids,
+ *  last_poll_at). Quota transitions and pin phase changes use other actions
+ *  and stay in the audit stream. Portable across SQLite and Postgres. */
+export const AUDIT_NOISE_SQL =
+  "entity_type = 'node' AND action IN ('heartbeat', 'capabilities')";
+
+export const AUDIT_NOISE_ACTIONS = ["heartbeat", "capabilities"] as const;
+
+/** Indexes that keep digest, velocity, and board activity off a full events scan.
+ *  Partial indexes cover only decision-grade rows, so they stay small even if
+ *  historical noise has not been pruned yet. */
+export const EVENTS_READ_INDEXES = `
+CREATE INDEX IF NOT EXISTS events_type_action_created ON events(entity_type, action, created_at);
+CREATE INDEX IF NOT EXISTS events_signal_created ON events(created_at) WHERE NOT (${AUDIT_NOISE_SQL});
+CREATE INDEX IF NOT EXISTS events_signal_actor ON events(actor, created_at) WHERE NOT (${AUDIT_NOISE_SQL});
+`;
+
 export const JOBS_INDEXES = `
 CREATE INDEX IF NOT EXISTS jobs_target_node ON jobs(target_node_id, status, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS jobs_active_dedupe ON jobs(target_node_id, dedupe_key)

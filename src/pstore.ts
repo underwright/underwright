@@ -2,7 +2,7 @@ import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, lan
 import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, nodeAcceptsWork, nodeOperationalState, nodeOperationSchema, NODE_OPERATIONAL_AUDIT, resolveNodeRef, outOfRotationAgent, type NodeOperationInput, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { buildFleetStatus, dorNodesFromRows, DOR_NODES_SQL, FLEET_JOBS_SQL, FLEET_NODES_SQL, FLEET_RECENT_FAILURES_SQL, FLEET_TASKS_SQL, type FleetStatus } from "./fleet-status.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
-import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, DECISIONS_SCHEMA } from "./schema.js";
+import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, DECISIONS_SCHEMA, AUDIT_NOISE_ACTIONS, AUDIT_NOISE_SQL, EVENTS_READ_INDEXES } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import postgres from "postgres";
@@ -27,7 +27,7 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { foldHeadSha } from "./review-sha.js";
 import { autonomyPaused } from "./autonomy.js";
 import { dependencyRefCandidates } from "./dep-refs.js";
-import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
+import { buildDigest, normalizeDigestArgs, normalizeTimestamp, resolveSinceTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
@@ -1843,10 +1843,12 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   async nodeHeartbeat(token: string, sessionId: string, body: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string } = {}) {
     const now = new Date().toISOString();
     // gh-611: the whole heartbeat is ONE statement — token validity, session
-    // check, nodes update, and the audit row all inside one data-modifying
-    // CTE. At ~140ms RTT to the pooler, per-statement round trips dominate
-    // latency, so the happy path costs a single round trip and holds the
-    // nodes-row lock for one statement only. An empty result means some auth
+    // check, and the nodes update inside one data-modifying CTE. At ~140ms
+    // RTT to the pooler, per-statement round trips dominate latency, so the
+    // happy path costs a single round trip and holds the nodes-row lock for
+    // one statement only. gh-797: no audit insert — last_seen_at is the
+    // liveness record, and a row per heartbeat was 96% of events.
+    // An empty result means some auth
     // check failed — fall back to authenticateNode for the precise denial
     // reason + denial audit (rare; extra round trips don't matter there).
     if (!/^uw_node_[a-f0-9]{64}$/.test(token)) return this.authenticateNode(token, sessionId);
@@ -1872,9 +1874,6 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
          WHERE n.id=t.node_id AND n.state IN ('approved','draining')
            AND n.session_epoch=? AND n.session_expires_at > ?
          RETURNING n.*
-       ), ev AS (
-         INSERT INTO events (entity_type, entity_id, action, actor, data)
-         SELECT 'node', upd.id, 'heartbeat', upd.id, ? FROM upd
        ), pin AS (
          SELECT version AS pin_version, artifact_url AS pin_artifact_url,
            artifact_sha256 AS pin_artifact_sha256, artifact_signature AS pin_artifact_signature
@@ -1885,7 +1884,6 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       [nodeHash(token), now,
        now, sessionId, nodeExpiry(NODE_SESSION_SECONDS), claimed !== undefined, claimed === undefined ? null : JSON.stringify(claimed.slice(0, 32)), capVersion !== null, capVersion ?? 0, now,
        sessionId, now,
-       JSON.stringify({ phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null }),
        NODE_PIN_ALL],
     );
     if (!row) {
@@ -1939,7 +1937,8 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       [now, inventoryJson, version, now, principal.node_id],
     );
     await this.clearSignaturesOnSmoke(principal.node_id, parsed.data.harnesses);
-    await this.log("node", principal.node_id, "capabilities", principal.node_id, { version, harnesses: parsed.data.harnesses.map(h => h.id) });
+    // gh-797: the inventory on the node row is the capabilities record.
+    // Quota transitions and pin phase changes are audited above.
     return { node_id: principal.node_id, version, server_time: now };
   }
 
@@ -1990,6 +1989,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     }
     await sql`CREATE INDEX IF NOT EXISTS tasks_review_of ON tasks(review_of)`;
     await sql`CREATE INDEX IF NOT EXISTS events_entity_action ON events(entity_type, entity_id, action)`;
+    await sql.unsafe(EVENTS_READ_INDEXES);
     await sql`CREATE INDEX IF NOT EXISTS messages_from_created ON messages(from_agent, created_at)`;
     // gh-558: reuse-library columns + indexes, shared with SQLite via schema.ts.
     for (const [name, ddl] of HELPER_LIBRARY_COLUMNS) await sql.unsafe(`ALTER TABLE helpers ADD COLUMN IF NOT EXISTS ${name} ${ddl}`);
@@ -3746,7 +3746,8 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     const job_counts = await this.sql`SELECT status, COUNT(*)::int AS n FROM jobs GROUP BY status`;
     const [{ n }] = await this.sql<[{ n: number }]>`SELECT COUNT(*)::int AS n FROM helpers`;
     const unread = await this.sql`SELECT to_agent, COUNT(*)::int AS n FROM messages WHERE read=false GROUP BY to_agent`;
-    const activity = await this.sql`SELECT actor, MAX(created_at) AS last_at FROM events GROUP BY actor ORDER BY last_at DESC LIMIT 50`;
+    // gh-797: skip liveness samples so the board aggregate does not scan them.
+    const activity = await this.nodeQuery(`SELECT actor, MAX(created_at) AS last_at FROM events WHERE NOT (${AUDIT_NOISE_SQL}) GROUP BY actor ORDER BY last_at DESC LIMIT 50`);
     const nodes = await this.listNodes();
     const failures = await this.sql`SELECT agent_id, right(result,-800) AS result, finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND finished_at::timestamptz > now() - interval '6 hours'`;
     const counts = await this.sql`SELECT agent_id, status, COUNT(*)::int AS n FROM jobs WHERE type='node' AND created_at::timestamptz > now() - interval '6 hours' GROUP BY agent_id, status`;
@@ -3779,7 +3780,14 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   async digest(sinceOrArgs?: string | DigestArgs): Promise<DigestResult> {
     const args = normalizeDigestArgs(sinceOrArgs);
     const board = await this.board();
-    const events = await this.sql`SELECT * FROM events ORDER BY id ASC`;
+    // gh-797: time + action predicate in SQL. Never materialize the whole
+    // events table. buildDigest applies the exact cutoff on this superset.
+    const sinceBound = resolveSinceTimestamp(args.since);
+    const events = await this.nodeQuery(
+      `SELECT id, entity_type, entity_id, action, actor, data, created_at FROM events
+       WHERE created_at >= ?::timestamptz AND NOT (${AUDIT_NOISE_SQL}) ORDER BY id ASC`,
+      [sinceBound],
+    );
     const built = buildDigest({
       since: args.since,
       tasks: board.tasks,
@@ -3839,6 +3847,28 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     return this.sql`SELECT * FROM events ORDER BY id DESC LIMIT ${limit}`;
   }
 
+  /** gh-797: drop heartbeat/capabilities rows in short batches. Each DELETE
+   *  commits on its own so a backlog cannot hold one long lock. */
+  async pruneAuditNoise(actor: string, opts?: { batch?: number; maxBatches?: number }) {
+    const batch = Math.max(1, Math.min(20_000, Math.floor(opts?.batch ?? 5_000)));
+    const maxBatches = Math.max(1, Math.min(10_000, Math.floor(opts?.maxBatches ?? 1)));
+    let deleted = 0;
+    let batches = 0;
+    let last = 0;
+    do {
+      const rows = await this.sql.unsafe(
+        `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ${AUDIT_NOISE_SQL} LIMIT $1) RETURNING id`,
+        [batch],
+      );
+      last = rows.length;
+      deleted += last;
+      batches++;
+    } while (last === batch && batches < maxBatches);
+    if (deleted > 0)
+      await this.log("audit", "events", "pruned", actor, { actions: [...AUDIT_NOISE_ACTIONS], deleted, batches });
+    return { deleted, batches, done: last < batch };
+  }
+
   async claimScheduleSlot(name: string, slot: string, actor: string, data: unknown = {}): Promise<boolean> {
     return this.sql.begin(async sql => {
       const rows = await sql`INSERT INTO schedule_firings (name, slot, fired_at) VALUES (${name}, ${slot}, ${new Date().toISOString()})
@@ -3862,6 +3892,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   }
 
   async velocityInputs(sinceIso: string): Promise<VelocityInputs> {
+    // gh-797: time + action predicate in SQL (index events_type_action_created).
     const transitions = await this.sql`SELECT entity_id AS id, action, actor, created_at FROM events
       WHERE entity_type='task' AND action LIKE 'status:%' AND created_at > ${sinceIso}::timestamptz ORDER BY id`;
     const tasks = await this.sql`SELECT id, estimate, type, status, created_at, updated_at FROM tasks`;

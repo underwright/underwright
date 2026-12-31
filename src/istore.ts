@@ -312,6 +312,11 @@ export interface IStore {
   intakeTasks(): Awaitable<IntakeTaskRow[]>;
   dashboard(eventsLimit?: number): Awaitable<any>;
   auditLog(limit?: number): Awaitable<any[]>;
+  /** gh-797: delete heartbeat/capabilities audit rows in batches. Node liveness
+   *  is unchanged (it lives on the node row). Writes one audit/events/pruned
+   *  event when any rows were removed. `done` is true when a batch came back
+   *  short, meaning no noise rows remain. */
+  pruneAuditNoise(actor: string, opts?: { batch?: number; maxBatches?: number }): Awaitable<{ deleted: number; batches: number; done: boolean }>;
   /** gh-275: job outcomes since `sinceIso` plus the latest starvation alert state. */
   fleetActivity(sinceIso: string): Awaitable<FleetActivity>;
   /** gh-754: read-only velocity inputs — task `status:%` events after
