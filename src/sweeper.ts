@@ -102,7 +102,7 @@ export async function sweepStaleNodes(store: Partial<Pick<IStore, "listNodes" | 
 
 /** One sweep at startup, then every minute. Stop waits for in-flight work. */
 export function startLeaseSweeper(
-  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "sweepClosedTaskJobs" | "listTaskIds" | "completeTask" | "reconcileInReview" | "listNodes" | "log">>,
+  store: Pick<IStore, "sweepExpiredClaims"> & Partial<Pick<IStore, "sweepIdleDispatches" | "sweepExpiredNodeJobs" | "sweepClosedTaskJobs" | "sweepTransientBlocks" | "listTaskIds" | "completeTask" | "reconcileInReview" | "listNodes" | "log">>,
   intervalMs = 60_000,
   onError: (error: unknown) => void = error => console.error("[underwright] lease sweep failed:", error),
 ) {
@@ -134,6 +134,13 @@ export function startLeaseSweeper(
         }
         try {
           await store.sweepClosedTaskJobs?.();
+        } catch (error) {
+          onError(error);
+        }
+        try {
+          // gh-796: transient auto-blocks reopen once the cause clears.
+          // needs-human and spec-gap artifacts are left parked.
+          await store.sweepTransientBlocks?.();
         } catch (error) {
           onError(error);
         }

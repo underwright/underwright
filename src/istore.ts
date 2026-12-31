@@ -77,6 +77,31 @@ export interface DigestArgs {
   from_agent?: string;
 }
 
+/** gh-796: blocked stock by class, transient cause, and age. */
+export interface BlockedStock {
+  total: number;
+  by_class: { transient: number; needs_human: number; spec_gap: number; work: number; other: number };
+  by_cause: { timeout: number; quota: number; lease_lost: number; harness: number };
+  by_age: { lt_1d: number; d1_7: number; d7_30: number; gte_30d: number };
+  /** Oldest parked transient auto-block, named until that stock is empty. */
+  oldest_transient: { cause: string; task_id: string; title: string; age_days: number } | null;
+}
+
+/** gh-796: blocked-artifact inflow vs unblocked + reopened events in the digest window. */
+export interface BlockedFlow {
+  blocked: number;
+  unblocked: number;
+  reopened: number;
+  /** (unblocked + reopened) / blocked. Null when nothing was blocked in the window. */
+  ratio: number | null;
+}
+
+export interface TransientReprobeResult {
+  reopened: { task_id: string; cause: string; reason: string }[];
+  held: { task_id: string; cause: string; reason: string }[];
+  skipped: number;
+}
+
 export interface DigestResult {
   since: string;
   generated_at: string;
@@ -102,6 +127,9 @@ export interface DigestResult {
   tasks_unblocked: { id: string; title: string; actor: string; blocker_id?: string; created_at: string }[];
   active_claims: { task_id: string; title: string; agent_id: string; lease_expires: string }[];
   board_totals: { open: number; claimed: number; in_review: number; blocked: number; done: number; total: number; in_review_undelivered: number };
+  /** gh-796: current blocked tasks by class and age, plus window flow. */
+  blocked_stock: BlockedStock;
+  blocked_flow: BlockedFlow;
   events: any[];
   summary: string;
   sent_to: string | null;
@@ -226,6 +254,8 @@ export interface IStore {
   ingestObservations(batch: { node?: string | null; observations?: any[]; actor?: string }): Awaitable<{ accepted: number; duplicates: number; seat_events: number }>;
   /** Fail queued jobs whose parent task has already closed; they can never produce useful work. */
   sweepClosedTaskJobs(): Awaitable<{ reaped: string[] }>;
+  /** gh-796: reopen auto-blocks whose transient cause has cleared. needs-human and spec-gap stay parked. */
+  sweepTransientBlocks(nowMs?: number): Awaitable<TransientReprobeResult>;
   nodeHeartbeat(token: string, sessionId: string, body?: { capabilities_version?: number; active_job_id?: string; active_job_ids?: string[]; phase?: string }): Awaitable<any>;
   putNodeCapabilities(token: string, sessionId: string, version: number, inventory: unknown): Awaitable<any>;
 
