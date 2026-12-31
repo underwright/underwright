@@ -9,6 +9,7 @@ import {
   tierForTask,
   modelForHarness,
   loadPolicy,
+  dorRequiresMappedWorkspace,
   type DispatchScoring,
 } from "./policy.js";
 import { nodeSpecAllowed, quotaAllows, smokeBlocks } from "./node-protocol.js";
@@ -129,10 +130,39 @@ export function repoFromSpecRef(specRef: string | null | undefined): string | nu
   return m ? m[1] : null;
 }
 
-/** Resolve the workspace_id a task should run in for this policy. */
-export function workspaceForTask(task: DispatchTask, workspaces: Record<string, string>, fallback: string): string {
+/** Resolve the workspace_id a task should run in for this policy.
+ *  An unmapped GitHub repo returns "" (never the default workspace) unless
+ *  `refuseUnmapped` is explicitly false. A spec_ref with no repo still uses fallback. */
+export function workspaceForTask(
+  task: Pick<DispatchTask, "spec_ref">,
+  workspaces: Record<string, string>,
+  fallback: string,
+  opts?: { refuseUnmapped?: boolean },
+): string {
   const repo = repoFromSpecRef(task.spec_ref);
-  return (repo && workspaces[repo]) || fallback;
+  if (repo && workspaces[repo]) return workspaces[repo];
+  if (repo && opts?.refuseUnmapped !== false) return "";
+  return fallback;
+}
+
+/** Drop paused-repo and unmapped-repo tasks while filling the candidate pool.
+ *  Both stores share this so a head-of-line pile of unmapped work cannot occupy
+ *  the SQL LIMIT window and starve a mapped task (same shape as paused repos). */
+export function fillDispatchPool<T extends DispatchTask>(
+  rows: T[],
+  opts: { pausedRepos: ReadonlySet<string>; workspaces: Record<string, string>; refuseUnmapped: boolean; limit: number },
+): { pool: T[]; repoPaused: number; unmapped: number } {
+  const pool: T[] = [];
+  let repoPaused = 0;
+  let unmapped = 0;
+  for (const task of rows) {
+    const taskRepo = repoFromSpecRef(task.spec_ref) ?? repoFromSpecRef(task.subject_spec_ref);
+    if (taskRepo && opts.pausedRepos.has(taskRepo)) { repoPaused++; continue; }
+    const ownRepo = repoFromSpecRef(task.spec_ref);
+    if (opts.refuseUnmapped && ownRepo && !opts.workspaces[ownRepo]) { unmapped++; continue; }
+    if (pool.length < opts.limit) pool.push(task);
+  }
+  return { pool, repoPaused, unmapped };
 }
 
 /** Overlay control-plane-observed provider exhaustion onto an attested
@@ -346,7 +376,9 @@ export function matchTaskToNode(
   now = Date.now(),
   avoidHarnesses: ReadonlySet<string> = new Set(),
 ): { match: DispatchMatch } | { skip: SkipReason } {
-  const workspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace);
+  const workspace = workspaceForTask(task, dispatch.workspaces, dispatch.default_workspace, {
+    refuseUnmapped: dorRequiresMappedWorkspace(),
+  });
   if (!workspace || !((node.policy as { workspace_ids?: string[] })?.workspace_ids ?? []).includes(workspace)) {
     return { skip: "no_workspace" };
   }

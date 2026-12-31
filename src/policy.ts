@@ -515,6 +515,10 @@ export interface Policy {
   /** gh-64: declarative scheduled activities fired by serve — see
    *  schedule-policy.ts. Validated by loadPolicy. */
   schedule?: unknown;
+  /** Definition of Ready. Executability flags apply only when evaluateDoR
+   *  is called with `executability` (groom exit, intake, ready-count). Claim
+   *  stays on the form fields so a missing fleet does not block triage. */
+  dor?: DorRule;
   /** Optional capacity-advisory integrations. `capacity.metewright` is parsed
    *  by metewright.ts; unknown consumers may define sibling blocks. */
   capacity?: unknown;
@@ -883,23 +887,179 @@ export function assertPolicyConfigured(): PolicyStatus {
 }
 
 /** Definition of Ready — mirror of DoD at intake. Policy "dor" block lists
- *  required fields; empty/missing values fail the gate. */
+ *  required fields; empty/missing values fail the gate. The three
+ *  executability flags default on only for callers that pass
+ *  `executability: true` (groom exit, intake, the ready-count probe). */
 export interface DorRule {
   require_ac_ids?: boolean;
   require_estimate?: boolean;
   require_type?: boolean;
   require_description?: boolean;
+  /** GitHub spec_ref repo must resolve in dispatch.workspaces. Default on in executability mode. */
+  require_workspace_mapped?: boolean;
+  /** An enrolled online node must approve the workspace and offer a ready harness for the task class. */
+  require_eligible_node?: boolean;
+  /** Every blocker is done/cancelled, or itself passes this DoR. Blocks-on-blocked fails. */
+  require_blockers_terminal_or_ready?: boolean;
 }
 
-export function evaluateDoR(task: any, policy: Policy) {
-  const rule = (policy as any).dor as DorRule | undefined;
-  if (!rule) return { ready: true, missing: [] as string[] };
+/** Reported in `missing` when a GitHub repo has no dispatch.workspaces entry. */
+export const DOR_WORKSPACE_UNMAPPED = "workspace_unmapped";
+/** Reported when the workspace resolves but no enrolled online node can run the task. */
+export const DOR_NO_ELIGIBLE_NODE = "no_eligible_node";
+/** Reported when a non-terminal blocker is missing or itself fails DoR. */
+export const DOR_BLOCKER_NOT_READY = "blocker_not_ready";
+export const DOR_EXEC_MISS = [DOR_WORKSPACE_UNMAPPED, DOR_NO_ELIGIBLE_NODE, DOR_BLOCKER_NOT_READY] as const;
+export type DorExecMiss = (typeof DOR_EXEC_MISS)[number];
+
+/** Harness as the executability check sees it. `classes` absent means every model tier.
+ *  `dor_ok: false` is the #799 hook for a harness that fails its own DoR. */
+export interface DorHarness {
+  ready: boolean;
+  classes?: string[];
+  dor_ok?: boolean;
+}
+
+/** Fleet node reduced to what executability needs. Callers decide enrolled/online. */
+export interface DorNode {
+  enrolled: boolean;
+  online: boolean;
+  workspace_ids: string[];
+  harnesses: DorHarness[];
+}
+
+export interface DorExecContext {
+  /** Form checks always use policy.dor. Exec clauses run only when this is true. */
+  executability?: boolean;
+  workspaces?: Record<string, string>;
+  default_workspace?: string;
+  /** Omit to skip the node clause (caller has no fleet). [] fails it when a workspace resolved. */
+  nodes?: DorNode[];
+  tasksById?: Map<string, any> | Record<string, any>;
+  /** Blocker ids that do not count — the groom task under completion is one. */
+  ignoreBlockerIds?: string[];
+}
+
+/** Same pattern as repoFromSpecRef in node-dispatch.ts. Duplicated so policy
+ *  does not import node-dispatch (that module already imports policy). */
+export function specRepo(specRef: string | null | undefined): string | null {
+  if (!specRef) return null;
+  const m = String(specRef).match(/github\.com[:/]([\w.-]+\/[\w.-]+?)(?:\.git)?(?:\/|$)/);
+  return m ? m[1] : null;
+}
+
+/** Dispatch refuses an unmapped GitHub repo unless policy opts out. Default on even with no dor block. */
+export function dorRequiresMappedWorkspace(policy: Policy = loadPolicy()): boolean {
+  return policy.dor?.require_workspace_mapped !== false;
+}
+
+export function taskBlockerIds(task: any): string[] {
+  if (!task || typeof task !== "object") return [];
+  if (Array.isArray(task.blocked_by)) return task.blocked_by.filter((x: unknown): x is string => typeof x === "string" && x.length > 0);
+  if (Array.isArray(task.blockers)) {
+    return task.blockers
+      .map((b: any) => (typeof b === "string" ? b : b?.id))
+      .filter((x: unknown): x is string => typeof x === "string" && x.length > 0);
+  }
+  return [];
+}
+
+function acIdsOf(task: any): unknown {
+  const raw = task?.ac_ids;
+  if (typeof raw !== "string") return raw;
+  try {
+    const v = JSON.parse(raw);
+    if (Array.isArray(v)) return v;
+  } catch { /* a non-JSON string keeps the historical length check */ }
+  return raw;
+}
+
+function lookupTask(tasksById: DorExecContext["tasksById"], id: string): any {
+  if (!tasksById) return undefined;
+  return tasksById instanceof Map ? tasksById.get(id) : tasksById[id];
+}
+
+function execOn(rule: DorRule | undefined, key: "require_workspace_mapped" | "require_eligible_node" | "require_blockers_terminal_or_ready"): boolean {
+  return rule?.[key] !== false;
+}
+
+function harnessServes(h: DorHarness, cls: string): boolean {
+  if (h.dor_ok === false || !h.ready) return false;
+  if (Array.isArray(h.classes) && !h.classes.includes(cls)) return false;
+  return true;
+}
+
+function blockersReady(task: any, policy: Policy, ctx: DorExecContext, seen: Set<string>): boolean {
+  const ignore = new Set(ctx.ignoreBlockerIds ?? []);
+  const ids = taskBlockerIds(task).filter(id => !ignore.has(id));
+  if (!ids.length || !ctx.tasksById) return true;
+  for (const id of ids) {
+    if (seen.has(id)) return false;
+    const blocker = lookupTask(ctx.tasksById, id);
+    if (!blocker) return false;
+    if (blocker.status === "done" || blocker.status === "cancelled") continue;
+    const next = new Set(seen);
+    next.add(id);
+    if (!evaluateDoRInner(blocker, policy, ctx, next).ready) return false;
+  }
+  return true;
+}
+
+function evaluateDoRInner(task: any, policy: Policy, ctx: DorExecContext | undefined, seen: Set<string>): { ready: boolean; missing: string[] } {
+  const rule = policy.dor;
+  const exec = ctx?.executability === true;
+  if (!rule && !exec) return { ready: true, missing: [] };
+  if (typeof task?.id === "string" && task.id) seen.add(task.id);
   const missing: string[] = [];
-  if (rule.require_type && !task.type) missing.push("type unset");
-  if (rule.require_description && !task.description) missing.push("no description");
-  if (rule.require_ac_ids && !(task.ac_ids as string[]).length) missing.push("no acceptance criteria (ac_ids)");
-  if (rule.require_estimate && !task.estimate) missing.push("no effort estimate (S|M|L)");
+  if (rule?.require_type && !task?.type) missing.push("type unset");
+  if (rule?.require_description && !task?.description) missing.push("no description");
+  if (rule?.require_ac_ids && !(acIdsOf(task) as string[]).length) missing.push("no acceptance criteria (ac_ids)");
+  if (rule?.require_estimate && !task?.estimate) missing.push("no effort estimate (S|M|L)");
+  if (!exec) return { ready: missing.length === 0, missing };
+
+  const dispatch = getDispatchPolicy(policy);
+  const workspaces = ctx?.workspaces ?? dispatch.workspaces;
+  const fallback = ctx?.default_workspace ?? dispatch.default_workspace;
+  const repo = specRepo(task?.spec_ref);
+  const mapped = repo ? workspaces[repo] : undefined;
+  let workspace = "";
+  if (mapped) workspace = mapped;
+  else if (!repo || !execOn(rule, "require_workspace_mapped")) workspace = fallback;
+  else missing.push(DOR_WORKSPACE_UNMAPPED);
+
+  if (execOn(rule, "require_eligible_node") && ctx?.nodes !== undefined && workspace) {
+    const ac = acIdsOf(task);
+    const cls = tierForTask({
+      type: task?.type,
+      estimate: task?.estimate,
+      ac_count: Array.isArray(ac) ? ac.length : 0,
+      review_kind: task?.review_kind,
+    }, getModelRouting(policy));
+    const ok = ctx.nodes.some(n => n.enrolled && n.online && (n.workspace_ids ?? []).includes(workspace) && n.harnesses.some(h => harnessServes(h, cls)));
+    if (!ok) missing.push(DOR_NO_ELIGIBLE_NODE);
+  }
+  if (execOn(rule, "require_blockers_terminal_or_ready") && !blockersReady(task, policy, ctx ?? {}, seen)) {
+    missing.push(DOR_BLOCKER_NOT_READY);
+  }
   return { ready: missing.length === 0, missing };
+}
+
+export function evaluateDoR(task: any, policy: Policy, ctx?: DorExecContext) {
+  return evaluateDoRInner(task, policy, ctx, new Set());
+}
+
+/** gh-803 / PR #792 check 1: count tasks a node can start now. Non-open rows
+ *  are skipped when status is set. `excluded` names the clause each miss hit. */
+export function executableReadyCount(tasks: any[], policy: Policy, ctx: DorExecContext = {}): { count: number; excluded: { id: string; missing: string[] }[] } {
+  let count = 0;
+  const excluded: { id: string; missing: string[] }[] = [];
+  for (const task of tasks) {
+    if (task?.status && task.status !== "open") continue;
+    const dor = evaluateDoR(task, policy, { ...ctx, executability: true });
+    if (dor.ready) count++;
+    else excluded.push({ id: String(task?.id ?? ""), missing: dor.missing });
+  }
+  return { count, excluded };
 }
 
 export function evaluateDoD(args: {

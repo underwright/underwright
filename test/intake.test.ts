@@ -172,7 +172,11 @@ describe("intake digest against SqliteStore", () => {
         ],
       });
       expect(d.unsynced.issues.map((i) => i.number)).toEqual([12]);
-      expect(d.untriaged.map((t) => t.id)).toEqual([ids.untriaged.id]);
+      // gh-10 is form-complete but its repo is not in dispatch.workspaces (DEFAULT_POLICY).
+      expect(d.untriaged.map((t) => t.id)).toEqual([ids.triaged.id, ids.untriaged.id]);
+      expect(d.untriaged[0].missing).toEqual(["workspace_unmapped"]);
+      expect(d.untriaged[1].missing).toEqual(["estimate", "ac_ids", "workspace_unmapped"]);
+      expect(d.summary).toContain("workspace_unmapped");
       expect(d.fossilized.map((t) => t.id)).toEqual([ids.fossil.id]);
     } finally {
       store.close();
@@ -184,7 +188,7 @@ describe("intake digest against SqliteStore", () => {
     const env = { ...process.env, DATABASE_URL: "", UNDERWRIGHT_DB: dbPath, UNDERWRIGHT_POLICY: join(dir, "no-policy.json") };
     const json = JSON.parse(execFileSync(process.execPath, [join(root, "dist/cli.js"), "digest", "--intake", "--stale-hours", "48"], { cwd: root, env, encoding: "utf8" }));
     expect(json.stale_hours).toBe(48);
-    expect(json.counts).toEqual({ unsynced: null, untriaged: 1, fossilized: 1 });
+    expect(json.counts).toEqual({ unsynced: null, untriaged: 2, fossilized: 1 });
     expect(json.fossilized[0].id).toBe(ids.fossil.id);
     const text = execFileSync(process.execPath, [join(root, "dist/cli.js"), "digest", "--intake", "--text"], { cwd: root, env, encoding: "utf8" });
     expect(text).toContain("Intake digest");

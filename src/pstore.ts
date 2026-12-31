@@ -1,6 +1,6 @@
 import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
 import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, nodeAcceptsWork, nodeOperationalState, nodeOperationSchema, NODE_OPERATIONAL_AUDIT, resolveNodeRef, outOfRotationAgent, type NodeOperationInput, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
-import { buildFleetStatus, FLEET_JOBS_SQL, FLEET_NODES_SQL, FLEET_RECENT_FAILURES_SQL, FLEET_TASKS_SQL, type FleetStatus } from "./fleet-status.js";
+import { buildFleetStatus, dorNodesFromRows, DOR_NODES_SQL, FLEET_JOBS_SQL, FLEET_NODES_SQL, FLEET_RECENT_FAILURES_SQL, FLEET_TASKS_SQL, type FleetStatus } from "./fleet-status.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, TASK_DEPENDENCIES_SCHEMA, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, PG_JOBS_MIGRATION, PG_ARTIFACTS_MIGRATION, PG_HARNESS_HEALTH_MIGRATION, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_PG, DECISIONS_SCHEMA } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
@@ -8,9 +8,9 @@ import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQue
 import postgres from "postgres";
 import { buildHelperCandidates, checkRegisterHelper, helperContentHash, helperLanguage, helperModuleSpecifier, isHelperStatus, projectHelper, HELPER_STATUSES, type CurateHelperArgs, type GetHelperArgs, type HarvestHelpersArgs, type RegisterHelperArgs } from "./helper-library.js";
 import { randomUUID } from "node:crypto";
-import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, type DispatcherPolicy, type RubricRule } from "./policy.js";
+import { loadPolicy, evaluateDoD, evaluateDoR, expandTemplate, listTemplates as allTemplates, getDispatcherPolicy, getDispatchPolicy, getModelRouting, getRubric, launchTimeoutSeconds, shouldReopenOnDepSatisfied, dorRequiresMappedWorkspace, type DispatcherPolicy, type RubricRule } from "./policy.js";
 import { reportJobFailure, isoTimestampOrUndefined, resolveCapacityProvider, capacityRoster, type CapacitySnapshot } from "./capacity.js";
-import { matchTaskToNode, rankDispatchCandidates, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, DISPATCH_DEPS_SATISFIED_SQL, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
+import { matchTaskToNode, rankDispatchCandidates, fillDispatchPool, DISPATCH_CANDIDATE_POOL, DISPATCH_CANDIDATE_WINDOW, DISPATCH_DEPS_SATISFIED_SQL, type DependencyEdge, buildLaunchSpec, launchableHarnesses, matchAttrs, pollOutcome, mergeObservedQuota, nodeInventoryBillingClass, pickResetDeferral, reopenSeatGates, repoFromSpecRef, formatEvidenceNotification, formatBlockerResolvedArtifact, BLOCKER_RESOLVED_TITLE_PREFIX, type DispatchTask, type DispatchMeta, type DispatchMatch, type SkipReason } from "./node-dispatch.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
@@ -19,7 +19,7 @@ import { aggregateProviders, classifyFailure, classifyJobOutcome, isStrikeExempt
 import { telemetry } from "./telemetry.js";
 import { currentPgOperation, lockTablesSql, pgOperationLabel, retryTransient } from "./pg-ops.js";
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
-import { groomExitGate } from "./groom.js";
+import { groomExitGate, indexBlockerChainAsync, GROOM_TYPE } from "./groom.js";
 import { parseCoverage } from "./coverage.js";
 import { undeliveredSql, UNDELIVERED_IN_REVIEW_ERROR, SWEEPER_ACTOR, sweeperCompletionGate } from "./delivery.js";
 import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromRecords, isSystemActor, leaseActive, linkedReviewArgs, nextTaskMessage, overCap, reviewIndependenceError, taskIdFromNextTaskMessage } from "./dispatcher.js";
@@ -547,7 +547,7 @@ export class PgStore implements IStore {
       broken: await this.observedBrokenHarnesses(n.id, now),
     });
     return buildFleetStatus({
-      now, nodes: rows, dispatch: getDispatchPolicy(),
+      now, nodes: rows, dispatch: getDispatchPolicy(), refuseUnmapped: dorRequiresMappedWorkspace(),
       jobs: await this.nodeQuery(FLEET_JOBS_SQL),
       tasks: await this.nodeQuery(FLEET_TASKS_SQL),
       recentFailures: await this.nodeQuery(FLEET_RECENT_FAILURES_SQL),
@@ -1348,25 +1348,22 @@ export class PgStore implements IStore {
       `SELECT COUNT(*) c FROM tasks WHERE ${eligibleSql} AND NOT ${DISPATCH_DEPS_SATISFIED_SQL}`, [...myAgents],
     )) as any[])[0]?.c ?? 0);
     const pausedRepos = new Set((await this.listAutonomyStates()).filter((state) => state.paused && state.scope !== "fleet").map((state) => state.scope));
-    // Paused-repo tasks are excluded while filling the candidate pool, not
-    // after it: otherwise enough paused work can occupy every ranked slot and
-    // starve runnable tasks in other repos. When any repo is paused, scan the
-    // ordered eligible set in one consistent query before applying the pool
-    // bound in memory; the normal no-pause path remains a single bounded query.
+    // Paused-repo and unmapped-repo tasks are excluded while filling the
+    // candidate pool, not after it: otherwise enough of either can occupy
+    // every ranked slot and starve runnable tasks. When either filter is on,
+    // scan the ordered eligible set before applying the pool bound in memory.
+    const refuseUnmapped = dorRequiresMappedWorkspace();
+    const scanAll = pausedRepos.size > 0 || refuseUnmapped;
     const rows = (await this.nodeQuery(
       `SELECT tasks.id,tasks.title,tasks.type,tasks.estimate,tasks.ac_ids,tasks.spec_ref,tasks.review_kind,tasks.priority,tasks.updated_at,tasks.cluster,subj.spec_ref AS subject_spec_ref FROM tasks
        LEFT JOIN tasks subj ON subj.id=tasks.review_of
        WHERE ${eligibleSql} AND ${DISPATCH_DEPS_SATISFIED_SQL}
-       ORDER BY tasks.priority ASC, tasks.updated_at ASC, tasks.id ASC${pausedRepos.size ? "" : ` LIMIT ${DISPATCH_CANDIDATE_POOL}`}`,
+       ORDER BY tasks.priority ASC, tasks.updated_at ASC, tasks.id ASC${scanAll ? "" : ` LIMIT ${DISPATCH_CANDIDATE_POOL}`}`,
       [...myAgents],
     )) as DispatchTask[];
-    const pool: DispatchTask[] = [];
-    let repoPausedCount = 0;
-    for (const task of rows) {
-      const taskRepo = repoFromSpecRef(task.spec_ref) ?? repoFromSpecRef(task.subject_spec_ref);
-      if (taskRepo && pausedRepos.has(taskRepo)) repoPausedCount++;
-      else if (pool.length < DISPATCH_CANDIDATE_POOL) pool.push(task);
-    }
+    const { pool, repoPaused: repoPausedCount, unmapped: unmappedCount } = fillDispatchPool(rows, {
+      pausedRepos, workspaces: dispatch.workspaces, refuseUnmapped, limit: DISPATCH_CANDIDATE_POOL,
+    });
     // gh-175: rank by fan-out (unfinished dependents), priority, age, review boost.
     const edges = (await this.nodeQuery(
       "SELECT d.task_id, d.blocker_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id WHERE t.status<>'done'", [],
@@ -1376,6 +1373,7 @@ export class PgStore implements IStore {
     meta.eligible = candidates.length;
     const skip = (r: SkipReason) => { meta.skipped[r] = (meta.skipped[r] ?? 0) + 1; };
     if (repoPausedCount > 0) meta.skipped.repo_paused = repoPausedCount;
+    if (unmappedCount > 0) meta.skipped.no_workspace = unmappedCount;
     if (depBlocked > 0) meta.skipped.blocked_deps = depBlocked;
     if (autonomyPaused(await this.getAutonomyState("fleet"))) {
       if (candidates.length) meta.skipped.autonomy_paused = candidates.length;
@@ -2679,11 +2677,14 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     }
 
     const policy = loadPolicy();
-    // gh-84: the DoR is the groom phase's exit gate (see groom.ts).
-    const groomSubjectRows = [];
-    for (const id of groomSubjects(task)) groomSubjectRows.push(await this.getTask(id));
-    const groomGate = groomExitGate(task, groomSubjectRows, policy);
-    if (groomGate) return { error: groomGate };
+    // gh-84 / gh-803: the DoR is the groom phase's exit gate (see groom.ts).
+    if (task.type === GROOM_TYPE) {
+      const groomSubjectRows = [];
+      for (const id of groomSubjects(task)) groomSubjectRows.push(await this.getTask(id));
+      const tasksById = await indexBlockerChainAsync(groomSubjectRows, id => this.getTask(id));
+      const groomGate = groomExitGate(task, groomSubjectRows, policy, { nodes: dorNodesFromRows(await this.nodeQuery(DOR_NODES_SQL)), tasksById });
+      if (groomGate) return { error: groomGate };
+    }
     const rubric = getRubric(repoFromSpecRef(task.spec_ref), policy);
     const artifacts = await this.listArtifacts(taskId);
     const dod = evaluateDoD({
@@ -3652,9 +3653,10 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
 
   async intakeTasks(): Promise<IntakeTaskRow[]> {
     return await this.sql`
-      SELECT t.id, t.title, t.status, t.estimate, t.ac_ids, t.spec_ref, t.updated_at,
+      SELECT t.id, t.title, t.status, t.type, t.estimate, t.ac_ids, t.spec_ref, t.updated_at,
              c.agent_id AS claimed_by, c.lease_expires,
-             (SELECT COUNT(*)::int FROM evidence e WHERE e.task_id = t.id) AS evidence_count
+             (SELECT COUNT(*)::int FROM evidence e WHERE e.task_id = t.id) AS evidence_count,
+             (SELECT COALESCE(json_agg(d.blocker_id ORDER BY d.blocker_id), '[]'::json) FROM task_dependencies d WHERE d.task_id = t.id) AS blockers_json
       FROM tasks t LEFT JOIN claims c ON c.task_id = t.id ORDER BY t.priority, t.created_at` as unknown as IntakeTaskRow[];
   }
 
