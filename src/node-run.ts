@@ -142,7 +142,7 @@ export function createPlaneCaller(opts: {
         active = (active + 1) % known.length;
         continue;
       }
-      if (result?.error === 'not-leader' && typeof result.leader_url === 'string' && result.leader_url) {
+      if ((result?.error === 'not-leader' || result?.error === 'not leader') && typeof result.leader_url === 'string' && result.leader_url) {
         const previous = url;
         if (!known.includes(result.leader_url)) known.push(result.leader_url);
         active = known.indexOf(result.leader_url);
