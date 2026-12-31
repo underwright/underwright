@@ -3,6 +3,7 @@
  *  answers "what is each node doing" and "what can it work on, and if not, why".
  *  Read-only; dispatch keeps its own authoritative gate in leaseNodeJob. */
 import { DISPATCH_DEPS_SATISFIED_SQL, repoFromSpecRef, workspaceForTask, type DispatchTask } from "./node-dispatch.js";
+import type { DorNode } from "./policy.js";
 import { NODE_STALE_MS, isoTimestamp, nodeAcceptsWork, nodePresence, projectNode, quotaAllows, smokeBlocks, type NodeOperationalState } from "./node-protocol.js";
 
 export const FLEET_NODES_SQL = "SELECT * FROM nodes WHERE state<>'revoked' ORDER BY name,id LIMIT 1000";
@@ -44,7 +45,11 @@ export interface FleetNode {
 export interface FleetStatus {
   generated_at: string; dispatch_enabled: boolean;
   totals: { nodes: number; online: number; running: number; paused: number; draining: number; active_jobs: number; queued_jobs: number; free_slots: number };
-  /** Repos with ready tasks but no dispatch.workspaces entry; dispatch runs them in the default workspace. */
+  /** Tasks whose workspace some enrolled online node can actually take. */
+  executable_ready: number;
+  /** Mapped workspaces that have form-ready tasks and zero eligible nodes. */
+  inexecutable: { workspace_id: string; ready_tasks: number; reason: "no_eligible_node" }[];
+  /** Repos with ready tasks but no dispatch.workspaces entry. Unmapped work is not dispatched. */
   unmapped_repos: { repo: string; ready_tasks: number; falls_back_to: string | null }[];
   nodes: FleetNode[];
 }
@@ -54,6 +59,44 @@ export interface FleetStatusInput {
   nodes: Array<Record<string, any> & { state: string; broken: ReadonlyMap<string, { resets_at: string | null }> }>;
   jobs: any[]; tasks: any[]; recentFailures: any[];
   dispatch: { enabled: boolean; default_workspace: string; workspaces: Record<string, string> };
+  /** Default true: an unmapped GitHub repo does not fall back to default_workspace. */
+  refuseUnmapped?: boolean;
+}
+
+/** Rows the groom gate reads. Narrower than fleetStatus so it can run inside a task transaction. */
+export const DOR_NODES_SQL =
+  "SELECT state, operational_state, last_seen_at, policy_json, capabilities_json, capabilities_observed_at FROM nodes WHERE state<>'revoked'";
+
+/** Map node rows onto the executability view. `dor_ok` and `classes` are the #799 hooks;
+ *  a harness with no classes serves every model tier. */
+export function dorNodesFromRows(rows: any[], now = Date.now()): DorNode[] {
+  return rows.map(row => {
+    const policy = parse(row.policy_json);
+    const caps = parse(row.capabilities_json);
+    const observed = parseTs(row.capabilities_observed_at);
+    const fresh = Number.isFinite(observed) && now - observed <= NODE_STALE_MS;
+    const harnesses = Array.isArray(caps.harnesses) ? caps.harnesses : [];
+    return {
+      enrolled: row.state === "approved",
+      online: nodeAcceptsWork(row) && nodePresence(row.last_seen_at, now) === "online" && fresh,
+      workspace_ids: strings(policy.workspace_ids),
+      harnesses: harnesses.filter((h: any) => h?.id).map((h: any) => ({
+        ready: Boolean(h.installed) && h.auth_status === "ready" && !smokeBlocks(h) && quotaAllows(h.quota, now) && h.dor_ok !== false,
+        ...(Array.isArray(h.classes) ? { classes: h.classes.filter((c: unknown): c is string => typeof c === "string") } : {}),
+        ...(h.dor_ok === false ? { dor_ok: false as const } : {}),
+      })),
+    };
+  });
+}
+
+/** Fleet snapshot view. Harness `state === "ready"` already folds quarantine, smoke, quota, and cooldown. */
+export function dorNodesFromFleet(status: Pick<FleetStatus, "nodes">): DorNode[] {
+  return status.nodes.map(n => ({
+    enrolled: n.enrollment_state === "approved",
+    online: n.operational_state === "running" && n.liveness === "online" && n.capabilities_freshness === "fresh",
+    workspace_ids: n.workspaces.approved,
+    harnesses: n.harnesses.filter(h => h.id).map(h => ({ ready: h.state === "ready" })),
+  }));
 }
 
 const parse = (v: unknown): any => {
@@ -95,8 +138,9 @@ export function buildFleetStatus(input: FleetStatusInput): FleetStatus {
   addRepo(dispatch.default_workspace);
   const tasksOf = new Map<string, any[]>();
   const unmapped = new Map<string, number>();
+  const refuseUnmapped = input.refuseUnmapped !== false;
   for (const t of input.tasks) {
-    const ws = workspaceForTask(t as DispatchTask, dispatch.workspaces, dispatch.default_workspace);
+    const ws = workspaceForTask(t as DispatchTask, dispatch.workspaces, dispatch.default_workspace, { refuseUnmapped });
     tasksOf.set(ws, [...(tasksOf.get(ws) ?? []), t]);
     const repo = repoFromSpecRef(t.spec_ref);
     if (repo && !dispatch.workspaces[repo]) unmapped.set(repo, (unmapped.get(repo) ?? 0) + 1);
@@ -178,6 +222,19 @@ export function buildFleetStatus(input: FleetStatusInput): FleetStatus {
 
   const count = (f: (n: FleetNode) => boolean) => nodes.filter(f).length;
   const sum = (f: (n: FleetNode) => number) => nodes.reduce((a, n) => a + f(n), 0);
+  const eligibleWs = new Set<string>();
+  for (const n of nodes) for (const w of n.work) if (w.eligible) eligibleWs.add(w.workspace_id);
+  const inexecutable: FleetStatus["inexecutable"] = [];
+  let executable_ready = 0;
+  for (const [ws, tasks] of tasksOf) {
+    if (!ws || !tasks.length) continue;
+    if (eligibleWs.has(ws)) { executable_ready += tasks.length; continue; }
+    inexecutable.push({ workspace_id: ws, ready_tasks: tasks.length, reason: "no_eligible_node" });
+    for (const n of nodes) {
+      const w = n.work.find(x => x.workspace_id === ws);
+      if (w) w.ready_tasks = { count: 0, by_estimate: {}, sample: [] };
+    }
+  }
   return {
     generated_at: new Date(now).toISOString(), dispatch_enabled: dispatch.enabled,
     totals: {
@@ -185,7 +242,11 @@ export function buildFleetStatus(input: FleetStatusInput): FleetStatus {
       running: count(n => n.operational_state === "running"), paused: count(n => n.operational_state === "paused"), draining: count(n => n.operational_state === "draining"),
       active_jobs: sum(n => n.active_jobs.length), queued_jobs: sum(n => n.queued_jobs.length), free_slots: sum(n => n.capacity.free),
     },
-    unmapped_repos: [...unmapped].map(([repo, ready_tasks]) => ({ repo, ready_tasks, falls_back_to: dispatch.default_workspace || null })),
+    executable_ready,
+    inexecutable,
+    unmapped_repos: [...unmapped].map(([repo, ready_tasks]) => ({
+      repo, ready_tasks, falls_back_to: refuseUnmapped ? null : (dispatch.default_workspace || null),
+    })),
     nodes,
   };
 }
@@ -205,9 +266,15 @@ function summarize(name: string, work: FleetWork[], shared: Blocker[]): string {
 /** Plain-text rendering for `underwright admin fleet-status --text`. */
 export function formatFleetStatus(s: FleetStatus): string {
   const t = s.totals;
-  const out = [`Fleet: ${t.nodes} nodes (${t.online} online; ${t.running} running, ${t.paused} paused, ${t.draining} draining), ${t.active_jobs} active jobs, ${t.queued_jobs} queued, ${t.free_slots} free slots`];
+  const out = [`Fleet: ${t.nodes} nodes (${t.online} online; ${t.running} running, ${t.paused} paused, ${t.draining} draining), ${t.active_jobs} active jobs, ${t.queued_jobs} queued, ${t.free_slots} free slots`,
+    `Executable ready: ${s.executable_ready}`];
   if (!s.dispatch_enabled) out.push("Dispatch is disabled in the control-plane policy.");
-  for (const r of s.unmapped_repos) out.push(`Unmapped repo ${r.repo}: ${r.ready_tasks} ready task(s) run in ${r.falls_back_to ?? "no workspace"}; add it to dispatch.workspaces.`);
+  for (const x of s.inexecutable) out.push(`Workspace ${x.workspace_id}: ${x.ready_tasks} task(s) not executable (${x.reason}).`);
+  for (const r of s.unmapped_repos) {
+    out.push(r.falls_back_to
+      ? `Unmapped repo ${r.repo}: ${r.ready_tasks} ready task(s) run in ${r.falls_back_to}; add it to dispatch.workspaces.`
+      : `Unmapped repo ${r.repo}: ${r.ready_tasks} ready task(s) are not dispatched (workspace_unmapped); add it to dispatch.workspaces.`);
+  }
   for (const n of s.nodes) {
     out.push("", `${n.name} [${n.id}] ${n.operational_state}${n.operational_reason ? ` (${n.operational_reason}, by ${n.operational_actor})` : ""}${n.drained ? ", drained" : ""}`,
       `  heartbeat: ${n.liveness}, last ${n.last_heartbeat_at ?? "never"}; poll ${n.poll_liveness}; daemon ${n.daemon_version}`,

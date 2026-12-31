@@ -152,7 +152,10 @@
     "require_type": true,
     "require_ac_ids": true,
     "require_estimate": true,
-    "require_description": false
+    "require_description": false,
+    "require_workspace_mapped": true,
+    "require_eligible_node": true,
+    "require_blockers_terminal_or_ready": true
   },
   "dispatcher": {
     "enabled": true,

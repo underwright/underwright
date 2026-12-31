@@ -65,6 +65,9 @@ export interface IntakeTaskRow {
   claimed_by: string | null;
   lease_expires: string | Date | null;
   evidence_count: number;
+  /** Present when the store query includes them (executability DoR). */
+  type?: string | null;
+  blockers_json?: unknown;
 }
 
 export interface DigestArgs {

@@ -22,7 +22,7 @@
  *  The subject-update permission seam (a groom task may set DoR fields on
  *  the tasks it blocks, audited as `subject_updated`) lives in
  *  worker-scope.ts / store workerTool (gh-154). No store, no I/O here. */
-import { evaluateDoR, type DorRule, type Policy } from "./policy.js";
+import { evaluateDoR, taskBlockerIds, type DorExecContext, type DorNode, type DorRule, type Policy } from "./policy.js";
 import type { IntakeTaskRow } from "./istore.js";
 import { untriagedLane } from "./intake.js";
 import { normalizeTimestamp } from "./digest.js";
@@ -104,13 +104,80 @@ export function needsGroom(type: string | null | undefined, policy: Policy): boo
 export const isGroomTask = (task: { type?: string | null } | null | undefined) =>
   !!task?.type && GROOM_TASK_TYPES.includes(task.type);
 
+export interface GroomGateContext {
+  /** Omit to skip the eligible-node clause. [] means the fleet was read and is empty. */
+  nodes?: DorNode[];
+  tasksById?: DorExecContext["tasksById"];
+}
+
+/** Load blocker tasks (and their blockers) so the exit gate can refuse a
+ *  blocked-on-blocked chain. `get` is sync for sqlite and async for postgres. */
+export function indexBlockerChain(roots: Array<any>, get: (id: string) => any): Map<string, any> {
+  return walkBlockers(roots, id => {
+    const row = get(id);
+    if (row && typeof row.then === "function") throw new Error("indexBlockerChain requires a synchronous get");
+    return row;
+  });
+}
+
+export async function indexBlockerChainAsync(roots: Array<any>, get: (id: string) => any): Promise<Map<string, any>> {
+  const tasksById = new Map<string, any>();
+  const queued = new Set<string>();
+  const queue: string[] = [];
+  const enqueue = (task: any) => {
+    for (const id of taskBlockerIds(task)) {
+      if (tasksById.has(id) || queued.has(id)) continue;
+      queued.add(id);
+      queue.push(id);
+    }
+  };
+  for (const root of roots) if (root) enqueue(root);
+  while (queue.length) {
+    const id = queue.shift()!;
+    if (tasksById.has(id)) continue;
+    const row = await get(id);
+    if (!row) continue;
+    tasksById.set(String(row.id ?? id), row);
+    if (row.status === "done" || row.status === "cancelled") continue;
+    enqueue(row);
+  }
+  return tasksById;
+}
+
+function walkBlockers(roots: Array<any>, get: (id: string) => any): Map<string, any> {
+  const tasksById = new Map<string, any>();
+  const queued = new Set<string>();
+  const queue: string[] = [];
+  const enqueue = (task: any) => {
+    for (const id of taskBlockerIds(task)) {
+      if (tasksById.has(id) || queued.has(id)) continue;
+      queued.add(id);
+      queue.push(id);
+    }
+  };
+  for (const root of roots) if (root) enqueue(root);
+  while (queue.length) {
+    const id = queue.shift()!;
+    if (tasksById.has(id)) continue;
+    const row = get(id);
+    if (!row) continue;
+    tasksById.set(String(row.id ?? id), row);
+    if (row.status === "done" || row.status === "cancelled") continue;
+    enqueue(row);
+  }
+  return tasksById;
+}
+
 /** Phase-exit gate for completing a `type: groom` task. `subjects` are the tasks it
  *  blocks (already loaded). Returns an error string or null. Done subjects
- *  are skipped — nothing left to make ready. */
+ *  are skipped — nothing left to make ready. Executability clauses run here
+ *  (workspace, eligible node, blocker chain). The groom task id is ignored as
+ *  a blocker so completing the groom is not a cycle. */
 export function groomExitGate(
   groomTask: { id: string; type?: string | null },
   subjects: Array<{ id: string; status?: string; type?: string | null; [k: string]: unknown } | null | undefined>,
   policy: Policy,
+  ctx?: GroomGateContext,
 ): string | null {
   // Only the groom phase's own task type. Legacy `triage` tasks share the
   // groom worker scope (gh-154) but are also used as plain blockers, so they
@@ -121,7 +188,11 @@ export function groomExitGate(
   const notReady: string[] = [];
   for (const subject of subjects) {
     if (!subject || subject.status === "done") continue;
-    const dor = evaluateDoR({ ...subject, ac_ids: Array.isArray(subject.ac_ids) ? subject.ac_ids : [] }, { ...policy, dor: s.dor } as Policy);
+    const dor = evaluateDoR(
+      { ...subject, ac_ids: Array.isArray(subject.ac_ids) ? subject.ac_ids : [] },
+      { ...policy, dor: s.dor } as Policy,
+      { executability: true, nodes: ctx?.nodes, tasksById: ctx?.tasksById, ignoreBlockerIds: [groomTask.id] },
+    );
     if (!dor.ready) notReady.push(`${subject.id} (${dor.missing.join("; ")})`);
   }
   if (!notReady.length) return null;
