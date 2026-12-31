@@ -197,6 +197,17 @@ it("gh-332/gh-801: a timeout kill is recorded as outcome_reason=timeout, a crash
   expect(store.nodeQuery("SELECT outcome_reason FROM jobs WHERE id=?", [j2.id])[0].outcome_reason).toBe("work_failed");
 });
 
+it("gh-806: a successful job keeps a null outcome_reason — classification only applies to failures", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store);
+  await attest(store, node);
+  await store.createTask(task({ title: "ok" }));
+  const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  // Even a success tail mentioning errors must not be classified.
+  await store.finishNodeJob(node.token, node.session.session_id, j.id, j.lease_token, "done", "fixed the CODEX_HOME error; verified: quota has been exhausted banner gone", {});
+  expect(store.nodeQuery("SELECT outcome_reason FROM jobs WHERE id=?", [j.id])[0].outcome_reason).toBeNull();
+});
+
 it("skips ineligible tasks and explains starvation in match metadata", async () => {
   const { store } = fixture();
   const node = await enrolled(store);
