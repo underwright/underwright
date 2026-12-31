@@ -99,7 +99,7 @@ export function rankDispatchCandidates<T extends DispatchTask>(
 }
 
 /** Why a task didn't match — kept coarse so callers can log/metric it. */
-export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "lane_cap" | "autonomy_paused" | "repo_paused";
+export type SkipReason = "no_workspace" | "claimed" | "blocked_deps" | "live_job" | "no_harness" | "recent_failure" | "wip_gate" | "deferred_reset" | "deferred_seat_return" | "lane_cap" | "autonomy_paused" | "repo_paused" | "error_signature";
 
 export interface DispatchMeta {
   eligible: number;
@@ -325,6 +325,8 @@ export interface LaunchSpecInput {
   /** gh-332: wall-clock budget for the harness (estimate-scaled; see
    *  launchTimeoutSeconds). Omitted → executor default (600s). */
   timeoutSeconds?: number;
+  /** gh-800: seat rotation for a same-task retry (CODEX_HOME / UW_SEAT). */
+  env?: Record<string, string>;
 }
 
 /** Build the launch-agent node spec the executor consumes. */
@@ -342,6 +344,7 @@ export function buildLaunchSpec(input: LaunchSpecInput) {
     kind: "launch-agent" as const,
     workspace_id: input.workspace,
     ...(input.timeoutSeconds ? { timeout_seconds: Math.floor(input.timeoutSeconds) } : {}),
+    ...(input.env && Object.keys(input.env).length ? { env: input.env } : {}),
     payload: {
       workspace_id: input.workspace,
       harness: input.harness,
