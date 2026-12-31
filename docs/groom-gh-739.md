@@ -1,8 +1,11 @@
 # Grooming decision: gh-739
 
-Task: `groom-gh-739-5216ce`  
-Source: https://github.com/underwright/underwright/issues/739  
-Decision date: 2026-12-31  
+Task: `groom-gh-739-5216ce`
+
+Source: https://github.com/underwright/underwright/issues/739
+
+Decision date: 2026-12-31
+
 Verdict: ready for deployment execution
 
 The issue describes a stale Aura board service on alandesktop:8742 using
