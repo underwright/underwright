@@ -2,7 +2,7 @@ import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, lan
 import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, nodeAcceptsWork, nodeOperationalState, nodeOperationSchema, NODE_OPERATIONAL_AUDIT, resolveNodeRef, outOfRotationAgent, type NodeOperationInput, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
 import { buildFleetStatus, dorNodesFromRows, DOR_NODES_SQL, FLEET_JOBS_SQL, FLEET_NODES_SQL, FLEET_RECENT_FAILURES_SQL, FLEET_TASKS_SQL, type FleetStatus } from "./fleet-status.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
-import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE } from "./schema.js";
+import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, AUDIT_NOISE_ACTIONS, AUDIT_NOISE_SQL, EVENTS_READ_INDEXES } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
 
 import Database from "better-sqlite3";
@@ -25,7 +25,7 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { foldHeadSha } from "./review-sha.js";
 import { autonomyPaused } from "./autonomy.js";
 import { dependencyRefCandidates } from "./dep-refs.js";
-import { buildDigest, normalizeDigestArgs, normalizeTimestamp, sendHumanNotification } from "./digest.js";
+import { buildDigest, normalizeDigestArgs, normalizeTimestamp, resolveSinceTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
@@ -1938,7 +1938,9 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
         "UPDATE nodes SET capabilities_observed_at=? WHERE id=? AND capabilities_version=?",
         [now, principal.node_id, body.capabilities_version],
       );
-    this.log("node", principal.node_id, "heartbeat", principal.node_id, { phase: body.phase ?? null, active_job_id: body.active_job_id ?? body.active_job_ids?.[0] ?? null, active_job_ids: body.active_job_ids ?? null, capabilities_version: body.capabilities_version ?? null });
+    // gh-797: liveness is the node row (last_seen_at, active_job_ids,
+    // capabilities_observed_at). A per-heartbeat audit row made events ~96%
+    // noise and every full-table reader paid for it.
     const [row] = this.nodeQuery("SELECT * FROM nodes WHERE id=?", [principal.node_id]);
     // gh-279: carry the desired-build pin so the daemon can converge without
     // an operator pushing an update job per node.
@@ -1969,7 +1971,9 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       [now, inventoryJson, version, now, principal.node_id],
     );
     this.clearSignaturesOnSmoke(principal.node_id, parsed.data.harnesses);
-    this.log("node", principal.node_id, "capabilities", principal.node_id, { version, harnesses: parsed.data.harnesses.map(h => h.id) });
+    // gh-797: the inventory itself is the capabilities record. Quota
+    // transitions and pin phase changes are audited above; a row per refresh
+    // is not.
     return { node_id: principal.node_id, version, server_time: now };
   }
 
@@ -1983,6 +1987,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     this.db.exec(OUTBOX_SCHEMA_SQLITE);
     this.migrate();
     this.db.exec(JOBS_INDEXES);
+    this.db.exec(EVENTS_READ_INDEXES);
     this.db.exec(HELPERS_INDEXES);
   }
 
@@ -3562,7 +3567,8 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     const jobs = this.db.prepare("SELECT status, COUNT(*) n FROM jobs GROUP BY status").all();
     const helpers = (this.db.prepare("SELECT COUNT(*) n FROM helpers").get() as any).n;
     const unread = this.db.prepare("SELECT to_agent, COUNT(*) n FROM messages WHERE read=0 GROUP BY to_agent").all() as any[];
-    const activity = this.db.prepare("SELECT actor, MAX(created_at) last_at FROM events GROUP BY actor ORDER BY last_at DESC LIMIT 50").all() as any[];
+    // gh-797: skip liveness samples so the board aggregate does not scan them.
+    const activity = this.db.prepare(`SELECT actor, MAX(created_at) last_at FROM events WHERE NOT (${AUDIT_NOISE_SQL}) GROUP BY actor ORDER BY last_at DESC LIMIT 50`).all() as any[];
     const nodes = this.listNodes();
     const providers = aggregateProviders(
       nodes,
@@ -3599,7 +3605,14 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   digest(sinceOrArgs?: string | DigestArgs): DigestResult {
     const args = normalizeDigestArgs(sinceOrArgs);
     const board = this.board();
-    const events = this.db.prepare("SELECT * FROM events ORDER BY id ASC").all();
+    // gh-797: bound in SQL. Date prefix keeps legacy 'YYYY-MM-DD HH:MM:SS'
+    // rows in the superset; buildDigest applies the exact cutoff. Noise
+    // actions are excluded so a window never materializes the heartbeat firehose.
+    const sinceBound = resolveSinceTimestamp(args.since).slice(0, 10);
+    const events = this.db.prepare(
+      `SELECT id, entity_type, entity_id, action, actor, data, created_at FROM events
+       WHERE created_at >= ? AND NOT (${AUDIT_NOISE_SQL}) ORDER BY id ASC`,
+    ).all(sinceBound);
     const built = buildDigest({
       since: args.since,
       tasks: board.tasks,
@@ -3638,6 +3651,28 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     return this.db.prepare("SELECT * FROM events ORDER BY id DESC LIMIT ?").all(limit);
   }
 
+  /** gh-797: drop heartbeat/capabilities rows. Each batch is its own
+   *  statement so a million-row backlog does not hold one transaction.
+   *  Decision-grade events (task, job, claim, quota, pin) are not matched. */
+  pruneAuditNoise(actor: string, opts?: { batch?: number; maxBatches?: number }) {
+    const batch = Math.max(1, Math.min(20_000, Math.floor(opts?.batch ?? 5_000)));
+    const maxBatches = Math.max(1, Math.min(10_000, Math.floor(opts?.maxBatches ?? 1)));
+    const del = this.db.prepare(
+      `DELETE FROM events WHERE id IN (SELECT id FROM events WHERE ${AUDIT_NOISE_SQL} LIMIT ?)`,
+    );
+    let deleted = 0;
+    let batches = 0;
+    let last = 0;
+    do {
+      last = del.run(batch).changes;
+      deleted += last;
+      batches++;
+    } while (last === batch && batches < maxBatches);
+    if (deleted > 0)
+      this.log("audit", "events", "pruned", actor, { actions: [...AUDIT_NOISE_ACTIONS], deleted, batches });
+    return { deleted, batches, done: last < batch };
+  }
+
   claimScheduleSlot(name: string, slot: string, actor: string, data: unknown = {}): boolean {
     return this.db.transaction(() => {
       const now = new Date().toISOString();
@@ -3663,6 +3698,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
   }
 
   velocityInputs(sinceIso: string): VelocityInputs {
+    // gh-797: time + action predicate in SQL (index events_type_action_created).
     // Date-prefix bound tolerates legacy 'YYYY-MM-DD HH:MM:SS' rows; computeVelocity re-filters exactly.
     const transitions = this.db.prepare(`SELECT entity_id AS id, action, actor, created_at FROM events
       WHERE entity_type='task' AND action LIKE 'status:%' AND created_at >= ? ORDER BY id`).all(sinceIso.slice(0, 10)) as any[];

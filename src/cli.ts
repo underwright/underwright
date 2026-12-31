@@ -523,9 +523,33 @@ switch (cmd) {
     // underwright admin fleet-status [--text]
     // underwright admin pause-node|drain-node|resume-node NODE [--reason TEXT] [--by ACTOR]  (gh-755)
     // Goes to the board at UNDERWRIGHT_MCP_URL when set, else opens the local store.
-    const usage = "usage: underwright admin fleet-status [--text]\n       underwright admin pause-node|drain-node NODE --reason TEXT [--by ACTOR]\n       underwright admin resume-node NODE [--reason TEXT] [--by ACTOR]";
+    const usage = "usage: underwright admin fleet-status [--text]\n       underwright admin pause-node|drain-node NODE --reason TEXT [--by ACTOR]\n       underwright admin resume-node NODE [--reason TEXT] [--by ACTOR]\n       underwright admin audit-prune [--batch N] [--by ACTOR]\n         Delete heartbeat/capabilities audit rows in batches (gh-797).\n         Opens the board store directly. Back up events before running on production.";
     const states = { "pause-node": "paused", "drain-node": "draining", "resume-node": "running" } as const;
     const sub = args[0];
+    if (sub === "audit-prune") {
+      try {
+        const selected = resolveStoreSelection(process.env, dbPath);
+        if (!selected.ok) throw new Error(selected.error ?? "store selection failed");
+        if (selected.backend === "sqlite" && !existsSync(dbPath)) throw new Error(`no board at ${dbPath}; set DATABASE_URL or UNDERWRIGHT_DB`);
+        const store = await openStore(dbPath);
+        const batch = Math.max(1, Number(flag("batch") ?? 5000) || 5000);
+        const actor = flag("by") ?? "cli";
+        let deleted = 0;
+        let done = false;
+        try {
+          for (let round = 0; round < 500 && !done; round++) {
+            const r = await store.pruneAuditNoise(actor, { batch, maxBatches: 20 });
+            deleted += r.deleted;
+            done = r.done || r.deleted === 0;
+          }
+        } finally { await store.close(); }
+        console.log(JSON.stringify({ deleted, done, actions: ["heartbeat", "capabilities"] }));
+      } catch (error) {
+        console.error(`underwright admin audit-prune: ${error instanceof Error ? error.message : String(error)}`);
+        process.exitCode = 1;
+      }
+      break;
+    }
     const state = states[sub as keyof typeof states];
     const node = args[1];
     if (sub !== "fleet-status" && (!state || !node || node.startsWith("--") || (state !== "running" && !flag("reason")))) {
@@ -753,6 +777,7 @@ Usage:
                                  UNDERWRIGHT_TOKEN). Workers: call send_message '{"body":"..."}' to reach the human;
                                  call update_task '{"blocked_by":["<id>"]}' to record a blocker edge on the own task.
   underwright admin fleet-status Fleet snapshot: node state, jobs, capacity, and what each node can work on [--text].
+  underwright admin audit-prune  Delete heartbeat/capabilities audit rows in batches (gh-797) [--batch N] [--by ACTOR].
   underwright admin pause-node NODE --reason TEXT
                                  Stop new work on a node; running jobs finish. Also drain-node, resume-node [--by ACTOR].
                                  Uses the board at UNDERWRIGHT_MCP_URL (admin UNDERWRIGHT_TOKEN), else the local store.

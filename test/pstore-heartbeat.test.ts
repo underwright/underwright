@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { PgStore } from "../src/pstore.js";
 
-/** gh-611: heartbeat must be ONE statement — token check, nodes update, and
- * audit write in a single data-modifying CTE — so a burst of heartbeats
- * costs one pool acquisition and one round trip each, not ~6. */
+/** gh-611: heartbeat must be ONE statement — token check and nodes update in
+ *  a single data-modifying CTE — so a burst of heartbeats costs one pool
+ *  acquisition and one round trip each, not ~6. gh-797: that statement does
+ *  not insert an events row; liveness is the nodes update. */
 describe("PgStore nodeHeartbeat pool pressure", () => {
   const mkStore = () => {
     type Call = { query: string; tx: number; params: unknown[] };
@@ -38,7 +39,7 @@ describe("PgStore nodeHeartbeat pool pressure", () => {
     return { store, calls, begins: () => begins };
   };
 
-  it("runs auth + update + audit in ONE statement (no transaction)", async () => {
+  it("runs auth + update in ONE statement and does not write an audit row", async () => {
     const { store, calls, begins } = mkStore();
     const r = await store.nodeHeartbeat("uw_node_" + "a".repeat(64), "sess-1", { capabilities_version: 3, active_job_ids: ["j1"] });
     expect(r.node_id).toBe("n1");
@@ -46,7 +47,7 @@ describe("PgStore nodeHeartbeat pool pressure", () => {
     expect(calls).toHaveLength(1);
     const q = calls[0].query;
     expect(q).toContain("UPDATE nodes n SET last_seen_at");
-    expect(q).toContain("INSERT INTO events");
+    expect(q).not.toContain("INSERT INTO events");
     expect(q).toContain("RETURNING n.*");
     expect(q).toContain("FROM node_tokens");
     // gh-279: the desired-build pin rides the same statement, no extra round trip.
