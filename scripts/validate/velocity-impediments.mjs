@@ -1,17 +1,30 @@
 #!/usr/bin/env node
-// Velocity impediments probe (2026-12-31 analysis): measures the flow
-// bottlenecks that starve the fleet, against the live board store.
-// Read-only. Each check prints PASS/FAIL; exit 1 if any check FAILs, so the
-// script doubles as the acceptance probe for the linked issues: it is
-// EXPECTED to fail today (2026-12-31: 3 dispatch-ready of 392 open, 36/36
-// in_review stale >7d, 190 spec-vs-cap timeout kills in 30d, blocked inflow
-// 471 vs unblocked 7 in 7d, heartbeats ~96% of audit events).
+// Velocity impediments probe.
+// Checks 1–7 are the read-only board probe from PR #792 (not on main at the
+// gh-800 branch point). Check 8 is gh-800: no (node, harness, signature)
+// triple exceeds two identical environment failures in a rolling 30d window.
+// The live board is expected to FAIL check 8 today — historical CODEX_HOME
+// repeats already exist; the breaker stops new ones, it does not rewrite them.
+//
+// Read-only. Each check prints PASS/FAIL; exit 1 if any check FAILs.
 //
 // Usage: DATABASE_URL=postgres://member@host/db?sslmode=require \
 //          node scripts/validate/velocity-impediments.mjs
 //   The leader member-role URL from a member env file works, e.g.
 //   (set -a; . ~/.config/underwright/leader-ha.env; node scripts/validate/velocity-impediments.mjs)
+// Requires `npm run build` so check 8 can import dist/error-signature.js.
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import postgres from "postgres";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const sigMod = join(root, "dist", "error-signature.js");
+if (!existsSync(sigMod)) {
+  console.error("INCONCLUSIVE: dist/error-signature.js missing — run `npm run build` first");
+  process.exit(2);
+}
+const { countSignatureRepeats, SIGNATURE_TRIP } = await import(pathToFileURL(sigMod).href);
 
 const url = process.env.DATABASE_URL;
 if (!url) { console.error("DATABASE_URL required"); process.exit(2); }
@@ -68,6 +81,23 @@ try {
     FROM events WHERE entity_type='task' AND created_at > ${d(7)}`;
   check("agent completions emit status:done (7d)", comp.completed > 0 && comp.agent_done >= comp.completed * 0.5,
     `completed=${comp.completed} agent status:done=${comp.agent_done}`);
+
+  // 8. gh-800: identical env signatures on one (node, harness) stay at or
+  //    under two failures in the rolling 30d window. Counts raw job results
+  //    (not the breaker table) so history still fails the probe.
+  const failed = await sql`SELECT target_node_id, agent_id, result, finished_at FROM jobs
+    WHERE type='node' AND status='failed' AND finished_at > ${d(30)}`;
+  const repeats = countSignatureRepeats(failed.map(j => ({
+    node_id: j.target_node_id == null ? null : String(j.target_node_id),
+    harness: String(j.agent_id ?? "").split("@")[0],
+    result: j.result == null ? null : String(j.result),
+    finished_at: j.finished_at instanceof Date ? j.finished_at.toISOString() : (j.finished_at ? String(j.finished_at) : null),
+  })));
+  const over = repeats.filter(r => r.count > SIGNATURE_TRIP);
+  const detail = over.length
+    ? over.slice(0, 8).map(r => `${r.label} x${r.count} (${r.harness}@${r.node_id})`).join("; ")
+    : `0 of ${repeats.length} signatures over ${SIGNATURE_TRIP}`;
+  check(`no (node, harness, signature) over ${SIGNATURE_TRIP} failures (30d)`, over.length === 0, detail);
 } finally {
   await sql.end({ timeout: 5 });
 }
