@@ -25,11 +25,12 @@ import { chooseReassignAgent, chooseReviewer, DISPATCHER_AGENT, implementerFromR
 import { foldHeadSha } from "./review-sha.js";
 import { autonomyPaused } from "./autonomy.js";
 import { dependencyRefCandidates } from "./dep-refs.js";
+import { autoBlockContent, BLOCKED_ARTIFACTS_SQL, runTransientReprobe, TRANSIENT_REPROBE_ACTOR } from "./blocked-reprobe.js";
 import { buildDigest, normalizeDigestArgs, normalizeTimestamp, resolveSinceTimestamp, sendHumanNotification } from "./digest.js";
 import { STARVATION_ENTITY, STARVATION_ENTITY_ID } from "./starvation.js";
 import { importSpecKit, type ImportSpecKitArgs } from "./speckit.js";
 import { extractUsage, parseResultJson, sumUsage, withUsage } from "./usage.js";
-import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow } from "./istore.js";
+import type { FleetActivity, IStore, CreateTaskArgs, SubmitJobArgs, SubmitNodeTaskArgs, DigestArgs, DigestResult, IntakeTaskRow, TransientReprobeResult } from "./istore.js";
 import type { VelocityInputs } from "./istore.js";
 import type { SymbolRec, RefRec } from "./codeindex.js";
 
@@ -1342,7 +1343,7 @@ export class SqliteStore implements IStore {
     if (!moved.length) return;
     this.nodeQuery("DELETE FROM claims WHERE task_id=? AND agent_id=?", [job.task_id, job.agent_id]);
     this.postArtifactAtomic({ task_id: job.task_id, agent_id: actor, kind: "blocked", title: "dispatch-fail-ceiling",
-      content: `Auto-blocked after ${LIMIT} consecutive dispatch failures (last: ${lastOutcome}, job ${lastJobId}). Reopen with reopen_task once the failure mode is fixed.` });
+      content: autoBlockContent(LIMIT, lastOutcome, lastJobId) });
     telemetry().event("dispatch.fail_streak", { task_id: job.task_id, job_id: lastJobId, streak: LIMIT, last_outcome: lastOutcome, agent_id: job.agent_id ?? null, actor });
   }
 
@@ -1364,6 +1365,24 @@ export class SqliteStore implements IStore {
         s.log("job", job.id, "failed", "job-sweeper", { reason: "task_closed", task_id: job.task_id });
       }
       return { reaped };
+    });
+  }
+
+  /** gh-796: re-probe auto-blocks. Transient causes reopen once cleared;
+   *  needs-human, spec-gap, and work failures stay parked. */
+  sweepTransientBlocks(nowMs = Date.now()): Promise<TransientReprobeResult> {
+    return runTransientReprobe(
+      (sql, params = []) => this.nodeQuery(sql, params),
+      {
+        reopen: (id, reason) => this.reopenTask(id, TRANSIENT_REPROBE_ACTOR, reason),
+        logHold: (id, data) => this.log("task", id, "transient_reprobe", TRANSIENT_REPROBE_ACTOR, data),
+      },
+      nowMs,
+    ).then(result => {
+      for (const row of result.reopened) {
+        telemetry().event("dispatch.transient_reopened", { task_id: row.task_id, cause: row.cause });
+      }
+      return result;
     });
   }
 
@@ -3613,10 +3632,12 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       `SELECT id, entity_type, entity_id, action, actor, data, created_at FROM events
        WHERE created_at >= ? AND NOT (${AUDIT_NOISE_SQL}) ORDER BY id ASC`,
     ).all(sinceBound);
+    const blocked_artifacts = this.nodeQuery(BLOCKED_ARTIFACTS_SQL, []);
     const built = buildDigest({
       since: args.since,
       tasks: board.tasks,
       events,
+      blocked_artifacts,
     });
     const recipient = (args.to_agent ?? args.to)?.trim() || null;
     if (recipient) {

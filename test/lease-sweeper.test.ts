@@ -249,6 +249,31 @@ describe("background lease sweeper", () => {
     await stop();
   });
 
+  it("re-probes transient auto-blocks after closed-task reaping", async () => {
+    vi.useFakeTimers();
+    const sweepExpiredClaims = vi.fn().mockResolvedValue({ reclaimed: [] });
+    const sweepClosedTaskJobs = vi.fn().mockResolvedValue({ reaped: [] });
+    const sweepTransientBlocks = vi.fn().mockResolvedValue({ reopened: [], held: [], skipped: 0 });
+    const stop = startLeaseSweeper({ sweepExpiredClaims, sweepClosedTaskJobs, sweepTransientBlocks }, 60_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sweepClosedTaskJobs).toHaveBeenCalledTimes(1);
+    expect(sweepTransientBlocks).toHaveBeenCalledTimes(1);
+    await stop();
+  });
+
+  it("keeps sweeping when transient re-probe throws", async () => {
+    vi.useFakeTimers();
+    const sweepExpiredClaims = vi.fn().mockResolvedValue({ reclaimed: [] });
+    const sweepTransientBlocks = vi.fn().mockRejectedValue(new Error("reprobe down"));
+    const reconcileInReview = vi.fn().mockResolvedValue({ reconciled: [] });
+    const onError = vi.fn();
+    const stop = startLeaseSweeper({ sweepExpiredClaims, sweepTransientBlocks, reconcileInReview }, 60_000, onError);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: "reprobe down" }));
+    expect(reconcileInReview).toHaveBeenCalled();
+    await stop();
+  });
+
   it("sweeps queued jobs for closed tasks after expired node jobs", async () => {
     vi.useFakeTimers();
     const sweepExpiredClaims = vi.fn().mockResolvedValue({ reclaimed: [] });

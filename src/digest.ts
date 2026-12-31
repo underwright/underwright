@@ -1,3 +1,4 @@
+import { blockedFlow, blockedStock, formatBlockedStockLines, type BlockArtifactRow } from "./blocked-reprobe.js";
 import { getHumanNotifyPolicy, loadPolicy, type HumanNotifyEventKind, type Policy } from "./policy.js";
 import type { DigestArgs, DigestResult } from "./istore.js";
 
@@ -61,6 +62,8 @@ export interface DigestInput {
   nowMs?: number;
   tasks: any[];
   events: any[];
+  /** gh-796: blocked artifacts on tasks that are still status=blocked. */
+  blocked_artifacts?: BlockArtifactRow[];
 }
 
 export function buildDigest(input: DigestInput): Omit<DigestResult, "sent_to"> {
@@ -206,19 +209,24 @@ export function buildDigest(input: DigestInput): Omit<DigestResult, "sent_to"> {
 
   const events = normalizedEvents.map(({ _ms, ...rest }) => rest);
 
-  const summary = formatDigestSummary({
-    since,
-    generated_at,
-    counts,
-    tasks_created,
-    tasks_completed,
-    tasks_claimed,
-    tasks_released,
-    claims_reclaimed,
-    tasks_unblocked,
-    active_claims,
-    board_totals,
-  });
+  const blocked_stock = blockedStock(input.blocked_artifacts ?? [], nowMs);
+  const blocked_flow = blockedFlow(normalizedEvents);
+  const summary = [
+    formatDigestSummary({
+      since,
+      generated_at,
+      counts,
+      tasks_created,
+      tasks_completed,
+      tasks_claimed,
+      tasks_released,
+      claims_reclaimed,
+      tasks_unblocked,
+      active_claims,
+      board_totals,
+    }),
+    ...formatBlockedStockLines(blocked_stock, blocked_flow),
+  ].join("\n");
 
   return {
     since,
@@ -232,6 +240,8 @@ export function buildDigest(input: DigestInput): Omit<DigestResult, "sent_to"> {
     tasks_unblocked,
     active_claims,
     board_totals,
+    blocked_stock,
+    blocked_flow,
     events,
     summary,
   };
