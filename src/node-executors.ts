@@ -53,6 +53,9 @@ export interface ExecutorConfig {
    *  registry refuses pre-launch instead of killing the job mid-run. */
   specTimeoutSeconds?: number;
   onSpawn?: (pid: number) => void;
+  /** gh-802: streaming output callback so the daemon can persist rolling
+   *  redacted snapshots on lease renewals. */
+  onOutput?: (chunk: string) => void;
   maxOutput?: number;
   /** gh-327: locally approved pre_exec/post_exec hooks. Only the operator's
    *  config names them — node_spec can neither add, select nor parameterize a
@@ -694,7 +697,7 @@ async function executeWithHooks(task: NodeTask, plan: Plan, cfg: ExecutorConfig,
   // Worker vars win over hook env: a hook cannot rebind the job's identity.
   if (Object.keys(extraEnv).length) plan.env = { ...extraEnv, ...(plan.env ?? {}) };
 
-  let result = await runPlan(plan, cfg, signal);
+  let result = await runPlan(plan, cfg, signal, cfg.onOutput);
   if (!post.length) return withHooks(result);
   const m = result.metadata ?? {};
   const outcome = {
@@ -770,7 +773,7 @@ export function createExecutorRegistry(policy: NodePolicy, cfg: ExecutorConfig):
       return { status: 'failed', result: `refused: ${missing[0]} on this node — fix the seat/env config; not launching`,
         metadata: { outcome_reason: 'env_broken' } };
     }
-    if (!cfg.hooks) return runPlan(plan, runCfg, signal);
+    if (!cfg.hooks) return runPlan(plan, runCfg, signal, runCfg.onOutput);
     return executeWithHooks(task, plan, runCfg, signal);
   };
   return {

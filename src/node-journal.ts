@@ -5,7 +5,17 @@ import { liveAttempts, processStart, secureDirectory } from './node-client.js';
 import { nodeHash, nodeSecret } from './node-protocol.js';
 import type { NodeResult } from './node-executors.js';
 export { processStart };
-export interface AttemptRecord { job_id: string; attempt_id: string; phase: 'started' | 'finished' | 'uncertain'; outcome?: NodeResult; pid?: number; process_start?: string }
+export interface AttemptRecord {
+  job_id: string;
+  attempt_id: string;
+  phase: 'started' | 'finished' | 'uncertain';
+  outcome?: NodeResult;
+  pid?: number;
+  process_start?: string;
+  task_id?: string | null;
+  last_heartbeat_at?: string | null;
+  branch?: string | null;
+}
 export class AttemptJournal {
   constructor(private dir: string) { secureDirectory(dir); }
   private path(job: string, attempt: string) { return join(this.dir, nodeHash(job + ':' + attempt) + '.json'); }

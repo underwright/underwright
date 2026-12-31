@@ -492,7 +492,8 @@ export function selectNode(candidates: NodeCandidate[], spec: NodeSpec, now = Da
  *  healing watches can route a timeout kill (retry at same tier / raise the
  *  budget) differently from a harness crash. Anything else is dropped. */
 // gh-327: hook_blocked / hook_skipped / hook_failed come from node pre_exec/post_exec hooks.
-export const NODE_OUTCOME_REASONS = ['timeout', 'aborted', 'exit_nonzero', 'spawn_error', 'hook_blocked', 'hook_skipped', 'hook_failed', 'quota_exhausted', 'env_broken', 'permission_refused', 'auth', 'work_failed'] as const;
+// gh-802: lease_lost is reported by a draining daemon that could not finish an in-flight job before shutdown.
+export const NODE_OUTCOME_REASONS = ['timeout', 'aborted', 'exit_nonzero', 'spawn_error', 'hook_blocked', 'hook_skipped', 'hook_failed', 'quota_exhausted', 'env_broken', 'permission_refused', 'auth', 'work_failed', 'lease_lost'] as const;
 export function nodeOutcomeReason(status: 'done' | 'failed', metadata: Record<string, unknown> | undefined): string | null {
   if (status !== 'failed') return null;
   const r = metadata?.outcome_reason;

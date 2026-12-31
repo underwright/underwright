@@ -3,8 +3,10 @@
 // Checks 1–7 are the read-only board probe from PR #792 (not on main at the
 // gh-800 branch point). Check 8 is gh-800: no (node, harness, signature)
 // triple exceeds two identical environment failures in a rolling 30d window.
-// The live board is expected to FAIL check 8 today — historical CODEX_HOME
-// repeats already exist; the breaker stops new ones, it does not rewrite them.
+// Checks 9–10 are gh-802: rolling 7d lease_lost share < 2% of finished node
+// jobs, and zero empty-result failed node jobs over 7d.
+// The live board is expected to FAIL historical checks today — the fixes stop
+// new occurrences, they do not rewrite history.
 //
 // Read-only. Each check prints PASS/FAIL; exit 1 if any check FAILs.
 //
@@ -12,7 +14,7 @@
 //          node scripts/validate/velocity-impediments.mjs
 //   The leader member-role URL from a member env file works, e.g.
 //   (set -a; . ~/.config/underwright/leader-ha.env; node scripts/validate/velocity-impediments.mjs)
-// Requires `npm run build` so check 8 can import dist/error-signature.js.
+// Requires `npm run build` so checks 8–10 can import dist/{error-signature,lease-lost}.js.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -20,11 +22,13 @@ import postgres from "postgres";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const sigMod = join(root, "dist", "error-signature.js");
-if (!existsSync(sigMod)) {
-  console.error("INCONCLUSIVE: dist/error-signature.js missing — run `npm run build` first");
+const leaseLostMod = join(root, "dist", "lease-lost.js");
+if (!existsSync(sigMod) || !existsSync(leaseLostMod)) {
+  console.error("INCONCLUSIVE: dist/{error-signature,lease-lost}.js missing — run `npm run build` first");
   process.exit(2);
 }
 const { countSignatureRepeats, SIGNATURE_TRIP } = await import(pathToFileURL(sigMod).href);
+const { evaluateLeaseLostWindow, LEASE_LOST_MAX_SHARE } = await import(pathToFileURL(leaseLostMod).href);
 
 const url = process.env.DATABASE_URL;
 if (!url) { console.error("DATABASE_URL required"); process.exit(2); }
@@ -98,6 +102,23 @@ try {
     ? over.slice(0, 8).map(r => `${r.label} x${r.count} (${r.harness}@${r.node_id})`).join("; ")
     : `0 of ${repeats.length} signatures over ${SIGNATURE_TRIP}`;
   check(`no (node, harness, signature) over ${SIGNATURE_TRIP} failures (30d)`, over.length === 0, detail);
+
+  // 9–10. gh-802: rolling 7d lease_lost share < 2% of finished node jobs and
+  //       zero empty-result failed node jobs (daemon drain + sweeper snapshots).
+  const finished7d = await sql`SELECT status, outcome_reason, result, target_node_id FROM jobs
+    WHERE type='node' AND status IN ('done','failed') AND finished_at > ${d(7)}`;
+  const ll = evaluateLeaseLostWindow(finished7d);
+  const topNodes = ll.by_node.slice(0, 5).map(n => `${n.node_id}=${n.lease_lost}/${n.finished}`).join(", ");
+  check(
+    `lease_lost share < ${Math.round(LEASE_LOST_MAX_SHARE * 100)}% of finished node jobs (7d)`,
+    ll.share_ok,
+    `${(ll.lease_lost_share * 100).toFixed(2)}% (${ll.lease_lost}/${ll.finished}${topNodes ? `; nodes: ${topNodes}` : ""})`,
+  );
+  check(
+    "no empty-result failed node jobs (7d)",
+    ll.empty_ok,
+    `${ll.empty_result_failed} empty-result of ${ll.failed} failed`,
+  );
 } finally {
   await sql.end({ timeout: 5 });
 }

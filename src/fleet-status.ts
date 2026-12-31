@@ -5,6 +5,7 @@
 import { DISPATCH_DEPS_SATISFIED_SQL, repoFromSpecRef, workspaceForTask, type DispatchTask } from "./node-dispatch.js";
 import type { DorNode } from "./policy.js";
 import { NODE_STALE_MS, isoTimestamp, nodeAcceptsWork, nodePresence, projectNode, quotaAllows, smokeBlocks, type NodeOperationalState } from "./node-protocol.js";
+import { computeNodeLeaseLoss, LEASE_LOST_DAILY_BLOCKER_THRESHOLD, type NodeLeaseLossStats } from "./lease-lost.js";
 
 export const FLEET_NODES_SQL = "SELECT * FROM nodes WHERE state<>'revoked' ORDER BY name,id LIMIT 1000";
 export const FLEET_JOBS_SQL =
@@ -14,16 +15,22 @@ export const FLEET_JOBS_SQL =
 export const FLEET_TASKS_SQL =
   "SELECT id,title,type,estimate,ac_ids,spec_ref,priority,updated_at FROM tasks " +
   `WHERE status='open' AND estimate<>'' AND ac_ids<>'[]' AND ${DISPATCH_DEPS_SATISFIED_SQL} ORDER BY priority,updated_at`;
-/** Dispatch parks a harness on a node for 15 minutes after a failed launch. */
+/** Dispatch parks a harness on a node for 15 minutes after a failed launch.
+ *  gh-802: lease_lost outcomes are daemon/transport retries, not harness failures. */
 export const FLEET_RECENT_FAILURES_SQL =
   "SELECT agent_id,target_node_id,finished_at FROM jobs WHERE type='node' AND status='failed' AND finished_at IS NOT NULL " +
-  "AND substr(dedupe_key,1,9)='dispatch:' AND substr(COALESCE(outcome_reason,''),1,5)<>'hook_' ORDER BY finished_at DESC LIMIT 500";
+  "AND substr(dedupe_key,1,9)='dispatch:' AND substr(COALESCE(outcome_reason,''),1,5)<>'hook_' AND substr(COALESCE(outcome_reason,''),1,10)<>'lease_lost' ORDER BY finished_at DESC LIMIT 500";
+/** gh-802: recent finished node jobs for per-node 24h/7d lease_lost rate. */
+export const FLEET_LEASE_LOSS_SQL =
+  "SELECT target_node_id,outcome_reason,finished_at FROM jobs WHERE type='node' AND status IN ('done','failed') " +
+  "AND finished_at IS NOT NULL AND target_node_id IS NOT NULL ORDER BY finished_at DESC LIMIT 5000";
 const FAILURE_COOLDOWN_MS = 15 * 60_000;
 
 export type HarnessState = "ready" | "not_installed" | "missing_auth" | "quota_exhausted" | "smoke_failed" | "quarantined" | "cooling_down";
 export type BlockerCode =
   | "paused" | "draining" | "offline" | "stale_capabilities" | "dispatch_disabled" | "task_type_not_allowed"
-  | "missing_workspace" | "missing_harness" | "missing_harness_auth" | "quota_exhausted" | "harness_unhealthy";
+  | "missing_workspace" | "missing_harness" | "missing_harness_auth" | "quota_exhausted" | "harness_unhealthy"
+  | "excessive_lease_loss";
 export interface Blocker { code: BlockerCode; detail: string; harness?: string; resets_at?: string }
 export interface FleetHarness { id: string; version: string; state: HarnessState; auth_status: string; quota: { state?: string; resets_at?: string }; detail?: string }
 export interface FleetWork {
@@ -40,6 +47,8 @@ export interface FleetNode {
   daemon_version: string; capabilities_freshness: string; allowed_task_types: string[];
   workspaces: { approved: string[]; attested: string[]; missing: string[] };
   capacity: { max_concurrency: number; active: number; free: number };
+  /** gh-802: per-node 24h/7d lease_lost counts, rates, and health-blocker flag. */
+  lease_loss: NodeLeaseLossStats;
   harnesses: FleetHarness[]; active_jobs: FleetJob[]; queued_jobs: FleetJob[]; work: FleetWork[]; summary: string;
 }
 export interface FleetStatus {
@@ -58,6 +67,10 @@ export interface FleetStatusInput {
   /** nodes rows; capabilities_json already carries the capacity overlay. */
   nodes: Array<Record<string, any> & { state: string; broken: ReadonlyMap<string, { resets_at: string | null }> }>;
   jobs: any[]; tasks: any[]; recentFailures: any[];
+  /** gh-802: finished node jobs (target_node_id, outcome_reason, finished_at) for per-node lease_lost rate. */
+  recentJobs?: any[];
+  /** gh-802: daily lease_lost threshold above which excessive_lease_loss fires. */
+  maxLeaseLostPerDay?: number;
   dispatch: { enabled: boolean; default_workspace: string; workspaces: Record<string, string> };
   /** Default true: an unmapped GitHub repo does not fall back to default_workspace. */
   refuseUnmapped?: boolean;
@@ -93,7 +106,7 @@ export function dorNodesFromRows(rows: any[], now = Date.now()): DorNode[] {
 export function dorNodesFromFleet(status: Pick<FleetStatus, "nodes">): DorNode[] {
   return status.nodes.map(n => ({
     enrolled: n.enrollment_state === "approved",
-    online: n.operational_state === "running" && n.liveness === "online" && n.capabilities_freshness === "fresh",
+    online: n.operational_state === "running" && n.liveness === "online" && n.capabilities_freshness === "fresh" && !n.lease_loss?.exceeded,
     workspace_ids: n.workspaces.approved,
     harnesses: n.harnesses.filter(h => h.id).map(h => ({ ready: h.state === "ready" })),
   }));
@@ -174,12 +187,24 @@ export function buildFleetStatus(input: FleetStatusInput): FleetStatus {
     const kinds = strings(caps.supported_operation_kinds);
     const accepts = nodeAcceptsWork(row);
     const max = Math.max(1, Number(caps.max_concurrency) || 1);
+    const leaseLoss = computeNodeLeaseLoss(
+      input.recentJobs ?? [],
+      row.id,
+      now,
+      input.maxLeaseLostPerDay ?? LEASE_LOST_DAILY_BLOCKER_THRESHOLD,
+    );
 
     // Blockers that apply whatever the workspace.
     const shared: Blocker[] = [];
     if (!accepts) shared.push({ code: p.operational_state as "paused" | "draining", detail: `node is ${p.operational_state}${p.operational_reason ? `: ${p.operational_reason}` : ""}` });
     if (presence !== "online") shared.push({ code: "offline", detail: `heartbeat is ${presence}, last seen ${p.last_seen_at ?? "never"}` });
     else if (!(now - parseTs(row.capabilities_observed_at) <= NODE_STALE_MS)) shared.push({ code: "stale_capabilities", detail: "capability inventory is missing or stale" });
+    if (leaseLoss.exceeded) {
+      shared.push({
+        code: "excessive_lease_loss",
+        detail: `lost ${leaseLoss.lost_24h} leases in 24h (${Math.round(leaseLoss.rate_24h * 100)}% of ${leaseLoss.finished_24h}; limit ${leaseLoss.threshold_24h}/day)`,
+      });
+    }
     if (!dispatch.enabled) shared.push({ code: "dispatch_disabled", detail: "dispatch.enabled is false in the control-plane policy" });
     if (!allowed.includes("launch-agent")) shared.push({ code: "task_type_not_allowed", detail: "node policy does not allow launch-agent" });
     else if (kinds.length && !kinds.includes("launch-agent")) shared.push({ code: "task_type_not_allowed", detail: "daemon does not support launch-agent" });
@@ -216,6 +241,7 @@ export function buildFleetStatus(input: FleetStatusInput): FleetStatus {
       daemon_version: p.daemon_version, capabilities_freshness: p.capabilities_freshness, allowed_task_types: allowed,
       workspaces: { approved, attested, missing: approved.filter(w => !attested.includes(w)) },
       capacity: { max_concurrency: max, active: active.length, free: accepts && presence === "online" ? Math.max(0, max - active.length) : 0 },
+      lease_loss: leaseLoss,
       harnesses, active_jobs: active, queued_jobs: jobs.filter(j => j.status === "queued"), work, summary: summarize(row.name, work, shared),
     };
   });
@@ -279,6 +305,9 @@ export function formatFleetStatus(s: FleetStatus): string {
     out.push("", `${n.name} [${n.id}] ${n.operational_state}${n.operational_reason ? ` (${n.operational_reason}, by ${n.operational_actor})` : ""}${n.drained ? ", drained" : ""}`,
       `  heartbeat: ${n.liveness}, last ${n.last_heartbeat_at ?? "never"}; poll ${n.poll_liveness}; daemon ${n.daemon_version}`,
       `  capacity: ${n.capacity.active}/${n.capacity.max_concurrency} busy, ${n.queued_jobs.length} queued`,
+      ...(n.lease_loss && (n.lease_loss.lost_7d > 0 || n.lease_loss.exceeded)
+        ? [`  lease_loss: 24h ${n.lease_loss.lost_24h}/${n.lease_loss.finished_24h} (${Math.round(n.lease_loss.rate_24h * 100)}%), 7d ${n.lease_loss.lost_7d}/${n.lease_loss.finished_7d} (${Math.round(n.lease_loss.rate_7d * 100)}%)${n.lease_loss.exceeded ? " [BLOCKER: excessive_lease_loss]" : ""}`]
+        : []),
       `  harnesses: ${n.harnesses.map(h => `${h.id}=${h.state}`).join(", ") || "none"}`);
     for (const j of n.active_jobs) out.push(`  job ${j.id}: ${j.task_id ?? j.kind ?? "-"} (${j.agent_id})`);
     for (const w of n.work) out.push(`  ${w.eligible ? "can" : "cannot"} work on ${label(w)}: ${w.eligible ? `${w.harnesses.join(", ")}; ${w.ready_tasks.count} ready task(s)` : w.blockers.map(b => b.detail).join("; ")}`);

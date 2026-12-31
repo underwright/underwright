@@ -168,9 +168,10 @@
     },
     "node_retry": {
       "kinds": [
-        "run-script"
+        "run-script",
+        "launch-agent"
       ],
-      "max_attempts": 2
+      "max_attempts": 3
     }
   },
   "harness_matrix": {
