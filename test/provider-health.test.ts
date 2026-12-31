@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { aggregateProviders, classifyFailure } from "../src/provider-health.js";
+import { aggregateProviders, classifyFailure, classifyJobOutcome } from "../src/provider-health.js";
 
 it("classifies execution failures into provider issue buckets", () => {
   expect(classifyFailure("Error: inner executor error: Your workspace is out of credits.; codexErrorInfo=usageLimitExceeded")).toBe("billing");
@@ -11,6 +11,22 @@ it("classifies execution failures into provider issue buckets", () => {
   expect(classifyFailure("HTTP 401 unauthorized")).toBe("auth");
   expect(classifyFailure("something weird")).toBe("other");
   expect(classifyFailure(null)).toBe("other");
+});
+
+it("gh-801: classifyJobOutcome gives failed jobs a retry disposition, not exit_nonzero", () => {
+  // quota wordings that used to hide in exit_nonzero (live tails, 2026-12-31)
+  expect(classifyJobOutcome("Error: Agent error: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage")).toBe("quota_exhausted");
+  expect(classifyJobOutcome("ERROR: Your workspace is out of credits. Add credits to continue. tokens used 8,599")).toBe("quota_exhausted");
+  // broken node environment — the node is the problem, not the task
+  expect(classifyJobOutcome('could not create PATH aliases: CODEX_HOME points to "/home/alan/.codex-seat-gmail", but that path does not exist')).toBe("env_broken");
+  expect(classifyJobOutcome("bash: kilo: command not found")).toBe("env_broken");
+  // harness launched without non-interactive permission args
+  expect(classifyJobOutcome("Error: run ended with an auto-rejected permission; pass --auto for autonomous use")).toBe("permission_refused");
+  expect(classifyJobOutcome("HTTP 401 unauthorized")).toBe("auth");
+  // genuine work failure stays work; empty/unknown stays unclassified (caller keeps reported reason)
+  expect(classifyJobOutcome("FAIL test/foo.test.ts > adds numbers: expected 3, got 4")).toBe("work_failed");
+  expect(classifyJobOutcome("")).toBeNull();
+  expect(classifyJobOutcome(null)).toBeNull();
 });
 
 it("aggregates attested quota, job activity, and issues per provider", () => {

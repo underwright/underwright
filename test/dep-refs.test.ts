@@ -91,5 +91,20 @@ for (const backend of ["sqlite", "postgres"]) {
       await (store as any).dispatchFailStreakCeiling({ task_id: t.id, agent_id: "agent-x", dedupe_key: dedupe }, "test", "job-t3", "quota_exhausted");
       expect(await store.getTask(t.id)).toMatchObject({ status: "open" });
     });
+
+    it("gh-802/gh-801: lease_lost and env_broken outcomes never trip the ceiling, work_failed does", async () => {
+      for (const outcome of ["lease_lost/outcome_unknown", "lease_lost/requeued", "env_broken", "permission_refused", "auth"]) {
+        const t = await store.createTask({ title: `transient-${outcome}` });
+        const dedupe = `dispatch:${t.id}`;
+        for (let i = 1; i <= 3; i++) await insertFailedJob(`job-${outcome.replace(/\W/g, "")}${i}`, t.id, dedupe, outcome, `2026-12-13T0${i}:00:00Z`);
+        await (store as any).dispatchFailStreakCeiling({ task_id: t.id, agent_id: "agent-x", dedupe_key: dedupe }, "test", "job-x3", outcome);
+        expect(await store.getTask(t.id), outcome).toMatchObject({ status: "open" });
+      }
+      const t = await store.createTask({ title: "real-work-failures" });
+      const dedupe = `dispatch:${t.id}`;
+      for (let i = 1; i <= 3; i++) await insertFailedJob(`job-w${i}`, t.id, dedupe, "work_failed", `2026-12-13T0${i}:00:00Z`);
+      await (store as any).dispatchFailStreakCeiling({ task_id: t.id, agent_id: "agent-x", dedupe_key: dedupe }, "test", "job-w3", "work_failed");
+      expect(await store.getTask(t.id)).toMatchObject({ status: "blocked" });
+    });
   });
 }

@@ -15,7 +15,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
-import { aggregateProviders, classifyFailure, parseResetAt } from "./provider-health.js";
+import { aggregateProviders, classifyFailure, classifyJobOutcome, isStrikeExemptOutcome, parseResetAt } from "./provider-health.js";
 import { telemetry } from "./telemetry.js";
 import { currentPgOperation, lockTablesSql, pgOperationLabel, retryTransient } from "./pg-ops.js";
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
@@ -1064,8 +1064,7 @@ export class PgStore implements IStore {
       `SELECT status, outcome_reason FROM jobs WHERE task_id=? AND type='node' AND dedupe_key=? AND status IN ('done','failed')
        ORDER BY finished_at DESC LIMIT ?`, [job.task_id, job.dedupe_key, LIMIT]);
     const streak = recent.length >= LIMIT && (recent as any[]).every(j =>
-      j.status === 'failed' && !isHookOutcome(j.outcome_reason)
-      && !['quota_exhausted', 'task_closed'].includes(j.outcome_reason ?? ''));
+      j.status === 'failed' && !isStrikeExemptOutcome(j.outcome_reason));
     if (!streak) return;
     const moved = await this.nodeQuery(
       "UPDATE tasks SET status='blocked', updated_at=now() WHERE id=? AND status IN ('open','claimed') RETURNING id",
@@ -1682,8 +1681,11 @@ export class PgStore implements IStore {
       const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
       const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const reportedReason = nodeOutcomeReason(status, metaObj);
-      const outcomeReason = !isHookOutcome(reportedReason) && ["rate_limit", "billing"].includes(classifyFailure(bounded))
-        ? "quota_exhausted" : reportedReason;
+      // gh-801: exit_nonzero (or no reported reason) is classified from the
+      // result tail into its retry disposition; specific reported reasons
+      // (timeout, aborted, spawn_error, hook_*) keep their meaning.
+      const outcomeReason = !isHookOutcome(reportedReason) && (reportedReason === "exit_nonzero" || reportedReason === null)
+        ? (classifyJobOutcome(bounded) ?? reportedReason) : reportedReason;
       const updated = await s.nodeQuery(
         `UPDATE jobs SET status=?, result=?, finished_at=now(), lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
          WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>now() RETURNING id`,

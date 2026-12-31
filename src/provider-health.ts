@@ -39,7 +39,7 @@ export interface ProviderRow {
 export function classifyFailure(result: string | null | undefined): IssueKind {
   const r = result ?? "";
   if (/out of credits|usageLimitExceeded|insufficient_quota|payment|billing/i.test(r)) return "billing";
-  if (/hit your .*limit|rate.?limit|usage.?limit|429|too many requests/i.test(r)) return "rate_limit";
+  if (/hit your .*limit|rate.?limit|usage.?limit|quota( has been| is)? exhausted|exhausted.*quota|429|too many requests/i.test(r)) return "rate_limit";
   if (/\b401\b|unauthorized|invalid (api )?key|authentication failed/i.test(r)) return "auth";
   if (/unknown option|a value is required|REPL-only|requires the|missing .*package|command not found/i.test(r)) return "config";
   // gh-288: unattended tool-permission refusals — the CLI ran, but its
@@ -47,6 +47,37 @@ export function classifyFailure(result: string | null | undefined): IssueKind {
   if (/haven'?t granted|requested permissions?|requires? (your )?approval|permission (was |is )?denied|not (been )?(granted|allowed) (permission )?to use|dangerously-skip-permissions|--allow-all-tools|approve (this|the) (tool|command|edit)/i.test(r)) return "config";
   if (/aborted|timed out|outcome_unknown/i.test(r)) return "aborted";
   return "other";
+}
+
+/** gh-801: store-side outcome class for a failed node job — the retry
+ *  disposition, not the process exit. Extend, never rename: jobs rows and
+ *  the strike ceiling read these values. */
+export type JobOutcomeClass = "quota_exhausted" | "env_broken" | "permission_refused" | "auth" | "work_failed";
+
+const ENV_BROKEN = /(?:_HOME|_DIR|_PATH) points to "[^"]*", but that path does not exist|path does not exist|ENOENT|command not found|cannot find module|requires the '[^']+' package|missing .* package|no such file or directory|spawn .* ENOENT/i;
+const PERMISSION_REFUSED = /auto-rejected permission|pass --auto|permission (was |is )?denied|haven'?t granted|requires? (your )?approval|approve (this|the) (tool|command|edit)/i;
+
+/** Classify a failed job's result tail into its outcome class. Empty result
+ *  stays null (nothing to classify — caller keeps the reported reason);
+ *  a non-empty tail with no environmental signature is genuine work. */
+export function classifyJobOutcome(result: string | null | undefined): JobOutcomeClass | null {
+  const r = (result ?? "").trim();
+  if (!r) return null;
+  if (PERMISSION_REFUSED.test(r)) return "permission_refused";
+  if (ENV_BROKEN.test(r)) return "env_broken";
+  const kind = classifyFailure(r);
+  if (kind === "billing" || kind === "rate_limit") return "quota_exhausted";
+  if (kind === "auth") return "auth";
+  if (kind === "config") return "env_broken";
+  return "work_failed";
+}
+
+/** gh-801/gh-802: outcome classes whose retry disposition is not a task
+ *  strike — the environment failed, not the work. */
+export function isStrikeExemptOutcome(reason: string | null | undefined): boolean {
+  if (!reason) return false;
+  return reason.startsWith("hook_") || reason.startsWith("lease_lost") ||
+    ["quota_exhausted", "task_closed", "env_broken", "permission_refused", "auth"].includes(reason);
 }
 
 /** Extract a reset time from provider error text. Understands explicit ISO
