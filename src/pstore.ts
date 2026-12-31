@@ -16,6 +16,7 @@ import { promisify } from "node:util";
 import { failoverEnv, nextUntriedSeat, quotaRowKey, seatKeyOfEnv, seatNameOf, seatRosterFor, seatRowsLike, triedSeatsOfEnv } from "./seats.js";
 import { isLiveSeatState, isSeatState, seatRemediationHint, seatTransitionAction, type SeatStateInput, type SeatStateResult } from "./seat-states.js";
 import { aggregateProviders, classifyFailure, classifyJobOutcome, isStrikeExemptOutcome, parseResetAt } from "./provider-health.js";
+import { anotherNodeCanRun, isTripped, laterIso, nextFailureCount, normalizeErrorSignature, normalizeSignatureRow, openHarnessesByNode, planSignatureDispatch, priorFromJob, signatureBreaks, signatureDeferUntil, signatureReason, smokeClearsSignature, SIGNATURE_TRIP, type SignatureBoard, type SignaturePlan } from "./error-signature.js";
 import { telemetry } from "./telemetry.js";
 import { currentPgOperation, lockTablesSql, pgOperationLabel, retryTransient } from "./pg-ops.js";
 import { crossTaskAllowed, groomPatch, selfPatch, groomSubjects, workerScope } from "./worker-scope.js";
@@ -1396,6 +1397,8 @@ export class PgStore implements IStore {
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    // gh-800: open signature breakers and fresh nodes, read once per poll.
+    const signatureBoard = await this.loadSignatureBoard();
     // gh-669: live jobs per lane, read once per poll (one job forms per poll).
     const laneInflight = Object.keys(dispatch.lanes).length ? inflightMap((await this.nodeQuery(LANE_INFLIGHT_SQL, [])) as any[]) : new Map<string, number>();
     for (const task of candidates) {
@@ -1416,7 +1419,9 @@ export class PgStore implements IStore {
       // gh-490: parked until a constrained seat's reset passes — a timed
       // deferral, not a drop. Expired rows clear and the task dispatches.
       const parked = (await this.nodeQuery("SELECT defer_until, harness, reason FROM dispatch_deferrals WHERE task_id=?", [task.id]))[0] as { defer_until: string; harness: string; reason: string } | undefined;
-      if (parked) {
+      // gh-800 signature deferrals are re-checked below — a smoke pass or a
+      // new harness/node clears them instead of waiting out the window.
+      if (parked && !String(parked.reason ?? "").startsWith("error_signature:")) {
         // gh-566: seat-return deferrals re-evaluate against the live gate —
         // a seat that reports back early releases its parked work now, and a
         // revised estimate shifts the wake-up to the new ETA.
@@ -1444,12 +1449,38 @@ export class PgStore implements IStore {
       const matchDispatch = claim
         ? { ...dispatch, harness_order: [claim.agent_id.split("@")[0]], free_fallback: [] }
         : dispatch;
+      // gh-800: skip a tripped (node, harness) pair, and refuse to retry a
+      // task on the same node+harness+seat. No alternative → defer, named.
+      const nowMs = Date.parse(now);
+      const launchable = launchableHarnesses(capsJson, matchDispatch.harness_order, nowMs, matchDispatch.free_fallback);
+      const plan = await this.planForTask(nodeId, task.id, launchable, avoid, signatureBoard, nowMs, !claim);
+      const taskAvoid = new Set(avoid);
+      for (const h of plan.avoid) taskAvoid.add(h);
+      if (plan.defer) {
+        if (parked?.reason !== plan.defer.reason) {
+          await this.nodeQuery(
+            `INSERT INTO dispatch_deferrals(task_id,harness,defer_until,reason,created_at) VALUES (?,?,?,?,?)
+             ON CONFLICT(task_id) DO UPDATE SET harness=excluded.harness, defer_until=excluded.defer_until, reason=excluded.reason`,
+            [task.id, plan.defer.harness, signatureDeferUntil(nowMs), plan.defer.reason, now],
+          );
+          await this.log("task", task.id, "dispatch_decision", "dispatch", {
+            decision: "defer", reason: plan.defer.reason, harness: plan.defer.harness, node_id: nodeId,
+          });
+          await this.log("task", task.id, "deferred_signature", "dispatch", { harness: plan.defer.harness, reason: plan.defer.reason });
+        }
+        skip("error_signature");
+        continue;
+      }
+      if (parked?.reason?.startsWith("error_signature:")) {
+        await this.nodeQuery("DELETE FROM dispatch_deferrals WHERE task_id=?", [task.id]);
+        await this.log("task", task.id, "deferral_expired", "dispatch", { defer_until: String(parked.defer_until), reason: parked.reason });
+      }
       const result = matchTaskToNode(task, {
         name: node.name ?? nodeId,
         policy,
         capabilitiesJson: capsJson,
         capabilitiesObservedAt: node.capabilities_observed_at,
-      }, matchDispatch, routing, Date.parse(now), avoid);
+      }, matchDispatch, routing, nowMs, taskAvoid);
       if ("skip" in result) {
         // gh-566: nothing launchable — but if the only blocker is a down seat
         // pool with a return ETA, park the task on the earliest return rather
@@ -1463,7 +1494,7 @@ export class PgStore implements IStore {
           const hypo = matchTaskToNode(task, {
             name: node.name ?? nodeId, policy,
             capabilitiesJson: openCaps, capabilitiesObservedAt: node.capabilities_observed_at,
-          }, matchDispatch, routing, Date.parse(now), avoid);
+          }, matchDispatch, routing, Date.parse(now), taskAvoid);
           const eta = "match" in hypo ? seatEtas.get(hypo.match.harness) : undefined;
           if (eta && "match" in hypo) {
             await this.nodeQuery(
@@ -1507,12 +1538,14 @@ export class PgStore implements IStore {
          ORDER BY created_at DESC, id DESC LIMIT 1`,
         [task.id, `${BLOCKER_RESOLVED_TITLE_PREFIX}%`, task.id],
       ))[0] as { content?: string } | undefined;
+      const seatEnv = plan.seatEnv?.harness === m.harness ? plan.seatEnv.env : undefined;
       const spec = buildLaunchSpec({
         taskId: task.id, agentId: m.agent_id, host: node.name ?? nodeId, jobId: id,
         workspace: m.workspace, harness: m.harness, model: m.model, model_flag: m.model_flag,
         promptExtra: rubric?.prompt,
         resumeContext: resumeRow?.content,
         timeoutSeconds: launchTimeoutSeconds(task.estimate),
+        env: seatEnv,
       });
       // A selected candidate is not a formed job until the locked insertion
       // commits. Report selection here; lease marks meta.formed after insert.
@@ -1579,12 +1612,21 @@ export class PgStore implements IStore {
         [nodeId],
       )) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
+    // gh-800: the locked recheck must apply the same signature avoid the
+    // preflight used, or it would pick the tripped harness and reject the insert.
+    const nowMs = Date.parse(now);
+    const signatureBoard = await this.loadSignatureBoard();
+    const launchable = launchableHarnesses(capsJson, matchDispatch.harness_order, nowMs, matchDispatch.free_fallback);
+    const plan = await this.planForTask(nodeId, selection.task.id, launchable, avoid, signatureBoard, nowMs, !claim);
+    if (plan.defer) return false;
+    const taskAvoid = new Set(avoid);
+    for (const h of plan.avoid) taskAvoid.add(h);
     const fresh = matchTaskToNode(selection.task, {
       name: node.name ?? nodeId,
       policy,
       capabilitiesJson: capsJson,
       capabilitiesObservedAt: node.capabilities_observed_at,
-    }, matchDispatch, routing, Date.parse(now), avoid);
+    }, matchDispatch, routing, nowMs, taskAvoid);
     if (!("match" in fresh) || fresh.match.agent_id !== selection.match.agent_id || fresh.match.workspace !== selection.match.workspace) return false;
     if (fresh.match.model !== selection.match.model || fresh.match.model_flag !== selection.match.model_flag) return false;
 
@@ -1595,9 +1637,12 @@ export class PgStore implements IStore {
       [selection.id, selection.task.id, selection.match.agent_id, nodeId, JSON.stringify(selection.spec), selection.task.id],
     );
     if (!inserted.length) return false;
+    for (const d of plan.decisions) await this.log("task", selection.task.id, "dispatch_decision", "dispatch", { ...d, node_id: nodeId });
     await this.log("job", selection.id, "submitted", "dispatch", {
       type: "node", via: "pull-through", target_node_id: nodeId, task_id: selection.task.id,
       harness: selection.match.harness, tier: selection.match.tier, model: selection.match.model ?? null, workspace: selection.match.workspace,
+      ...(plan.decisions.length ? { signature_decisions: plan.decisions } : {}),
+      ...(plan.seatEnv?.harness === selection.match.harness && plan.seatEnv.env.UW_SEAT ? { seat: plan.seatEnv.env.UW_SEAT } : {}),
     });
     const hId = selection.match.harness;
     const rawCaps = typeof node.capabilities_json === "string" ? node.capabilities_json : JSON.stringify(node.capabilities_json ?? {});
@@ -1893,6 +1938,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       "UPDATE nodes SET last_seen_at=?, capabilities_json=?, capabilities_version=?, capabilities_observed_at=? WHERE id=?",
       [now, inventoryJson, version, now, principal.node_id],
     );
+    await this.clearSignaturesOnSmoke(principal.node_id, parsed.data.harnesses);
     await this.log("node", principal.node_id, "capabilities", principal.node_id, { version, harnesses: parsed.data.harnesses.map(h => h.id) });
     return { node_id: principal.node_id, version, server_time: now };
   }
@@ -3123,6 +3169,9 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       return;
     }
     if (status !== "failed") return;
+    // gh-800: count identical environment signatures. Hook outcomes never
+    // reach here; a UW-RESULT line means the harness actually ran.
+    if (nodeId) await this.recordErrorSignature(nodeId, provider, result ?? "", jobId);
     const kind = classifyFailure(result);
     if (kind) {
       const env = (spec?.env ?? {}) as Record<string, unknown>;
@@ -3287,6 +3336,98 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
       m.set(r.harness, { state: "exhausted", resets_at: r.retry_at ? String(r.retry_at) : null });
     }
     return m;
+  }
+
+  /** gh-800: persist one environment-signature failure. Two inside the
+   *  rolling window trip the (node, harness) pair. */
+  private async recordErrorSignature(nodeId: string, harness: string, result: string, jobId: string) {
+    if (!nodeId || !harness || /UW-RESULT/.test(result) || !signatureBreaks(result)) return;
+    const sig = normalizeErrorSignature(harness, result);
+    if (!sig) return;
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const prior = ((await this.nodeQuery(
+      "SELECT failures, last_at, window_start FROM error_signatures WHERE node_id=? AND harness=? AND signature=?",
+      [nodeId, harness, sig.hash],
+    )) as Array<{ failures: number; last_at: string; window_start: string }>)[0] ?? null;
+    const next = nextFailureCount(prior ? { failures: Number(prior.failures), last_at: String(prior.last_at) } : null, nowMs);
+    const tripped = isTripped(next.failures) ? 1 : 0;
+    const windowStart = next.rolled ? now : String(prior?.window_start ?? now);
+    await this.nodeQuery(
+      `INSERT INTO error_signatures(node_id,harness,signature,signature_text,failures,window_start,last_at,last_job_id,tripped)
+       VALUES (?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(node_id,harness,signature) DO UPDATE SET
+         signature_text=excluded.signature_text, failures=excluded.failures, window_start=excluded.window_start,
+         last_at=excluded.last_at, last_job_id=excluded.last_job_id, tripped=excluded.tripped`,
+      [nodeId, harness, sig.hash, sig.text, next.failures, windowStart, now, jobId, tripped],
+    );
+    await this.log("harness", harness, tripped ? "signature_tripped" : "signature_recorded", "health-monitor", {
+      node_id: nodeId, signature: sig.hash, reason: signatureReason(sig.text), failures: next.failures, job_id: jobId,
+    });
+  }
+
+  /** gh-800: a passing smoke at least as new as the latest signature restores
+   *  the pair and drops deferrals that named it. */
+  private async clearSignaturesOnSmoke(nodeId: string, harnesses: Array<{ id?: string; smoke?: { ok?: boolean; at?: string } }>) {
+    for (const h of harnesses ?? []) {
+      if (!h?.id || !h.smoke?.ok) continue;
+      const newest = ((await this.nodeQuery(
+        "SELECT MAX(last_at) AS last_at FROM error_signatures WHERE node_id=? AND harness=?",
+        [nodeId, h.id],
+      )) as Array<{ last_at: string | null }>)[0];
+      const lastAt = newest?.last_at ? String(newest.last_at) : null;
+      if (!smokeClearsSignature(h.smoke, lastAt)) continue;
+      await this.nodeQuery("DELETE FROM error_signatures WHERE node_id=? AND harness=?", [nodeId, h.id]);
+      await this.nodeQuery("DELETE FROM dispatch_deferrals WHERE harness=? AND reason LIKE 'error_signature:%'", [h.id]);
+      await this.log("harness", h.id, "signature_cleared", "capabilities", { node_id: nodeId, smoke_at: h.smoke.at ?? null });
+    }
+  }
+
+  private async loadSignatureBoard(): Promise<SignatureBoard> {
+    const rows = ((await this.nodeQuery(
+      "SELECT node_id, harness, signature, signature_text, failures, last_at, tripped FROM error_signatures WHERE tripped<>0 OR failures>=?",
+      [SIGNATURE_TRIP],
+    )) as any[]).map(normalizeSignatureRow);
+    const nodes = ((await this.nodeQuery(
+      "SELECT id, capabilities_json, last_poll_at, last_seen_at FROM nodes WHERE state IN ('approved','draining')",
+      [],
+    )) as any[]).map(n => ({
+      id: String(n.id),
+      capabilities_json: typeof n.capabilities_json === "string" ? n.capabilities_json : JSON.stringify(n.capabilities_json ?? {}),
+      seen_at: laterIso(n.last_poll_at, n.last_seen_at),
+    }));
+    return { rows, nodes };
+  }
+
+  private async planForTask(nodeId: string, taskId: string, launchable: string[], backoff: ReadonlySet<string>, board: SignatureBoard, nowMs: number, allowOtherNodes: boolean): Promise<SignaturePlan> {
+    const priorRow = ((await this.nodeQuery(
+      `SELECT target_node_id, agent_id, node_spec, result FROM jobs
+       WHERE task_id=? AND type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5)<>'hook_'
+       ORDER BY finished_at DESC LIMIT 1`,
+      [taskId],
+    )) as any[])[0];
+    const prior = priorRow ? priorFromJob({
+      target_node_id: String(priorRow.target_node_id ?? ""),
+      agent_id: String(priorRow.agent_id ?? ""),
+      node_spec: typeof priorRow.node_spec === "string" ? priorRow.node_spec : JSON.stringify(priorRow.node_spec ?? {}),
+      result: priorRow.result == null ? null : String(priorRow.result),
+    }) : null;
+    return planSignatureDispatch({
+      nodeId,
+      launchable,
+      backoffAvoid: backoff,
+      open: board.rows,
+      prior,
+      policy: loadPolicy(),
+      otherNodeCanRun: allowOtherNodes && anotherNodeCanRun({
+        selfId: nodeId,
+        nodes: board.nodes,
+        openByNode: openHarnessesByNode(board.rows, nowMs),
+        harnessOrder: getDispatchPolicy().harness_order,
+        nowMs,
+      }),
+      nowMs,
+    });
   }
 
   /** Agents the fleet can execute as right now: harness@node for approved

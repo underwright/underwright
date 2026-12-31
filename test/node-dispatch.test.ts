@@ -646,6 +646,10 @@ it("a launch failure quarantines the harness on that node only — success self-
     .run(new Date(Date.now() - 20 * 60_000).toISOString(), j1.id);
   store.db.prepare("UPDATE harness_health SET retry_at=? WHERE node_id=? AND harness='claude'")
     .run(new Date(Date.now() - 1000).toISOString(), node.node_id);
+  // gh-800: the task that ate the config failure must not return to the same
+  // harness. Park it so this probe is a fresh task, which quarantine expiry
+  // should hand back to claude (one signature does not trip the pair).
+  store.db.prepare("UPDATE tasks SET status='done' WHERE id=?").run(t1.id);
   const j4 = await store.pollNodeJob(node.token, node.session.session_id, 0);
   expect(j4.agent_id).toBe("claude@box");   // back on whichever open task
   // success clears the quarantine row — self-healed
@@ -1013,4 +1017,168 @@ it("gh-761: repo autonomy pause blocks feature and subject-derived review dispat
   const pausedRest = await store.pollNodeJob(node.token, node.session.session_id, 0, undefined, [other.id]);
   expect(pausedRest.empty).toBe(true);
   expect(pausedRest.match.skipped.repo_paused).toBeGreaterThanOrEqual(206);
+});
+
+// gh-800: identical environment signatures trip a (node, harness) breaker.
+const codexMiss = (home: string) =>
+  `could not create PATH aliases: CODEX_HOME points to "${home}", but that path does not exist`;
+
+function backdateJob(store: any, id: string, minutes = 20) {
+  store.db.prepare("UPDATE jobs SET finished_at=? WHERE id=?").run(new Date(Date.now() - minutes * 60_000).toISOString(), id);
+}
+
+function decisionsFor(store: any, taskId: string) {
+  return (store.db.prepare(
+    "SELECT data FROM events WHERE entity_type='task' AND entity_id=? AND action='dispatch_decision' ORDER BY id",
+  ).all(taskId) as { data: string }[]).map(r => JSON.parse(r.data));
+}
+
+it("gh-800: two identical env signatures make the third dispatch skip that pair", async () => {
+  const { store } = fixture();
+  setDispatch({ harness_order: ["codex", "claude"] });
+  const node = await enrolled(store, "box");
+  await attest(store, node);
+  // Close each failed task so the next poll is a new task on the same
+  // pair. Leaving it open would retry it on the other harness (gh-800
+  // retry-must-change) and never record a second codex hit.
+  for (const home of ["/home/alan/.codex-seat-gmail", "/home/alan/.codex-seat-covasant"]) {
+    const created = await store.createTask(task());
+    const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
+    expect(j.task_id).toBe(created.id);
+    expect(j.agent_id).toBe("codex@box");
+    await store.finishNodeJob(node.token, node.session.session_id, j.id, j.lease_token, "failed", codexMiss(home));
+    backdateJob(store, j.id);
+    store.db.prepare("UPDATE tasks SET status='done' WHERE id=?").run(created.id);
+  }
+  const row = store.db.prepare("SELECT failures, tripped, signature_text FROM error_signatures WHERE harness='codex'").get() as any;
+  expect(row.failures).toBe(2);
+  expect(row.tripped).toBe(1);
+  expect(row.signature_text).toContain("CODEX_HOME");
+  expect(row.signature_text).not.toContain("gmail");
+
+  const third = await store.createTask(task());
+  const j3 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j3.task_id).toBe(third.id);
+  expect(j3.agent_id).toBe("claude@box");
+  const named = decisionsFor(store, third.id);
+  expect(named.some((d: any) => d.decision === "skip_pair" && String(d.reason).includes("error_signature:") && String(d.reason).includes("CODEX_HOME"))).toBe(true);
+  // the pair itself did not take a third failure
+  expect((store.db.prepare("SELECT failures FROM error_signatures WHERE harness='codex'").get() as any).failures).toBe(2);
+
+  // a successful job on the other harness does not restore codex
+  await store.finishNodeJob(node.token, node.session.session_id, j3.id, j3.lease_token, "done", "ok");
+  expect((store.db.prepare("SELECT COUNT(*) c FROM error_signatures WHERE harness='codex'").get() as any).c).toBe(1);
+
+  // a stale passing smoke does not restore; a fresh one does
+  const capsWith = (codexSmoke: object) => ({
+    protocol_version: 1 as const,
+    max_concurrency: 4,
+    supported_operation_kinds: ["launch-agent"],
+    features: ["launch-model-flag"],
+    harnesses: [
+      { id: "codex", installed: true, auth_status: "ready" as const, quota: { state: "available" as const }, smoke: codexSmoke },
+      { id: "claude", installed: true, auth_status: "ready" as const, quota: { state: "available" as const } },
+    ],
+  });
+  await attest(store, node, capsWith({ ok: true, at: new Date(Date.now() - 60 * 60_000).toISOString() }));
+  expect((store.db.prepare("SELECT COUNT(*) c FROM error_signatures WHERE harness='codex'").get() as any).c).toBe(1);
+  await attest(store, node, capsWith({ ok: true, at: new Date().toISOString(), duration_ms: 20 }));
+  expect((store.db.prepare("SELECT COUNT(*) c FROM error_signatures").get() as any).c).toBe(0);
+  const fourth = await store.createTask(task());
+  const j4 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j4.task_id).toBe(fourth.id);
+  expect(j4.agent_id).toBe("codex@box");
+});
+
+it("gh-800: a retry must change harness, and defers with the signature when nothing else can run", async () => {
+  const { store } = fixture();
+  const node = await enrolled(store, "box");
+  await attest(store, node);
+  const t = await store.createTask(task());
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.agent_id).toBe("claude@box");
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", codexMiss("/x/a"));
+  backdateJob(store, j1.id);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(t.id);
+  expect(j2.agent_id).toBe("codex@box");
+  expect(decisionsFor(store, t.id).some((d: any) => d.decision === "retry_must_change" && String(d.reason).includes("error_signature:"))).toBe(true);
+});
+
+it("gh-800: with no other node, harness, or seat the retry defers and names the signature", async () => {
+  const { store } = fixture();
+  const only = await enrolled(store, "solo");
+  await attest(store, only, READY_CAPS([{ id: "claude" }]));
+  const stuck = await store.createTask(task());
+  const failed = await store.pollNodeJob(only.token, only.session.session_id, 0);
+  expect(failed.agent_id).toBe("claude@solo");
+  await store.finishNodeJob(only.token, only.session.session_id, failed.id, failed.lease_token, "failed", codexMiss("/x/only"));
+  backdateJob(store, failed.id);
+  const again = await store.pollNodeJob(only.token, only.session.session_id, 0);
+  expect(again.empty).toBe(true);
+  expect(again.match.skipped.error_signature).toBeGreaterThanOrEqual(1);
+  const parked = store.db.prepare("SELECT reason FROM dispatch_deferrals WHERE task_id=?").get(stuck.id) as any;
+  expect(parked.reason).toContain("error_signature:");
+  expect(parked.reason).toContain("CODEX_HOME");
+  expect((store.db.prepare("SELECT COUNT(*) c FROM jobs WHERE task_id=?").get(stuck.id) as any).c).toBe(1);
+  expect((store.db.prepare("SELECT status FROM tasks WHERE id=?").get(stuck.id) as any).status).toBe("open");
+});
+
+it("gh-800: a same-harness retry rotates to a different seat", async () => {
+  const { store } = fixture();
+  const p = JSON.parse(readFileSync(policyFile, "utf8"));
+  p.watch = { codex_seats: ["/home/alan/.codex-seat-gmail", "/home/alan/.codex-seat-covasant"] };
+  p.dispatch.harness_order = ["codex"];
+  writeFileSync(policyFile, JSON.stringify(p));
+  const node = await enrolled(store, "box");
+  await attest(store, node, READY_CAPS([{ id: "codex" }]));
+  const t = await store.createTask(task());
+  const j1 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j1.agent_id).toBe("codex@box");
+  await store.finishNodeJob(node.token, node.session.session_id, j1.id, j1.lease_token, "failed", codexMiss("/home/alan/.codex-seat-gmail"));
+  backdateJob(store, j1.id);
+  const j2 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j2.task_id).toBe(t.id);
+  expect(j2.agent_id).toBe("codex@box");
+  expect(j2.node_spec.env.CODEX_HOME).toBe("/home/alan/.codex-seat-covasant");
+  expect(j2.node_spec.env.UW_SEAT).toBe("covasant");
+});
+
+it("gh-800: a repeated placement moves to another node instead of deferring", async () => {
+  const { store } = fixture();
+  const a = await enrolled(store, "box");
+  const b = await enrolled(store, "other");
+  await attest(store, a, READY_CAPS([{ id: "claude" }]));
+  await attest(store, b, READY_CAPS([{ id: "claude" }]));
+  const t = await store.createTask(task());
+  const j1 = await store.pollNodeJob(a.token, a.session.session_id, 0);
+  expect(j1.agent_id).toBe("claude@box");
+  await store.finishNodeJob(a.token, a.session.session_id, j1.id, j1.lease_token, "failed", codexMiss("/x/a"));
+  backdateJob(store, j1.id);
+  const skip = await store.pollNodeJob(a.token, a.session.session_id, 0);
+  expect(skip.empty).toBe(true);
+  expect(store.db.prepare("SELECT task_id FROM dispatch_deferrals WHERE task_id=?").get(t.id)).toBeUndefined();
+  const j2 = await store.pollNodeJob(b.token, b.session.session_id, 0);
+  expect(j2.task_id).toBe(t.id);
+  expect(j2.agent_id).toBe("claude@other");
+});
+
+it("gh-800: a work failure does not trip the breaker", async () => {
+  const { store } = fixture();
+  setDispatch({ harness_order: ["codex"] });
+  const node = await enrolled(store, "box");
+  await attest(store, node, READY_CAPS([{ id: "codex" }]));
+  for (let n = 0; n < 2; n++) {
+    await store.createTask(task());
+    const j = await store.pollNodeJob(node.token, node.session.session_id, 0);
+    await store.finishNodeJob(node.token, node.session.session_id, j.id, j.lease_token, "failed", "AssertionError: expected 1 to equal 2");
+    backdateJob(store, j.id);
+  }
+  expect((store.db.prepare("SELECT COUNT(*) c FROM error_signatures").get() as any).c).toBe(0);
+  // The two failed tasks are still open and older, so the next poll may
+  // resume one of them. Either way the harness stays codex — a work failure
+  // does not trip the pair or force a placement change.
+  const j3 = await store.pollNodeJob(node.token, node.session.session_id, 0);
+  expect(j3.empty).toBeUndefined();
+  expect(j3.agent_id).toBe("codex@box");
 });

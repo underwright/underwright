@@ -543,6 +543,22 @@ CREATE TABLE IF NOT EXISTS harness_health (
   updated_at TEXT NOT NULL,
   PRIMARY KEY (node_id, harness)
 );
+/** gh-800: identical environment-error signatures per (node, harness).
+ *  failures counts a rolling 30d window. tripped=1 after 2 — dispatch skips
+ *  that pair until a passing smoke deletes the rows. */
+CREATE TABLE IF NOT EXISTS error_signatures (
+  node_id TEXT NOT NULL,
+  harness TEXT NOT NULL,
+  signature TEXT NOT NULL,
+  signature_text TEXT NOT NULL,
+  failures INTEGER NOT NULL,
+  window_start TEXT NOT NULL,
+  last_at TEXT NOT NULL,
+  last_job_id TEXT,
+  tripped INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (node_id, harness, signature)
+);
+CREATE INDEX IF NOT EXISTS error_signatures_open ON error_signatures(node_id, harness) WHERE tripped <> 0;
 `;
 
 /** gh-64: durable receipts for scheduled activities. One row per
