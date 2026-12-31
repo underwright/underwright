@@ -1,6 +1,7 @@
 import { LANE_INFLIGHT_SQL, LANE_INFLIGHT_TASKS_SQL, inflightMap, laneAtCap, laneRollup } from "./lanes.js";
-import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, nodeAcceptsWork, nodeOperationalState, nodeOperationSchema, NODE_OPERATIONAL_AUDIT, resolveNodeRef, outOfRotationAgent, type NodeOperationInput, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
-import { buildFleetStatus, dorNodesFromRows, DOR_NODES_SQL, FLEET_JOBS_SQL, FLEET_NODES_SQL, FLEET_RECENT_FAILURES_SQL, FLEET_TASKS_SQL, type FleetStatus } from "./fleet-status.js";
+import { nodeEnrollmentSchema, enrollTokenMintSchema, projectEnrollToken, ENROLL_TOKEN_LIST_SQL, ENROLL_TOKEN_PREFIX, ENROLL_TOKEN_APPROVAL_SECONDS, type EnrollTokenMintInput, pinnedBuildSchema, NODE_PIN_ALL, type PinnedBuild, nodePolicySchema, nodeHash, nodeSecret, nodeExpiry, nodeError, NODE_SCOPES, NODE_SESSION_SECONDS, NODE_LEASE_SECONDS, NODE_CREDENTIAL_TTL_SECONDS, NODE_POLL_MAX_WAIT, NODE_POLL_RETRY_MS, NODE_POLL_RETRY_MAX_MS, NODE_DISPATCH_THROTTLE_MS, NODE_STALE_MS, NODE_JOB_GRACE_MAX_MS, nodeJobGraceMs, nodeSpecSchema, nodeInventorySchema, boundNodeResult, nodeReceiptDigest, publicNodeJob, projectNode, sleepSignal, nodeSpecAllowed, nodeOutcomeReason, isHookOutcome, isoTimestamp, nodeAcceptsWork, nodeOperationalState, nodeOperationSchema, NODE_OPERATIONAL_AUDIT, resolveNodeRef, outOfRotationAgent, type NodeOperationInput, quotaAllows, selectNode, type NodeCandidate, type NodeEnrollmentInput, type NodePolicy, type NodePrincipal, type NodeError, nodeCredentialFingerprint, nodeAuthRetryAfterSeconds, NODE_AUTH_FAILURE_RESET_MS, smokeBlocks, type NodeAuthContext } from "./node-protocol.js";
+import { buildFleetStatus, dorNodesFromRows, DOR_NODES_SQL, FLEET_JOBS_SQL, FLEET_LEASE_LOSS_SQL, FLEET_NODES_SQL, FLEET_RECENT_FAILURES_SQL, FLEET_TASKS_SQL, type FleetStatus } from "./fleet-status.js";
+import { buildLeaseLostReport, isLeaseLostOutcome, shouldRequeueLeaseLost, withLeaseLostResumeSpec } from "./lease-lost.js";
 import { checkConfigurePush, checkUpdatePush } from "./node-executors.js";
 import { NODES_SCHEMA, NODE_OPERATIONAL_COLUMNS, SCHEDULE_FIRINGS_SCHEMA, SCHEMA, JOBS_SCHEMA, JOBS_INDEXES, HELPER_LIBRARY_COLUMNS, HELPERS_INDEXES, ARTIFACT_KIND_SQL, isArtifactKind, LEDGER_STATUSES, LEDGER_SCHEMA, OUTBOX_SCHEMA_SQLITE, AUDIT_NOISE_ACTIONS, AUDIT_NOISE_SQL, EVENTS_READ_INDEXES } from "./schema.js";
 import { outboxRecordFor, rowToOutboxEvent, normalizeOutboxQuery, type OutboxQuery, type OutboxPage, type OutboxDeliveryState, type OutboxLease } from "./outbox.js";
@@ -819,6 +820,7 @@ export class SqliteStore implements IStore {
       jobs: this.nodeQuery(FLEET_JOBS_SQL),
       tasks: this.nodeQuery(FLEET_TASKS_SQL),
       recentFailures: this.nodeQuery(FLEET_RECENT_FAILURES_SQL),
+      recentJobs: this.nodeQuery(FLEET_LEASE_LOSS_SQL),
     });
   }
 
@@ -1288,7 +1290,6 @@ export class SqliteStore implements IStore {
     return this.nodeTransaction(s => {
       const expired = s.nodeQuery(
         `SELECT * FROM jobs WHERE type='node' AND status='running' AND lease_expires<=?`, [now]) as any[];
-      // Opt-in requeue for retryable kinds; outcome_unknown stays deliberate by default.
       const retry = getDispatcherPolicy().node_retry;
       const retried: string[] = [];
       const graced: string[] = [];
@@ -1298,24 +1299,68 @@ export class SqliteStore implements IStore {
         if (s.nodeJobLiveClaimed(s, job)) {
           if (s.graceExtendNodeJob(s, job, "lease-sweeper")) { graced.push(job.id); continue; }
         }
-        let successor: string | undefined;
         let spec: any = {};
         try { spec = JSON.parse(job.node_spec || "{}"); } catch {}
-        if (retry.max_attempts > 1 && retry.kinds.includes(spec.kind) && s.nodeRetryDepth(job.id) + 1 < retry.max_attempts) {
+        const node = job.target_node_id
+          ? (s.nodeQuery("SELECT name, last_seen_at FROM nodes WHERE id=?", [job.target_node_id]))[0]
+          : undefined;
+        let taskClosed = false;
+        let evidenceCount: number | undefined;
+        let ledgerLast: { status: string; summary: string; created_at?: string } | null = null;
+        if (job.task_id) {
+          const taskRow = (s.nodeQuery("SELECT status FROM tasks WHERE id=?", [job.task_id]))[0];
+          taskClosed = taskRow?.status === "done" || taskRow?.status === "cancelled";
+          const evRow = (s.nodeQuery("SELECT COUNT(*) AS c FROM evidence WHERE task_id=?", [job.task_id]))[0];
+          evidenceCount = Number(evRow?.c ?? 0);
+          const led = (s.nodeQuery("SELECT status, summary, created_at FROM task_ledger WHERE task_id=? ORDER BY created_at DESC LIMIT 1", [job.task_id]))[0];
+          if (led) ledgerLast = { status: String(led.status), summary: String(led.summary ?? ""), created_at: isoTimestamp(led.created_at) ?? undefined };
+        }
+        let successor: string | undefined;
+        if (!taskClosed && shouldRequeueLeaseLost(spec.kind, s.nodeRetryDepth(job.id), retry)) {
           successor = `job-${randomUUID().slice(0, 8)}`;
+        }
+        // gh-802: build non-empty lease_lost result naming last heartbeat time
+        // and branch state, then close the expired row BEFORE inserting the
+        // successor so partial unique indexes (jobs_active_dedupe /
+        // jobs_active_dispatch_task) release inside this transaction.
+        const report = buildLeaseLostReport({
+          jobId: job.id,
+          taskId: job.task_id,
+          nodeId: job.target_node_id,
+          nodeName: node?.name ?? null,
+          lastHeartbeatAt: isoTimestamp(node?.last_seen_at) ?? isoTimestamp(job.started_at),
+          leaseExpiredAt: isoTimestamp(job.lease_expires),
+          existingResult: job.result,
+          successorJobId: successor,
+          evidenceCount,
+          ledgerLast,
+          source: "sweeper",
+        });
+        const reason = report.outcomeReason;
+        s.nodeQuery(
+          `UPDATE jobs SET status='failed', finished_at=?, outcome_reason=?, result=?, result_metadata=?, lease_expires=NULL WHERE id=?`,
+          [now, reason, boundNodeResult(report.result), JSON.stringify(report.metadata), job.id],
+        );
+        if (successor) {
+          const successorSpec = withLeaseLostResumeSpec(job.node_spec, {
+            priorJobId: job.id,
+            lastHeartbeatAt: (report.metadata.last_heartbeat_at as string | null) ?? null,
+            branch: (report.metadata.branch as any) ?? null,
+            pr: (report.metadata.pr as string | null) ?? null,
+          });
           s.nodeQuery(
             `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key,retry_of)
              VALUES (?,?,?,'node','',?,?,?,?)`,
-            [successor, job.task_id ?? null, job.agent_id, job.target_node_id, job.node_spec, job.dedupe_key ?? null, job.id],
+            [successor, job.task_id ?? null, job.agent_id, job.target_node_id, successorSpec, job.dedupe_key ?? null, job.id],
           );
           retried.push(successor);
         }
-        const reason = successor ? "lease_lost/requeued" : "lease_lost/outcome_unknown";
-        s.nodeQuery(
-          `UPDATE jobs SET status='failed', finished_at=?, outcome_reason=?, lease_expires=NULL WHERE id=?`,
-          [now, reason, job.id],
-        );
-        s.log("job", job.id, "failed", "lease-sweeper", { reason, ...(successor ? { successor } : {}) });
+        s.log("job", job.id, "failed", "lease-sweeper", {
+          reason,
+          last_heartbeat_at: report.metadata.last_heartbeat_at ?? null,
+          branch: report.metadata.branch ?? null,
+          ...(successor ? { successor } : {}),
+        });
         s.dispatchFailStreakCeiling(job, "lease-sweeper", job.id, reason);
       }
       return { expired: expired.map((row: any) => row.id as string), retried, graced };
@@ -1327,9 +1372,10 @@ export class SqliteStore implements IStore {
    *  for the same task is a deterministic failure mode, not noise — park the
    *  task blocked with the streak cited instead of burning jobs forever. The
    *  streak is inferred from jobs (no stored counter); environmental outcomes
-   *  (quota, hook, closed-parent) don't count toward it. */
+   *  (quota, hook, lease_lost, closed-parent) don't count toward it. */
   private dispatchFailStreakCeiling(job: { task_id?: string | null; agent_id?: string | null; dedupe_key?: string | null }, actor: string, lastJobId: string, lastOutcome: string | null) {
     if (!job.task_id || !job.dedupe_key?.startsWith("dispatch:")) return;
+    if (isStrikeExemptOutcome(lastOutcome)) return;
     const LIMIT = 3;
     const recent = this.nodeQuery(
       `SELECT status, outcome_reason FROM jobs WHERE task_id=? AND type='node' AND dedupe_key=? AND status IN ('done','failed')
@@ -1562,7 +1608,7 @@ export class SqliteStore implements IStore {
     // bad node-local config) and only execution reveals it.
     const avoid = new Set(
       (s.nodeQuery(
-        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-15 minutes')",
+        "SELECT agent_id FROM jobs WHERE type='node' AND target_node_id=? AND dedupe_key LIKE 'dispatch:%' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND substr(COALESCE(outcome_reason,''),1,10) <> 'lease_lost' AND datetime(finished_at) > datetime('now','-15 minutes')",
         [nodeId],
       ) as Array<{ agent_id: string }>).map(r => r.agent_id.split("@")[0]),
     );
@@ -1816,27 +1862,86 @@ export class SqliteStore implements IStore {
         return nodeError("job lease not owned or expired", 409);
       }
       const metaObj = resultMetadata != null && typeof resultMetadata === "object" ? resultMetadata as Record<string, unknown> : undefined;
-      const mergedMeta = withUsage(metaObj, metaObj, parseResultJson(bounded));
-      const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const reportedReason = nodeOutcomeReason(status, metaObj);
-      // gh-801: exit_nonzero (or no reported reason) is classified from the
-      // result tail into its retry disposition; specific reported reasons
-      // (timeout, aborted, spawn_error, hook_*) keep their meaning.
-      const outcomeReason = status === "failed" && !isHookOutcome(reportedReason) && (reportedReason === "exit_nonzero" || reportedReason === null)
-        ? (classifyJobOutcome(bounded) ?? reportedReason) : reportedReason;
+      let finishedSpec: any = job.node_spec;
+      if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
+      // gh-802: a draining daemon that could not finish an in-flight job
+      // reports outcome_reason='lease_lost' before exiting its session —
+      // requeue without a strike using the same retry policy as the sweeper.
+      let leaseLostSuccessor: string | undefined;
+      let finalResult = bounded;
+      let finalMetaObj: Record<string, unknown> | undefined = metaObj;
+      let outcomeReason: string | null;
+      if (status === "failed" && reportedReason === "lease_lost") {
+        const retry = getDispatcherPolicy().node_retry;
+        let taskClosed = false;
+        let evidenceCount: number | undefined;
+        let ledgerLast: { status: string; summary: string; created_at?: string } | null = null;
+        if (job.task_id) {
+          const taskRow = (s.nodeQuery("SELECT status FROM tasks WHERE id=?", [job.task_id]))[0];
+          taskClosed = taskRow?.status === "done" || taskRow?.status === "cancelled";
+          const evRow = (s.nodeQuery("SELECT COUNT(*) AS c FROM evidence WHERE task_id=?", [job.task_id]))[0];
+          evidenceCount = Number(evRow?.c ?? 0);
+          const led = (s.nodeQuery("SELECT status, summary, created_at FROM task_ledger WHERE task_id=? ORDER BY created_at DESC LIMIT 1", [job.task_id]))[0];
+          if (led) ledgerLast = { status: String(led.status), summary: String(led.summary ?? ""), created_at: isoTimestamp(led.created_at) ?? undefined };
+        }
+        if (!taskClosed && shouldRequeueLeaseLost(finishedSpec?.kind, s.nodeRetryDepth(job.id), retry)) {
+          leaseLostSuccessor = `job-${randomUUID().slice(0, 8)}`;
+        }
+        const node = (s.nodeQuery("SELECT name, last_seen_at FROM nodes WHERE id=?", [principal.node_id]))[0];
+        const report = buildLeaseLostReport({
+          jobId: job.id,
+          taskId: job.task_id,
+          nodeId: principal.node_id,
+          nodeName: node?.name ?? null,
+          lastHeartbeatAt: (typeof metaObj?.last_heartbeat_at === "string" ? metaObj.last_heartbeat_at : null) ?? isoTimestamp(node?.last_seen_at) ?? isoTimestamp(job.started_at),
+          leaseExpiredAt: isoTimestamp(job.lease_expires),
+          existingResult: bounded || job.result,
+          branch: metaObj?.branch && typeof metaObj.branch === "object" ? metaObj.branch as any : null,
+          successorJobId: leaseLostSuccessor,
+          evidenceCount,
+          ledgerLast,
+          source: "daemon_shutdown",
+        });
+        outcomeReason = report.outcomeReason;
+        if (!finalResult.trim()) finalResult = boundNodeResult(report.result);
+        finalMetaObj = { ...(metaObj ?? {}), ...report.metadata };
+      } else {
+        // gh-801: exit_nonzero (or no reported reason) is classified from the
+        // result tail into its retry disposition; specific reported reasons
+        // (timeout, aborted, spawn_error, hook_*) keep their meaning.
+        outcomeReason = status === "failed" && !isHookOutcome(reportedReason) && (reportedReason === "exit_nonzero" || reportedReason === null)
+          ? (classifyJobOutcome(bounded) ?? reportedReason) : reportedReason;
+      }
+      const mergedMeta = withUsage(finalMetaObj, finalMetaObj, parseResultJson(finalResult));
+      const metadata = mergedMeta == null ? null : JSON.stringify(mergedMeta);
       const updated = s.nodeQuery(
         `UPDATE jobs SET status=?, result=?, finished_at=?, lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
          WHERE id=? AND status='running' AND lease_token=? AND session_id=? AND lease_expires>? RETURNING id`,
-        [status, bounded, now, digest, status, metadata, outcomeReason, jobId, leaseToken, sessionId, now],
+        [status, finalResult, now, digest, status, metadata, outcomeReason, jobId, leaseToken, sessionId, now],
       );
       if (!updated.length) return nodeError("job lease not owned or expired", 409);
-      s.log("job", jobId, status, principal.node_id, { attempt_id: job.attempt_id, receipt_digest: digest });
-      // gh-327: a hook-decided outcome (block/skip/hook failure) says nothing about
-      // the harness or provider — hook text must never quarantine or mark quota.
-      if (!isHookOutcome(outcomeReason)) s.observeProviderOutcome(jobId, job.agent_id, status, bounded, principal.node_id);
+      if (leaseLostSuccessor) {
+        const successorSpec = withLeaseLostResumeSpec(job.node_spec, {
+          priorJobId: job.id,
+          lastHeartbeatAt: (finalMetaObj?.last_heartbeat_at as string | null) ?? null,
+          branch: (finalMetaObj?.branch as any) ?? null,
+          pr: (finalMetaObj?.pr as string | null) ?? null,
+        });
+        s.nodeQuery(
+          `INSERT INTO jobs (id,task_id,agent_id,type,command,target_node_id,node_spec,dedupe_key,retry_of)
+           VALUES (?,?,?,'node','',?,?,?,?)`,
+          [leaseLostSuccessor, job.task_id ?? null, job.agent_id, job.target_node_id, successorSpec, job.dedupe_key ?? null, job.id],
+        );
+      }
+      s.log("job", jobId, status, principal.node_id, {
+        attempt_id: job.attempt_id, receipt_digest: digest,
+        ...(isLeaseLostOutcome(outcomeReason) ? { reason: outcomeReason, ...(leaseLostSuccessor ? { successor: leaseLostSuccessor } : {}) } : {}),
+      });
+      // gh-327 / gh-802: hook-decided outcomes and daemon-shutdown lease_lost
+      // say nothing about the harness or provider — never quarantine or mark quota.
+      if (!isHookOutcome(outcomeReason) && !isLeaseLostOutcome(outcomeReason)) s.observeProviderOutcome(jobId, job.agent_id, status, finalResult, principal.node_id);
       if (job.task_id) s.notifyWatchers(job.task_id, `job ${jobId} (node) → ${status}`);
-      let finishedSpec: any = job.node_spec;
-      if (typeof finishedSpec === "string") { try { finishedSpec = JSON.parse(finishedSpec); } catch { finishedSpec = {}; } }
       if (finishedSpec?.kind === "configure-node") {
         const m = (metaObj ?? {}) as Record<string, unknown>;
         s.nodeAudit(principal.node_id, status === "done" ? "config_push_applied" : "config_push_failed", principal.node_id, {
@@ -1920,7 +2025,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
         }
       }
       if (status === "failed") s.dispatchFailStreakCeiling(job, principal.node_id, jobId, outcomeReason);
-      return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest };
+      return { id: jobId, status, attempt_id: job.attempt_id, receipt_digest: digest, ...(leaseLostSuccessor ? { successor: leaseLostSuccessor } : {}) };
     });
     // in_review is the "work delivered, considered for review" transition —
     // the repo rubric's review gate attaches here (also at complete_task for
@@ -3591,7 +3696,7 @@ Job ${jobId} finished with delivery evidence, but the in_review transition is ga
     const nodes = this.listNodes();
     const providers = aggregateProviders(
       nodes,
-      this.db.prepare("SELECT agent_id,substr(result,-800) result,finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND datetime(finished_at) > datetime('now','-6 hours')").all() as any[],
+      this.db.prepare("SELECT agent_id,substr(result,-800) result,finished_at FROM jobs WHERE type='node' AND status='failed' AND substr(COALESCE(outcome_reason,''),1,5) <> 'hook_' AND substr(COALESCE(outcome_reason,''),1,10) <> 'lease_lost' AND datetime(finished_at) > datetime('now','-6 hours')").all() as any[],
       this.db.prepare("SELECT agent_id,status,COUNT(*) n FROM jobs WHERE type='node' AND datetime(created_at) > datetime('now','-6 hours') GROUP BY agent_id,status").all() as any[],
     );
     // gh-566: seat roster with return-to-rotation ETAs — "kimi@host out,

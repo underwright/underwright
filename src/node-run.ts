@@ -11,6 +11,7 @@ import { nodeStateDirectory, readNodeCredential, saveNodeCredential, secureDirec
 import { sleepSignal, nodeAuthBackoffMs, nodeCredentialFingerprint, NODE_CREDENTIAL_RENEW_SECONDS, type NodeCredential } from "./node-protocol.js";
 import { initTelemetry } from "./telemetry.js";
 import { capacityDecision, clampConcurrency, readyHarnessCount, readHostProfile, type HostProfile } from "./node-capacity.js";
+import { buildLeaseLostReport, DEFAULT_DAEMON_DRAIN_MS, expectedTaskBranch, formatHeartbeatSnapshot, probeWorktreeBranchState } from "./lease-lost.js";
 
 export type NodeExecutor = (job: any, signal?: AbortSignal) => Promise<{ status: "done" | "failed"; result: string; metadata?: Record<string, unknown> }>;
 export type NodeProbe = () => Promise<unknown> | unknown;
@@ -242,6 +243,10 @@ export async function runNode(opts: {
   /** gh-92: host capacity reader. Injectable so tests can vary cores,
    *  memory pressure, cgroup ceilings, and load deterministically. */
   hostProfile?: () => HostProfile;
+  /** gh-802: bounded drain window (ms) on shutdown signal before aborting
+   *  in-flight jobs and reporting them as lease_lost. Default 15s; env
+   *  UNDERWRIGHT_NODE_DRAIN_MS. `0` reports immediately. */
+  drainTimeoutMs?: number;
 } = {}): Promise<"restart" | undefined> {
   const dir = opts.dir ?? nodeStateDirectory();
   const cred = readNodeCredential(dir);
@@ -354,6 +359,14 @@ export async function runNode(opts: {
     },
   });
   const watchdogMs = opts.contactWatchdogMs ?? (Number(process.env.UNDERWRIGHT_NODE_WATCHDOG_MS) || 10 * 60_000);
+  const drainTimeoutMs = opts.drainTimeoutMs ?? (process.env.UNDERWRIGHT_NODE_DRAIN_MS !== undefined ? Math.max(0, Number(process.env.UNDERWRIGHT_NODE_DRAIN_MS) || 0) : DEFAULT_DAEMON_DRAIN_MS);
+  let lastHeartbeatAt: string | null = null;
+  const workspaceRootFor = (job: any): string | undefined => {
+    const wsId = job?.node_spec?.workspace_id ?? job?.node_spec?.payload?.workspace_id;
+    if (!wsId || !config?.workspaces) return undefined;
+    const entry = config.workspaces[wsId];
+    return typeof entry === "string" ? entry : entry?.path;
+  };
   const watchdog = watchdogMs > 0 ? setInterval(() => {
     const silentMs = Date.now() - lastContact;
     if (silentMs <= watchdogMs) return;
@@ -369,8 +382,57 @@ export async function runNode(opts: {
     // process exited 0 and Restart=on-failure never fired: nodes stayed dead.
     while (!signal.aborted) {
       const sessionAbort = new AbortController();
-      const linkAbort = () => sessionAbort.abort();
-      signal.addEventListener("abort", linkAbort);
+      // gh-802: separate poll shutdown from session shutdown so SIGTERM stops
+      // leasing new work immediately while giving in-flight jobs a bounded
+      // drain window (and reporting unfinished ones as lease_lost before exit).
+      const pollAbort = new AbortController();
+      const drainChildAbort = new AbortController();
+      let draining = false;
+      let drainTimedOut = false;
+      let drainTimer: NodeJS.Timeout | undefined;
+      let hardExitTimer: NodeJS.Timeout | undefined;
+      const clearDrainTimers = () => {
+        if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined; }
+        if (hardExitTimer) { clearTimeout(hardExitTimer); hardExitTimer = undefined; }
+      };
+      const checkDrainComplete = () => {
+        if (draining && activeJobs.size === 0) {
+          clearDrainTimers();
+          sessionAbort.abort();
+        }
+      };
+      const onSessionAbort = () => {
+        clearDrainTimers();
+        pollAbort.abort();
+        drainChildAbort.abort();
+      };
+      sessionAbort.signal.addEventListener("abort", onSessionAbort);
+      const onShutdown = () => {
+        pollAbort.abort();
+        if (activeJobs.size === 0) {
+          sessionAbort.abort();
+          return;
+        }
+        if (draining) return;
+        draining = true;
+        tel.event("daemon.drain_start", { active_jobs: [...activeJobs].join(","), active_count: activeJobs.size, timeout_ms: drainTimeoutMs });
+        const forceStop = () => {
+          drainTimer = undefined;
+          if (activeJobs.size === 0) { sessionAbort.abort(); return; }
+          drainTimedOut = true;
+          tel.event("daemon.drain_timeout", { active_jobs: [...activeJobs].join(","), active_count: activeJobs.size, timeout_ms: drainTimeoutMs });
+          drainChildAbort.abort();
+          // Safety cap so a hung /finish call cannot trap SIGTERM forever.
+          hardExitTimer = setTimeout(() => sessionAbort.abort(), 5_000);
+          hardExitTimer.unref?.();
+        };
+        if (drainTimeoutMs <= 0) forceStop();
+        else {
+          drainTimer = setTimeout(forceStop, drainTimeoutMs);
+          drainTimer.unref?.();
+        }
+      };
+      signal.addEventListener("abort", onShutdown);
       try {
         // gh-470: rotate the credential inside the renewal window — a 30-day
         // hard expiry with no renewal path would drop the node off the fleet.
@@ -413,12 +475,17 @@ export async function runNode(opts: {
         // gh-279: set when an update job applied — the work loop ends the
         // session after uploading the receipt and runNode resolves "restart".
         let restartAfterUpdate = false;
-        const execute = opts.executor ?? (async (job: any, childSignal?: AbortSignal) => {
+        const execute = async (job: any, childSignal?: AbortSignal, onOutput?: (chunk: string) => void) => {
+          if (opts.executor) return opts.executor(job, childSignal);
           if (!config) return { status: 'failed' as const, result: 'executor config required; use node run --config FILE' };
           const registry = createExecutorRegistry(session.policy, {
             ...config,
             specTimeoutSeconds: job.node_spec.timeout_seconds,
-            onSpawn: pid => journal.write({ job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid) }),
+            onSpawn: pid => journal.write({
+              job_id: job.id, attempt_id: job.attempt_id, phase: 'started', pid, process_start: processStart(pid),
+              task_id: job.task_id ?? null, last_heartbeat_at: lastHeartbeatAt, branch: expectedTaskBranch(job.task_id),
+            }),
+            onOutput,
             applyConfig: opts.configPath ? applyPushedConfig : undefined,
             applyUpdate: opts.applyUpdate,
           });
@@ -431,7 +498,7 @@ export async function runNode(opts: {
             worker = { UNDERWRIGHT_TOKEN: issued.token, UNDERWRIGHT_MCP_URL: plane.activeUrl() + '/worker/mcp', UNDERWRIGHT_TASK_ID: issued.task_id, UNDERWRIGHT_AGENT_ID: issued.agent_id, UNDERWRIGHT_JOB_ID: issued.job_id, UNDERWRIGHT_ATTEMPT_ID: issued.attempt_id, ...(typeof issued.spec_ref === 'string' && issued.spec_ref ? { UNDERWRIGHT_SPEC_REF: issued.spec_ref.slice(0, 2048) } : {}), ...(issued.env && typeof issued.env === 'object' ? issued.env : {}) };
           }
           return registry.execute({ id: job.id, type: job.node_spec.kind, params: job.node_spec.payload, worker }, childSignal);
-        });
+        };
         const beat = async () => {
           while (!sessionAbort.signal.aborted) {
             try {
@@ -439,6 +506,7 @@ export async function runNode(opts: {
               const phase = activeJobs.size ? "running" : "idle";
               const result = await plane("/nodes/v1/heartbeat", { session_id, capabilities_version, active_job_ids, phase }, "POST", sessionAbort.signal);
               if ([401, 409].includes(result.status)) { tel.event("session.reauth", { source: "heartbeat", status: result.status }); sessionAbort.abort(); return; }
+              if ((result.status ?? 200) < 400) lastHeartbeatAt = new Date().toISOString();
               // gh-279: the heartbeat carries the desired-build pin; converge
               // in the background so a slow fetch never stalls liveness.
               if ((result as any).pinned_build) void consumePin((result as any).pinned_build);
@@ -597,25 +665,25 @@ export async function runNode(opts: {
           // harnesses inject immediate sleeps, and a fleet of inactive slots
           // would otherwise busy-loop before discovering they have no capacity.
           if (slot) {
-            while (slot >= slotLimit && !sessionAbort.signal.aborted) await waitForCapacityChange(sessionAbort.signal);
-            if (sessionAbort.signal.aborted) return;
+            while (slot >= slotLimit && !pollAbort.signal.aborted) await waitForCapacityChange(pollAbort.signal);
+            if (pollAbort.signal.aborted) return;
             // Stagger active slot starts so a fleet restart doesn't stampede
             // the poll endpoint.
-            await sleep((slot * 250) + Math.floor(Math.random() * 250), sessionAbort.signal).catch(() => undefined);
+            await sleep((slot * 250) + Math.floor(Math.random() * 250), pollAbort.signal).catch(() => undefined);
           }
           // gh-379: consecutive HTTP-error polls back off exponentially
           // (1s doubling, jittered, retry-after honoured). Reset on any
           // healthy response — a held 204 empty re-polls with no added delay.
           let pollFailures = 0;
-          while (!sessionAbort.signal.aborted) {
+          while (!pollAbort.signal.aborted) {
             if (slot >= slotLimit) {
-              await waitForCapacityChange(sessionAbort.signal);
+              await waitForCapacityChange(pollAbort.signal);
               continue;
             }
             let job: any;
             let held = false;
             try {
-              job = await plane("/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", sessionAbort.signal);
+              job = await plane("/nodes/v1/poll", { session_id, wait_seconds: 25, held_job_ids: [...activeJobs] }, "POST", pollAbort.signal);
               if ([401, 409].includes(job.status)) { tel.event("session.reauth", { source: "poll", slot, status: job.status }); sessionAbort.abort(); return; }
               // Error responses (500 store stalls, 429 load-shedding, 400,
               // 503) have no job id — treating them as empty polls hot-spun
@@ -625,7 +693,7 @@ export async function runNode(opts: {
                 pollFailures += 1;
                 const waitMs = nodeAuthBackoffMs(pollFailures, Number(job.retry_after) || 0);
                 tel.event("node.poll", { slot, outcome: "error", status: job.status, failures: pollFailures, wait_ms: waitMs });
-                await sleep(waitMs, sessionAbort.signal).catch(() => undefined);
+                await sleep(waitMs, pollAbort.signal).catch(() => undefined);
                 continue;
               }
               pollFailures = 0;
@@ -637,16 +705,36 @@ export async function runNode(opts: {
               if (activeJobs.has(job.id)) continue; // duplicate delivery; another slot holds it
               activeJobs.add(job.id);
               held = true;
+              const wsRoot = workspaceRootFor(job);
               let record = journal.read(job.id, job.attempt_id);
               let finished = record?.outcome;
-              if (!record) {
-                record = { job_id: job.id, attempt_id: job.attempt_id, phase: 'started' };
+              if (!record && signal.aborted) {
+                // Shutdown arrived right as /poll returned a lease — report
+                // lease_lost immediately instead of starting a child.
+                const branch = probeWorktreeBranchState(wsRoot, job.id, job.task_id);
+                const report = buildLeaseLostReport({
+                  jobId: job.id, taskId: job.task_id, nodeId: cred.node_id,
+                  lastHeartbeatAt: lastHeartbeatAt ?? new Date().toISOString(),
+                  branch, source: "daemon_shutdown",
+                });
+                finished = { status: "failed", result: report.result, metadata: { ...report.metadata, outcome_reason: "lease_lost", daemon_shutdown: true } };
+                record = { job_id: job.id, attempt_id: job.attempt_id, phase: "finished", outcome: finished, task_id: job.task_id ?? null, last_heartbeat_at: lastHeartbeatAt, branch: branch.name };
+                journal.write(record);
+              } else if (!record) {
+                record = { job_id: job.id, attempt_id: job.attempt_id, phase: 'started', task_id: job.task_id ?? null, last_heartbeat_at: lastHeartbeatAt, branch: expectedTaskBranch(job.task_id) };
                 journal.write(record);
                 const childAbort = new AbortController();
                 const stopChild = () => childAbort.abort();
-                sessionAbort.signal.addEventListener('abort', stopChild, { once: true });
-                if (sessionAbort.signal.aborted) childAbort.abort();
+                drainChildAbort.signal.addEventListener('abort', stopChild, { once: true });
+                if (drainChildAbort.signal.aborted) childAbort.abort();
                 let expires = Date.parse(job.lease_expires);
+                // gh-802: rolling redacted output tail pushed on lease renewals
+                // so a hard crash (SIGKILL) still leaves heartbeat + branch +
+                // output context on the job row for the sweeper and retry.
+                let liveOutput = "";
+                const onOutput = (chunk: string) => {
+                  liveOutput = redact(liveOutput + chunk).slice(-16_000);
+                };
                 // gh-192: the deadline is a give-up valve past the LAST
                 // SERVER-CONFIRMED expiry, not the current one — a stalled
                 // server makes renews fail transiently, and the sweeper's
@@ -654,18 +742,26 @@ export async function runNode(opts: {
                 // heartbeat keeps naming this job. Only silence longer than
                 // NODE_JOB_RENEW_GIVE_UP_MS means the lease is truly gone.
                 let renewSilentSince: number | undefined;
+                let renewRejected = false;
                 let renewing = false;
                 const timer = setInterval(() => {
                   if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort();
                   if (renewing || childAbort.signal.aborted) return;
                   renewing = true;
-                  void plane(`/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
+                  const branch = wsRoot && job.task_id ? probeWorktreeBranchState(wsRoot, job.id, job.task_id) : undefined;
+                  const snapshot = formatHeartbeatSnapshot({
+                    at: lastHeartbeatAt ?? new Date().toISOString(),
+                    branch,
+                    output: liveOutput,
+                    maxBytes: 16_000,
+                  });
+                  void plane(`/nodes/v1/jobs/${job.id}/renew`, { session_id, lease_token: job.lease_token, result: snapshot }, 'POST', AbortSignal.timeout(Math.max(1000, Math.min(10000, expires - Date.now()))))
                     .then(r => {
                       // Definitive auth/ownership rejection (401/403/409) kills
                       // the child — the lease is gone or ours no longer. Anything
                       // else (5xx/429/empty) is transient server trouble; keep
                       // running and retry on the next tick.
-                      if ([401, 403, 409].includes(r.status)) { tel.event("session.reauth", { source: "renew", status: r.status, job_id: job.id }); childAbort.abort(); }
+                      if ([401, 403, 409].includes(r.status)) { renewRejected = true; tel.event("session.reauth", { source: "renew", status: r.status, job_id: job.id }); childAbort.abort(); }
                       else if (!r.error && r.lease_expires) { expires = Date.parse(r.lease_expires); renewSilentSince = undefined; }
                       else renewSilentSince ??= Date.now();
                     })
@@ -675,16 +771,39 @@ export async function runNode(opts: {
                 const expiryTimer = setInterval(() => { if (renewSilentSince !== undefined && Date.now() - renewSilentSince > NODE_JOB_RENEW_GIVE_UP_MS) childAbort.abort(); }, 100);
                 const execSpan = tel.span("job.execute", { job_id: job.id, task_id: job.task_id, attempt_id: job.attempt_id, slot });
                 try {
-                  finished = await execute(job, childAbort.signal);
-                  // gh-332: keep executor metadata (outcome_reason: timeout/…) — it
-                  // was dropped here, so timeout kills looked like crashes.
-                  finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000), ...(finished.metadata ? { metadata: finished.metadata } : {}) };
+                  finished = await execute(job, childAbort.signal, onOutput);
+                  // gh-802: if the daemon's bounded shutdown drain interrupted
+                  // this job before completion, report lease_lost with branch
+                  // and heartbeat state so the server requeues without a strike.
+                  if (drainTimedOut && !renewRejected && childAbort.signal.aborted) {
+                    const branch = probeWorktreeBranchState(wsRoot, job.id, job.task_id);
+                    const report = buildLeaseLostReport({
+                      jobId: job.id, taskId: job.task_id, nodeId: cred.node_id,
+                      lastHeartbeatAt: lastHeartbeatAt ?? new Date().toISOString(),
+                      existingResult: redact(finished.result || liveOutput).slice(-16_000),
+                      branch, source: "daemon_shutdown",
+                    });
+                    finished = { status: 'failed', result: report.result, metadata: { ...report.metadata, outcome_reason: 'lease_lost', daemon_shutdown: true } };
+                  } else {
+                    // gh-332: keep executor metadata (outcome_reason: timeout/…) — it
+                    // was dropped here, so timeout kills looked like crashes.
+                    finished = { status: childAbort.signal.aborted ? 'failed' : finished.status, result: redact(finished.result).slice(-64000), ...(finished.metadata ? { metadata: finished.metadata } : {}) };
+                  }
                   execSpan.end(finished.status === 'done' ? 'ok' : 'error', undefined, { outcome: finished.status });
                 } catch (error) { execSpan.end("error", error); finished = { status: 'failed', result: 'executor failed/outcome_unknown' }; }
-                finally { clearInterval(timer); clearInterval(expiryTimer); sessionAbort.signal.removeEventListener('abort', stopChild); }
-                journal.write({ ...record, phase: 'finished', outcome: finished });
+                finally { clearInterval(timer); clearInterval(expiryTimer); drainChildAbort.signal.removeEventListener('abort', stopChild); }
+                journal.write({ ...record, phase: 'finished', outcome: finished, last_heartbeat_at: lastHeartbeatAt });
               }
-              finished ??= { status: 'failed', result: 'restart/outcome_unknown; automatic replay refused' };
+              if (!finished) {
+                const branch = probeWorktreeBranchState(wsRoot, job.id, job.task_id);
+                const report = buildLeaseLostReport({
+                  jobId: job.id, taskId: job.task_id, nodeId: cred.node_id,
+                  lastHeartbeatAt: record?.last_heartbeat_at ?? lastHeartbeatAt,
+                  existingResult: 'restart/outcome_unknown; automatic replay refused',
+                  branch, source: "daemon_shutdown",
+                });
+                finished = { status: 'failed', result: report.result, metadata: { ...report.metadata, outcome_reason: 'lease_lost', daemon_restart_uncertain: true } };
+              }
               const receipt = await plane(`/nodes/v1/jobs/${job.id}/finish`, {
                 session_id, lease_token: job.lease_token, status: finished.status, result: finished.result,
                 result_metadata: boundMetadata(finished.metadata),
@@ -696,10 +815,13 @@ export async function runNode(opts: {
               // attestation's daemon_version/build_time closes the loop.
               else if (finished?.metadata?.update_applied === true) { restartAfterUpdate = true; sessionAbort.abort(); return; }
             } catch (error) {
-              if (sessionAbort.signal.aborted) return;
-              await backoff(error, sessionAbort.signal);
+              if (pollAbort.signal.aborted || sessionAbort.signal.aborted) return;
+              await backoff(error, pollAbort.signal);
             } finally {
-              if (held) activeJobs.delete(job?.id);
+              if (held) {
+                activeJobs.delete(job?.id);
+                checkDrainComplete();
+              }
             }
           }
         };
@@ -715,7 +837,9 @@ export async function runNode(opts: {
           await sleep(1000, signal).catch(() => undefined);
         }
       } finally {
-        signal.removeEventListener("abort", linkAbort);
+        clearDrainTimers();
+        signal.removeEventListener("abort", onShutdown);
+        sessionAbort.signal.removeEventListener("abort", onSessionAbort);
         sessionAbort.abort();
       }
     }
