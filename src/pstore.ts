@@ -1727,7 +1727,7 @@ export class PgStore implements IStore {
       // gh-801: exit_nonzero (or no reported reason) is classified from the
       // result tail into its retry disposition; specific reported reasons
       // (timeout, aborted, spawn_error, hook_*) keep their meaning.
-      const outcomeReason = !isHookOutcome(reportedReason) && (reportedReason === "exit_nonzero" || reportedReason === null)
+      const outcomeReason = status === "failed" && !isHookOutcome(reportedReason) && (reportedReason === "exit_nonzero" || reportedReason === null)
         ? (classifyJobOutcome(bounded) ?? reportedReason) : reportedReason;
       const updated = await s.nodeQuery(
         `UPDATE jobs SET status=?, result=?, finished_at=now(), lease_expires=NULL, receipt_digest=?, receipt_status=?, result_metadata=?, outcome_reason=?
