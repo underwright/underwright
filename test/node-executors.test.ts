@@ -119,6 +119,23 @@ describe('node executors', () => {
     expect(crashed.status).toBe('failed');
     expect(crashed.metadata).toMatchObject({ outcome_reason: 'exit_nonzero', exit_code: 3 });
   });
+  it('gh-795: a node ceiling below the spec budget refuses pre-launch instead of killing mid-job', async () => {
+    const { reg, cfg } = setup();
+    cfg.scripts = { nap: { executable: node, args: ['-e', 'console.log("ran")'] } } as any;
+    (cfg as any).timeoutMs = 600_000;            // operator ceiling 10m
+    (cfg as any).specTimeoutSeconds = 7200;      // dispatch budget L = 2h
+    const t0 = Date.now();
+    const refused = await reg().execute(task('run-script', { workspace_id: 'w1', script: 'nap' }));
+    expect(refused.status).toBe('failed');
+    expect(refused.result).toMatch(/refused: node timeout ceiling 600000ms is below job spec budget 7200000ms/);
+    expect(refused.metadata).toMatchObject({ outcome_reason: 'env_broken', timeout_ms: 600_000, spec_timeout_ms: 7_200_000 });
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect(refused.result).not.toContain("ran\n");
+    // Ceiling at/above spec: job runs under the spec budget.
+    (cfg as any).timeoutMs = 14_400_000;
+    const ok = await reg().execute(task('run-script', { workspace_id: 'w1', script: 'nap' }));
+    expect(ok.status).toBe('done');
+  });
   it('merges the worker server into a tracked .mcp.json without staging it (gh-493, gh-368)', async () => {
     const { execFileSync } = await import('node:child_process');
     const { readFileSync } = await import('node:fs');
