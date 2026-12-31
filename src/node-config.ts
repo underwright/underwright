@@ -1,7 +1,7 @@
 import { copyFileSync, existsSync, fsyncSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, isAbsolute, delimiter } from "node:path";
-import { configHash, runPlan, type ExecutorConfig, type ExecutorConfigDoc, type NodeResult } from "./node-executors.js";
+import { configHash, missingEnvPaths, runPlan, type ExecutorConfig, type ExecutorConfigDoc, type NodeResult } from "./node-executors.js";
 import { classifyFailure, parseResetAt, type IssueKind, type SmokeResult } from "./provider-health.js";
 import { executorHooksSchema } from "./node-hooks.js";
 import { governedWhich } from "./probe-cache.js";
@@ -126,6 +126,11 @@ export function validateConfig(config: unknown, pathEnv?: string): ConfigReport 
   for (const [id, h] of Object.entries(c.harnesses ?? {})) {
     const msg = unattendedIssue(id, h);
     if (msg) issues.push({ level: "warning", section: "harnesses", id, message: msg });
+    // gh-799: a harness env directory that does not exist on this host can
+    // never launch — that is a config error, not a warning to run into.
+    for (const m of missingEnvPaths((h as { env?: Record<string, string> })?.env)) {
+      issues.push({ level: "error", section: "harnesses", id, message: m });
+    }
   }
 
   const attested = (c.inventory as { harnesses?: { id?: string }[] } | undefined)?.harnesses;
@@ -246,7 +251,15 @@ export function attestHarnesses(config: ExecutorConfig, pathEnv = process.env.PA
   const harnesses = Object.entries(config.harnesses ?? {}).map(([id, h]) => {
     const installed = Boolean(h?.executable && which(h.executable, pathEnv));
     const keep = prior.get(id);
-    const result: SmokeResult | undefined = smoke[id] ?? keep?.smoke;
+    // gh-799 Node DoR: a static config defect (no unattended flag, env path
+    // missing) attests as a failed config smoke — the existing smokeBlocks
+    // gate then keeps the harness out of dispatch. A fresh passing smoke in
+    // this same call is evidence and wins over the heuristic.
+    const defect = installed && !smoke[id]?.ok
+      ? (missingEnvPaths((h as { env?: Record<string, string> })?.env)[0] ?? unattendedIssue(id, h))
+      : null;
+    const result: SmokeResult | undefined = smoke[id] ??
+      (defect ? { ok: false, kind: "config", detail: defect, at: new Date(now).toISOString() } : keep?.smoke);
     let auth_status: string = installed ? (keep?.auth_status === "ready" ? "ready" : "unknown") : "unknown";
     let quota = keep?.quota ?? { state: "unknown" };
     if (installed && smoke[id]) {

@@ -136,6 +136,21 @@ describe('node executors', () => {
     const ok = await reg().execute(task('run-script', { workspace_id: 'w1', script: 'nap' }));
     expect(ok.status).toBe('done');
   });
+  it('gh-799/gh-457: seat env pointing at a missing CODEX_HOME is refused before spawn', async () => {
+    const { reg } = setup();
+    const t: NodeTask = {
+      id: 't-env', type: 'launch-agent',
+      params: { workspace_id: 'w1', harness: 'echo', prompt: 'hi' },
+      worker: { UNDERWRIGHT_TASK_ID: 'gh-env', CODEX_HOME: '/nonexistent/.codex-seat-gmail' },
+    };
+    const r = await reg().execute(t);
+    expect(r.status).toBe('failed');
+    expect(r.metadata).toMatchObject({ outcome_reason: 'env_broken' });
+    expect(r.result).toMatch(/CODEX_HOME points to "\/nonexistent\/\.codex-seat-gmail", but that path does not exist/);
+    // an existing CODEX_HOME launches normally
+    const ok = await reg().execute({ ...t, id: 't-env2', worker: { UNDERWRIGHT_TASK_ID: 'gh-env', CODEX_HOME: tmp() } });
+    expect(ok.status).toBe('done');
+  });
   it('merges the worker server into a tracked .mcp.json without staging it (gh-493, gh-368)', async () => {
     const { execFileSync } = await import('node:child_process');
     const { readFileSync } = await import('node:fs');
